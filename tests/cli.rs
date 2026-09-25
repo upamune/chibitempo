@@ -750,7 +750,10 @@ fn several_statuses_select_runs() {
     let out = s.cli(&["run", "cancel", "-s", "completed,failed", "--yes"]);
     out.code(2);
     let message = out.error()["message"].as_str().unwrap().to_owned();
-    assert!(message.contains("applies only to"), "{message}");
+    assert!(
+        message.contains("applies only to pending, running or suspended runs"),
+        "{message}"
+    );
     let report = s
         .cli(&["run", "cancel", "--unfinished", "--yes"])
         .ok()

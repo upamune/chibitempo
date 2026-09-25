@@ -862,9 +862,12 @@ fn run_batch(c: &Client, out: &Out, a: &BatchArgs, action: BatchAction) -> CliRe
         )));
     }
     if !filter.statuses.is_empty() && !filter.statuses.iter().any(|s| action.applies_to(s)) {
+        let applicable = match action.statuses() {
+            [rest @ .., last] if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            all => all.join(""),
+        };
         return Err(CliError::usage(format!(
-            "run {verb} applies only to {} runs; --status {} selects none of them",
-            action.statuses().join(", "),
+            "run {verb} applies only to {applicable} runs; --status {} selects none of them",
             filter.statuses.join(",")
         )));
     }
