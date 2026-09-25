@@ -69,10 +69,11 @@ export const nightlyBackup = defineWorkflow({
 ### 1. サーバーを起動する
 
 ```sh
-# ビルド(Rust 1.85 以降)
+# ビルド(Rust 1.89 以降)
 cargo build --release
-# あるいは完全静的リンク版(musl-tools が必要)
-make static
+# あるいは完全静的リンク版(どの Linux でも動く単一バイナリ)
+rustup target add x86_64-unknown-linux-musl && sudo apt install musl-tools
+make static   # => target/x86_64-unknown-linux-musl/release/chibitempo
 
 ./target/release/chibitempo serve --db ./chibitempo.db
 # => listening on 127.0.0.1:7777
@@ -169,7 +170,8 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
   キーを別の種類で再利用すると `409 step_conflict`(SDK では `NonDeterminismError`)になります。
 - **キャンセル** は即座に効きます(Temporal の terminate に相当)。子 run も連鎖してキャンセルされます。
 - **タイムアウト**(`timeout_ms`)を超えた run は `RunTimedOut` で失敗し、子 run はキャンセルされます。
-- **冪等性。** `idempotency_key` 付きの run 開始とシグナル送信は重複しません。スケジュールの発火は
+- **冪等性。** `idempotency_key` 付きの run 開始とシグナル送信は重複しません(run のキーはサーバー全体で一意。別のワークフローの run が
+  使っているキーで開始しようとすると `409 idempotency_conflict`)。スケジュールの発火は
   `schedule:<id>:<発火時刻>` をキーにするので、クラッシュしても二重に発火しません。
 
 ## HTTP API
@@ -207,6 +209,9 @@ OpenAPI 3.1 仕様から任意のジェネレーターでクライアントを�
 | `--db` | `CHIBITEMPO_DB` | `chibitempo.db` | SQLite ファイル(無ければ作成) |
 | `--auth-token` | `CHIBITEMPO_AUTH_TOKEN` | なし | API に Bearer トークンを要求する |
 | `--auth-token-file` | `CHIBITEMPO_AUTH_TOKEN_FILE` | なし | トークンをファイルから読む(systemd credential 向け) |
+| `--insecure-no-auth` | `CHIBITEMPO_INSECURE_NO_AUTH` | | トークン無しでループバック以外のアドレスで待ち受けることを明示的に許可する |
+| `--allowed-hosts` | `CHIBITEMPO_ALLOWED_HOSTS` | なし | トークン無しのとき、`localhost` 以外に受け付ける `Host` 名(カンマ区切り) |
+| `--max-connections` | `CHIBITEMPO_MAX_CONNECTIONS` | `512` | 同時接続数の上限 |
 | `--synchronous` | `CHIBITEMPO_SYNCHRONOUS` | `full` | `full` は電源断に耐える / `normal` は速い |
 | `--cache-size-kib` | `CHIBITEMPO_CACHE_SIZE_KIB` | `4096` | SQLite のページキャッシュ(接続ごと) |
 | `--mmap-size-mib` | `CHIBITEMPO_MMAP_SIZE_MIB` | `0` | SQLite の mmap サイズ |
@@ -215,11 +220,19 @@ OpenAPI 3.1 仕様から任意のジェネレーターでクライアントを�
 | `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | ワーカーが指定しない場合のリース期間 |
 | `--retention` | `CHIBITEMPO_RETENTION` | `30d` | 終了した run を削除するまでの期間(`0` で無期限) |
 | `--max-body-bytes` | `CHIBITEMPO_MAX_BODY_BYTES` | `4194304` | リクエストボディの上限 |
+| `--max-history-bytes` | `CHIBITEMPO_MAX_HISTORY_BYTES` | `33554432` | 1 つの run のステップ履歴(結果・エラー)の合計サイズ上限 |
 | `--no-ui` | `CHIBITEMPO_NO_UI` | | Web UI を無効にする |
 | `--log-format` | `CHIBITEMPO_LOG_FORMAT` | `text` | `text` / `json` |
-| `--log` | `CHIBITEMPO_LOG` | `info` | ログフィルタ(`RUST_LOG` も可) |
+| `--log` | `CHIBITEMPO_LOG` | `info` | ログフィルタ(`RUST_LOG` より優先。不正な値は起動エラー) |
 
-`127.0.0.1` 以外で待ち受けるときは必ず `--auth-token` を設定してください(未設定だと起動時に警告が出ます)。
+### セキュリティ
+
+- `127.0.0.1` 以外で待ち受けるには `--auth-token`(または `--auth-token-file`)が必要です。トークン無しで公開したい場合は
+  `--insecure-no-auth` を明示する必要があります。
+- トークン無しで動かしている間は、ブラウザ経由の攻撃を防ぐため、別オリジンからの状態変更リクエスト(`Sec-Fetch-Site` / `Origin` で判定)と、
+  `localhost` / IP アドレス / `--allowed-hosts` 以外の `Host` ヘッダー(DNS リバインディング)を `403` で拒否します。
+- HTTP サーバーにはヘッダー読み取り・アイドル・ボディ送信のタイムアウトと同時接続数の上限があります。
+- `/docs` の API リファレンスは CDN から読み込むスクリプトをバージョン固定 + SRI ハッシュ付きで読み込み、専用の CSP で配信します。
 
 ### systemd
 
@@ -243,15 +256,25 @@ docker run -d --name chibitempo -p 127.0.0.1:7777:7777 -v chibitempo-data:/data 
   -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo
 ```
 
-`scratch` ベースの静的バイナリだけのイメージで、非 root で動き、`HEALTHCHECK` 付きです。
+`scratch` ベースの静的バイナリだけのイメージで、非 root で動き、`HEALTHCHECK` 付きです。コンテナ内では `0.0.0.0` で待ち受けるため、
+トークン(`CHIBITEMPO_AUTH_TOKEN`)の指定が必須です(意図的に認証無しで動かす場合は `CHIBITEMPO_INSECURE_NO_AUTH=true`)。
 
 ### バックアップとリストア
 
 ```sh
+# サーバーを止めずに一貫したスナップショットを取る(VACUUM INTO)
 chibitempo backup --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-$(date +%F).db
+
+# リストア(サーバーを止めてから)
+sudo systemctl stop chibitempo
+sudo chibitempo restore --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-2026-09-25.db
+sudo systemctl start chibitempo
 ```
 
-サーバーを止めずに一貫したスナップショットを取れます(`VACUUM INTO`)。リストアは、サーバーを止めてからファイルを置き換えるだけです。
+ファイルを手でコピーして戻さないでください。古い `-wal` ファイルが残っていると、SQLite がそれを復元したファイルに適用して壊してしまいます。
+`chibitempo restore` はバックアップを検査し(`integrity_check`、スキーマのバージョン)、`-wal` / `-shm` を片付け、元の DB を `<db>.pre-restore` として残し、
+元のファイルの所有者とパーミッションを引き継いでアトミックに置き換えます。サーバーは DB ファイルをロックするので、
+動作中のサーバーに対するリストアや、同じ DB での 2 つ目のサーバーの起動は拒否されます。
 
 ### メトリクスとヘルスチェック
 
@@ -276,8 +299,10 @@ chibitempo backup --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-$(da
 - 1 台用です。サーバーの複製やフェイルオーバーはありません(SQLite ファイルのバックアップで対処します)。
 - ワークフローのバージョニング(実行中の run があるときにステップ構成を変えるための仕組み)はありません。
   コードを変えるときは、実行中の run のステップキーの並びと矛盾しないようにしてください。
-- ペイロードは JSON で、リクエストボディの上限(既定 4 MiB)に収まる必要があります。大きなデータはファイルやオブジェクトストレージに置き、
-  パスや URL を渡してください。
+- ペイロードは JSON で、リクエストボディの上限(既定 4 MiB)に収まる必要があります。また 1 つの run のステップ履歴の合計は
+  `--max-history-bytes`(既定 32 MiB)までです。超えるステップ結果は `413` で拒否され、ステップは失敗します。
+  大きなデータはファイルやオブジェクトストレージに置き、パスや URL を渡してください。
+- 1 つの run が無限に長く続くワークフロー(continue-as-new)はサポートしていません。定期的な処理は cron スケジュールで新しい run として起動してください。
 - ワーカーの公式 SDK は TypeScript だけです(プロトコルは HTTP なので、他の言語でも実装できます)。
 
 ## 開発
