@@ -268,6 +268,11 @@ export class FakeServer {
   }
 
   /** Resolves when `predicate` holds (checked after every state change and every 10 ms). */
+  /** Wakes long-polls at once after a test changed runs directly. */
+  notifyChange(): void {
+    this.notify();
+  }
+
   async until(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (!predicate()) {

@@ -22,6 +22,16 @@ const LONG_POLL_MARGIN_MS = 15_000;
  * together with them.
  */
 const MERGE_DELAY_MS = 100;
+/**
+ * After a request returned finished runs, the runs still awaited are sent
+ * again this much later rather than at once: a request returns as soon as
+ * one of its runs finishes, so with many runs finishing one after another,
+ * re-sending at once would send (and make the server look up) every
+ * remaining id once per finished run. Runs finishing meanwhile are returned
+ * by the next request right away, so this only delays their results by up
+ * to this long.
+ */
+const RESEND_DELAY_MS = 50;
 
 /** One pending wait for a run (a `RunHandle.result()` call). */
 interface Waiter {
@@ -61,8 +71,9 @@ export interface RunWaiterStats {
  * requests in flight are not aborted for them unless `ceil(runs / 1000) + 2`
  * requests are already in flight (then, after a short delay, the smallest
  * is re-sent together with them). A request returns as soon as one of its
- * runs finishes; its other runs are sent again, together with whatever was
- * awaited in the meantime. Transient failures are retried with back-off;
+ * runs finishes; its other runs are sent again 50 ms later (so that runs
+ * finishing one after another do not cost a request, and a lookup of every
+ * other awaited run, each), together with whatever was awaited meanwhile. Transient failures are retried with back-off;
  * against a server without `waitRuns` it falls back to per-run `waitRun`.
  */
 export class RunWaiter {
@@ -312,6 +323,9 @@ export class RunWaiter {
       this.backOff(backoffMs(TRANSIENT_BACKOFF, this.earlyReturns));
     } else {
       this.earlyReturns = 0;
+    }
+    if (runs.length > 0 && this.unsent.size > 0) {
+      this.backOff(RESEND_DELAY_MS);
     }
     this.send();
   }

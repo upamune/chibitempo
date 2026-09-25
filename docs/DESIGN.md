@@ -835,7 +835,11 @@ cannot drift from the handlers.
     request is aborted after 100 ms and re-sent together with them. When a
     request returns, its terminal runs settle their waiters, missing ids
     reject theirs with the same `ApiError` 404 `waitRun` produced, and the
-    rest is re-sent with whatever was awaited meanwhile. A waiter that times
+    rest is re-sent with whatever was awaited meanwhile — 50 ms later if the
+    request returned finished runs, so that runs finishing one after another
+    do not each cost a request re-listing (and a server lookup of) every
+    other awaited run; runs that finish in between are returned at once by
+    the next request. A waiter that times
     out or is aborted is removed at once; a request left without waiters is
     aborted, and no timer outlives the last waiter. Transient failures and
     early answers (a server shutting down) back off exponentially; a 413

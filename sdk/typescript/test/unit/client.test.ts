@@ -343,6 +343,26 @@ describe('RunHandle.result: shared waits', () => {
     expect(h.client.runWaiter.stats()).toEqual(idle);
   });
 
+  it('does not re-send every awaited id after each finished run', async () => {
+    const runs = Array.from({ length: 200 }, () => h.server.startRun('x'));
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    await h.server.until(() => h.server.callsOf('waitRuns').length > 0);
+    const started = Date.now();
+    for (const [i, run] of runs.entries()) {
+      Object.assign(run, { status: 'completed', output: i });
+      h.server.notifyChange();
+      await delay(2);
+    }
+    await expect(results).resolves.toEqual(runs.map((_, i) => i));
+    const calls = h.server.callsOf('waitRuns');
+    const ids = calls.reduce((n, call) => n + sentIds(call).length, 0);
+    // One request per finished run would send ~200 requests and ~20k ids.
+    const windows = Math.ceil((Date.now() - started) / 50);
+    expect(calls.length).toBeLessThanOrEqual(windows + 5);
+    expect(ids).toBeLessThan(200 * (windows + 5));
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
   it('keeps every waiter through a server restart', async () => {
     const runs = Array.from({ length: 3 }, () => h.server.startRun('x'));
     h.server.inject('waitRuns', 'network', 2);
