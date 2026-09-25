@@ -12,8 +12,46 @@ import {
   toMillis,
 } from '../../src/index.js';
 import { MAX_TIMER_DELAY_MS, setLongTimeout } from '../../src/internal/async.js';
+import { DeliveryQueue } from '../../src/internal/execution.js';
 import { toJsonValue } from '../../src/json.js';
 import { backoffMs, resolveRetryPolicy, retryDelayMs } from '../../src/retry.js';
+
+describe('DeliveryQueue', () => {
+  it('pops deliveries by completion time, then key', () => {
+    let seed = 42;
+    const random = (): number => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
+      return seed / 2 ** 31;
+    };
+    for (let round = 0; round < 50; round++) {
+      const queue = new DeliveryQueue();
+      const expected: Array<[number, string]> = [];
+      const size = Math.floor(random() * 40);
+      for (let i = 0; i < size; i++) {
+        const at = Math.floor(random() * 10);
+        const key = `k${Math.floor(random() * 1_000)}:${i}`;
+        expected.push([at, key]);
+        queue.push({ order: { at, key, live: false }, n: i, callsBefore: 0, deliver: () => {} });
+        // Interleave pops with pushes like the executor does.
+        if (random() < 0.3) {
+          const item = queue.pop();
+          if (item) {
+            const index = expected.findIndex(([a, k]) => a === item.order.at && k === item.order.key);
+            const [min] = [...expected].sort((x, y) => x[0] - y[0] || (x[1] < y[1] ? -1 : 1));
+            expect([item.order.at, item.order.key]).toEqual(min);
+            expected.splice(index, 1);
+          }
+        }
+      }
+      const rest: Array<[number, string]> = [];
+      for (let item = queue.pop(); item; item = queue.pop()) {
+        rest.push([item.order.at, item.order.key]);
+      }
+      expect(rest).toEqual([...expected].sort((x, y) => x[0] - y[0] || (x[1] < y[1] ? -1 : 1)));
+      expect(queue.size).toBe(0);
+    }
+  });
+});
 
 describe('setLongTimeout', () => {
   afterEach(() => {

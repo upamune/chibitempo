@@ -5,7 +5,12 @@ import {
   type Client,
   createConsoleLogger,
   defineWorkflow,
+  IdempotencyConflictError,
+  NonRetryableError,
   RunCancelledError,
+  RunFailedError,
+  SignalTimeoutError,
+  type StepFailedError,
   Worker,
   type WorkerOptions,
 } from '../../src/index.js';
@@ -133,6 +138,137 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
     await first.cancel();
   });
 
+  it("refuses to return another workflow's run for a reused idempotency key", async () => {
+    const a = defineWorkflow({ name: 'e2e-idem-a', run: () => ({ invoice: 1 }) });
+    const b = defineWorkflow({ name: 'e2e-idem-b', run: () => ({ receipt: 'r' }) });
+    const first = await client.start(a, undefined, { idempotencyKey: 'e2e-order-42', delay: '1h' });
+    const err = await client.start(b, undefined, { idempotencyKey: 'e2e-order-42' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(IdempotencyConflictError);
+    expect(err).toMatchObject({ existingRunId: first.id, existingWorkflow: 'e2e-idem-a', workflow: 'e2e-idem-b' });
+    await first.cancel();
+  });
+
+  describe('replay determinism', () => {
+    it('does not crash the worker when a step fails before it is awaited', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const wf = defineWorkflow({
+          name: 'e2e-late-await',
+          async run(ctx) {
+            const slow = ctx.step('slow', async () => {
+              await delay(300);
+              return 1;
+            });
+            const failing = ctx.step('fail', () => {
+              throw new NonRetryableError('nope');
+            });
+            try {
+              await slow;
+              await failing;
+              return 'unreachable';
+            } catch (err) {
+              await ctx.sleep('nap', '100ms');
+              return (err as StepFailedError).stepKey;
+            }
+          },
+        });
+        startWorker([wf]);
+        const handle = await client.start(wf);
+        await expect(handle.result({ timeout: '30s' })).resolves.toBe('fail');
+        expect((await handle.describe()).attempt).toBe(2);
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    });
+
+    it('records an in-flight step before failing the run', async () => {
+      let charges = 0;
+      const wf = defineWorkflow({
+        name: 'e2e-charge-then-fail',
+        async run(ctx) {
+          ctx
+            .step('charge', async () => {
+              await delay(300);
+              charges++;
+              return 'charged';
+            })
+            .catch(() => {});
+          if (!(await ctx.step('validate', () => false))) {
+            throw new Error('validation failed');
+          }
+        },
+      });
+      startWorker([wf]);
+      const handle = await client.start(wf);
+      await expect(handle.result({ timeout: '30s' })).rejects.toThrow(/validation failed/);
+      const steps = await client.runs.steps(handle.id);
+      expect(steps.map((s) => [s.key, s.status])).toEqual([
+        ['validate', 'completed'],
+        ['charge', 'completed'],
+      ]);
+      await handle.retry();
+      await expect(handle.result({ timeout: '30s' })).rejects.toThrow(/validation failed/);
+      expect(charges).toBe(1);
+    });
+
+    it('gives the results of concurrent branches to the same items on replay', async () => {
+      const wf = defineWorkflow({
+        name: 'e2e-per-item',
+        async run(ctx, input: { ids: number[] }) {
+          const items = await Promise.all(
+            input.ids.map(async (id) => {
+              const fetched = await ctx.step('fetch', async () => {
+                await delay(id === 1 ? 400 : 50);
+                return id;
+              });
+              const doubled = await ctx.step('double', () => ({ id: fetched, doubled: fetched * 2 }));
+              return { id, fetched, doubled };
+            }),
+          );
+          await ctx.sleep('pause', '300ms');
+          return items;
+        },
+      });
+      startWorker([wf]);
+      const handle = await client.start(wf, { ids: [1, 2] });
+      await expect(handle.result({ timeout: '30s' })).resolves.toEqual([
+        { id: 1, fetched: 1, doubled: { id: 1, doubled: 2 } },
+        { id: 2, fetched: 2, doubled: { id: 2, doubled: 4 } },
+      ]);
+      expect((await handle.describe()).attempt).toBe(2);
+    });
+
+    it('takes the same Promise.race branch on replay', async () => {
+      const wf = defineWorkflow({
+        name: 'e2e-signal-race',
+        async run(ctx) {
+          const decision = await Promise.race([
+            ctx.waitForSignal('cancel', { timeout: '1500ms' }).then(
+              () => 'cancelled',
+              () => 'timeout',
+            ),
+            ctx.waitForSignal('approve').then(() => 'approved'),
+          ]);
+          const recorded = await ctx.step('act', () => decision);
+          await ctx.sleep('later', '2500ms');
+          return { now: decision, recorded };
+        },
+      });
+      startWorker([wf]);
+      const handle = await client.start(wf);
+      await waitFor(async () => (await handle.describe()).status === 'suspended', 20_000, 'suspension');
+      await handle.signal('approve');
+      await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ now: 'approved', recorded: 'approved' });
+      const steps = await client.runs.steps(handle.id);
+      expect(steps.find((s) => s.key === 'signal:cancel')?.status).toBe('timed_out');
+    });
+  });
+
   describe('signals', () => {
     const approval = defineWorkflow({
       name: 'e2e-approval',
@@ -141,7 +277,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
           'decision',
           input.timeoutMs === undefined ? {} : { timeout: input.timeoutMs },
         );
-        return decision === null ? 'timed out' : decision.approved ? 'approved' : 'rejected';
+        return decision.approved ? 'approved' : 'rejected';
       },
     });
 
@@ -162,12 +298,36 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       await expect(handle.result({ timeout: '30s' })).resolves.toBe('rejected');
     });
 
-    it('returns null when the wait times out', async () => {
+    it('throws SignalTimeoutError when the wait times out', async () => {
       startWorker([approval]);
       const handle = await client.start(approval, { timeoutMs: 500 });
-      await expect(handle.result({ timeout: '30s' })).resolves.toBe('timed out');
+      const err = await handle.result({ timeout: '30s' }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RunFailedError);
+      expect((err as RunFailedError).info).toMatchObject({
+        name: 'SignalTimeoutError',
+        data: { signal: 'decision', step_key: 'signal:decision', timeout_ms: 500 },
+      });
       const [step] = await client.runs.steps(handle.id);
       expect(step?.status).toBe('timed_out');
+    });
+
+    it('tells a signal without payload apart from a timeout', async () => {
+      const wf = defineWorkflow({
+        name: 'e2e-payloadless-signal',
+        async run(ctx) {
+          try {
+            return { payload: await ctx.waitForSignal('go', { timeout: '1h' }) };
+          } catch (err) {
+            if (err instanceof SignalTimeoutError) return 'timed out';
+            throw err;
+          }
+        },
+      });
+      startWorker([wf]);
+      const handle = await client.start(wf);
+      await waitFor(async () => (await handle.describe()).status === 'suspended', 20_000, 'suspension');
+      await handle.signal('go');
+      await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ payload: null });
     });
   });
 

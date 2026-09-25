@@ -126,6 +126,28 @@ describe.skipIf(!serverAvailable)('server with a small body limit (real server)'
     expect(step?.error?.message).toContain('413');
   });
 
+  it('still retries a step whose error details are too large', async () => {
+    let attempts = 0;
+    const wf = defineWorkflow({
+      name: 'e2e-big-step-error',
+      retry: { maxAttempts: 3, initialInterval: '100ms' },
+      run: (ctx) =>
+        ctx.step('call', ({ attempt }) => {
+          attempts++;
+          if (attempt === 1) {
+            throw Object.assign(new Error(`upstream 503 ${'z'.repeat(LIMIT)}`), { data: { body: 'b'.repeat(LIMIT) } });
+          }
+          return 'ok';
+        }),
+    });
+    pool.start(client, [wf]);
+    const handle = await client.start(wf);
+    await expect(handle.result({ timeout: '30s' })).resolves.toBe('ok');
+    expect(attempts).toBe(2);
+    const [step] = await client.runs.steps(handle.id);
+    expect(step).toMatchObject({ key: 'call', status: 'completed', attempts: 2 });
+  });
+
   it('fails the run with a truncated error when the full error is too large', async () => {
     const wf = defineWorkflow({
       name: 'e2e-big-error',

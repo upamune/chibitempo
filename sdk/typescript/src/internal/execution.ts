@@ -57,7 +57,7 @@ export interface ExecutionOptions {
  * results: the step's `completed_at` (server clock, milliseconds), then its
  * key. See "Result order" on {@link Execution}.
  */
-interface Order {
+export interface Order {
   readonly at: number;
   readonly key: string;
   /** `true` for results of calls made in this execution (as opposed to recorded ones). */
@@ -104,7 +104,7 @@ class Stopped extends Error {
 }
 
 /** A result waiting to be handed to workflow code. */
-interface Delivery {
+export interface Delivery {
   readonly order: Order;
   /** Enqueue sequence number. */
   readonly n: number;
@@ -1155,8 +1155,8 @@ export class Execution {
   }
 }
 
-/** A binary min-heap of {@link Delivery} by {@link Order}. */
-class DeliveryQueue {
+/** A binary min-heap of {@link Delivery} by {@link Order}. Exported for tests. */
+export class DeliveryQueue {
   private readonly heap: Delivery[] = [];
 
   get size(): number {

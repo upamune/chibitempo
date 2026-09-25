@@ -24,8 +24,8 @@
       "default": "./dist/index.js"
     },
     "./api": {
-      "types": "./dist/gen/index.d.ts",
-      "default": "./dist/gen/index.js"
+      "types": "./dist/api.d.ts",
+      "default": "./dist/api.js"
     },
     "./package.json": "./package.json"
   },

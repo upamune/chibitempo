@@ -405,7 +405,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(await client.runs.steps(handle.id)).toEqual([]);
   });
 
-  it('resumes at once when a signal arrives while the run is executing another branch', async () => {
+  it('observes a signal that arrives while the run is executing another branch in the same execution', async () => {
     let signalSent = false;
     const wf = defineWorkflow({
       name: 'e2e-signal-while-busy',
@@ -430,14 +430,12 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     signalSent = true;
     await expect(handle.result({ timeout: '30s' })).resolves.toBe('yes worked');
     expect(lines('busy')).toEqual(['started']);
+    // Before the step's result was handed to the workflow, the execution
+    // re-read the blocked signal wait and found it completed: no suspension.
     const run = await handle.describe();
-    expect(run.attempt).toBe(2);
-    // Suspended with an immediate wake-up because the signal arrived during the lease.
+    expect(run.attempt).toBe(1);
     const events = await client.runs.events(handle.id);
-    const suspended = events.items.find((e) => e.type === 'run.suspended');
-    const wakeAt = (suspended?.data as { wake_at?: unknown } | null | undefined)?.wake_at;
-    expect(typeof wakeAt).toBe('string');
-    expect(Date.parse(wakeAt as string)).toBe(Date.parse(suspended?.at ?? ''));
+    expect(events.items.some((e) => e.type === 'run.suspended')).toBe(false);
   });
 
   it('fails the run with NonDeterminismError when a replay uses a step key with another kind', async () => {
