@@ -1,1 +1,307 @@
 # chibitempo
+
+**1 台のマシンで動く、小さな Temporal 風 durable execution エンジン。**
+
+ジョブ(ワークフロー)を TypeScript の普通の async 関数として書くと、各ステップの結果が SQLite にチェックポイントされます。
+ワーカーのクラッシュ、デプロイ、マシンの再起動のあとでも、ジョブは**最後に完了したステップから再開**します。
+
+```ts
+export const nightlyBackup = defineWorkflow({
+  name: 'nightly-backup',
+  schedules: [{ id: 'nightly-backup', cron: '0 3 * * *', timezone: 'Asia/Tokyo' }],
+  async run(ctx) {
+    const archive = await ctx.step('archive', () => tar('/srv/data'));          // 失敗したら自動リトライ(durable)
+    await ctx.step('upload', { retry: { maxAttempts: 10 } }, () => upload(archive));
+    await ctx.sleep('settle', '10m');                                          // プロセスが落ちても OK
+    await ctx.step('verify', () => verify(archive));
+  },
+});
+```
+
+- **シングルバイナリ + SQLite ファイル 1 つ。** 外部依存なし。アイドル時の RSS は約 12 MB
+- **速い。** Rust (tokio + axum)、SQLite WAL、グループコミットする単一ライタースレッド
+- **本物の durable execution。** メモ化リプレイ、リース + フェンシングトークン、durable なリトライ / sleep / シグナル / 子ワークフロー、タイムアウト、キャンセル、失敗した run の途中からの再開
+- **cron スケジュール**(タイムゾーン、重複実行ポリシー、停止中に逃した発火のキャッチアップ)
+- **HTTP API + OpenAPI 3.1。** 型付き TypeScript SDK をそこから自動生成(ランタイム依存ゼロ)
+- **Web UI 組み込み。** run の一覧・詳細・履歴、キャンセル / リトライ / シグナル送信、スケジュール管理
+- **運用しやすい。** Prometheus メトリクス、ヘルスチェック、オンラインバックアップ、保持期間での自動削除、systemd ユニット、Docker イメージ
+
+> 複数ノードのクラスタリングはしません(意図的に 1 台用です)。1 台の中なら、ワーカーはいくつ動かしても構いません。
+
+## 目次
+
+- [仕組み](#仕組み)
+- [クイックスタート](#クイックスタート)
+- [概念](#概念)
+- [保証とセマンティクス](#保証とセマンティクス)
+- [HTTP API](#http-api)
+- [運用](#運用)
+- [パフォーマンス](#パフォーマンス)
+- [制限事項](#制限事項)
+- [開発](#開発)
+
+## 仕組み
+
+```
+                    ┌──────────────────────────── chibitempo (Rust, 1 プロセス) ─────────────────────────────┐
+ クライアント ────▶ │  axum HTTP /v1/*  ──▶  Engine ──▶ ライタースレッド(接続 1 本、グループコミット) ──▶ │  SQLite
+ ワーカー     ────▶ │  Web UI, /metrics            └──▶ 読み取りプール(read-only 接続 N 本)       ──▶ │  (WAL)
+ ブラウザ     ────▶ │           ロングポーリング通知 / タイマーループ / ワーカー登録簿(メモリ)              │
+                    └──────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+1. クライアントが **run**(ワークフローの実行インスタンス)を開始します。
+2. **ワーカー**(TypeScript SDK)がサーバーをロングポーリングして run を**リース**し、ワークフロー関数を実行します。
+3. `ctx.step()` が終わるたびに結果をサーバーへ記録します。ワーカーは run を受け取るたびに関数を先頭から実行し直しますが、
+   記録済みのステップは実行せずに結果を返すので、実際に動くのは新しい仕事だけです(**メモ化リプレイ**)。
+4. `sleep` / シグナル待ち / リトライのバックオフ / 子 run 待ちでは run を **suspend** してワーカーを解放します。
+   時刻が来るか、イベントが届くとサーバーが run を再びキューに載せます。
+5. ワーカーが落ちると heartbeat が止まり、リースが切れた run は別の(あるいは再起動した)ワーカーに渡されて続きから再開します。
+
+書き込みはすべて 1 本のライタースレッドに集約し、その時点で待っている操作(最大 256 件)を 1 トランザクションでまとめてコミットします。
+1 回の fsync で多くの操作を確定できるので、`synchronous=FULL`(電源断でも失われない)のままでも高いスループットが出ます。
+読み取りは WAL のスナップショット分離を使う read-only 接続で処理するので、書き込みを妨げません。
+
+設計の詳細は [docs/DESIGN.md](docs/DESIGN.md) を参照してください。
+
+## クイックスタート
+
+### 1. サーバーを起動する
+
+```sh
+# ビルド(Rust 1.85 以降)
+cargo build --release
+# あるいは完全静的リンク版(musl-tools が必要)
+make static
+
+./target/release/chibitempo serve --db ./chibitempo.db
+# => listening on 127.0.0.1:7777
+```
+
+ブラウザで <http://127.0.0.1:7777/> を開くと Web UI が表示されます。API リファレンスは <http://127.0.0.1:7777/docs> にあります。
+
+### 2. ワークフローとワーカーを書く(TypeScript)
+
+```sh
+npm install chibitempo   # またはこのリポジトリの sdk/typescript
+```
+
+```ts
+// workflows.ts
+import { defineWorkflow } from 'chibitempo';
+
+export const sendReport = defineWorkflow({
+  name: 'send-report',
+  async run(ctx, input: { userId: string }) {
+    const report = await ctx.step('build', () => buildReport(input.userId));
+    await ctx.step('send', ({ idempotencyKey }) => sendMail(report, { idempotencyKey }));
+    return { rows: report.rows.length };
+  },
+});
+```
+
+```ts
+// worker.ts(常駐プロセス。SIGTERM で graceful shutdown)
+import { Client, Worker } from 'chibitempo';
+import { sendReport } from './workflows.js';
+
+await new Worker({ client: new Client(), workflows: [sendReport], concurrency: 4 }).run();
+```
+
+### 3. ジョブを投入する
+
+```ts
+import { Client } from 'chibitempo';
+import { sendReport } from './workflows.js';
+
+const client = new Client(); // CHIBITEMPO_URL / CHIBITEMPO_AUTH_TOKEN を参照
+const handle = await client.start(sendReport, { userId: 'u-1' }, { idempotencyKey: 'report:u-1:2026-09' });
+console.log(await handle.result()); // { rows: number } 型
+```
+
+HTTP から直接投入することもできます。
+
+```sh
+curl -sS -X POST http://127.0.0.1:7777/v1/runs \
+  -H 'content-type: application/json' \
+  -d '{"workflow":"send-report","input":{"userId":"u-1"}}'
+```
+
+SDK の詳細(ステップ、リトライ、シグナル、スケジュール、子ワークフロー、キャンセル、決定性のルール、エラー型など)は
+[sdk/typescript/README.md](sdk/typescript/README.md) を参照してください。動かせるサンプルは
+[sdk/typescript/examples/](sdk/typescript/examples/) にあります(ステップ + sleep、`tar` を使うバックアップ、シグナルによる承認フロー)。
+
+## 概念
+
+| 用語 | 意味 |
+|---|---|
+| **workflow** | ジョブの種類。名前で識別し、ワーカーが実装を登録する |
+| **run** | workflow の 1 回の実行。入力、出力 / エラー、状態、ステップ、履歴を持つ |
+| **step** | run の中の durable なチェックポイント。種類は `run`(ユーザーコード)、`sleep`、`signal`、`invoke`(子 run) |
+| **queue** | run を配るキュー(既定 `default`)。ワーカーはキュー単位でポーリングする |
+| **lease** | ワーカーが run を実行する権利。期限付きで heartbeat により延長する。`lease_id` がフェンシングトークンになる |
+| **signal** | 外部から run に送るイベント。待っていなければバッファされる |
+| **schedule** | cron 式で run を開始する定義 |
+
+run の状態:
+
+| status | 意味 |
+|---|---|
+| `pending` | ワーカー待ち(`wake_at` 以降に実行可能) |
+| `running` | ワーカーがリースして実行中 |
+| `suspended` | sleep / リトライ待ち / シグナル待ち / 子 run 待ちで待機中 |
+| `completed` / `failed` / `cancelled` | 終了。`failed` と `cancelled` は `retry` で途中から再開できる |
+
+run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_scheduled`, `signal.received`, ...)は
+`GET /v1/runs/{id}/events` と Web UI で確認できます。
+
+## 保証とセマンティクス
+
+- **ステップの実行は at-least-once、結果の記録は exactly-once。** ステップの処理が終わってから結果を記録するまでの間にワーカーが落ちると、
+  そのステップは再実行されます。記録は最初の 1 回だけが有効で、以降のリプレイでは常に同じ値が返ります。
+  外部 API には `StepContext.idempotencyKey`(`<runId>:<stepKey>`)を渡してください。
+- **リースとフェンシング。** 同じ run を同時に実行できるワーカーは 1 つだけです。リースを失ったワーカー(停止していた、キャンセルされた、
+  タイムアウトした)からの書き込みは `409 lease_lost` で拒否されます。
+- **耐久性。** 既定の `--synchronous full` では、API が成功を返した操作は電源断でも失われません。`normal` にすると速くなりますが、
+  電源断(プロセスのクラッシュではなく)で直近のコミットが巻き戻ることがあります。巻き戻っても整合性は保たれ、
+  巻き戻ったステップは再実行されるだけです。
+- **決定性。** ワークフロー関数のステップ以外の部分は、同じ記録に対して同じキー・同じ種類のステップを呼ぶ必要があります。
+  キーを別の種類で再利用すると `409 step_conflict`(SDK では `NonDeterminismError`)になります。
+- **キャンセル** は即座に効きます(Temporal の terminate に相当)。子 run も連鎖してキャンセルされます。
+- **タイムアウト**(`timeout_ms`)を超えた run は `RunTimedOut` で失敗し、子 run はキャンセルされます。
+- **冪等性。** `idempotency_key` 付きの run 開始とシグナル送信は重複しません。スケジュールの発火は
+  `schedule:<id>:<発火時刻>` をキーにするので、クラッシュしても二重に発火しません。
+
+## HTTP API
+
+すべて `/v1` 以下の JSON API です。完全な仕様は [openapi.json](openapi.json)(OpenAPI 3.1、サーバーからは `/openapi.json`)を参照してください。
+
+| グループ | エンドポイント |
+|---|---|
+| runs | `POST /v1/runs`, `GET /v1/runs`, `GET/DELETE /v1/runs/{id}`, `GET /v1/runs/{id}/steps`, `GET /v1/runs/{id}/events`, `POST /v1/runs/{id}/cancel`, `POST /v1/runs/{id}/retry`, `POST /v1/runs/{id}/signals`, `GET /v1/runs/{id}/wait` |
+| schedules | `GET /v1/schedules`, `PUT/GET/DELETE /v1/schedules/{id}`, `POST /v1/schedules/{id}/pause`, `/resume`, `/trigger` |
+| worker | `POST /v1/worker/poll`, `POST /v1/worker/heartbeat`, `POST /v1/runs/{id}/steps/{complete,fail,sleep,wait-signal,invoke}`, `POST /v1/runs/{id}/{suspend,complete,fail,release}` |
+| system | `GET /v1/workers`, `GET /v1/stats` |
+| 運用 | `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /openapi.json`, `GET /docs`, `GET /`(Web UI) |
+
+- 時刻は RFC 3339(UTC)、期間はミリ秒の整数で、フィールド名は `_ms` で終わります。ユーザーのペイロード(`input`, `output`, シグナルの `payload`,
+  `metadata`)は任意の JSON で、サーバーは中身を解釈せずにそのまま保存します。
+- エラーは RFC 9457 の `application/problem+json`(`{type, title, status, detail, code}`)で返ります。`code` で分岐できます。
+- `--auth-token` を指定すると `/v1/*` と `/metrics` に `Authorization: Bearer <token>` が必要になります(`/healthz`, `/readyz`, `/openapi.json`, UI の HTML は認証不要)。
+
+### 他の言語の SDK
+
+OpenAPI 3.1 仕様から任意のジェネレーターでクライアントを生成できます。TypeScript SDK の低レベル層は
+[`@hey-api/openapi-ts`](https://heyapi.dev/) で生成しています(`sdk/typescript/src/gen/`)。
+ワーカーを別の言語で書く場合は、[docs/DESIGN.md](docs/DESIGN.md) の §3(実行モデル)と §4.2(ワーカープロトコル)に従ってください。
+
+## 運用
+
+### 設定
+
+すべてのフラグは環境変数でも指定できます。
+
+| フラグ | 環境変数 | 既定値 | 説明 |
+|---|---|---|---|
+| `--listen` | `CHIBITEMPO_LISTEN` | `127.0.0.1:7777` | 待ち受けアドレス |
+| `--db` | `CHIBITEMPO_DB` | `chibitempo.db` | SQLite ファイル(無ければ作成) |
+| `--auth-token` | `CHIBITEMPO_AUTH_TOKEN` | なし | API に Bearer トークンを要求する |
+| `--auth-token-file` | `CHIBITEMPO_AUTH_TOKEN_FILE` | なし | トークンをファイルから読む(systemd credential 向け) |
+| `--synchronous` | `CHIBITEMPO_SYNCHRONOUS` | `full` | `full` は電源断に耐える / `normal` は速い |
+| `--cache-size-kib` | `CHIBITEMPO_CACHE_SIZE_KIB` | `4096` | SQLite のページキャッシュ(接続ごと) |
+| `--mmap-size-mib` | `CHIBITEMPO_MMAP_SIZE_MIB` | `0` | SQLite の mmap サイズ |
+| `--read-connections` | `CHIBITEMPO_READ_CONNECTIONS` | `2` | 読み取り専用接続の数 |
+| `--threads` | `CHIBITEMPO_THREADS` | `2` | 非同期ランタイムのスレッド数 |
+| `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | ワーカーが指定しない場合のリース期間 |
+| `--retention` | `CHIBITEMPO_RETENTION` | `30d` | 終了した run を削除するまでの期間(`0` で無期限) |
+| `--max-body-bytes` | `CHIBITEMPO_MAX_BODY_BYTES` | `4194304` | リクエストボディの上限 |
+| `--no-ui` | `CHIBITEMPO_NO_UI` | | Web UI を無効にする |
+| `--log-format` | `CHIBITEMPO_LOG_FORMAT` | `text` | `text` / `json` |
+| `--log` | `CHIBITEMPO_LOG` | `info` | ログフィルタ(`RUST_LOG` も可) |
+
+`127.0.0.1` 以外で待ち受けるときは必ず `--auth-token` を設定してください(未設定だと起動時に警告が出ます)。
+
+### systemd
+
+[deploy/systemd/chibitempo.service](deploy/systemd/chibitempo.service) は `DynamicUser`、`StateDirectory`、各種サンドボックス設定、
+メモリ上限を入れたユニットです。
+
+```sh
+sudo install -m 0755 target/release/chibitempo /usr/local/bin/chibitempo
+sudo install -m 0644 deploy/systemd/chibitempo.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo
+```
+
+TypeScript のワーカーを systemd で動かすためのテンプレートは
+[deploy/systemd/chibitempo-worker@.service](deploy/systemd/chibitempo-worker@.service) です。
+
+### Docker
+
+```sh
+docker build -t chibitempo .
+docker run -d --name chibitempo -p 127.0.0.1:7777:7777 -v chibitempo-data:/data \
+  -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo
+```
+
+`scratch` ベースの静的バイナリだけのイメージで、非 root で動き、`HEALTHCHECK` 付きです。
+
+### バックアップとリストア
+
+```sh
+chibitempo backup --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-$(date +%F).db
+```
+
+サーバーを止めずに一貫したスナップショットを取れます(`VACUUM INTO`)。リストアは、サーバーを止めてからファイルを置き換えるだけです。
+
+### メトリクスとヘルスチェック
+
+- `GET /metrics`(Prometheus 形式): `chibitempo_runs{status}`, `chibitempo_runs_created_total`, `chibitempo_runs_finished_total{status}`,
+  `chibitempo_steps_completed_total`, `chibitempo_steps_retried_total`, `chibitempo_leases_expired_total`,
+  `chibitempo_schedule_fires_total`, `chibitempo_db_write_batches_total`, `chibitempo_db_write_jobs_total`,
+  `chibitempo_db_size_bytes`, `chibitempo_wal_size_bytes`, `process_resident_memory_bytes` など
+- `GET /healthz`(プロセスが生きている)、`GET /readyz`(DB に問い合わせられる)、`chibitempo healthcheck`(コンテナ用)
+
+### データの保持とアップグレード
+
+- 終了した run は `--retention`(既定 30 日)を過ぎると、ステップや履歴と一緒に自動で削除され、空き領域は徐々に OS に返されます。
+- スキーマは `PRAGMA user_version` で管理され、新しいバージョンのバイナリは起動時に自動でマイグレーションします。
+  新しいスキーマの DB を古いバイナリで開こうとすると起動を拒否します。
+
+## パフォーマンス
+
+<!-- BENCHMARKS -->
+
+## 制限事項
+
+- 1 台用です。サーバーの複製やフェイルオーバーはありません(SQLite ファイルのバックアップで対処します)。
+- ワークフローのバージョニング(実行中の run があるときにステップ構成を変えるための仕組み)はありません。
+  コードを変えるときは、実行中の run のステップキーの並びと矛盾しないようにしてください。
+- ペイロードは JSON で、リクエストボディの上限(既定 4 MiB)に収まる必要があります。大きなデータはファイルやオブジェクトストレージに置き、
+  パスや URL を渡してください。
+- ワーカーの公式 SDK は TypeScript だけです(プロトコルは HTTP なので、他の言語でも実装できます)。
+
+## 開発
+
+```sh
+make help      # タスク一覧
+make test      # Rust のテスト
+make lint      # rustfmt + clippy
+make sdk       # SDK の依存インストール、型チェック、lint、ビルド
+make e2e       # 実サーバーに対する SDK の E2E テスト
+make openapi   # openapi.json と TypeScript クライアントの再生成
+make check     # CI と同じ一式
+```
+
+| パス | 内容 |
+|---|---|
+| `src/engine/` | エンジン本体(run / ステップ / ワーカープロトコル / スケジュール / タイマー) |
+| `src/db/` | SQLite 接続、マイグレーション、グループコミットのライタースレッド、読み取りプール |
+| `src/http/` | HTTP ハンドラと OpenAPI 定義 |
+| `src/model.rs` | API の型(OpenAPI の元) |
+| `tests/` | HTTP 経由の適合テスト、クラッシュ耐性テスト、ストレステスト、ベンチマーク |
+| `sdk/typescript/` | TypeScript SDK(生成クライアント + ワーカーランタイム) |
+| `ui/index.html` | Web UI(サーバーに埋め込まれる単一ファイル) |
+| `deploy/` | systemd ユニット、GitHub Actions のワークフロー |
+| `docs/DESIGN.md` | 設計とセマンティクスの仕様 |
+
+CI と リリースの GitHub Actions ワークフローは `deploy/github-workflows/` にあります。有効にするには `.github/workflows/` に移動してください。
