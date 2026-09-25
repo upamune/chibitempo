@@ -885,7 +885,11 @@ handlers.
     at most 128 connections per client, idle connections closed after 5 s,
     i.e. before the server's 15 s idle timeout, and unref'd so they never
     keep the process alive; bodies are read completely before the response
-    is handed on). The built-in `fetch` (undici) costs several times the CPU
+    is handed on). A connection whose response arrived before the request
+    body was completely sent, or that answered 413 / 408, is not reused:
+    the server closes it without reading the rest of the body, and a write
+    failing after the response (EPIPE) is ignored rather than thrown as an
+    uncaught exception. The built-in `fetch` (undici) costs several times the CPU
     and short-lived memory per request, which dominated a worker's cost.
     Other runtimes use `globalThis.fetch`.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —

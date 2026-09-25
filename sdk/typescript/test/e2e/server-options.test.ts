@@ -127,6 +127,30 @@ describe.skipIf(!serverAvailable)('server with a small body limit (real server)'
     expect(step?.error?.message).toContain('request body too large');
   });
 
+  it('survives bodies far over the limit, which the server rejects before reading them', async () => {
+    // The server answers 413 and closes the connection while the client is
+    // still writing the body: the late write error must neither crash the
+    // process nor break the next request of the same client.
+    const huge = 'x'.repeat(16 * 1024 * 1024);
+    await expect(client.start('e2e-huge-input', { blob: huge })).rejects.toMatchObject({ status: 413 });
+    await expect(client.stats()).resolves.toBeDefined();
+    const wf = defineWorkflow({
+      name: 'e2e-huge-output',
+      retry: { maxAttempts: 1 },
+      async run(ctx) {
+        try {
+          await ctx.step('huge', () => huge);
+        } catch (err) {
+          return { caught: err instanceof StepFailedError ? err.info.name : String(err) };
+        }
+        return { caught: null };
+      },
+    });
+    pool.start(client, [wf]);
+    const handle = await client.start(wf);
+    await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ caught: 'StepOutputTooLargeError' });
+  });
+
   it('still retries a step whose error details are too large', async () => {
     let attempts = 0;
     const wf = defineWorkflow({

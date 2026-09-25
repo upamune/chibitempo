@@ -1,5 +1,5 @@
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ApiError, Client, ConnectionError } from '../../src/index.js';
 
@@ -126,6 +126,90 @@ describe('the default transport on Node.js (node:http)', () => {
     };
     const err = await new Client({ baseUrl }).stats().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ConnectionError);
+  });
+
+  describe('a server that rejects a large body without reading it (like the real one: 413, then it closes)', () => {
+    /**
+     * A raw server: answers requests with a body over 1000 bytes with 413 as
+     * soon as their headers arrived, without reading the body, then closes
+     * the connection after `closeAfterMs` (half-close first, then reset,
+     * like hyper). Other requests get 201. No `Connection: close` header.
+     */
+    async function rejectingServer(
+      halfCloseAfterMs: number,
+      closeAfterMs: number,
+    ): Promise<{ url: string; close: () => void }> {
+      const raw = net.createServer((socket) => {
+        let head = '';
+        let length = -1;
+        let read = 0;
+        let rejected = false;
+        socket.on('error', () => {});
+        socket.on('data', (chunk: Buffer) => {
+          if (rejected) {
+            return;
+          }
+          if (length < 0) {
+            head += chunk.toString('latin1');
+            const end = head.indexOf('\r\n\r\n');
+            if (end === -1) {
+              return;
+            }
+            length = Number(/content-length: (\d+)/i.exec(head)?.[1] ?? 0);
+            read = head.length - end - 4;
+          } else {
+            read += chunk.length;
+          }
+          if (length > 1000) {
+            rejected = true;
+            socket.pause();
+            const body = JSON.stringify({ type: 'about:blank', title: 'Payload Too Large', status: 413 });
+            socket.write(
+              `HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/problem+json\r\ncontent-length: ${body.length}\r\n\r\n${body}`,
+            );
+            setTimeout(() => socket.end(), halfCloseAfterMs);
+            setTimeout(() => socket.destroy(), closeAfterMs);
+          } else if (read >= length) {
+            const body = JSON.stringify({ run: { id: 'r1', workflow: 'w' }, created: true });
+            socket.write(
+              `HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body}`,
+            );
+            head = '';
+            length = -1;
+          }
+        });
+      });
+      await new Promise<void>((resolve) => raw.listen(0, '127.0.0.1', resolve));
+      raw.unref();
+      return { url: `http://127.0.0.1:${(raw.address() as AddressInfo).port}`, close: () => raw.close() };
+    }
+
+    it('does not crash the process when the rest of the body cannot be written', async () => {
+      const raw = await rejectingServer(0, 20);
+      try {
+        const client = new Client({ baseUrl: raw.url });
+        const err = await client.start('w', 'x'.repeat(20_000_000)).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(ApiError);
+        expect(err).toMatchObject({ status: 413 });
+        // A late write error on the socket must not surface as an uncaught exception.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await expect(client.start('w', 'small')).resolves.toMatchObject({ id: 'r1' });
+      } finally {
+        raw.close();
+      }
+    });
+
+    it('does not reuse the connection for the next request', async () => {
+      const raw = await rejectingServer(200, 200);
+      try {
+        const client = new Client({ baseUrl: raw.url });
+        await expect(client.start('w', 'x'.repeat(100_000))).rejects.toMatchObject({ status: 413 });
+        // Sent at once, while the server has not closed the rejected connection yet.
+        await expect(client.start('w', 'small')).resolves.toMatchObject({ id: 'r1' });
+      } finally {
+        raw.close();
+      }
+    });
   });
 
   it('is not used when a fetch is passed', async () => {

@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import type { Socket } from 'node:net';
 
 /** Options of {@link createNodeFetch}. */
 export interface NodeFetchOptions {
@@ -17,6 +18,25 @@ export interface NodeFetchOptions {
 export const DEFAULT_MAX_SOCKETS = 128;
 /** See {@link NodeFetchOptions.idleSocketMs}. */
 export const DEFAULT_IDLE_SOCKET_MS = 5_000;
+
+/** Sockets that already have the listener of {@link guardSocket}. */
+const guardedSockets = new WeakSet<object>();
+
+/**
+ * Gives a socket an `error` listener of its own. Node detaches a request's
+ * listener when the socket goes back to the keep-alive pool, but a write
+ * of that request can still fail afterwards (EPIPE when the server closed
+ * the connection early): without a listener, that error would be thrown
+ * as an uncaught exception and end the process. The request itself has
+ * already been settled (or fails through its own listener).
+ */
+function guardSocket(socket: Socket): void {
+  if (guardedSockets.has(socket)) {
+    return;
+  }
+  guardedSockets.add(socket);
+  socket.on('error', () => {});
+}
 
 /** Statuses whose responses have no body (`new Response` rejects one). */
 const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([204, 205, 304]);
@@ -70,6 +90,15 @@ export function createNodeFetch(options: NodeFetchOptions): typeof fetch {
         url,
         { method: request.method, headers, agent, signal: request.signal },
         (res) => {
+          // A response that arrives before the request body was sent completely
+          // (e.g. a 413 for a body over the server's limit), or that rejects the
+          // body unread (413 / 408), leaves the connection unusable: the server
+          // closes it without reading the rest of the body, often without
+          // saying so (`Connection: close`). Do not hand such a connection back
+          // to the pool, where the next request would be written onto it.
+          if (!req.writableFinished || res.statusCode === 413 || res.statusCode === 408) {
+            req.shouldKeepAlive = false;
+          }
           const chunks: Buffer[] = [];
           res.on('data', (chunk: Buffer) => chunks.push(chunk));
           res.on('error', fail);
@@ -95,10 +124,15 @@ export function createNodeFetch(options: NodeFetchOptions): typeof fetch {
             } catch (err) {
               fail(err);
             }
+            if (!req.writableFinished) {
+              // Stop sending the rest of a body nobody reads.
+              req.destroy();
+            }
           });
         },
       );
       req.on('error', fail);
+      req.on('socket', guardSocket);
       req.end(body);
     });
   }) as typeof fetch;
