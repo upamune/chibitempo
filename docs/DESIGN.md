@@ -418,7 +418,8 @@ steps, signals and events (FK cascade).
 
 **wait_run** (`GET /v1/runs/{id}/wait`) — subscribe to run changes *before*
 reading the run; return immediately if terminal; otherwise wait until notified
-that it became terminal or the timeout / shutdown elapses, then return the
+that it became terminal or the timeout / shutdown elapses (or the HTTP
+server asks the long-poll to yield, see "HTTP server"), then return the
 current run (re-read). 404 if missing.
 
 **wait_runs** (`POST /v1/runs/wait`) — one long-poll for many runs, so that a
@@ -429,9 +430,9 @@ costs server memory and counts against `--max-connections`).
 * Response `{runs, missing}`: every listed run that is terminal (full `Run`,
   with `output` / `error`) and every listed id that does not exist. Returns
   immediately when either list is non-empty; otherwise waits until at least
-  one listed run becomes terminal or is deleted, the timeout elapses or
-  shutdown begins, and returns the lists as they are then (possibly both
-  empty).
+  one listed run becomes terminal or is deleted, the timeout elapses,
+  shutdown begins or the HTTP server asks it to yield, and returns the lists
+  as they are then (possibly both empty).
 * Wake-ups: after every commit, the ids in the job's `finished_runs` effect
   (runs that became terminal or were deleted — the same effect that wakes
   `wait_run`) are sent as one message on a `tokio::sync::broadcast` channel
@@ -487,6 +488,8 @@ costs server memory and counts against `--max-connections`).
       `wake_at` for this queue + workflows (or none).
    d. Tasks found → return them. Otherwise wait for: the queue notification,
       the earliest `wake_at`, the deadline, or shutdown — whichever is first — and loop.
+      A request from the HTTP server to yield (see "HTTP server") also ends
+      the wait with an empty task list (never a claim in progress).
 3. **Lost responses**: if the HTTP request is dropped (client disconnected)
    after runs were claimed but before the response is produced, those runs
    must be released again (status `pending`, `wake_at=now`, event
@@ -765,20 +768,33 @@ handlers.
   arrive within 15 s of the connection becoming ready for one (this also
   closes idle keep-alive connections; handler time, e.g. long-polls, does not
   count), a request body may not stall for more than 30 s between chunks
-  (`408 request_timeout`), and
-  at most `--max-connections` (default 256) connections are served at once.
+  (`408 request_timeout`), a response may not make progress for 30 s
+  because the client does not read it (the connection is closed: a client
+  that pipelines requests, even unauthenticated ones, and never reads would
+  otherwise hold its slot forever), a request head may take at most 32 KiB
+  of buffer (`431`; hyper's default is about 400 KiB, which unauthenticated
+  clients could pin on every connection), and at most `--max-connections`
+  (default 256) connections are served at once.
   One connection accepted beyond that waits for a slot (the rest wait in the
   listen backlog); while one waits, every response is sent with
   `Connection: close`, so slots pass to waiting clients as requests finish
   instead of staying with keep-alive connections until they idle out. Idle
   keep-alive connections are deliberately not closed to make room: that
   races with the client reusing them and fails requests that are not safe
-  to retry. Shutdown stops accepting, closes idle connections, drains
-  in-flight requests for up to 10 s, then closes the engine.
+  to retry. Long-polls (`poll`, `wait_run`, `wait_runs`) would finish only at
+  their timeout (up to 60 s), so for each connection that has to wait, one
+  long-poll that is waiting is asked to yield: it answers at once as if it
+  had timed out (no tasks / the current state) and its connection is closed.
+  Otherwise heartbeats and step calls would queue behind long-polls holding
+  every slot until leases expire. Clients treat such early answers like
+  those of a shutting-down server and back off briefly before polling again.
+  Shutdown stops accepting, closes idle connections, drains in-flight
+  requests for up to 10 s, then closes the engine.
 * **Connections and file descriptors** (operator notes). An open connection
   costs a task, hyper's buffers and a file descriptor — measured about
-  11 KiB of server RSS per connection, idle or long-polling — plus kernel
-  socket buffers. Clients should therefore not hold one long-poll per
+  11 KiB of server RSS per connection, idle or long-polling, and at most
+  about 64 KiB for a connection that sends a large request head — plus
+  kernel socket buffers. Clients should therefore not hold one long-poll per
   awaited run: the SDK multiplexes all awaited runs of a `Client` onto a
   few `wait_runs` requests, and a worker needs roughly one connection per
   concurrently executing run plus its polls and heartbeats. The default of
@@ -843,7 +859,8 @@ handlers.
     rest is re-sent with whatever was awaited meanwhile. A waiter that times
     out or is aborted is removed at once; a request left without waiters is
     aborted, and no timer outlives the last waiter. Transient failures and
-    early answers (a server shutting down) back off exponentially; a 413
+    early answers (a server shutting down, or one short of connections)
+    back off exponentially; a 413
     halves the ids per request; any other error status rejects the waiters
     of that request; a 404 / 405 (a server without `waitRuns`) switches the
     client to per-run `waitRun` loops.

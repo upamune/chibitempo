@@ -1837,7 +1837,7 @@ export type PollTasksError = PollTasksErrors[keyof PollTasksErrors];
 
 export type PollTasksResponses = {
     /**
-     * Leased tasks (empty if the long-poll timed out)
+     * Leased tasks (empty if the long-poll timed out or ended early)
      */
     200: PollResponse;
 };

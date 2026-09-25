@@ -196,9 +196,10 @@ export class ChibitempoApi extends HeyApiClient {
     /**
      * Wait for a run to finish.
      *
-     * Long-polls until the run reaches a terminal state or `timeout_ms` elapses,
-     * then returns the run as it is at that moment. Check `status` to see whether
-     * it finished; call again to keep waiting.
+     * Long-polls until the run reaches a terminal state or `timeout_ms` elapses
+     * (earlier while the server shuts down or needs the connection for another
+     * client), then returns the run as it is at that moment. Check `status` to
+     * see whether it finished; call again to keep waiting.
      */
     public waitRun<ThrowOnError extends boolean = false>(options: Options<WaitRunData, ThrowOnError>): RequestResult<WaitRunResponses, WaitRunErrors, ThrowOnError> {
         return (options.client ?? this.client).get<WaitRunResponses, WaitRunErrors, ThrowOnError>({
@@ -212,7 +213,8 @@ export class ChibitempoApi extends HeyApiClient {
      * Wait for any of several runs to finish.
      *
      * Long-polls until at least one of the listed runs is terminal, `timeout_ms`
-     * elapses or the server begins to shut down, then returns every listed run
+     * elapses, the server begins to shut down or needs the connection for
+     * another client, then returns every listed run
      * that is terminal at that moment (with its output or error) and every
      * listed id that does not exist. Returns at once if any listed run is
      * already terminal or missing; after a timeout both lists may be empty.
@@ -326,7 +328,9 @@ export class ChibitempoApi extends HeyApiClient {
      * Poll for tasks.
      *
      * Leases up to `max_tasks` runnable runs of the given workflows on `queue`.
-     * Long-polls for up to `wait_ms` when nothing is runnable. Every returned task
+     * Long-polls for up to `wait_ms` when nothing is runnable; answers earlier
+     * without tasks while the server shuts down or needs the connection for
+     * another client (poll again after a short pause). Every returned task
      * carries a `lease_id` that must be presented on all subsequent calls for that
      * run and must be kept alive with `heartbeat` (or any lease-authenticated call).
      */

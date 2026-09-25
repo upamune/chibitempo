@@ -22,6 +22,10 @@ const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// ready for one (so it also bounds idle keep-alive connections).
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Time a response may make no progress because the client does not read
+/// it; then the connection is closed (it would hold its slot forever).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Chooses the log filter. An explicit `--log` / `CHIBITEMPO_LOG` wins over
 /// an ambient `RUST_LOG` and must be valid; an invalid `RUST_LOG` falls back
 /// to `info` with a warning (the second value).
@@ -125,6 +129,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let options = http::serve::ServeOptions {
         max_connections,
         header_read_timeout: HEADER_READ_TIMEOUT,
+        write_timeout: WRITE_TIMEOUT,
         drain_timeout: HTTP_DRAIN_TIMEOUT,
     };
     if !http::serve::serve(listener, app, options, shutdown).await {

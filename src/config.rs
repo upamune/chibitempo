@@ -107,8 +107,10 @@ pub struct ServeArgs {
 
     /// Maximum number of simultaneously open HTTP connections; further
     /// connections wait for a slot (meanwhile responses close their
-    /// connections to hand slots over). Each costs a task, buffers and a file
-    /// descriptor: about 11 KiB of server memory plus kernel socket buffers.
+    /// connections to hand slots over, and long-polls answer early). Each
+    /// costs a task, buffers and a file descriptor: about 11 KiB of server
+    /// memory (at most about 64 KiB while receiving a large request head)
+    /// plus kernel socket buffers.
     /// Clients wait for any number of runs over a few `POST /v1/runs/wait`
     /// long-polls and a worker needs about one connection per concurrently
     /// executing run plus its polls, so 256 serves several busy workers and

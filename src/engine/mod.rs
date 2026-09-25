@@ -313,8 +313,13 @@ impl Inner {
         Ok((spec, Duration::from_millis(wait_ms)))
     }
 
-    /// Long-poll for tasks (§4.2).
-    async fn poll(self: &Arc<Self>, req: PollRequest) -> Result<PollResponse> {
+    /// Long-poll for tasks (§4.2). Answers without tasks as soon as
+    /// `interrupt` completes while waiting.
+    async fn poll(
+        self: &Arc<Self>,
+        req: PollRequest,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<PollResponse> {
         self.ensure_open()?;
         self.metrics.polls.inc();
         let (spec, wait) = self.validate_poll(req)?;
@@ -330,6 +335,7 @@ impl Inner {
         let deadline = Instant::now() + wait;
         let mut shutdown = self.shutting_down.subscribe();
         let subscription = self.queues.subscribe(&spec.queue);
+        tokio::pin!(interrupt);
         loop {
             // Register interest before querying so that a commit landing
             // between the claim and the wait still wakes us.
@@ -375,6 +381,7 @@ impl Inner {
                 _ = shutdown.wait_for(|stopping| *stopping) => {
                     return Ok(PollResponse { tasks: Vec::new() });
                 }
+                () = &mut interrupt => return Ok(PollResponse { tasks: Vec::new() }),
             }
         }
     }
@@ -814,6 +821,18 @@ impl Engine {
     /// Long-poll until the run is terminal or `timeout` elapses; returns the
     /// run's state at that moment (terminal or not).
     pub async fn wait_run(&self, run_id: &str, timeout: Duration) -> Result<Run> {
+        self.wait_run_until(run_id, timeout, std::future::pending())
+            .await
+    }
+
+    /// [`Engine::wait_run`] that also answers as soon as `interrupt`
+    /// completes while waiting (the HTTP server wants the connection).
+    pub async fn wait_run_until(
+        &self,
+        run_id: &str,
+        timeout: Duration,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<Run> {
         let inner = &self.inner;
         inner.ensure_open()?;
         // A timeout too large to represent means "no timeout" (until shutdown).
@@ -822,6 +841,7 @@ impl Engine {
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
         let mut shutdown = inner.shutting_down.subscribe();
         let subscription = inner.run_waiters.subscribe(run_id);
+        tokio::pin!(interrupt);
         loop {
             // Subscribe before reading so that a transition committed in
             // between is not missed.
@@ -837,6 +857,7 @@ impl Engine {
                 _ = &mut notified => {}
                 _ = tokio::time::sleep_until(deadline) => {}
                 _ = shutdown.wait_for(|stopping| *stopping) => {}
+                () = &mut interrupt => return Ok(run),
             }
         }
     }
@@ -846,6 +867,16 @@ impl Engine {
     /// the listed runs that are terminal and the listed ids that do not exist
     /// at that moment (both possibly empty).
     pub async fn wait_runs(&self, req: WaitRunsRequest) -> Result<WaitRunsResponse> {
+        self.wait_runs_until(req, std::future::pending()).await
+    }
+
+    /// [`Engine::wait_runs`] that also answers as soon as `interrupt`
+    /// completes while waiting (the HTTP server wants the connection).
+    pub async fn wait_runs_until(
+        &self,
+        req: WaitRunsRequest,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<WaitRunsResponse> {
         let inner = &self.inner;
         inner.ensure_open()?;
         if req.run_ids.is_empty() || req.run_ids.len() > MAX_WAIT_RUN_IDS {
@@ -876,6 +907,7 @@ impl Engine {
         let mut found = inner.read_finished(&ids).await?;
         let stop = tokio::time::sleep_until(deadline);
         tokio::pin!(stop);
+        tokio::pin!(interrupt);
         loop {
             if !found.runs.is_empty()
                 || !found.missing.is_empty()
@@ -904,6 +936,7 @@ impl Engine {
                     },
                     () = &mut stop => break Woken::Stop,
                     _ = shutdown.wait_for(|stopping| *stopping) => break Woken::Stop,
+                    () = &mut interrupt => break Woken::Stop,
                 }
             };
             let last = matches!(woken, Woken::Stop);
@@ -931,7 +964,18 @@ impl Engine {
     // ----- worker protocol ---------------------------------------------------
 
     pub async fn poll(&self, req: PollRequest) -> Result<PollResponse> {
-        self.inner.poll(req).await
+        self.inner.poll(req, std::future::pending()).await
+    }
+
+    /// [`Engine::poll`] that also answers (without tasks) as soon as
+    /// `interrupt` completes while waiting (the HTTP server wants the
+    /// connection).
+    pub async fn poll_until(
+        &self,
+        req: PollRequest,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<PollResponse> {
+        self.inner.poll(req, interrupt).await
     }
 
     pub async fn heartbeat(&self, req: HeartbeatRequest) -> Result<HeartbeatResponse> {

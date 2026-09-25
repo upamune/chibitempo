@@ -1981,6 +1981,42 @@ async fn wait_runs_ignores_other_runs_and_returns_on_shutdown() {
     assert_eq!(now.missing, vec![other.as_str()]);
 }
 
+/// Long-polls answer at once when the HTTP server asks them to give their
+/// connection up (a new connection waits for a slot).
+#[tokio::test]
+async fn long_polls_answer_when_interrupted() {
+    let h = system().await;
+    let id = h.start("wf").await.summary.id;
+    let soon = || tokio::time::sleep(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    let polled = h
+        .engine
+        .poll_until(poll_req(&["other"], 1, 30_000), soon())
+        .await
+        .expect("poll");
+    assert!(polled.tasks.is_empty());
+    let run = h
+        .engine
+        .wait_run_until(&id, Duration::from_secs(30), soon())
+        .await
+        .expect("wait run");
+    assert_eq!(run.summary.status, RunStatus::Pending);
+    let found = h
+        .engine
+        .wait_runs_until(wait_req(&[&id], 30_000), soon())
+        .await
+        .expect("wait runs");
+    assert!(found.runs.is_empty() && found.missing.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // Tasks that are ready are still handed out.
+    let polled = h
+        .engine
+        .poll_until(poll_req(&["wf"], 1, 30_000), std::future::ready(()))
+        .await
+        .expect("poll");
+    assert_eq!(polled.tasks.len(), 1);
+}
+
 /// A waiter that falls behind the finished-runs channel must re-read its
 /// runs rather than miss the one that finished.
 #[tokio::test]
