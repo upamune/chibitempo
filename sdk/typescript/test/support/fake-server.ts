@@ -601,13 +601,14 @@ export class FakeServer {
 
   private opSignal(runId: string, body: Record<string, unknown>): { status: number; body: unknown } {
     const run = this.mustRun(runId);
-    if (TERMINAL.has(run.status)) {
-      throw new HttpError(409, 'invalid_state', `run is ${run.status}`);
-    }
+    // A delivered key answers before the state check (also on a finished run).
     const key = (body['idempotency_key'] as string | undefined) ?? null;
     const dup = key === null ? undefined : this.signals.find((s) => s.run_id === runId && s.idempotency_key === key);
     if (dup) {
-      return { status: 202, body: { signal_id: dup.id, delivered_to_step: dup.consumed_by_step, duplicate: true } };
+      return { status: 200, body: { signal_id: dup.id, delivered_to_step: dup.consumed_by_step, duplicate: true } };
+    }
+    if (TERMINAL.has(run.status)) {
+      throw new HttpError(409, 'invalid_state', `run is ${run.status}`);
     }
     const name = body['name'] as string;
     const payload = body['payload'] ?? null;

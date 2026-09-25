@@ -501,7 +501,8 @@ export type SendSignalRequest = {
      */
     payload?: unknown;
     /**
-     * De-duplication key, unique per run.
+     * De-duplication key, unique per run: sending it again returns the
+     * original signal (`duplicate: true`), also once the run has finished.
      */
     idempotency_key?: string | null;
 };
@@ -1397,6 +1398,10 @@ export type SendSignalErrors = {
 export type SendSignalError = SendSignalErrors[keyof SendSignalErrors];
 
 export type SendSignalResponses = {
+    /**
+     * Signal already sent with this `idempotency_key`
+     */
+    200: SendSignalResponse;
     /**
      * Signal accepted
      */

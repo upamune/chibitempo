@@ -296,6 +296,9 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       const sent = await handle.signal('decision', { approved: false }, { idempotencyKey: 'once' });
       expect(sent.delivered_to_step).toBe('signal:decision');
       await expect(handle.result({ timeout: '30s' })).resolves.toBe('rejected');
+      // Retrying the delivery (its response lost) after the run finished.
+      const again = await handle.signal('decision', { approved: false }, { idempotencyKey: 'once' });
+      expect(again).toEqual({ ...sent, duplicate: true });
     });
 
     it('throws SignalTimeoutError when the wait times out', async () => {

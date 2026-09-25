@@ -109,7 +109,11 @@ export interface ResultOptions {
 
 /** Options of {@link RunsApi.signal} / {@link RunHandle.signal}. */
 export interface SignalOptions {
-  /** De-duplication key, unique per run: re-sending with the same key is a no-op. */
+  /**
+   * De-duplication key, unique per run: re-sending with the same key delivers
+   * nothing again and returns the first delivery (`duplicate: true`), also
+   * after that signal let the run finish. Makes `signal()` safe to retry.
+   */
   idempotencyKey?: string;
 }
 

@@ -476,10 +476,15 @@ the tab) and after events of steps that start to wait or to retry (`waiting` /
 steps, signals and events (FK cascade).
 
 **send_signal** (`POST /v1/runs/{id}/signals`)
-* 404 if the run does not exist; `409 invalid_state` if terminal.
+* 404 if the run does not exist.
 * If `idempotency_key` matches an existing signal of this run → return
-  `{signal_id, delivered_to_step, duplicate: true}` without changes.
-* Find the oldest step with `kind='signal' AND status='waiting' AND signal=name`.
+  `{signal_id, delivered_to_step, duplicate: true}` (HTTP 200) without
+  changes. This check comes before the state check below: a retry whose
+  first attempt delivered the signal and let the run finish (the response
+  was lost) must see that delivery, not a conflict.
+* `409 invalid_state` if the run is terminal.
+* Otherwise the signal is new (HTTP 202). Find the oldest step with
+  `kind='signal' AND status='waiting' AND signal=name`.
   - found: insert the signal as consumed by that step, mark the step
     `completed` with `output = payload`, `completed_at=now`, and **wake the run** (4.4).
     Events `signal.received` `{name, delivered_to_step}` and `step.completed`.

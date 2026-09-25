@@ -596,7 +596,7 @@
           "runs"
         ],
         "summary": "Send a signal to a run.",
-        "description": "If the run is waiting for a signal with this name it is resumed immediately;\notherwise the signal is buffered until the workflow waits for it.",
+        "description": "If the run is waiting for a signal with this name it is resumed immediately;\notherwise the signal is buffered until the workflow waits for it. With\n`idempotency_key`, sending the same key to the run again returns the\noriginal delivery (`200`, `duplicate: true`) without changes, even after\nthe run has finished, so a request whose response was lost is safe to\nretry.",
         "operationId": "sendSignal",
         "parameters": [
           {
@@ -620,6 +620,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "Signal already sent with this `idempotency_key`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendSignalResponse"
+                }
+              }
+            }
+          },
           "202": {
             "description": "Signal accepted",
             "content": {
@@ -2979,7 +2989,7 @@
               "string",
               "null"
             ],
-            "description": "De-duplication key, unique per run.",
+            "description": "De-duplication key, unique per run: sending it again returns the\noriginal signal (`duplicate: true`), also once the run has finished.",
             "maxLength": 512,
             "minLength": 1
           }

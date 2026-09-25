@@ -440,6 +440,11 @@ describe('runs API', () => {
     const again = await handle.signal('go', { n: 1 }, { idempotencyKey: 'once' });
     expect(first.duplicate).toBe(false);
     expect(again).toEqual({ ...first, duplicate: true });
+    // A retry after the run finished still returns the first delivery.
+    h.server.run(handle.id).status = 'completed';
+    expect(await handle.signal('go', { n: 1 }, { idempotencyKey: 'once' })).toEqual({ ...first, duplicate: true });
+    const err = await handle.signal('go', { n: 2 }, { idempotencyKey: 'twice' }).catch((e: unknown) => e);
+    expect(isApiError(err, 'invalid_state')).toBe(true);
   });
 
   it('deletes terminal runs', async () => {

@@ -671,7 +671,8 @@ pub struct SendSignalRequest {
     #[serde(default)]
     #[schema(value_type = Option<serde_json::Value>)]
     pub payload: Option<JsonValue>,
-    /// De-duplication key, unique per run.
+    /// De-duplication key, unique per run: sending it again returns the
+    /// original signal (`duplicate: true`), also once the run has finished.
     #[serde(default)]
     #[schema(min_length = 1, max_length = 512)]
     pub idempotency_key: Option<String>,

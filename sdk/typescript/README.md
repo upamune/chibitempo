@@ -270,7 +270,8 @@ await client.getHandle(runId).signal('decision', { approved: true }, { idempoten
 - ワークフローが待ち始める前に届いたシグナルはバッファされ、`waitForSignal` の時点で即座に消費されます。
 - 待っている間 run は suspend され、シグナルが届くとすぐに再開されます。
 - ステップキーの既定値は `signal:<name>` です。同じ名前を複数回待つと `signal:<name>#2` ... になります。
-- `idempotencyKey` を付けると同じシグナルの二重送信を防げます。
+- `idempotencyKey` を付けると同じシグナルの二重送信を防げます。同じキーで送り直すと何も届けずに最初の送信結果
+  (`duplicate: true`)が返ります。そのシグナルで run が終わった後でも同じなので、応答が失われた送信は安全にリトライできます。
 
 ## スケジュール (cron)
 

@@ -201,7 +201,11 @@ export class ChibitempoApi extends HeyApiClient {
      * Send a signal to a run.
      *
      * If the run is waiting for a signal with this name it is resumed immediately;
-     * otherwise the signal is buffered until the workflow waits for it.
+     * otherwise the signal is buffered until the workflow waits for it. With
+     * `idempotency_key`, sending the same key to the run again returns the
+     * original delivery (`200`, `duplicate: true`) without changes, even after
+     * the run has finished, so a request whose response was lost is safe to
+     * retry.
      */
     public sendSignal<ThrowOnError extends boolean = false>(options: Options<SendSignalData, ThrowOnError>): RequestResult<SendSignalResponses, SendSignalErrors, ThrowOnError> {
         return (options.client ?? this.client).post<SendSignalResponses, SendSignalErrors, ThrowOnError>({

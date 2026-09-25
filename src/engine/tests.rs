@@ -1364,6 +1364,63 @@ async fn signal_idempotency_and_errors() {
         code(h.signal(&id, "s", "1", None).await),
         ErrorCode::InvalidState
     );
+    // A key that was delivered still answers once the run is terminal.
+    let late = h.signal(&id, "s", "3", Some("k1")).await.expect("retry");
+    assert!(late.duplicate);
+    assert_eq!(late.signal_id, first.signal_id);
+    assert_eq!(
+        code(h.signal(&id, "s", "1", Some("k2")).await),
+        ErrorCode::InvalidState
+    );
+}
+
+#[tokio::test]
+async fn signal_retry_after_it_finished_the_run_returns_the_delivery() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let task = h.claim("wf").await;
+    h.wait_signal(&task, "approval", "decision", None)
+        .await
+        .expect("wait");
+    h.suspend(&task).await.expect("suspend");
+    let sent = h
+        .signal(&id, "decision", r#"{"approved":true}"#, Some("decision:1"))
+        .await
+        .expect("signal");
+    assert_eq!(sent.delivered_to_step.as_deref(), Some("approval"));
+    let task = h.claim("wf").await;
+    h.complete_run(&task, "1").await.expect("complete");
+    assert_eq!(h.run(&id).await.summary.status, RunStatus::Completed);
+
+    // The client lost the first response and retries with the same key.
+    let again = h
+        .signal(&id, "decision", r#"{"approved":true}"#, Some("decision:1"))
+        .await
+        .expect("retry of a delivered signal");
+    assert!(again.duplicate);
+    assert_eq!(again.signal_id, sent.signal_id);
+    assert_eq!(again.delivered_to_step.as_deref(), Some("approval"));
+    assert_eq!(h.metrics().signals_received.get(), 1);
+    let events = h.events(&id).await;
+    assert_eq!(
+        events.last(),
+        Some(&RunEventType::RunCompleted),
+        "no writes"
+    );
+    // Without the key (or with a new one) the finished run refuses it.
+    for key in [None, Some("decision:2")] {
+        assert_eq!(
+            code(h.signal(&id, "decision", "1", key).await),
+            ErrorCode::InvalidState
+        );
+    }
+    // A deleted run has no signals left.
+    h.engine.delete_run(&id).await.expect("delete");
+    assert_eq!(
+        code(h.signal(&id, "decision", "1", Some("decision:1")).await),
+        ErrorCode::NotFound
+    );
 }
 
 // ----- child runs -------------------------------------------------------------
