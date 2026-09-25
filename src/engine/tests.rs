@@ -2423,6 +2423,55 @@ async fn schedules_fire_with_idempotency_keys_and_overlap_policy() {
 }
 
 #[tokio::test]
+async fn a_schedule_timeout_past_the_timestamp_range_is_rejected() {
+    let h = manual().await;
+    let max = validate::MAX_TIMESTAMP_MS;
+    let err = h
+        .upsert("s", "* * * * *", |r| r.timeout_ms = Some(max - 1_000))
+        .await
+        .expect_err("the deadline of the first run would overflow");
+    assert_eq!(err.code(), ErrorCode::InvalidRequest);
+    assert!(err.to_string().contains("timeout_ms"), "{err}");
+    // Paused: checked against the time of the upsert.
+    assert_eq!(
+        code(
+            h.upsert("s", "* * * * *", |r| {
+                r.timeout_ms = Some(max - 1_000);
+                r.paused = Some(true);
+            })
+            .await
+        ),
+        ErrorCode::InvalidRequest
+    );
+    h.upsert("s", "* * * * *", |r| r.timeout_ms = Some(DAY))
+        .await
+        .expect("fits");
+}
+
+#[tokio::test]
+async fn an_occurrence_whose_run_cannot_be_built_is_skipped() {
+    let h = manual().await;
+    h.upsert("s", "* * * * *", |_| {}).await.expect("create");
+    // A definition stored before the upsert check (or the clock moved on):
+    // the run deadline of this occurrence overflows.
+    let path = h.dir.path().join("test.db");
+    let timeout = validate::MAX_TIMESTAMP_MS - t0();
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        conn.execute("UPDATE schedules SET timeout_ms = ?1", [timeout])
+            .expect("update");
+    })
+    .await
+    .expect("join");
+    h.advance(30_000);
+    h.tick().await;
+    assert!(h.runs_of_schedule("s").await.is_empty());
+    assert_eq!(h.metrics().schedule_skips.get(), 1);
+    let s = h.engine.get_schedule("s").await.expect("get");
+    assert_eq!(ms(&s.next_fire_at), Some(t0() + 30_000 + MINUTE));
+}
+
+#[tokio::test]
 async fn missed_fires_outside_the_catchup_window_are_skipped() {
     let h = manual().await;
     h.upsert("s", "0 * * * *", |r| r.catchup_window_ms = Some(1_000))

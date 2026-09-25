@@ -638,7 +638,8 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
 
 * **upsert_schedule**: validate id, cron (5 or 6 fields or `@macro`, parsed
   with `croner`, seconds optional), timezone (`chrono_tz::Tz`, default `UTC`),
-  names. Defaults: queue `default`, `overlap_policy=skip`,
+  names, and that the first occurrence plus `timeout_ms` (the first run's
+  deadline) is still a valid timestamp. Defaults: queue `default`, `overlap_policy=skip`,
   `catchup_window_ms=86400000`, `paused=false` for new schedules. On update,
   `paused: null` keeps the stored value. `next_fire_at` is recomputed from
   `now` if the schedule is new, `cron`/`timezone` changed, or it was
@@ -666,7 +667,9 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   5. `next_fire_at` = next occurrence strictly after `now`.
   All of it in one write job per schedule (so a crash cannot double-fire; the
   idempotency key guards the rest). If the occurrence's key is already used
-  by a run of another workflow, the occurrence is skipped (logged).
+  by a run of another workflow, or the run cannot be built from the stored
+  definition (its deadline is out of range), the occurrence is skipped
+  (logged, metric `schedule_skips`) rather than retried forever.
 * **Time zones / DST**: occurrences are computed in the schedule's zone. A
   local time skipped by a spring-forward transition fires once, at the end of
   the gap (`30 2 * * *` fires at 03:00 that day); a local time repeated by a

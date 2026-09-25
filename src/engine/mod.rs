@@ -1166,10 +1166,15 @@ impl Engine {
         )?;
         let cron = req.cron.trim().to_owned();
         let spec = schedules::CronSpec::parse(&cron, req.timezone.as_deref().unwrap_or("UTC"))?;
-        if spec.next_after(self.inner.clock.now_ms()).is_none() {
+        let Some(first) = spec.next_after(self.inner.clock.now_ms()) else {
             return Err(EngineError::invalid(format!(
                 "cron expression {cron:?} never fires"
             )));
+        };
+        // A run's deadline must stay representable; checked against the
+        // first occurrence (firing skips an occurrence where it is not).
+        if let Some(t) = timeout_ms {
+            validate::add_ms(first, t, "the deadline (timeout_ms) of the first run")?;
         }
         let def = schedules::ScheduleDef {
             spec,
