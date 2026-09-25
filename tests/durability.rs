@@ -1,0 +1,387 @@
+//! Crash / restart durability: state committed through the API survives an
+//! abrupt stop (dropped engine, or the real server killed with SIGKILL), and
+//! leases that expired while the server was down are re-queued on start-up.
+
+mod common;
+
+use std::io::{Read as _, Write as _};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+
+use common::*;
+
+/// Identifiers of the state created before the "crash".
+struct Seeded {
+    pending: String,
+    leased: String,
+    completed: String,
+    suspended: String,
+    suspended_wake_at: Value,
+    schedule_next_fire_at: Value,
+}
+
+/// Verifies the seeded state after a restart on the same database file.
+async fn verify_after_restart(app: &TestApp, s: &Seeded) {
+    // Plain state survived.
+    let pending = app.run(&s.pending).await;
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["input"], json!({"n": 1}));
+    let completed = app.run(&s.completed).await;
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["output"], json!({"done": true}));
+    let suspended = app.run(&s.suspended).await;
+    assert_eq!(suspended["status"], "suspended");
+    assert_eq!(suspended["wake_at"], s.suspended_wake_at);
+    assert_eq!(step(&app.steps(&s.suspended).await, "nap")["status"], "waiting");
+    let sched = app.get("/v1/schedules/nightly").await;
+    sched.assert_status(StatusCode::OK);
+    assert_eq!(sched.json()["next_fire_at"], s.schedule_next_fire_at);
+    // Idempotency keys are durable.
+    let again = app
+        .post("/v1/runs", json!({ "workflow": "w", "idempotency_key": "seed-pending" }))
+        .await;
+    again.assert_status(StatusCode::OK);
+    assert_eq!(id_of(&again.json()["run"]), s.pending);
+
+    // The run whose lease expired during the downtime is re-queued and resumes
+    // from its checkpoint.
+    let t = app.poll_run("leased", &s.leased, Duration::from_secs(10)).await;
+    assert_eq!(t["run"]["attempt"], 2);
+    let steps = t["steps"].as_array().expect("steps");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(step(steps, "charge")["output"], json!({"receipt": "r-1"}));
+    let events = app.events(&s.leased).await;
+    assert_eq!(count_events(&events, "run.lease_expired"), 1);
+    assert_eq!(event(&events, "run.lease_expired")["data"]["worker_id"], "doomed");
+    app.complete_run(&s.leased, &lease_of(&t), json!("recovered"))
+        .await
+        .assert_status(StatusCode::OK);
+
+    // The buffered signal is still there.
+    let t = app.poll_run("w", &s.pending, Duration::from_secs(5)).await;
+    let st = app
+        .post(
+            &format!("/v1/runs/{}/steps/wait-signal", s.pending),
+            json!({ "lease_id": lease_of(&t), "key": "sig", "signal": "hello" }),
+        )
+        .await
+        .json();
+    assert_eq!(st["status"], "completed");
+    assert_eq!(st["output"], "buffered");
+
+    // New work still flows.
+    let id = app.start_simple("fresh").await;
+    let t = app.poll_one("fresh").await.expect("task");
+    app.complete_run(&id, &lease_of(&t), json!(1)).await.assert_status(StatusCode::OK);
+}
+
+/// Creates the seeded state through any "HTTP-ish" caller.
+async fn seed<F, Fut>(call: F) -> Seeded
+where
+    F: Fn(&'static str, String, Option<Value>) -> Fut,
+    Fut: std::future::Future<Output = (StatusCode, Value)>,
+{
+    let post = |path: String, body: Value| call("POST", path, Some(body));
+    let (st, v) = post(
+        "/v1/runs".into(),
+        json!({ "workflow": "w", "input": {"n": 1}, "idempotency_key": "seed-pending" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pending = id_of(&v["run"]);
+    let (st, _) = post(
+        format!("/v1/runs/{pending}/signals"),
+        json!({ "name": "hello", "payload": "buffered" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    // Leased with a 1 s lease; one step checkpointed; then the worker "dies".
+    let (_, v) = post("/v1/runs".into(), json!({ "workflow": "leased" })).await;
+    let leased = id_of(&v["run"]);
+    let (st, v) = post(
+        "/v1/worker/poll".into(),
+        json!({ "worker_id": "doomed", "workflows": [{ "name": "leased" }], "wait_ms": 0, "lease_ms": 1000 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lease = lease_of(&v["tasks"][0]);
+    let (st, _) = post(
+        format!("/v1/runs/{leased}/steps/complete"),
+        json!({ "lease_id": lease, "key": "charge", "output": {"receipt": "r-1"} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Completed.
+    let (_, v) = post("/v1/runs".into(), json!({ "workflow": "quick" })).await;
+    let completed = id_of(&v["run"]);
+    let (_, v) = post(
+        "/v1/worker/poll".into(),
+        json!({ "worker_id": "ok", "workflows": [{ "name": "quick" }], "wait_ms": 0 }),
+    )
+    .await;
+    let lease = lease_of(&v["tasks"][0]);
+    let (st, _) = post(
+        format!("/v1/runs/{completed}/complete"),
+        json!({ "lease_id": lease, "output": {"done": true} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Suspended on a long sleep.
+    let (_, v) = post("/v1/runs".into(), json!({ "workflow": "sleepy" })).await;
+    let suspended = id_of(&v["run"]);
+    let (_, v) = post(
+        "/v1/worker/poll".into(),
+        json!({ "worker_id": "ok", "workflows": [{ "name": "sleepy" }], "wait_ms": 0 }),
+    )
+    .await;
+    let lease = lease_of(&v["tasks"][0]);
+    let (st, _) = post(
+        format!("/v1/runs/{suspended}/steps/sleep"),
+        json!({ "lease_id": lease, "key": "nap", "duration_ms": 3_600_000 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, v) = post(format!("/v1/runs/{suspended}/suspend"), json!({ "lease_id": lease })).await;
+    assert_eq!(st, StatusCode::OK);
+    let suspended_wake_at = v["wake_at"].clone();
+
+    let (st, v) = call(
+        "PUT",
+        "/v1/schedules/nightly".into(),
+        Some(json!({ "cron": "0 3 * * *", "workflow": "backup" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    Seeded {
+        pending,
+        leased,
+        completed,
+        suspended,
+        suspended_wake_at,
+        schedule_next_fire_at: v["next_fire_at"].clone(),
+    }
+}
+
+/// In-process crash: the engine is dropped together with its runtime without
+/// `shutdown()`, then the same file is reopened.
+#[test]
+fn state_survives_an_engine_dropped_without_shutdown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("crash.db");
+
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let seeded = rt.block_on(async {
+        let app = TestApp::open_at(&db, AppOptions::default()).await;
+        let seeded = seed(|method, path, body| {
+            let app = &app;
+            async move {
+                let r = app
+                    .call(method.parse().expect("method"), &path, body)
+                    .await;
+                let v = if r.body.is_empty() { Value::Null } else { r.json() };
+                (r.status, v)
+            }
+        })
+        .await;
+        drop(app);
+        seeded
+    });
+    // Tear down every task of the first "process".
+    rt.shutdown_timeout(Duration::from_secs(5));
+
+    // Let the 1 s lease expire while "down".
+    std::thread::sleep(Duration::from_millis(1200));
+
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let app = TestApp::open_at(&db, AppOptions::default()).await;
+        verify_after_restart(&app, &seeded).await;
+        app.engine.shutdown().await;
+    });
+}
+
+/// Graceful shutdown followed by a reopen keeps everything, and the online
+/// backup is a consistent, openable copy.
+#[tokio::test]
+async fn graceful_restart_and_backup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("graceful.db");
+    let app = TestApp::open_at(&db, AppOptions::default()).await;
+    let mut ids = Vec::new();
+    for i in 0..20 {
+        ids.push(id_of(&app.start(json!({ "workflow": "w", "input": i })).await));
+    }
+    let backup = dir.path().join("backup.db");
+    chibitempo::server::backup(&db, &backup).expect("backup while running");
+    assert!(chibitempo::server::backup(&db, &backup).is_err(), "never overwrites");
+    app.engine.shutdown().await;
+    drop(app);
+
+    for path in [&db, &backup] {
+        let app = TestApp::open_at(path, AppOptions::default()).await;
+        let list = app.get("/v1/runs?limit=500").await.json();
+        let got: Vec<String> = list["items"].as_array().expect("items").iter().rev().map(id_of).collect();
+        assert_eq!(got, ids, "{}", path.display());
+        assert_eq!(app.run(&ids[7]).await["input"], 7);
+        app.engine.shutdown().await;
+    }
+}
+
+// ----- real process, SIGKILL -------------------------------------------------------------
+
+struct Server {
+    child: Child,
+    addr: String,
+}
+
+impl Server {
+    fn spawn(db: &Path) -> Server {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().expect("addr").port()
+        };
+        let addr = format!("127.0.0.1:{port}");
+        let child = Command::new(env!("CARGO_BIN_EXE_chibitempo"))
+            .args(["serve", "--listen", &addr, "--log", "warn", "--db"])
+            .arg(db)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn server");
+        Server { child, addr }
+    }
+
+    async fn wait_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok((StatusCode::OK, _)) = self.http("GET", "/readyz", None).await {
+                return;
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                panic!("server exited early: {status}");
+            }
+            assert!(Instant::now() < deadline, "server did not become ready");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Minimal HTTP/1.1 client (one request per connection, blocking I/O on
+    /// the blocking pool).
+    async fn http(&self, method: &str, path: &str, body: Option<&Value>) -> std::io::Result<(StatusCode, Vec<u8>)> {
+        let addr = self.addr.clone();
+        let payload = body.map(|b| serde_json::to_vec(b).expect("json"));
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if let Some(p) = &payload {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                p.len()
+            ));
+        }
+        req.push_str("\r\n");
+        let mut bytes = req.into_bytes();
+        bytes.extend(payload.unwrap_or_default());
+        let buf = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            let mut stream = std::net::TcpStream::connect(&addr)?;
+            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+            stream.write_all(&bytes)?;
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let split = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| std::io::Error::other("no header terminator"))?;
+        let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+        assert!(
+            !head.to_ascii_lowercase().contains("transfer-encoding: chunked"),
+            "unexpected chunked response"
+        );
+        let code: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .ok_or_else(|| std::io::Error::other("bad status line"))?;
+        let status = StatusCode::from_u16(code).map_err(std::io::Error::other)?;
+        Ok((status, buf[split + 4..].to_vec()))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_survives_sigkill_of_the_server_process() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("killed.db");
+    let mut server = Server::spawn(&db);
+    server.wait_ready().await;
+
+    let seeded = seed(|method, path, body| {
+        let server = &server;
+        async move {
+            let (status, bytes) = server
+                .http(method, &path, body.as_ref())
+                .await
+                .expect("http request");
+            let v = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).expect("json response")
+            };
+            (status, v)
+        }
+    })
+    .await;
+
+    // SIGKILL: no graceful shutdown, no checkpoint.
+    server.child.kill().expect("kill");
+    let status = server.child.wait().expect("wait");
+    assert!(!status.success());
+    drop(server);
+
+    std::thread::sleep(Duration::from_millis(1200));
+    let app = TestApp::open_at(&db, AppOptions::default()).await;
+    verify_after_restart(&app, &seeded).await;
+    app.engine.shutdown().await;
+
+    // The real server also starts on the recovered file and shuts down
+    // gracefully on SIGTERM, checkpointing the WAL away.
+    let mut server = Server::spawn(&db);
+    server.wait_ready().await;
+    let (status, body) = server
+        .http("GET", &format!("/v1/runs/{}", seeded.leased), None)
+        .await
+        .expect("get");
+    assert_eq!(status, StatusCode::OK);
+    let run: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(run["status"], "completed");
+    let pid = server.child.id().to_string();
+    let killed = Command::new("kill").args(["-TERM", &pid]).status().expect("kill -TERM");
+    assert!(killed.success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let exit = loop {
+        if let Some(s) = server.child.try_wait().expect("try_wait") {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "server did not exit after SIGTERM");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(exit.success(), "graceful exit: {exit}");
+    let wal = dir.path().join("killed.db-wal");
+    let wal_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_len, 0, "WAL checkpointed on graceful shutdown");
+}

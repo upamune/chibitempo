@@ -21,7 +21,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
 tower = { version = "0.5", default-features = false }
-tower-http = { version = "0.7", features = ["trace", "limit", "catch-panic", "timeout"] }
+tower-http = { version = "0.7", features = ["trace", "catch-panic"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 utoipa = { version = "5.4", features = ["axum_extras", "chrono", "preserve_order", "preserve_path_order"] }
