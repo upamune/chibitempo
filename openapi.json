@@ -110,7 +110,7 @@
           "runs"
         ],
         "summary": "Start a run.",
-        "description": "Creates a new run of `workflow` that will be picked up by a worker polling\n`queue`. With `idempotency_key`, starting the same key twice returns the\nexisting run (`200`, `created: false`) instead of creating a duplicate.",
+        "description": "Creates a new run of `workflow` that will be picked up by a worker polling\n`queue`. With `idempotency_key`, starting the same key twice returns the\nexisting run (`200`, `created: false`) instead of creating a duplicate; a\nkey already used by a run of another workflow is a `409 invalid_state`.",
         "operationId": "startRun",
         "requestBody": {
           "content": {
@@ -389,7 +389,7 @@
           "runs"
         ],
         "summary": "Retry (resume) a failed or cancelled run.",
-        "description": "The run is re-queued and resumes from its last checkpoint: completed steps\nare kept, permanently failed steps are cleared so they execute again.",
+        "description": "The run is re-queued and resumes from its last checkpoint: completed steps\nare kept, permanently failed steps are cleared so they execute again.\nChild runs (started by `invoke`) are retried through their parent run and\nare rejected with `409 invalid_state` while the parent exists.",
         "operationId": "retryRun",
         "parameters": [
           {
@@ -1736,7 +1736,7 @@
       },
       "OverlapPolicy": {
         "type": "string",
-        "description": "What to do when a schedule fires while its previous run is still in progress.",
+        "description": "What to do when a schedule fires while a run it started earlier (fired or\ntriggered by hand) has not finished yet.",
         "enum": [
           "skip",
           "allow"
@@ -2431,7 +2431,7 @@
               "string",
               "null"
             ],
-            "description": "De-duplication key. If a run with the same key already exists, that run is\nreturned (with `created: false`) instead of starting a new one."
+            "description": "De-duplication key. If a run of the same workflow with this key already\nexists, that run is returned (with `created: false`) instead of starting a\nnew one. Keys are unique across all workflows: a key already used by a run\nof another workflow is rejected with `409 invalid_state`."
           },
           "start_at": {
             "type": [
@@ -2748,7 +2748,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "If the server was down when the schedule was due, still fire once on startup\nprovided the missed time is at most this old. Defaults to 86400000 (24h).",
+            "description": "If the server was down when the schedule was due, still fire once on startup\nprovided the missed time is at most this old. Defaults to 86400000 (24h).\nValues below 60000 behave like 60000: an occurrence is never skipped just\nbecause the server noticed it a few moments late, so `0` means \"do not\ncatch up after downtime\".",
             "minimum": 0
           },
           "paused": {

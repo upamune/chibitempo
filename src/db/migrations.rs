@@ -118,6 +118,12 @@ CREATE INDEX schedules_due ON schedules(next_fire_at) WHERE next_fire_at IS NOT 
     r#"
 CREATE INDEX runs_queue ON runs(queue, id);
 "#,
+    // 3: the unfinished runs of each schedule, for `overlap_policy = skip`
+    // (tiny: finished runs leave the index).
+    r#"
+CREATE INDEX runs_schedule_active ON runs(schedule_id, status)
+  WHERE schedule_id IS NOT NULL AND status IN ('pending', 'running', 'suspended');
+"#,
 ];
 
 /// Schema version of a fully migrated database.

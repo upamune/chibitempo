@@ -183,7 +183,8 @@ export type LeaseStatus = {
 };
 
 /**
- * What to do when a schedule fires while its previous run is still in progress.
+ * What to do when a schedule fires while a run it started earlier (fired or
+ * triggered by hand) has not finished yet.
  */
 export type OverlapPolicy = 'skip' | 'allow';
 
@@ -525,8 +526,10 @@ export type StartRunRequest = {
      */
     input?: unknown;
     /**
-     * De-duplication key. If a run with the same key already exists, that run is
-     * returned (with `created: false`) instead of starting a new one.
+     * De-duplication key. If a run of the same workflow with this key already
+     * exists, that run is returned (with `created: false`) instead of starting a
+     * new one. Keys are unique across all workflows: a key already used by a run
+     * of another workflow is rejected with `409 invalid_state`.
      */
     idempotency_key?: string | null;
     /**
@@ -695,6 +698,9 @@ export type UpsertScheduleRequest = {
     /**
      * If the server was down when the schedule was due, still fire once on startup
      * provided the missed time is at most this old. Defaults to 86400000 (24h).
+     * Values below 60000 behave like 60000: an occurrence is never skipped just
+     * because the server noticed it a few moments late, so `0` means "do not
+     * catch up after downtime".
      */
     catchup_window_ms?: number | null;
     /**

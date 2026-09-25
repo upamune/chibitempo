@@ -51,6 +51,15 @@ pub(crate) fn start_run(tx: &mut Tx<'_>, new: &NewRun<'_>) -> Result<StartRunRes
             .query_row([key], rows::run)
             .optional()?;
         if let Some(run) = existing {
+            // Keys are global. Returning a run of another workflow would hand
+            // the caller a handle whose output has a different type, and the
+            // run it asked for would silently never start.
+            if run.summary.workflow != new.workflow {
+                return Err(EngineError::InvalidState(format!(
+                    "idempotency key {key:?} is already used by run {} of workflow {:?}",
+                    run.summary.id, run.summary.workflow
+                )));
+            }
             return Ok(StartRunResponse {
                 run,
                 created: false,
@@ -187,10 +196,17 @@ pub(crate) fn finish_run(
 }
 
 /// Non-terminal descendants of a run, parents first (uses `runs_parent`).
+///
+/// The recursive step is a `CROSS JOIN`, which SQLite never reorders: the
+/// tree is always the outer loop and every row is one `runs_parent` lookup.
+/// With a plain `JOIN` the order depends on `sqlite_stat1`; statistics
+/// gathered before any child run existed make the planner scan every child
+/// run in the database once per tree row, on the writer thread.
 pub(crate) const ACTIVE_DESCENDANTS_SQL: &str = "WITH RECURSIVE tree(id, status, depth) AS ( \
        SELECT id, status, 1 FROM runs WHERE parent_run_id = ?1 \
        UNION ALL \
-       SELECT r.id, r.status, t.depth + 1 FROM tree t JOIN runs r ON r.parent_run_id = t.id) \
+       SELECT r.id, r.status, t.depth + 1 FROM tree t CROSS JOIN runs r \
+       ON r.parent_run_id = t.id) \
      SELECT id FROM tree WHERE status IN ('pending', 'running', 'suspended') ORDER BY depth";
 
 /// Cancels every non-terminal descendant of `root` (children of children …),
@@ -355,18 +371,35 @@ pub(crate) fn cancel_run(tx: &mut Tx<'_>, run_id: &str, reason: Option<&str>) ->
 
 /// `retry_run` (§4.1): re-queues a failed or cancelled run, dropping its
 /// failed steps so they execute again.
+///
+/// Child runs are retried through their parent: the parent's `invoke` step
+/// was resolved when the child finished, so a retried child's result would
+/// reach nobody, and retrying the parent afterwards starts a fresh child that
+/// repeats the work. A child whose parent no longer exists can be retried.
 pub(crate) fn retry_run(tx: &mut Tx<'_>, run_id: &str) -> Result<Run> {
-    let (status, timeout_ms) = tx
+    let (status, timeout_ms, parent_run_id) = tx
         .conn
-        .prepare_cached("SELECT status, timeout_ms FROM runs WHERE id = ?1")?
+        .prepare_cached(
+            "SELECT r.status, r.timeout_ms, p.id FROM runs r \
+             LEFT JOIN runs p ON p.id = r.parent_run_id WHERE r.id = ?1",
+        )?
         .query_row([run_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })
         .optional()?
         .ok_or_else(|| not_found(run_id))?;
     if status != RunStatus::Failed.as_str() && status != RunStatus::Cancelled.as_str() {
         return Err(EngineError::InvalidState(format!(
             "only failed or cancelled runs can be retried; run {run_id} is {status}"
+        )));
+    }
+    if let Some(parent) = parent_run_id {
+        return Err(EngineError::InvalidState(format!(
+            "run {run_id} is a child of run {parent}; retry the parent run instead"
         )));
     }
     let now = tx.now;

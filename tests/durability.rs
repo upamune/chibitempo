@@ -228,7 +228,10 @@ fn state_survives_an_engine_dropped_without_shutdown() {
 }
 
 /// Schedules that came due while the server was down fire once on start-up
-/// when within their catch-up window and are skipped otherwise (DESIGN §4.5).
+/// when within their catch-up window (DESIGN §4.5). Windows below one minute
+/// act as one minute, so a short outage never loses an occurrence even with
+/// `catchup_window_ms: 0`; skipping after longer downtime is covered with a
+/// manual clock by the engine tests.
 #[test]
 fn missed_schedule_firings_are_caught_up_within_the_window() {
     use chrono::{Timelike as _, Utc};
@@ -248,7 +251,7 @@ fn missed_schedule_firings_are_caught_up_within_the_window() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
         let app = TestApp::open_at(&db, AppOptions::default()).await;
-        for (id, window) in [("catchup", 60_000), ("missed", 500)] {
+        for (id, window) in [("catchup", 60_000), ("no-catchup", 0)] {
             let r = app
                 .put(
                     &format!("/v1/schedules/{id}"),
@@ -292,23 +295,23 @@ fn missed_schedule_firings_are_caught_up_within_the_window() {
             target.timestamp_millis() + 86_400_000
         );
 
-        let missed = app
-            .eventually(Duration::from_secs(10), "the skipped firing", || async {
-                let s = app.get("/v1/schedules/missed").await.json();
-                (!s["next_fire_at"].is_null() && ms(&s["next_fire_at"]) > now_ms()).then_some(s)
+        let fired = app
+            .eventually(Duration::from_secs(10), "the late firing", || async {
+                let s = app.get("/v1/schedules/no-catchup").await.json();
+                (ms(&s["next_fire_at"]) > now_ms()).then_some(s)
             })
             .await;
-        assert_eq!(missed["last_fire_at"], Value::Null);
+        assert_eq!(ms(&fired["last_fire_at"]), target.timestamp_millis());
         assert_eq!(
-            ms(&missed["next_fire_at"]),
+            ms(&fired["next_fire_at"]),
             target.timestamp_millis() + 86_400_000
         );
-        let list = app.get("/v1/runs?schedule_id=missed").await.json();
-        assert_eq!(list["items"], json!([]));
-        assert!(app.metrics.schedule_skips.get() >= 1);
-        // Exactly one run for the caught-up occurrence.
-        let list = app.get("/v1/runs?schedule_id=catchup").await.json();
-        assert_eq!(list["items"].as_array().expect("items").len(), 1);
+        assert_eq!(app.metrics.schedule_skips.get(), 0);
+        // Exactly one run per occurrence.
+        for id in ["catchup", "no-catchup"] {
+            let list = app.get(&format!("/v1/runs?schedule_id={id}")).await.json();
+            assert_eq!(list["items"].as_array().expect("items").len(), 1, "{id}");
+        }
         app.engine.shutdown().await;
     });
 }

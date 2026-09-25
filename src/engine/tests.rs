@@ -440,13 +440,40 @@ async fn start_run_is_idempotent() {
     req.idempotency_key = Some("order-42".to_owned());
     let first = h.engine.start_run(req).await.expect("first");
     assert!(first.created);
-    let mut again = start_req("other-workflow");
+    let mut again = start_req("wf");
     again.idempotency_key = Some("order-42".to_owned());
     let second = h.engine.start_run(again).await.expect("second");
     assert!(!second.created);
     assert_eq!(second.run.summary.id, first.run.summary.id);
     assert_eq!(second.run.summary.workflow, "wf");
+    // The key belongs to a run of `wf`: another workflow must not silently
+    // get that run back.
+    let mut other = start_req("other-workflow");
+    other.idempotency_key = Some("order-42".to_owned());
+    assert_eq!(
+        code(h.engine.start_run(other).await),
+        ErrorCode::InvalidState
+    );
     assert_eq!(h.metrics().runs_created.get(), 1);
+}
+
+#[tokio::test]
+async fn schedule_occurrence_whose_key_is_taken_is_skipped() {
+    let h = manual().await;
+    h.upsert("s", "* * * * *", |_| {}).await.expect("create");
+    let first_fire = t0() + 30_000;
+    let mut req = start_req("something-else");
+    req.idempotency_key = Some(format!("schedule:s:{first_fire}"));
+    h.engine.start_run(req).await.expect("squat the key");
+    h.advance(30_000);
+    h.tick().await;
+    assert_eq!(h.metrics().schedule_skips.get(), 1);
+    let s = h.engine.get_schedule("s").await.expect("get");
+    assert_eq!(ms(&s.next_fire_at), Some(first_fire + MINUTE));
+    // The next occurrence fires normally.
+    h.advance(MINUTE);
+    h.tick().await;
+    assert_eq!(h.runs_of_schedule("s").await.len(), 1);
 }
 
 #[tokio::test]
@@ -1374,6 +1401,41 @@ async fn child_failure_or_cancellation_fails_the_parent_step() {
 }
 
 #[tokio::test]
+async fn child_runs_are_retried_through_their_parent() {
+    let h = manual().await;
+    h.start("parent").await;
+    let task = h.claim("parent").await;
+    let child = h
+        .invoke(&task, "a", "child")
+        .await
+        .expect("invoke")
+        .child_run_id
+        .expect("id");
+    let child_task = h.claim("child").await;
+    h.fail_run(&child_task).await.expect("fail child");
+    h.fail_run(&task).await.expect("fail parent");
+
+    let err = h.engine.retry_run(&child).await.expect_err("child retry");
+    assert_eq!(err.code(), ErrorCode::InvalidState);
+    assert!(err.to_string().contains("retry the parent"), "{err}");
+    assert_eq!(h.run(&child).await.summary.status, RunStatus::Failed);
+
+    // Retrying the parent re-invokes the child from scratch.
+    h.engine
+        .retry_run(&task.run.summary.id)
+        .await
+        .expect("parent retry");
+    // A child whose parent is gone is an ordinary run.
+    h.cancel(&task.run.summary.id, None).await.expect("cancel");
+    h.engine
+        .delete_run(&task.run.summary.id)
+        .await
+        .expect("delete parent");
+    let retried = h.engine.retry_run(&child).await.expect("orphan retry");
+    assert_eq!(retried.summary.status, RunStatus::Pending);
+}
+
+#[tokio::test]
 async fn cancelling_a_parent_cascades_to_descendants() {
     let h = manual().await;
     h.start("parent").await;
@@ -1915,32 +1977,95 @@ async fn schedules_fire_with_idempotency_keys_and_overlap_policy() {
 #[tokio::test]
 async fn missed_fires_outside_the_catchup_window_are_skipped() {
     let h = manual().await;
-    h.upsert("s", "* * * * *", |r| r.catchup_window_ms = Some(1_000))
+    h.upsert("s", "0 * * * *", |r| r.catchup_window_ms = Some(1_000))
         .await
         .expect("create");
-    // Down for a while: the latest occurrence (00:05:00) is 5 s old.
-    h.advance(30_000 + 4 * MINUTE + 5_000);
+    let first = t0() - 30_000 + 60 * MINUTE;
+    // Down for a while: the latest occurrence (05:00) is 5 minutes old.
+    h.advance(first - h.now() + 4 * 60 * MINUTE + 5 * MINUTE);
     h.tick().await;
     assert!(h.runs_of_schedule("s").await.is_empty());
     assert_eq!(h.metrics().schedule_skips.get(), 1);
     let s = h.engine.get_schedule("s").await.expect("get");
-    assert_eq!(ms(&s.next_fire_at), Some(t0() + 30_000 + 5 * MINUTE));
+    assert_eq!(ms(&s.next_fire_at), Some(first + 5 * 60 * MINUTE));
 
     // Within the window only the latest missed occurrence fires, once.
-    h.upsert("s", "* * * * *", |r| {
-        r.catchup_window_ms = Some(10 * MINUTE)
+    h.upsert("s", "0 * * * *", |r| {
+        r.catchup_window_ms = Some(3 * 60 * MINUTE)
     })
     .await
     .expect("update");
-    h.advance(3 * MINUTE);
+    h.advance(2 * 60 * MINUTE);
     h.tick().await;
     let runs = h.runs_of_schedule("s").await;
     assert_eq!(runs.len(), 1);
-    let latest = t0() + 30_000 + 7 * MINUTE;
+    let latest = first + 6 * 60 * MINUTE;
     assert_eq!(
         runs[0].idempotency_key.as_deref(),
         Some(format!("schedule:s:{latest}").as_str())
     );
+}
+
+#[tokio::test]
+async fn overlap_skip_considers_every_unfinished_run_of_the_schedule() {
+    let h = manual().await;
+    h.upsert("s", "* * * * *", |_| {}).await.expect("create");
+    // 00:01:00 fires R1, which stays pending.
+    h.advance(30_000);
+    h.tick().await;
+    let fired = h.runs_of_schedule("s").await;
+    assert_eq!(fired.len(), 1);
+    // A manual trigger replaces `last_run_id` and finishes.
+    let manual_run = h.engine.trigger_schedule("s").await.expect("trigger");
+    h.cancel(&manual_run.run.summary.id, None)
+        .await
+        .expect("cancel");
+    // 00:02:00: R1 is still pending, so the occurrence is skipped.
+    h.advance(MINUTE);
+    h.tick().await;
+    let runs = h.runs_of_schedule("s").await;
+    assert_eq!(runs.len(), 2, "no new run while R1 is unfinished");
+    assert_eq!(h.metrics().schedule_skips.get(), 1);
+
+    // Once every run finished the schedule fires again.
+    h.cancel(&fired[0].id, None).await.expect("cancel");
+    h.advance(MINUTE);
+    h.tick().await;
+    assert_eq!(h.runs_of_schedule("s").await.len(), 3);
+}
+
+#[tokio::test]
+async fn small_catchup_windows_tolerate_timer_latency() {
+    let h = manual().await;
+    // `0` means "do not catch up after downtime", not "never fire": the
+    // timer loop always wakes up a little after the occurrence.
+    for (id, window) in [("zero", 0), ("tiny", 5)] {
+        h.upsert(id, "* * * * *", |r| {
+            r.overlap_policy = Some(OverlapPolicy::Allow);
+            r.catchup_window_ms = Some(window);
+        })
+        .await
+        .expect("create");
+    }
+    // 00:01:00.250 and 00:02:03: ordinary timer-loop latency.
+    h.advance(30_000 + 250);
+    h.tick().await;
+    h.advance(MINUTE + 2_750);
+    h.tick().await;
+    for id in ["zero", "tiny"] {
+        assert_eq!(h.runs_of_schedule(id).await.len(), 2, "{id}");
+    }
+    assert_eq!(h.metrics().schedule_skips.get(), 0);
+
+    // Real downtime (the latest occurrence is more than a minute old) is
+    // still skipped.
+    h.upsert("hourly", "0 * * * *", |r| r.catchup_window_ms = Some(0))
+        .await
+        .expect("create");
+    h.advance(60 * MINUTE + 5 * MINUTE);
+    h.tick().await;
+    assert!(h.runs_of_schedule("hourly").await.is_empty());
+    assert!(h.metrics().schedule_skips.get() >= 1);
 }
 
 #[tokio::test]
@@ -2072,6 +2197,80 @@ async fn retention_purges_old_terminal_runs() {
         .await
         .expect("count");
     assert_eq!(orphans, 0, "steps, signals and events cascade");
+}
+
+#[tokio::test]
+async fn retention_backlog_is_purged_over_several_passes() {
+    let h = manual().await;
+    let old = 2_500i64;
+    let expired_at = h.now() - 40 * DAY;
+    h.engine
+        .inner
+        .write(move |tx| {
+            tx.conn.execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ?1) \
+                 INSERT INTO runs (id, workflow, queue, status, input, created_at, updated_at, \
+                 completed_at) SELECT printf('old-%06d', x), 'wf', 'default', 'completed', \
+                 json_quote(hex(randomblob(2000))), ?2, ?2, ?2 FROM n",
+                rusqlite::params![old, expired_at],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("insert finished runs");
+    // A worker died: its lease expires while the backlog is being purged.
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    h.advance(31_000);
+
+    let mut state = TimerState::new(h.now());
+    let next = h
+        .engine
+        .inner
+        .run_timers(&mut state)
+        .await
+        .expect("timer pass");
+    let per_pass = (timers::PURGE_BATCHES_PER_PASS * timers::PURGE_BATCH) as u64;
+    assert_eq!(h.metrics().runs_purged.get(), per_pass);
+    assert_eq!(
+        h.run(&task.run.summary.id).await.summary.status,
+        RunStatus::Pending,
+        "lease expiry is not held up by the purge"
+    );
+    assert!(next <= h.now(), "the backlog continues right away");
+
+    let pages = |h: &Harness| {
+        let inner = h.engine.inner.clone();
+        async move {
+            inner
+                .read(|conn| {
+                    let free: i64 =
+                        conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+                    let total: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+                    Ok((free, total))
+                })
+                .await
+                .expect("pragmas")
+        }
+    };
+    let mut passes = 1;
+    while state.housekeeping_due(h.now()) {
+        h.engine
+            .inner
+            .run_timers(&mut state)
+            .await
+            .expect("timer pass");
+        passes += 1;
+        assert!(passes < 100, "housekeeping does not converge");
+    }
+    assert_eq!(h.metrics().runs_purged.get(), old as u64);
+    // The freed space went back to the file system, except a small reserve.
+    let (free, total) = pages(&h).await;
+    assert!(
+        free <= 1_024.max(total / 16),
+        "free {free} of {total} pages"
+    );
+    assert!(total < 1_000, "file still holds {total} pages");
 }
 
 #[tokio::test]
@@ -2379,8 +2578,12 @@ async fn list_runs_queries_use_their_indexes() {
 #[tokio::test]
 async fn hot_queries_use_their_indexes() {
     let h = manual().await;
-    let cases: [(&str, &[&str]); 9] = [
+    let cases: [(&str, &[&str]); 10] = [
         (worker::READY_SQL, &["COVERING INDEX runs_ready"]),
+        (
+            schedules::ACTIVE_SCHEDULE_RUN_SQL,
+            &["COVERING INDEX runs_schedule_active (schedule_id=?"],
+        ),
         (
             reads::NEXT_DUE_SQL,
             &["runs_lease", "runs_deadline", "schedules_due"],
@@ -2415,4 +2618,31 @@ async fn hot_queries_use_their_indexes() {
             assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
         }
     }
+}
+
+#[tokio::test]
+async fn descendant_query_plan_does_not_depend_on_statistics() {
+    let h = manual().await;
+    // What `PRAGMA optimize` records for a database whose runs never had
+    // children: the `runs_parent` index looks empty. With that row the
+    // planner would be free to scan every child run once per tree row.
+    h.engine
+        .inner
+        .write(|tx| {
+            tx.conn.execute_batch(
+                "ANALYZE; \
+                 INSERT OR REPLACE INTO sqlite_stat1 (tbl, idx, stat) VALUES \
+                   ('runs', 'runs_parent', '0 0 0'), ('runs', NULL, '3000'); \
+                 ANALYZE sqlite_schema;",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("plant statistics");
+    let plan = query_plan(&h, runs::ACTIVE_DESCENDANTS_SQL.to_owned()).await;
+    assert!(
+        plan.contains("SEARCH r USING INDEX runs_parent (parent_run_id=?)"),
+        "{plan}"
+    );
+    assert!(!plan.contains("SCAN r"), "{plan}");
 }

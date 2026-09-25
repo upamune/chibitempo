@@ -76,7 +76,8 @@ export class ChibitempoApi extends HeyApiClient {
      *
      * Creates a new run of `workflow` that will be picked up by a worker polling
      * `queue`. With `idempotency_key`, starting the same key twice returns the
-     * existing run (`200`, `created: false`) instead of creating a duplicate.
+     * existing run (`200`, `created: false`) instead of creating a duplicate; a
+     * key already used by a run of another workflow is a `409 invalid_state`.
      */
     public startRun<ThrowOnError extends boolean = false>(options: Options<StartRunData, ThrowOnError>): RequestResult<StartRunResponses, StartRunErrors, ThrowOnError> {
         return (options.client ?? this.client).post<StartRunResponses, StartRunErrors, ThrowOnError>({
@@ -162,6 +163,8 @@ export class ChibitempoApi extends HeyApiClient {
      *
      * The run is re-queued and resumes from its last checkpoint: completed steps
      * are kept, permanently failed steps are cleared so they execute again.
+     * Child runs (started by `invoke`) are retried through their parent run and
+     * are rejected with `409 invalid_state` while the parent exists.
      */
     public retryRun<ThrowOnError extends boolean = false>(options: Options<RetryRunData, ThrowOnError>): RequestResult<RetryRunResponses, RetryRunErrors, ThrowOnError> {
         return (options.client ?? this.client).post<RetryRunResponses, RetryRunErrors, ThrowOnError>({

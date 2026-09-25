@@ -59,8 +59,9 @@ PRAGMA auto_vacuum = INCREMENTAL;       -- only effective on a new DB, set befor
 ```
 
 Use `prepare_cached` for every statement (statement cache capacity ~64).
-Run `PRAGMA optimize` on shutdown and every 6 hours; run
-`PRAGMA incremental_vacuum(1000)` after retention deletes.
+Run `PRAGMA optimize` on shutdown and every 6 hours. Return free pages to the
+file system with `PRAGMA incremental_vacuum(1000)` jobs whenever the free list
+exceeds `max(1024 pages, page_count / 16)` (see 4.3).
 
 Migrations: `PRAGMA user_version` + ordered list of SQL scripts embedded in the
 binary, applied in a transaction at startup.
@@ -111,6 +112,8 @@ CREATE INDEX runs_status    ON runs(status, id);
 CREATE INDEX runs_workflow  ON runs(workflow, id);
 CREATE INDEX runs_parent    ON runs(parent_run_id)           WHERE parent_run_id IS NOT NULL;
 CREATE INDEX runs_schedule  ON runs(schedule_id, id)         WHERE schedule_id IS NOT NULL;
+CREATE INDEX runs_schedule_active ON runs(schedule_id, status)
+  WHERE schedule_id IS NOT NULL AND status IN ('pending', 'running', 'suspended');
 CREATE INDEX runs_finished  ON runs(completed_at)            WHERE completed_at IS NOT NULL;
 
 CREATE TABLE steps (
@@ -264,7 +267,10 @@ in the same transaction and bumps the relevant `Metrics` counters.
 1. Validate. `start_at` and `delay_ms` are mutually exclusive. `queue` defaults to `default`.
 2. If `idempotency_key` is set and a run with that key exists → return it with
    `created: false` (no writes). Must be race-free: do the lookup inside the
-   write job (the unique index is the final guard).
+   write job (the unique index is the final guard). Keys are global: if the
+   existing run belongs to another workflow → `409 invalid_state` (returning
+   it would hand the caller a run of a different type while the requested
+   run silently never starts).
 3. Insert run: `status=pending`, `wake_at = start_at | now + delay_ms | now`
    (a past `start_at` means now), `deadline_at = wake_at + timeout_ms` if
    `timeout_ms`, `attempt=0`. Event `run.created` `{workflow, queue, wake_at}`.
@@ -292,6 +298,12 @@ returns all steps ordered by `steps.id`; 404 if the run does not exist.
 
 **retry_run** (`POST /v1/runs/{id}/retry`)
 * Only `failed` or `cancelled` → else `409 invalid_state`.
+* A child run (`parent_run_id` set) whose parent still exists → `409
+  invalid_state` ("retry the parent run instead"): the parent's `invoke` step
+  was resolved when the child finished, so the retried child's result would
+  reach nobody and a later retry of the parent would start the work again.
+  Child runs are retried through their parent (which re-invokes them); a
+  child whose parent was deleted is an ordinary run.
 * Delete steps with `status='failed'` (any kind) so they run again. Keep everything else.
 * `status=pending`, `wake_at=now`, clear `output`, `error`, `completed_at`;
   `deadline_at = now + timeout_ms` if `timeout_ms`. Event `run.retried`. Notify queue.
@@ -432,9 +444,19 @@ processes, each in bounded batches (≤ 500 rows per write job):
    event `run.timed_out`, children cancelled, parent propagation, waiters
    notified, metric `runs_timed_out` (+ `runs_failed`).
 3. **Schedules**: see 4.5.
-4. **Retention** (hourly, if configured): delete terminal runs with
-   `completed_at < now - retention` in batches of 500 (cascade), metric
-   `runs_purged`, then `PRAGMA incremental_vacuum`.
+4. **Housekeeping** (hourly):
+   * Retention (if configured): delete terminal runs with
+     `completed_at < now - retention` in batches of 100 (cascade), metric
+     `runs_purged`.
+   * Vacuum: while the free list holds more than `max(1024, page_count / 16)`
+     pages, run `PRAGMA incremental_vacuum(1000)` jobs (stops when a job makes
+     no progress, e.g. on a database created without incremental auto-vacuum).
+
+   Housekeeping is bounded per pass (10 purge jobs, 10 vacuum jobs). When work
+   is left (a backlog after retention was enabled or lowered, or after
+   downtime), the next pass starts right away instead of in an hour, so the
+   backlog is worked off quickly while steps 1–3 still run between every
+   slice of it.
 
 ### 4.4 Waking runs and parent propagation
 
@@ -468,16 +490,27 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   paused are not caught up). Both idempotent.
 * **Firing** (timer loop) for each schedule with `next_fire_at <= now`:
   1. `latest` = the most recent occurrence `<= now` (≥ `next_fire_at`).
-  2. If `now - latest > catchup_window_ms` → skip (metric `schedule_skips`).
-  3. Else if `overlap_policy = skip` and `last_run_id` refers to a
-     non-terminal run → skip (metric `schedule_skips`).
+  2. If `now - latest > max(catchup_window_ms, 60 s)` → skip (metric
+     `schedule_skips`). The one-minute floor keeps ordinary timer latency
+     (timer granularity, a busy writer) from being mistaken for downtime:
+     `catchup_window_ms = 0` means "do not catch up after an outage", not
+     "never fire".
+  3. Else if `overlap_policy = skip` and the schedule has any non-terminal
+     run (`schedule_id = id`, fired or triggered by hand; partial index
+     `runs_schedule_active`) → skip (metric `schedule_skips`).
   4. Else start a run exactly like `start_run` with
      `idempotency_key = "schedule:<id>:<latest_ms>"`, `schedule_id = id`, the
      schedule's queue / input / timeout / metadata. Set `last_fire_at = latest`,
      `last_run_id`. Metric `schedule_fires`.
   5. `next_fire_at` = next occurrence strictly after `now`.
   All of it in one write job per schedule (so a crash cannot double-fire; the
-  idempotency key guards the rest).
+  idempotency key guards the rest). If the occurrence's key is already used
+  by a run of another workflow, the occurrence is skipped (logged).
+* **Time zones / DST**: occurrences are computed in the schedule's zone. A
+  local time skipped by a spring-forward transition fires once, at the end of
+  the gap (`30 2 * * *` fires at 03:00 that day); a local time repeated by a
+  fall-back transition fires once, at its first occurrence. Schedules that
+  match every hour fire on every real hour, including both repeated ones.
 * **trigger_schedule**: start a run now from the definition (no idempotency
   key, ignores paused / overlap); updates `last_run_id` only. Returns
   `StartRunResponse` (`created: true`).

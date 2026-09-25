@@ -7,7 +7,6 @@ use croner::Cron;
 use croner::parser::{CronParser, Seconds, Year};
 use rusqlite::{OptionalExtension as _, params};
 
-use super::reads::run_status;
 use super::rows::{self, schedule_cols};
 use super::runs::{NewRun, StartAt, insert_run, start_run};
 use super::tx::{Stat, Tx};
@@ -223,7 +222,6 @@ struct Stored {
     catchup_window_ms: i64,
     paused: bool,
     next_fire_at: Option<i64>,
-    last_run_id: Option<String>,
 }
 
 impl Stored {
@@ -232,7 +230,7 @@ impl Stored {
             .conn
             .prepare_cached(
                 "SELECT cron, timezone, workflow, queue, input, timeout_ms, metadata, \
-                 overlap_policy, catchup_window_ms, paused, next_fire_at, last_run_id \
+                 overlap_policy, catchup_window_ms, paused, next_fire_at \
                  FROM schedules WHERE id = ?1",
             )?
             .query_row([id], |row| {
@@ -248,7 +246,6 @@ impl Stored {
                     catchup_window_ms: row.get(8)?,
                     paused: row.get(9)?,
                     next_fire_at: row.get(10)?,
-                    last_run_id: row.get(11)?,
                 })
             })
             .optional()?)
@@ -278,6 +275,33 @@ pub(crate) fn trigger(tx: &mut Tx<'_>, id: &str) -> Result<StartRunResponse> {
         .prepare_cached("UPDATE schedules SET last_run_id = ?2, updated_at = ?3 WHERE id = ?1")?
         .execute(params![id, run.summary.id, tx.now])?;
     Ok(StartRunResponse { run, created: true })
+}
+
+/// Occurrences are never skipped for being less late than this. The timer
+/// loop always wakes up a little after an occurrence (timer granularity, a
+/// busy writer queue, a long maintenance pass); that latency is not downtime.
+/// So `catchup_window_ms: 0` means "do not catch up after an outage", not
+/// "never fire".
+pub(crate) const MIN_CATCHUP_WINDOW_MS: i64 = 60_000;
+
+/// The catch-up window actually applied to a schedule.
+fn effective_catchup_window(configured_ms: i64) -> i64 {
+    configured_ms.max(MIN_CATCHUP_WINDOW_MS)
+}
+
+/// Whether a schedule has a run that is not finished yet (uses the partial
+/// index `runs_schedule_active`, which holds exactly those runs).
+pub(crate) const ACTIVE_SCHEDULE_RUN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM runs \
+     WHERE schedule_id = ?1 AND status IN ('pending', 'running', 'suspended'))";
+
+/// `overlap_policy = skip`: any unfinished run of the schedule counts, whether
+/// it was fired, triggered by hand or started before a policy change. Looking
+/// only at `last_run_id` would miss a still running fired run once a manual
+/// trigger replaced it there.
+fn has_active_run(conn: &rusqlite::Connection, schedule_id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(ACTIVE_SCHEDULE_RUN_SQL)?
+        .query_row([schedule_id], |row| row.get(0))?)
 }
 
 /// What happened when a due schedule was processed.
@@ -323,23 +347,33 @@ pub(crate) fn fire(tx: &mut Tx<'_>, id: &str) -> Result<FireOutcome> {
         if stored.overlap_policy != OverlapPolicy::Skip.as_str() {
             return Ok(false);
         }
-        Ok(match &stored.last_run_id {
-            Some(run_id) => run_status(tx.conn, run_id)?.is_some_and(|s| !s.is_terminal()),
-            None => false,
-        })
+        has_active_run(tx.conn, id)
     };
-    let skip = now - latest > stored.catchup_window_ms || overlapping()?;
+    let missed = now - latest > effective_catchup_window(stored.catchup_window_ms);
+    let mut skip = missed || overlapping()?;
 
     let mut started = None;
+    if !skip {
+        let key = format!("schedule:{id}:{latest}");
+        match start_run(tx, &stored.new_run(id, Some(&key))) {
+            Ok(res) => {
+                if res.created {
+                    tx.count(Stat::ScheduleFires);
+                }
+                started = Some(res.run.summary.id);
+            }
+            // The occurrence's key is taken by a run of another workflow
+            // (started by hand with that key, or the schedule's workflow was
+            // changed): skip it instead of failing the timer loop forever.
+            Err(EngineError::InvalidState(reason)) => {
+                tracing::warn!(schedule = id, %reason, "schedule occurrence skipped");
+                skip = true;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     if skip {
         tx.count(Stat::ScheduleSkips);
-    } else {
-        let key = format!("schedule:{id}:{latest}");
-        let res = start_run(tx, &stored.new_run(id, Some(&key)))?;
-        if res.created {
-            tx.count(Stat::ScheduleFires);
-        }
-        started = Some(res.run.summary.id);
     }
 
     let next = spec.next_after(now);
@@ -358,4 +392,88 @@ pub(crate) fn fire(tx: &mut Tx<'_>, id: &str) -> Result<FireOutcome> {
     } else {
         FireOutcome::Fired
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .expect("timestamp")
+            .timestamp_millis()
+    }
+
+    /// The next `n` occurrences after `start`, as local RFC 3339 times.
+    fn occurrences(cron: &str, tz: &str, start: &str, n: usize) -> Vec<String> {
+        let spec = CronSpec::parse(cron, tz).expect("valid cron");
+        let zone: Tz = tz.parse().expect("zone");
+        let mut t = at(start);
+        (0..n)
+            .map(|_| {
+                let next = spec.next_after(t).expect("fires");
+                assert!(next > t, "{cron}: time must advance");
+                // The firing path relies on this round trip.
+                assert_eq!(spec.latest_at_or_before(next), Some(next), "{cron}");
+                t = next;
+                Utc.timestamp_millis_opt(next)
+                    .single()
+                    .expect("in range")
+                    .with_timezone(&zone)
+                    .to_rfc3339()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spring_forward_runs_a_skipped_local_time_once_after_the_gap() {
+        // 2026-03-08: 02:00 EST jumps to 03:00 EDT, so 02:30 does not exist.
+        assert_eq!(
+            occurrences("30 2 * * *", "America/New_York", "2026-03-06T12:00:00Z", 4),
+            [
+                "2026-03-07T02:30:00-05:00",
+                "2026-03-08T03:00:00-04:00",
+                "2026-03-09T02:30:00-04:00",
+                "2026-03-10T02:30:00-04:00",
+            ]
+        );
+        // Sub-hourly schedules just continue after the gap.
+        assert_eq!(
+            occurrences(
+                "*/20 * * * *",
+                "America/New_York",
+                "2026-03-08T06:30:00Z",
+                3
+            ),
+            [
+                "2026-03-08T01:40:00-05:00",
+                "2026-03-08T03:00:00-04:00",
+                "2026-03-08T03:20:00-04:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn fall_back_runs_a_repeated_local_time_once() {
+        // 2026-11-01: 02:00 EDT falls back to 01:00 EST, so 01:30 happens
+        // twice; a daily schedule still fires once that day.
+        assert_eq!(
+            occurrences("30 1 * * *", "America/New_York", "2026-10-30T12:00:00Z", 3),
+            [
+                "2026-10-31T01:30:00-04:00",
+                "2026-11-01T01:30:00-04:00",
+                "2026-11-02T01:30:00-05:00",
+            ]
+        );
+        // An hourly schedule fires every real hour, both 01:00s included.
+        assert_eq!(
+            occurrences("0 * * * *", "America/New_York", "2026-11-01T03:30:00Z", 4),
+            [
+                "2026-11-01T00:00:00-04:00",
+                "2026-11-01T01:00:00-04:00",
+                "2026-11-01T01:00:00-05:00",
+                "2026-11-01T02:00:00-05:00",
+            ]
+        );
+    }
 }

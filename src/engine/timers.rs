@@ -1,10 +1,14 @@
 //! The timer loop (`docs/DESIGN.md` §4.3): lease expiry, run timeouts,
-//! schedule firing, retention and periodic `PRAGMA optimize`.
+//! schedule firing, retention, returning free pages to the file system and
+//! periodic `PRAGMA optimize`.
 //!
 //! The loop sleeps until the earliest due item (capped at [`MAX_SLEEP_MS`]) and
 //! is woken early through `Inner::timer_wake` whenever a commit may have moved
 //! one of them earlier. All work happens in bounded batches, one write job per
-//! batch, so the writer is never blocked for long. Every decision uses the
+//! batch, so the writer is never blocked for long. Housekeeping (retention,
+//! vacuum) is additionally bounded per pass: a large backlog is worked off
+//! over consecutive passes, so lease expiry, deadlines and schedules are
+//! never delayed by more than one pass's worth of it. Every decision uses the
 //! engine clock, so tests drive [`Inner::run_timers`] with a manual clock.
 
 use std::sync::atomic::Ordering;
@@ -33,13 +37,24 @@ const RETRY_DELAY_MS: i64 = 1_000;
 const LEASE_BATCH: usize = 500;
 const DEADLINE_BATCH: usize = 100;
 const SCHEDULE_BATCH: usize = 100;
-const PURGE_BATCH: usize = 100;
-/// How often retention runs.
-const RETENTION_INTERVAL_MS: i64 = 3_600_000;
+pub(crate) const PURGE_BATCH: usize = 100;
+/// Purge jobs per pass. Retention first enabled (or lowered) on a large
+/// database, or a long downtime, leaves a backlog that is purged over several
+/// passes instead of holding up lease expiry, deadlines and schedules.
+pub(crate) const PURGE_BATCHES_PER_PASS: usize = 10;
+/// How often housekeeping (retention, vacuum) runs when there is no backlog.
+const HOUSEKEEPING_INTERVAL_MS: i64 = 3_600_000;
 /// How often `PRAGMA optimize` runs.
 const OPTIMIZE_INTERVAL_MS: i64 = 6 * 3_600_000;
-/// Pages released per retention sweep.
+/// Pages returned to the file system per write job (4 MiB with the default
+/// page size), and jobs per pass.
 const INCREMENTAL_VACUUM: &str = "PRAGMA incremental_vacuum(1000)";
+const VACUUM_JOBS_PER_PASS: usize = 10;
+/// Free pages are kept for reuse up to `max(VACUUM_KEEP_FREE_PAGES,
+/// page_count / VACUUM_KEEP_FREE_DIVISOR)`; only the excess is returned to the
+/// file system, so ordinary churn does not shrink and regrow the file.
+const VACUUM_KEEP_FREE_PAGES: i64 = 1_024;
+const VACUUM_KEEP_FREE_DIVISOR: i64 = 16;
 
 /// A batch of due schedules (uses `schedules_due`).
 pub(crate) const DUE_SCHEDULES_SQL: &str =
@@ -47,18 +62,35 @@ pub(crate) const DUE_SCHEDULES_SQL: &str =
 
 /// Periodic-work bookkeeping of the timer loop.
 pub(crate) struct TimerState {
-    next_retention_at: i64,
+    /// When housekeeping runs next; `<= now` while a backlog is worked off.
+    next_housekeeping_at: i64,
     next_optimize_at: i64,
+    /// Runs purged by the current retention sweep (logged when it ends).
+    purged_in_sweep: usize,
 }
 
 impl TimerState {
-    /// Retention runs on the first pass; `optimize` after the first interval.
+    /// Housekeeping runs on the first pass; `optimize` after the first interval.
     pub(crate) fn new(now: i64) -> Self {
         TimerState {
-            next_retention_at: now,
+            next_housekeeping_at: now,
             next_optimize_at: now + OPTIMIZE_INTERVAL_MS,
+            purged_in_sweep: 0,
         }
     }
+
+    /// Whether the next pass starts with housekeeping.
+    #[cfg(test)]
+    pub(crate) fn housekeeping_due(&self, now: i64) -> bool {
+        now >= self.next_housekeeping_at
+    }
+}
+
+/// Whether a bounded piece of housekeeping finished or left work behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Done,
+    More,
 }
 
 /// Spawns the timer loop. It holds only a weak reference to the engine and
@@ -117,11 +149,13 @@ impl Inner {
         if due.schedule.is_some_and(|t| t <= now) {
             self.fire_schedules().await?;
         }
-        if let Some(retention) = self.retention_ms {
-            if now >= state.next_retention_at {
-                self.purge(now.saturating_sub(retention)).await?;
-                state.next_retention_at = now + RETENTION_INTERVAL_MS;
-            }
+        if now >= state.next_housekeeping_at {
+            state.next_housekeeping_at = match self.housekeeping(now, state).await? {
+                // Continue right after this pass, which already handled
+                // everything else that was due.
+                Progress::More => now,
+                Progress::Done => now + HOUSEKEEPING_INTERVAL_MS,
+            };
         }
         if now >= state.next_optimize_at {
             self.write(|tx| Ok(db::run_to_completion(tx.conn, "PRAGMA optimize")?))
@@ -138,9 +172,7 @@ impl Inner {
             // spinning.
             next = next.min(if t <= now { now + RETRY_DELAY_MS } else { t });
         }
-        if self.retention_ms.is_some() {
-            next = next.min(state.next_retention_at);
-        }
+        next = next.min(state.next_housekeeping_at);
         Ok(next.min(state.next_optimize_at))
     }
 
@@ -194,19 +226,82 @@ impl Inner {
         }
     }
 
-    /// Deletes terminal runs that finished before `cutoff`, then returns
-    /// free pages to the file system.
-    async fn purge(self: &Arc<Self>, cutoff: i64) -> Result<()> {
-        let purged = self
-            .batches(PURGE_BATCH, move |tx| purge_runs(tx, cutoff, PURGE_BATCH))
-            .await?;
-        if purged > 0 {
-            tracing::info!(runs = purged, "retention purged finished runs");
-            self.write(|tx| Ok(db::run_to_completion(tx.conn, INCREMENTAL_VACUUM)?))
-                .await?;
+    /// One bounded slice of housekeeping: purge expired runs (retention),
+    /// then return excess free pages to the file system.
+    async fn housekeeping(self: &Arc<Self>, now: i64, state: &mut TimerState) -> Result<Progress> {
+        if let Some(retention) = self.retention_ms {
+            let cutoff = now.saturating_sub(retention);
+            let (purged, progress) = self.purge(cutoff).await?;
+            state.purged_in_sweep += purged;
+            if progress == Progress::More {
+                return Ok(Progress::More);
+            }
+            if state.purged_in_sweep > 0 {
+                tracing::info!(
+                    runs = state.purged_in_sweep,
+                    "retention purged finished runs"
+                );
+                state.purged_in_sweep = 0;
+            }
         }
-        Ok(())
+        self.release_free_pages().await
     }
+
+    /// Deletes up to [`PURGE_BATCHES_PER_PASS`] batches of terminal runs that
+    /// finished before `cutoff`. Returns the number deleted and whether more
+    /// are left.
+    async fn purge(self: &Arc<Self>, cutoff: i64) -> Result<(usize, Progress)> {
+        let mut total = 0;
+        for _ in 0..PURGE_BATCHES_PER_PASS {
+            let n = self
+                .write(move |tx| purge_runs(tx, cutoff, PURGE_BATCH))
+                .await?;
+            total += n;
+            if n < PURGE_BATCH || self.is_shutting_down() {
+                return Ok((total, Progress::Done));
+            }
+        }
+        Ok((total, Progress::More))
+    }
+
+    /// Returns free pages beyond the reuse reserve to the file system, at
+    /// most [`VACUUM_JOBS_PER_PASS`] jobs per pass.
+    async fn release_free_pages(self: &Arc<Self>) -> Result<Progress> {
+        for _ in 0..VACUUM_JOBS_PER_PASS {
+            if self.write(|tx| vacuum_step(tx.conn)).await? == Progress::Done
+                || self.is_shutting_down()
+            {
+                return Ok(Progress::Done);
+            }
+        }
+        Ok(Progress::More)
+    }
+}
+
+fn pragma_i64(conn: &rusqlite::Connection, name: &str) -> Result<i64> {
+    Ok(conn.pragma_query_value(None, name, |row| row.get(0))?)
+}
+
+/// Runs one `incremental_vacuum` job if the free list holds more pages than
+/// the reuse reserve. Reports `Done` when nothing (more) needs to be released,
+/// including when the job made no progress (a database created without
+/// `auto_vacuum = INCREMENTAL` cannot shrink this way).
+fn vacuum_step(conn: &rusqlite::Connection) -> Result<Progress> {
+    let excess =
+        |free: i64, pages: i64| free > VACUUM_KEEP_FREE_PAGES.max(pages / VACUUM_KEEP_FREE_DIVISOR);
+    let free = pragma_i64(conn, "freelist_count")?;
+    if !excess(free, pragma_i64(conn, "page_count")?) {
+        return Ok(Progress::Done);
+    }
+    db::run_to_completion(conn, INCREMENTAL_VACUUM)?;
+    let left = pragma_i64(conn, "freelist_count")?;
+    Ok(
+        if left < free && excess(left, pragma_i64(conn, "page_count")?) {
+            Progress::More
+        } else {
+            Progress::Done
+        },
+    )
 }
 
 /// Re-queues a batch of runs whose lease expired (uses `runs_lease`).
