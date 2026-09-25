@@ -432,6 +432,56 @@ describe('retries', () => {
     expect(calls).toBe(1);
   });
 
+  for (const limit of ['body', 'history'] as const) {
+    it(`fails a step whose output exceeds the server's ${limit} limit at once, as StepOutputTooLargeError`, async () => {
+      if (limit === 'body') {
+        h.server.maxBodyBytes = 16 * 1024;
+      } else {
+        h.server.maxHistoryBytes = 16 * 1024;
+      }
+      let calls = 0;
+      const wf = defineWorkflow({
+        name: `too-large-${limit}`,
+        retry: { ...FAST_RETRY, maxAttempts: 5 },
+        async run(ctx) {
+          const small = await ctx.step('small', () => 'ok');
+          try {
+            await ctx.step('huge', () => {
+              calls++;
+              return 'x'.repeat(20 * 1024);
+            });
+            return 'unreachable';
+          } catch (err) {
+            expect(err).toBeInstanceOf(StepFailedError);
+            const failed = err as StepFailedError;
+            return {
+              small,
+              key: failed.stepKey,
+              attempts: failed.attempts,
+              name: failed.info.name,
+              data: failed.info.data,
+            };
+          }
+        },
+      });
+      h.startWorker([wf]);
+      const handle = await h.client.start(wf);
+      await expect(handle.result()).resolves.toEqual({
+        small: 'ok',
+        key: 'huge',
+        attempts: 1,
+        name: 'StepOutputTooLargeError',
+        data: { step_key: 'huge', detail: expect.any(String) },
+      });
+      expect(calls).toBe(1);
+      const huge = h.server.stepsOf(handle.id).find((s) => s.key === 'huge');
+      expect(huge).toMatchObject({ status: 'failed', attempts: 1, error: { name: 'StepOutputTooLargeError' } });
+      expect(huge?.error?.message).toMatch(/^output of step "huge" is too large for the server: /);
+      // Failed for good: no retry was scheduled.
+      expect(h.server.callsOf('failStep').map((c) => c.body?.['retry_delay_ms'])).toEqual([undefined]);
+    });
+  }
+
   it('still retries when the error details are too large for the server', async () => {
     h.server.maxBodyBytes = 64 * 1024;
     let calls = 0;

@@ -17,37 +17,38 @@ import { toJsonValue } from '../../src/json.js';
 import { backoffMs, resolveRetryPolicy, retryDelayMs } from '../../src/retry.js';
 
 describe('DeliveryQueue', () => {
-  it('pops deliveries by completion time, then key', () => {
+  it('pops deliveries by seq, then enqueue order', () => {
     let seed = 42;
     const random = (): number => {
       seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
       return seed / 2 ** 31;
     };
+    const byOrder = (x: [number, number], y: [number, number]): number => x[0] - y[0] || x[1] - y[1];
     for (let round = 0; round < 50; round++) {
       const queue = new DeliveryQueue();
-      const expected: Array<[number, string]> = [];
+      const expected: Array<[number, number]> = [];
       const size = Math.floor(random() * 40);
       for (let i = 0; i < size; i++) {
-        const at = Math.floor(random() * 10);
-        const key = `k${Math.floor(random() * 1_000)}:${i}`;
-        expected.push([at, key]);
-        queue.push({ order: { at, key, live: false }, n: i, callsBefore: 0, deliver: () => {} });
+        // Duplicate numbers only exercise the tie-break.
+        const seq = Math.floor(random() * 30);
+        expected.push([seq, i]);
+        queue.push({ order: { seq, live: false }, n: i, callsBefore: 0, deliver: () => {} });
         // Interleave pops with pushes like the executor does.
         if (random() < 0.3) {
           const item = queue.pop();
           if (item) {
-            const index = expected.findIndex(([a, k]) => a === item.order.at && k === item.order.key);
-            const [min] = [...expected].sort((x, y) => x[0] - y[0] || (x[1] < y[1] ? -1 : 1));
-            expect([item.order.at, item.order.key]).toEqual(min);
+            const index = expected.findIndex(([q, n]) => q === item.order.seq && n === item.n);
+            const [min] = [...expected].sort(byOrder);
+            expect([item.order.seq, item.n]).toEqual(min);
             expected.splice(index, 1);
           }
         }
       }
-      const rest: Array<[number, string]> = [];
+      const rest: Array<[number, number]> = [];
       for (let item = queue.pop(); item; item = queue.pop()) {
-        rest.push([item.order.at, item.order.key]);
+        rest.push([item.order.seq, item.n]);
       }
-      expect(rest).toEqual([...expected].sort((x, y) => x[0] - y[0] || (x[1] < y[1] ? -1 : 1)));
+      expect(rest).toEqual([...expected].sort(byOrder));
       expect(queue.size).toBe(0);
     }
   });
