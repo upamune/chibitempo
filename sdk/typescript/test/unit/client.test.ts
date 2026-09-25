@@ -434,12 +434,51 @@ describe('runs API', () => {
     expect(h.server.callsOf('listRuns')).toHaveLength(3);
   });
 
+  it('lists runs in one or several statuses', async () => {
+    const urls: string[] = [];
+    const client = new Client({
+      baseUrl: 'http://chibitempo.test',
+      fetch: (input, init) => {
+        urls.push(input instanceof Request ? input.url : String(input));
+        return h.server.fetch(input, init);
+      },
+    });
+    const byStatus = Object.fromEntries(
+      (['pending', 'running', 'suspended', 'completed', 'failed'] as const).map((status) => [
+        status,
+        h.server.startRun('x', null, { status }).id,
+      ]),
+    );
+    const unfinished = await client.runs.list({ status: ['pending', 'running', 'suspended'] });
+    expect(unfinished.items.map((r) => r.id)).toEqual([
+      byStatus['suspended'],
+      byStatus['running'],
+      byStatus['pending'],
+    ]);
+    // Sent comma-separated, as the server expects (OpenAPI `explode: false`).
+    expect(new URL(urls[0] ?? '').search).toBe('?status=pending,running,suspended');
+    const failed = await client.runs.list({ status: 'failed', limit: 5 });
+    expect(failed.items.map((r) => r.id)).toEqual([byStatus['failed']]);
+    expect(new URL(urls[1] ?? '').search).toBe('?status=failed&limit=5');
+    const ids: string[] = [];
+    for await (const run of client.runs.iterate({ status: ['completed', 'failed'] as const, pageSize: 1 })) {
+      ids.push(run.id);
+    }
+    expect(ids).toEqual([byStatus['failed'], byStatus['completed']]);
+    expect(() => client.runs.list({ status: [] })).toThrow(RangeError);
+  });
+
   it('sends signals with idempotency keys', async () => {
     const handle = await h.client.start('x');
     const first = await h.client.runs.signal(handle.id, 'go', { n: 1 }, { idempotencyKey: 'once' });
     const again = await handle.signal('go', { n: 1 }, { idempotencyKey: 'once' });
     expect(first.duplicate).toBe(false);
     expect(again).toEqual({ ...first, duplicate: true });
+    // A retry after the run finished still returns the first delivery.
+    h.server.run(handle.id).status = 'completed';
+    expect(await handle.signal('go', { n: 1 }, { idempotencyKey: 'once' })).toEqual({ ...first, duplicate: true });
+    const err = await handle.signal('go', { n: 2 }, { idempotencyKey: 'twice' }).catch((e: unknown) => e);
+    expect(isApiError(err, 'invalid_state')).toBe(true);
   });
 
   it('deletes terminal runs', async () => {
@@ -490,6 +529,10 @@ describe('schedules API', () => {
     expect(created).toMatchObject({ id: 'daily-report', workflow: 'report', queue: 'reports', timeout_ms: 600_000 });
     expect((await h.client.schedules.pause('daily-report')).paused).toBe(true);
     expect((await h.client.schedules.resume('daily-report')).paused).toBe(false);
+    const paused = await h.client.schedules.pause('daily-report', { reason: 'disk migration' });
+    expect(paused).toMatchObject({ paused: true, paused_reason: 'disk migration' });
+    expect(h.server.callsOf('pauseSchedule').map((c) => c.body)).toEqual([{}, { reason: 'disk migration' }]);
+    expect((await h.client.schedules.resume('daily-report')).paused_reason).toBeNull();
     const handle = await h.client.schedules.trigger('daily-report');
     expect(h.server.run(handle.id).schedule_id).toBe('daily-report');
     expect(await h.client.schedules.list()).toHaveLength(1);

@@ -512,6 +512,26 @@ async fn list_runs_filters() {
             .json()),
         [id_of(&c)]
     );
+    // Several statuses, comma-separated (also percent-encoded); duplicates
+    // are harmless.
+    for uri in [
+        "/v1/runs?status=pending,cancelled",
+        "/v1/runs?status=cancelled%2Cpending",
+        "/v1/runs?status=pending,running,cancelled,pending",
+    ] {
+        assert_eq!(
+            ids(app.get(uri).await.json()),
+            [id_of(&c), id_of(&b), id_of(&a)],
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        ids(app
+            .get("/v1/runs?status=pending,running,suspended&queue=q2")
+            .await
+            .json()),
+        [id_of(&c)]
+    );
     assert!(ids(app.get("/v1/runs?workflow=zzz").await.json()).is_empty());
     assert!(ids(app.get("/v1/runs?status=running").await.json()).is_empty());
     assert!(ids(app.get("/v1/runs?schedule_id=nope").await.json()).is_empty());
@@ -543,6 +563,10 @@ async fn list_runs_validation() {
         "/v1/runs?limit=-1",
         "/v1/runs?limit=abc",
         "/v1/runs?status=bogus",
+        "/v1/runs?status=pending,bogus",
+        "/v1/runs?status=",
+        "/v1/runs?status=pending,",
+        "/v1/runs?status=pending&status=running",
         "/v1/runs?cursor=garbage",
         "/v1/runs?cursor=",
         "/v1/runs?cursor=%00%01",
@@ -1084,7 +1108,7 @@ async fn send_signal_buffers_and_deduplicates() {
             json!({ "name": "approve", "payload": "different", "idempotency_key": "k1" }),
         )
         .await;
-    dup.assert_status(StatusCode::ACCEPTED);
+    dup.assert_status(StatusCode::OK);
     let dup = dup.json();
     assert_eq!(dup["signal_id"], first["signal_id"]);
     assert_eq!(dup["duplicate"], true);
@@ -1144,6 +1168,56 @@ async fn send_signal_validation_and_terminal_runs() {
     app.post(&format!("/v1/runs/{id}/signals"), json!({ "name": "s" }))
         .await
         .assert_problem(StatusCode::CONFLICT, "invalid_state");
+}
+
+#[tokio::test]
+async fn send_signal_retry_after_the_run_finished_returns_the_delivery() {
+    let app = TestApp::new().await;
+    let id = app.start_simple("w").await;
+    let t = app.poll_one("w").await.expect("task");
+    let lease = lease_of(&t);
+    app.post(
+        &format!("/v1/runs/{id}/steps/wait-signal"),
+        json!({ "lease_id": lease, "key": "approval", "signal": "decision" }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    app.suspend(&id, &lease).await.assert_status(StatusCode::OK);
+    let body = json!({ "name": "decision", "payload": {"approved": true}, "idempotency_key": "decision:1" });
+    let r = app
+        .post(&format!("/v1/runs/{id}/signals"), body.clone())
+        .await;
+    r.assert_status(StatusCode::ACCEPTED);
+    let first = r.json();
+    assert_eq!(first["delivered_to_step"], "approval");
+    assert_eq!(first["duplicate"], false);
+
+    // The signal lets the run finish before the client retries.
+    let t = app.poll_run("w", &id, Duration::from_secs(5)).await;
+    app.complete_run(&id, &lease_of(&t), json!("done"))
+        .await
+        .assert_status(StatusCode::OK);
+    let r = app.post(&format!("/v1/runs/{id}/signals"), body).await;
+    r.assert_status(StatusCode::OK);
+    assert_eq!(
+        r.json(),
+        json!({
+            "signal_id": first["signal_id"],
+            "delivered_to_step": "approval",
+            "duplicate": true,
+        })
+    );
+    assert_eq!(app.metrics.signals_received.get(), 1);
+    // Anything but the delivered key is refused by the finished run.
+    for body in [
+        json!({ "name": "decision" }),
+        json!({ "name": "decision", "idempotency_key": "decision:2" }),
+    ] {
+        app.post(&format!("/v1/runs/{id}/signals"), body)
+            .await
+            .assert_problem(StatusCode::CONFLICT, "invalid_state");
+    }
+    assert_invariants(&app.db_path);
 }
 
 // ----- wait ------------------------------------------------------------------------

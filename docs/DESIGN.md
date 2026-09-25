@@ -208,7 +208,8 @@ CREATE TABLE schedules (
   last_fire_at       INTEGER,
   last_run_id        TEXT,
   created_at         INTEGER NOT NULL,
-  updated_at         INTEGER NOT NULL
+  updated_at         INTEGER NOT NULL,
+  paused_reason      TEXT                  -- reason given to pause_schedule; NULL while active
 );
 CREATE INDEX schedules_due ON schedules(next_fire_at) WHERE next_fire_at IS NOT NULL;
 ```
@@ -423,7 +424,15 @@ reader pool. `get_run_summary` (`GET /v1/runs/{id}/summary`) returns the
 cheap polling; 404 if missing. `list_runs`
 is newest first (`ORDER BY id DESC`), `limit` default 50 (1–500), cursor = the
 last returned id (opaque to clients; reject malformed cursors with 400),
-`next_cursor` only when more rows exist (fetch `limit + 1`). `list_steps`
+`next_cursor` only when more rows exist (fetch `limit + 1`). Its filters
+(`status`, `workflow`, `queue`, `schedule_id`, `parent_run_id`) combine with
+AND; `status` takes one status or several separated by commas
+(`status=pending,running,suspended`: the unfinished runs; OpenAPI `style:
+form, explode: false`), every value must be a status (else 400), duplicates
+are ignored and all six mean no filter. Several statuses are queried as one
+`UNION ALL` arm per status merged in id order (each arm walks an index in id
+order), not as `status IN (…)`, which would read and sort every matching run
+for each page. `list_steps`
 returns all steps ordered by `steps.id` (creation order; `seq` gives the
 resolution order); with `after_seq` (≥ 0, else 400) only the steps with
 `seq > after_seq`, ordered by `seq` (a range scan of `steps_seq`; open steps
@@ -476,10 +485,15 @@ the tab) and after events of steps that start to wait or to retry (`waiting` /
 steps, signals and events (FK cascade).
 
 **send_signal** (`POST /v1/runs/{id}/signals`)
-* 404 if the run does not exist; `409 invalid_state` if terminal.
+* 404 if the run does not exist.
 * If `idempotency_key` matches an existing signal of this run → return
-  `{signal_id, delivered_to_step, duplicate: true}` without changes.
-* Find the oldest step with `kind='signal' AND status='waiting' AND signal=name`.
+  `{signal_id, delivered_to_step, duplicate: true}` (HTTP 200) without
+  changes. This check comes before the state check below: a retry whose
+  first attempt delivered the signal and let the run finish (the response
+  was lost) must see that delivery, not a conflict.
+* `409 invalid_state` if the run is terminal.
+* Otherwise the signal is new (HTTP 202). Find the oldest step with
+  `kind='signal' AND status='waiting' AND signal=name`.
   - found: insert the signal as consumed by that step, mark the step
     `completed` with `output = payload`, `completed_at=now`, and **wake the run** (4.4).
     Events `signal.received` `{name, delivered_to_step}` and `step.completed`.
@@ -756,8 +770,12 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   schedules have `next_fire_at = NULL`. Returns `(schedule, created)`. Notify
   the timer loop.
 * **pause / resume**: pause sets `paused=1, next_fire_at=NULL`; resume sets
-  `paused=0` and `next_fire_at` = next occurrence after now (missed fires while
-  paused are not caught up). Both idempotent.
+  `paused=0`, `paused_reason=NULL` and `next_fire_at` = next occurrence after
+  now (missed fires while paused are not caught up). Both idempotent. Pause
+  takes an optional body `{reason}` (1–1024 chars, no control chars; 400
+  otherwise), stored in `paused_reason`: a reason replaces the stored one,
+  none keeps it (an active schedule has none). An upsert that leaves the
+  schedule unpaused (`paused: false`) clears it as well.
 * **Firing** (timer loop) for each schedule with `next_fire_at <= now`:
   1. `latest` = the most recent occurrence `<= now` (≥ `next_fire_at`).
   2. If `now - latest > max(catchup_window_ms, 60 s)` → skip (metric
@@ -951,8 +969,10 @@ handlers.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
     `client.getHandle(runId)`, `client.runs.{get,summary,list,iterate,cancel,retry,signal,wait,steps,events,delete}`
-    (`summary`: the run without payloads; `steps(runId, { afterSeq? })`),
-    `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`,
+    (`summary`: the run without payloads; `steps(runId, { afterSeq? })`;
+    `list` / `iterate` take `status` as one status or an array of them),
+    `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`
+    (`pause(id, { reason? })`),
     `client.workers()`, `client.stats()`, and `client.api` (the raw generated SDK).
     `start` with an `idempotencyKey` that belongs to a run of another workflow
     (server `409 idempotency_conflict`, whose problem carries the owner's

@@ -65,6 +65,7 @@ export class ChibitempoApi extends HeyApiClient {
      */
     public listRuns<ThrowOnError extends boolean = false>(options?: Options<ListRunsData, ThrowOnError>): RequestResult<ListRunsResponses, ListRunsErrors, ThrowOnError> {
         return (options?.client ?? this.client).get<ListRunsResponses, ListRunsErrors, ThrowOnError>({
+            querySerializer: { parameters: { status: { array: { explode: false } } } },
             security: [{ scheme: 'bearer', type: 'http' }],
             url: '/v1/runs',
             ...options
@@ -201,7 +202,11 @@ export class ChibitempoApi extends HeyApiClient {
      * Send a signal to a run.
      *
      * If the run is waiting for a signal with this name it is resumed immediately;
-     * otherwise the signal is buffered until the workflow waits for it.
+     * otherwise the signal is buffered until the workflow waits for it. With
+     * `idempotency_key`, sending the same key to the run again returns the
+     * original delivery (`200`, `duplicate: true`) without changes, even after
+     * the run has finished, so a request whose response was lost is safe to
+     * retry.
      */
     public sendSignal<ThrowOnError extends boolean = false>(options: Options<SendSignalData, ThrowOnError>): RequestResult<SendSignalResponses, SendSignalErrors, ThrowOnError> {
         return (options.client ?? this.client).post<SendSignalResponses, SendSignalErrors, ThrowOnError>({
@@ -315,12 +320,19 @@ export class ChibitempoApi extends HeyApiClient {
     
     /**
      * Pause a schedule.
+     *
+     * Stops firing until the schedule is resumed. Idempotent. An optional
+     * `reason` is kept in the schedule's `paused_reason` until it is resumed.
      */
     public pauseSchedule<ThrowOnError extends boolean = false>(options: Options<PauseScheduleData, ThrowOnError>): RequestResult<PauseScheduleResponses, PauseScheduleErrors, ThrowOnError> {
         return (options.client ?? this.client).post<PauseScheduleResponses, PauseScheduleErrors, ThrowOnError>({
             security: [{ scheme: 'bearer', type: 'http' }],
             url: '/v1/schedules/{schedule_id}/pause',
-            ...options
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...options.headers
+            }
         });
     }
     

@@ -34,6 +34,7 @@ async fn upsert_creates_with_defaults() {
     assert_eq!(s["overlap_policy"], "skip");
     assert_eq!(s["catchup_window_ms"], 86_400_000);
     assert_eq!(s["paused"], false);
+    assert_eq!(s["paused_reason"], Value::Null);
     assert_eq!(s["last_fire_at"], Value::Null);
     assert_eq!(s["last_run_id"], Value::Null);
     assert!(ms(&s["created_at"]) >= before);
@@ -391,6 +392,55 @@ async fn pause_resume_list_delete() {
     app.get("/v1/schedules/nope")
         .await
         .assert_problem(StatusCode::NOT_FOUND, "not_found");
+
+    // A pause can record why; resuming clears it.
+    let p = app
+        .post(
+            "/v1/schedules/mid/pause",
+            json!({ "reason": "disk migration <b>" }),
+        )
+        .await;
+    p.assert_status(StatusCode::OK);
+    let p = p.json();
+    assert_eq!(p["paused"], true);
+    assert_eq!(p["paused_reason"], "disk migration <b>");
+    assert_eq!(app.get("/v1/schedules/mid").await.json(), p);
+    // A pause without a body (or with `null`) keeps the reason.
+    let p = app
+        .post("/v1/schedules/mid/pause", Value::Null)
+        .await
+        .json();
+    assert_eq!(p["paused_reason"], "disk migration <b>");
+    let p = app.post("/v1/schedules/mid/pause", json!({})).await.json();
+    assert_eq!(p["paused_reason"], "disk migration <b>");
+    let r = app.post_empty("/v1/schedules/mid/resume").await.json();
+    assert_eq!(r["paused"], false);
+    assert_eq!(r["paused_reason"], Value::Null);
+    for body in [
+        json!({ "reason": "" }),
+        json!({ "reason": "a\nb" }),
+        json!({ "reason": "x".repeat(1025) }),
+        json!({ "reason": 1 }),
+        json!({ "why": "x" }),
+    ] {
+        app.post("/v1/schedules/mid/pause", body)
+            .await
+            .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    assert_eq!(app.get("/v1/schedules/mid").await.json()["paused"], false);
+    // Unpausing with an upsert clears the reason too.
+    app.post("/v1/schedules/mid/pause", json!({ "reason": "later" }))
+        .await
+        .assert_status(StatusCode::OK);
+    let u = app
+        .put(
+            "/v1/schedules/mid",
+            json!({ "cron": "0 3 * * *", "workflow": "w", "paused": false }),
+        )
+        .await
+        .json();
+    assert_eq!(u["paused"], false);
+    assert_eq!(u["paused_reason"], Value::Null);
 
     let d = app.delete("/v1/schedules/mid").await;
     d.assert_status(StatusCode::NO_CONTENT);

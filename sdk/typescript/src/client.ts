@@ -79,8 +79,11 @@ export interface StartOptions {
 
 /** Filters of {@link RunsApi.list} / {@link RunsApi.iterate}. All given filters must match. */
 export interface ListRunsFilter {
-  /** Only runs in this status. */
-  status?: RunStatus;
+  /**
+   * Only runs in this status, or in any of these statuses (at least one):
+   * `['pending', 'running', 'suspended']` lists the unfinished runs.
+   */
+  status?: RunStatus | readonly RunStatus[];
   /** Only runs of this workflow. */
   workflow?: string;
   /** Only runs on this queue. */
@@ -109,8 +112,22 @@ export interface ResultOptions {
 
 /** Options of {@link RunsApi.signal} / {@link RunHandle.signal}. */
 export interface SignalOptions {
-  /** De-duplication key, unique per run: re-sending with the same key is a no-op. */
+  /**
+   * De-duplication key, unique per run: re-sending with the same key delivers
+   * nothing again and returns the first delivery (`duplicate: true`), also
+   * after that signal let the run finish. Makes `signal()` safe to retry.
+   */
   idempotencyKey?: string;
+}
+
+/** Options of {@link SchedulesApi.pause}. */
+export interface PauseScheduleOptions {
+  /**
+   * Why the schedule is paused (1-1024 characters, no control characters),
+   * kept in its `paused_reason` until it is resumed. Without one, pausing an
+   * already paused schedule keeps its reason.
+   */
+  reason?: string;
 }
 
 /**
@@ -393,10 +410,15 @@ export class RunsApi {
     return this.transport.call((signal) => this.transport.api.getRunSummary({ path: { run_id: runId }, signal }));
   }
 
-  /** Fetches one page of runs, newest first. */
+  /**
+   * Fetches one page of runs, newest first.
+   *
+   * @throws {RangeError} if `status` is an empty array.
+   */
   list(options: ListRunsOptions = {}): Promise<RunList> {
+    const status = options.status === undefined ? undefined : statusList(options.status);
     const query: NonNullable<ListRunsData['query']> = {
-      ...(options.status === undefined ? {} : { status: options.status }),
+      ...(status === undefined ? {} : { status }),
       ...(options.workflow === undefined ? {} : { workflow: options.workflow }),
       ...(options.queue === undefined ? {} : { queue: options.queue }),
       ...(options.scheduleId === undefined ? {} : { schedule_id: options.scheduleId }),
@@ -412,6 +434,7 @@ export class RunsApi {
    *
    * @example
    * for await (const run of client.runs.iterate({ status: 'failed' })) console.log(run.id);
+   * for await (const run of client.runs.iterate({ status: ['pending', 'running', 'suspended'] })) console.log(run.id);
    */
   async *iterate(filter: ListRunsFilter & { pageSize?: number } = {}): AsyncGenerator<RunSummary, void, undefined> {
     const { pageSize, ...rest } = filter;
@@ -529,9 +552,15 @@ export class SchedulesApi {
     await this.transport.call((signal) => this.transport.api.deleteSchedule({ path: { schedule_id: id }, signal }));
   }
 
-  /** Stops firing until resumed. Idempotent. */
-  pause(id: string): Promise<Schedule> {
-    return this.transport.call((signal) => this.transport.api.pauseSchedule({ path: { schedule_id: id }, signal }));
+  /** Stops firing until resumed, optionally recording why (`Schedule.paused_reason`). Idempotent. */
+  pause(id: string, options: PauseScheduleOptions = {}): Promise<Schedule> {
+    return this.transport.call((signal) =>
+      this.transport.api.pauseSchedule({
+        path: { schedule_id: id },
+        body: options.reason === undefined ? {} : { reason: options.reason },
+        signal,
+      }),
+    );
   }
 
   /** Resumes a paused schedule (missed occurrences are not caught up). Idempotent. */
@@ -623,6 +652,15 @@ export function scheduleRequest(
     ...(options.catchupWindow === undefined ? {} : { catchup_window_ms: toMillis(options.catchupWindow) }),
     ...(options.paused === undefined ? {} : { paused: options.paused }),
   };
+}
+
+/** The `status` query parameter of `listRuns`: one or more statuses, sent comma-separated. */
+function statusList(status: RunStatus | readonly RunStatus[]): RunStatus[] {
+  const list = typeof status === 'string' ? [status] : [...status];
+  if (list.length === 0) {
+    throw new RangeError('status must name at least one run status');
+  }
+  return list;
 }
 
 function runsCancel(transport: Transport, runId: string, reason: string | undefined): Promise<Run> {

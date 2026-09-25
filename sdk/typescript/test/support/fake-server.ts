@@ -113,6 +113,7 @@ class HttpError extends Error {
 }
 
 const TERMINAL: ReadonlySet<RunStatus> = new Set(['completed', 'failed', 'cancelled']);
+const STATUSES: ReadonlySet<string> = new Set(['pending', 'running', 'suspended', ...TERMINAL]);
 const RESOLVED: ReadonlySet<StepStatus> = new Set(['completed', 'failed', 'timed_out']);
 
 /** The fake server. Use {@link FakeServer.fetch} as the client's `fetch`. */
@@ -469,10 +470,22 @@ export class FakeServer {
           },
         };
       }
-      if (b === 'pause')
-        return { op: 'pauseSchedule', handler: () => ok(Object.assign(this.mustSchedule(sid), { paused: true })) };
-      if (b === 'resume')
-        return { op: 'resumeSchedule', handler: () => ok(Object.assign(this.mustSchedule(sid), { paused: false })) };
+      if (b === 'pause') {
+        return {
+          op: 'pauseSchedule',
+          handler: (body) => {
+            const s = this.mustSchedule(sid);
+            const reason = (body['reason'] as string | null | undefined) ?? null;
+            return ok(Object.assign(s, { paused: true, paused_reason: reason ?? (s.paused ? s.paused_reason : null) }));
+          },
+        };
+      }
+      if (b === 'resume') {
+        return {
+          op: 'resumeSchedule',
+          handler: () => ok(Object.assign(this.mustSchedule(sid), { paused: false, paused_reason: null })),
+        };
+      }
       if (b === 'trigger') {
         return {
           op: 'triggerSchedule',
@@ -531,14 +544,19 @@ export class FakeServer {
   private opListRuns(query: URLSearchParams): { status: number; body: unknown } {
     const limit = Number(query.get('limit') ?? 50);
     const cursor = query.get('cursor');
+    // One status or several, comma-separated (like the real server).
+    const statuses = query.get('status')?.split(',');
+    if (statuses?.some((s) => !STATUSES.has(s))) {
+      throw new HttpError(400, 'invalid_request', `unknown status in ${query.get('status')}`);
+    }
     const filters: Array<[string, (r: FakeRun) => unknown]> = [
-      ['status', (r) => r.status],
       ['workflow', (r) => r.workflow],
       ['queue', (r) => r.queue],
       ['schedule_id', (r) => r.schedule_id],
       ['parent_run_id', (r) => r.parent_run_id],
     ];
     const items = [...this.runs.values()]
+      .filter((r) => statuses === undefined || statuses.includes(r.status))
       .filter((r) => filters.every(([name, field]) => query.get(name) === null || field(r) === query.get(name)))
       .sort((x, y) => (x.id < y.id ? 1 : -1))
       .filter((r) => (cursor ? r.id < cursor : true));
@@ -601,13 +619,14 @@ export class FakeServer {
 
   private opSignal(runId: string, body: Record<string, unknown>): { status: number; body: unknown } {
     const run = this.mustRun(runId);
-    if (TERMINAL.has(run.status)) {
-      throw new HttpError(409, 'invalid_state', `run is ${run.status}`);
-    }
+    // A delivered key answers before the state check (also on a finished run).
     const key = (body['idempotency_key'] as string | undefined) ?? null;
     const dup = key === null ? undefined : this.signals.find((s) => s.run_id === runId && s.idempotency_key === key);
     if (dup) {
-      return { status: 202, body: { signal_id: dup.id, delivered_to_step: dup.consumed_by_step, duplicate: true } };
+      return { status: 200, body: { signal_id: dup.id, delivered_to_step: dup.consumed_by_step, duplicate: true } };
+    }
+    if (TERMINAL.has(run.status)) {
+      throw new HttpError(409, 'invalid_state', `run is ${run.status}`);
     }
     const name = body['name'] as string;
     const payload = body['payload'] ?? null;
@@ -1041,6 +1060,7 @@ export class FakeServer {
       overlap_policy: req.overlap_policy ?? 'skip',
       catchup_window_ms: req.catchup_window_ms ?? 86_400_000,
       paused: req.paused ?? existing?.paused ?? false,
+      paused_reason: (req.paused ?? existing?.paused) ? (existing?.paused_reason ?? null) : null,
       next_fire_at: null,
       last_fire_at: existing?.last_fire_at ?? null,
       last_run_id: existing?.last_run_id ?? null,

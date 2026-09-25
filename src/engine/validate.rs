@@ -54,6 +54,11 @@ pub(crate) fn idempotency_key(value: &str) -> Result<()> {
     check_text("idempotency_key", value, 512, true)
 }
 
+/// Reasons for pausing a schedule: 1-1024 characters, no control characters.
+pub(crate) fn pause_reason(value: &str) -> Result<()> {
+    check_text("reason", value, 1024, false)
+}
+
 /// Worker ids: 1-256 characters.
 pub(crate) fn worker_id(value: &str) -> Result<()> {
     check_text("worker_id", value, 256, true)

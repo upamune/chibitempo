@@ -360,6 +360,17 @@ impl Harness {
         self.engine.upsert_schedule(id, req).await
     }
 
+    async fn pause(&self, id: &str, reason: Option<&str>) -> Result<Schedule> {
+        self.engine
+            .pause_schedule(
+                id,
+                PauseScheduleRequest {
+                    reason: reason.map(str::to_owned),
+                },
+            )
+            .await
+    }
+
     async fn runs_of_schedule(&self, id: &str) -> Vec<RunSummary> {
         self.engine
             .list_runs(ListRunsParams {
@@ -1363,6 +1374,63 @@ async fn signal_idempotency_and_errors() {
     assert_eq!(
         code(h.signal(&id, "s", "1", None).await),
         ErrorCode::InvalidState
+    );
+    // A key that was delivered still answers once the run is terminal.
+    let late = h.signal(&id, "s", "3", Some("k1")).await.expect("retry");
+    assert!(late.duplicate);
+    assert_eq!(late.signal_id, first.signal_id);
+    assert_eq!(
+        code(h.signal(&id, "s", "1", Some("k2")).await),
+        ErrorCode::InvalidState
+    );
+}
+
+#[tokio::test]
+async fn signal_retry_after_it_finished_the_run_returns_the_delivery() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let task = h.claim("wf").await;
+    h.wait_signal(&task, "approval", "decision", None)
+        .await
+        .expect("wait");
+    h.suspend(&task).await.expect("suspend");
+    let sent = h
+        .signal(&id, "decision", r#"{"approved":true}"#, Some("decision:1"))
+        .await
+        .expect("signal");
+    assert_eq!(sent.delivered_to_step.as_deref(), Some("approval"));
+    let task = h.claim("wf").await;
+    h.complete_run(&task, "1").await.expect("complete");
+    assert_eq!(h.run(&id).await.summary.status, RunStatus::Completed);
+
+    // The client lost the first response and retries with the same key.
+    let again = h
+        .signal(&id, "decision", r#"{"approved":true}"#, Some("decision:1"))
+        .await
+        .expect("retry of a delivered signal");
+    assert!(again.duplicate);
+    assert_eq!(again.signal_id, sent.signal_id);
+    assert_eq!(again.delivered_to_step.as_deref(), Some("approval"));
+    assert_eq!(h.metrics().signals_received.get(), 1);
+    let events = h.events(&id).await;
+    assert_eq!(
+        events.last(),
+        Some(&RunEventType::RunCompleted),
+        "no writes"
+    );
+    // Without the key (or with a new one) the finished run refuses it.
+    for key in [None, Some("decision:2")] {
+        assert_eq!(
+            code(h.signal(&id, "decision", "1", key).await),
+            ErrorCode::InvalidState
+        );
+    }
+    // A deleted run has no signals left.
+    h.engine.delete_run(&id).await.expect("delete");
+    assert_eq!(
+        code(h.signal(&id, "decision", "1", Some("decision:1")).await),
+        ErrorCode::NotFound
     );
 }
 
@@ -2914,10 +2982,10 @@ async fn schedule_timezones() {
 async fn pause_resume_trigger_and_delete_schedules() {
     let h = manual().await;
     h.upsert("s", "* * * * *", |_| {}).await.expect("create");
-    let paused = h.engine.pause_schedule("s").await.expect("pause");
+    let paused = h.pause("s", None).await.expect("pause");
     assert!(paused.paused);
     assert_eq!(paused.next_fire_at, None);
-    let again = h.engine.pause_schedule("s").await.expect("pause again");
+    let again = h.pause("s", None).await.expect("pause again");
     assert_eq!(again.updated_at, paused.updated_at);
     h.advance(10 * MINUTE);
     h.tick().await;
@@ -2930,7 +2998,7 @@ async fn pause_resume_trigger_and_delete_schedules() {
     let again = h.engine.resume_schedule("s").await.expect("resume again");
     assert_eq!(ms(&again.next_fire_at), Some(expected_next));
 
-    h.engine.pause_schedule("s").await.expect("pause");
+    h.pause("s", None).await.expect("pause");
     let triggered = h.engine.trigger_schedule("s").await.expect("trigger");
     assert!(triggered.created);
     assert_eq!(triggered.run.summary.schedule_id.as_deref(), Some("s"));
@@ -2957,10 +3025,7 @@ async fn pause_resume_trigger_and_delete_schedules() {
         code(h.engine.delete_schedule("s").await),
         ErrorCode::NotFound
     );
-    assert_eq!(
-        code(h.engine.pause_schedule("s").await),
-        ErrorCode::NotFound
-    );
+    assert_eq!(code(h.pause("s", None).await), ErrorCode::NotFound);
     assert_eq!(
         code(h.engine.resume_schedule("s").await),
         ErrorCode::NotFound
@@ -2971,6 +3036,63 @@ async fn pause_resume_trigger_and_delete_schedules() {
     );
     // Runs keep their schedule id.
     assert_eq!(h.runs_of_schedule("s").await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_pause_reason_is_kept_until_the_schedule_is_resumed() {
+    let h = manual().await;
+    let (s, _) = h.upsert("s", "* * * * *", |_| {}).await.expect("create");
+    assert_eq!(s.paused_reason, None);
+    let paused = h.pause("s", Some("disk migration")).await.expect("pause");
+    assert!(paused.paused);
+    assert_eq!(paused.paused_reason.as_deref(), Some("disk migration"));
+    assert_eq!(
+        h.engine.get_schedule("s").await.expect("get").paused_reason,
+        paused.paused_reason
+    );
+    // Pausing again: without a reason keeps it, a new one replaces it.
+    h.advance(MINUTE);
+    let again = h.pause("s", None).await.expect("pause again");
+    assert_eq!(again.paused_reason.as_deref(), Some("disk migration"));
+    assert_eq!(again.updated_at, paused.updated_at, "unchanged");
+    let again = h.pause("s", Some("disk migration")).await.expect("same");
+    assert_eq!(again.updated_at, paused.updated_at, "unchanged");
+    let replaced = h.pause("s", Some("reindexing")).await.expect("replace");
+    assert_eq!(replaced.paused_reason.as_deref(), Some("reindexing"));
+    assert_eq!(ms(&Some(replaced.updated_at)), Some(h.now()));
+    // Re-declaring the paused schedule keeps it; resuming clears it.
+    let (s, _) = h
+        .upsert("s", "* * * * *", |r| r.paused = Some(true))
+        .await
+        .expect("redeclare");
+    assert_eq!(s.paused_reason.as_deref(), Some("reindexing"));
+    let (s, _) = h.upsert("s", "* * * * *", |_| {}).await.expect("keep");
+    assert_eq!(s.paused_reason.as_deref(), Some("reindexing"));
+    let resumed = h.engine.resume_schedule("s").await.expect("resume");
+    assert_eq!(resumed.paused_reason, None);
+    // A pause without a reason has none; unpausing by upsert clears it too.
+    assert_eq!(h.pause("s", None).await.expect("pause").paused_reason, None);
+    h.pause("s", Some("again")).await.expect("pause");
+    let (s, _) = h
+        .upsert("s", "* * * * *", |r| r.paused = Some(false))
+        .await
+        .expect("unpause");
+    assert!(!s.paused);
+    assert_eq!(s.paused_reason, None);
+
+    for reason in [String::new(), "a\nb".to_owned(), "x".repeat(1025)] {
+        assert_eq!(
+            code(h.pause("s", Some(&reason)).await),
+            ErrorCode::InvalidRequest
+        );
+    }
+    let long = "é".repeat(1024);
+    let paused = h.pause("s", Some(&long)).await.expect("1024 characters");
+    assert_eq!(paused.paused_reason, Some(long));
+    assert_eq!(
+        code(h.pause("missing", Some("x")).await),
+        ErrorCode::NotFound
+    );
 }
 
 // ----- retention, listing, stats ------------------------------------------------
@@ -3661,7 +3783,7 @@ async fn list_runs_pagination_and_filters() {
     h.claim("a").await;
     assert_eq!(
         list(ListRunsParams {
-            status: Some(RunStatus::Running),
+            status: Some(vec![RunStatus::Running]),
             ..Default::default()
         })
         .await,
@@ -3669,7 +3791,7 @@ async fn list_runs_pagination_and_filters() {
     );
     assert_eq!(
         list(ListRunsParams {
-            status: Some(RunStatus::Pending),
+            status: Some(vec![RunStatus::Pending]),
             workflow: Some("a".to_owned()),
             queue: Some(DEFAULT_QUEUE.to_owned()),
             ..Default::default()
@@ -3704,6 +3826,81 @@ async fn list_runs_pagination_and_filters() {
             ErrorCode::InvalidRequest
         );
     }
+}
+
+#[tokio::test]
+async fn list_runs_with_several_statuses() {
+    let h = manual().await;
+    let completed = h.start("x").await.summary.id;
+    let task = h.claim("x").await;
+    h.complete_run(&task, "1").await.expect("complete");
+    let suspended = h.start("y").await.summary.id;
+    let task = h.claim("y").await;
+    h.wait_signal(&task, "w", "go", None).await.expect("wait");
+    h.suspend(&task).await.expect("suspend");
+    let failed = h.start("x").await.summary.id;
+    let task = h.claim("x").await;
+    h.fail_run(&task).await.expect("fail");
+    let running = h.start("x").await.summary.id;
+    h.claim("x").await;
+    let cancelled = h.start("y").await.summary.id;
+    h.cancel(&cancelled, None).await.expect("cancel");
+    let pending_x = h.start("x").await.summary.id;
+    let pending_y = h.start("y").await.summary.id;
+
+    use RunStatus::*;
+    let list =
+        |status: Vec<RunStatus>, workflow: Option<&str>, limit: u32, cursor: Option<String>| {
+            let engine = h.engine.clone();
+            let workflow = workflow.map(str::to_owned);
+            async move {
+                let page = engine
+                    .list_runs(ListRunsParams {
+                        status: Some(status),
+                        workflow,
+                        limit: Some(limit),
+                        cursor,
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("list");
+                let ids: Vec<String> = page.items.into_iter().map(|r| r.id).collect();
+                (ids, page.next_cursor)
+            }
+        };
+    // The unfinished runs, newest first, paged across the statuses.
+    let unfinished = vec![Suspended, Pending, Running];
+    let (page, cursor) = list(unfinished.clone(), None, 2, None).await;
+    assert_eq!(page, [pending_y.clone(), pending_x.clone()]);
+    assert_eq!(cursor.as_deref(), Some(pending_x.as_str()));
+    let (page, cursor) = list(unfinished.clone(), None, 2, cursor).await;
+    assert_eq!(page, [running.clone(), suspended.clone()]);
+    assert_eq!(cursor, None);
+    let (page, _) = list(unfinished, Some("x"), 50, None).await;
+    assert_eq!(page, [pending_x.clone(), running.clone()]);
+    let (page, _) = list(vec![Completed, Failed, Cancelled], None, 50, None).await;
+    assert_eq!(page, [cancelled.clone(), failed.clone(), completed.clone()]);
+    // Duplicates are harmless; every status is no filter at all.
+    let (page, _) = list(vec![Pending, Pending], None, 50, None).await;
+    assert_eq!(page, [pending_y.clone(), pending_x.clone()]);
+    let (page, _) = list(
+        [RunStatus::ALL.as_slice(), &[Failed]].concat(),
+        None,
+        50,
+        None,
+    )
+    .await;
+    assert_eq!(
+        page,
+        [
+            pending_y, pending_x, cancelled, running, failed, suspended, completed
+        ]
+    );
+    assert_eq!(reads::status_set(RunStatus::ALL.to_vec()), []);
+    assert_eq!(
+        reads::status_set(vec![Suspended, Pending, Suspended]),
+        [Pending, Suspended]
+    );
 }
 
 #[tokio::test]
@@ -3908,10 +4105,37 @@ async fn list_runs_queries_use_their_indexes() {
         (&["parent_run_id = ?"], "runs_parent (parent_run_id=?)"),
     ];
     for (conditions, expected) in cases {
-        let sql = reads::list_runs_sql(conditions);
+        let sql = reads::list_runs_sql(conditions, 1);
         let plan = query_plan(&h, sql.clone()).await;
         assert!(plan.contains(expected), "{sql}\n{plan}");
         // Rows come out of the index already in `id DESC` order.
+        assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+    }
+    // Several statuses: one arm per status, merged without sorting, each
+    // arm walking its index in id order (e.g. the unfinished runs).
+    let cases: [(&[&str], &str); 5] = [
+        (&["status = ?"], "runs_status (status=?)"),
+        (&["status = ?", "id < ?"], "runs_status (status=? AND id<?)"),
+        // Either index serves this one in id order.
+        (
+            &["status = ?", "workflow = ?"],
+            "SEARCH runs USING INDEX runs_",
+        ),
+        (
+            &["status = ?", "queue = ?", "id < ?"],
+            "runs_queue (queue=? AND id<?)",
+        ),
+        (
+            &["status = ?", "schedule_id = ?"],
+            "runs_schedule (schedule_id=?)",
+        ),
+    ];
+    for (conditions, expected) in cases {
+        let sql = reads::list_runs_sql(conditions, 3);
+        let plan = query_plan(&h, sql.clone()).await;
+        assert!(plan.contains("MERGE (UNION ALL)"), "{sql}\n{plan}");
+        assert_eq!(plan.matches(expected).count(), 3, "{sql}\n{plan}");
+        assert!(!plan.contains("SCAN"), "{sql}\n{plan}");
         assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
     }
 }

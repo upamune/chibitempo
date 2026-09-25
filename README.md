@@ -253,7 +253,8 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
 - **キャンセル** は即座に効きます(Temporal の terminate に相当)。子 run も連鎖してキャンセルされます。
 - **タイムアウト**(`timeout_ms`)を超えた run は `RunTimedOut` で失敗し、子 run はキャンセルされます。
 - **冪等性。** `idempotency_key` 付きの run 開始とシグナル送信は重複しません(run のキーはサーバー全体で一意。別のワークフローの run が
-  使っているキーで開始しようとすると `409 idempotency_conflict`)。スケジュールの発火は
+  使っているキーで開始しようとすると `409 idempotency_conflict`。シグナルのキーは run ごとで、同じキーで送り直すと、
+  そのシグナルで run が終わった後でも最初の送信結果が `duplicate: true` で返ります)。スケジュールの発火は
   `schedule:<id>:<発火時刻>` をキーにするので、クラッシュしても二重に発火しません。
 
 ## HTTP API
@@ -262,8 +263,8 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
 
 | グループ | エンドポイント |
 |---|---|
-| runs | `POST /v1/runs`, `GET /v1/runs`, `GET/DELETE /v1/runs/{id}`, `GET /v1/runs/{id}/summary`(input / output を含まない軽い取得), `GET /v1/runs/{id}/steps`(`?after_seq=N` で seq が N より後に確定したステップだけを seq 順に), `GET /v1/runs/{id}/events`, `POST /v1/runs/{id}/cancel`, `POST /v1/runs/{id}/retry`, `POST /v1/runs/{id}/signals`, `GET /v1/runs/{id}/wait`, `POST /v1/runs/wait`(複数 run の完了をまとめて待つ) |
-| schedules | `GET /v1/schedules`, `PUT/GET/DELETE /v1/schedules/{id}`, `POST /v1/schedules/{id}/pause`, `/resume`, `/trigger` |
+| runs | `POST /v1/runs`, `GET /v1/runs`(`?status=pending,running,suspended` のようにカンマ区切りで複数の状態を指定できます), `GET/DELETE /v1/runs/{id}`, `GET /v1/runs/{id}/summary`(input / output を含まない軽い取得), `GET /v1/runs/{id}/steps`(`?after_seq=N` で seq が N より後に確定したステップだけを seq 順に), `GET /v1/runs/{id}/events`, `POST /v1/runs/{id}/cancel`, `POST /v1/runs/{id}/retry`, `POST /v1/runs/{id}/signals`, `GET /v1/runs/{id}/wait`, `POST /v1/runs/wait`(複数 run の完了をまとめて待つ) |
+| schedules | `GET /v1/schedules`, `PUT/GET/DELETE /v1/schedules/{id}`, `POST /v1/schedules/{id}/pause`(任意の `{"reason": "..."}` は再開まで `paused_reason` に残ります), `/resume`, `/trigger` |
 | worker | `POST /v1/worker/poll`, `POST /v1/worker/heartbeat`, `POST /v1/worker/deregister`, `POST /v1/runs/{id}/steps/{complete,fail,sleep,wait-signal,invoke}`, `POST /v1/runs/{id}/{suspend,complete,fail,release}` |
 | system | `GET /v1/workers`, `GET /v1/stats` |
 | 運用 | `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /openapi.json`, `GET /docs`, `GET /`(Web UI) |

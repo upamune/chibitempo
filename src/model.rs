@@ -280,8 +280,11 @@ pub struct StartRunResponse {
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListRunsParams {
-    /// Only runs in this status.
-    pub status: Option<RunStatus>,
+    /// Only runs in one of these statuses: one status, or several separated
+    /// by commas (`pending,running,suspended` lists the unfinished runs).
+    #[serde(default, deserialize_with = "run_statuses")]
+    #[param(value_type = Option<Vec<RunStatus>>, style = Form, explode = false)]
+    pub status: Option<Vec<RunStatus>>,
     /// Only runs of this workflow.
     pub workflow: Option<String>,
     /// Only runs on this queue.
@@ -295,6 +298,25 @@ pub struct ListRunsParams {
     pub limit: Option<u32>,
     /// Opaque cursor from a previous page's `next_cursor`.
     pub cursor: Option<String>,
+}
+
+/// A comma-separated list of run statuses (`pending,running`); every value
+/// must be a status.
+fn run_statuses<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<RunStatus>>, D::Error> {
+    let list = String::deserialize(d)?;
+    list.split(',')
+        .map(|value| {
+            RunStatus::parse(value.trim()).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "unknown status {value:?}: expected pending, running, suspended, \
+                     completed, failed or cancelled (several separated by commas)"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 /// A page of runs, newest first.
@@ -671,7 +693,8 @@ pub struct SendSignalRequest {
     #[serde(default)]
     #[schema(value_type = Option<serde_json::Value>)]
     pub payload: Option<JsonValue>,
-    /// De-duplication key, unique per run.
+    /// De-duplication key, unique per run: sending it again returns the
+    /// original signal (`duplicate: true`), also once the run has finished.
     #[serde(default)]
     #[schema(min_length = 1, max_length = 512)]
     pub idempotency_key: Option<String>,
@@ -1084,9 +1107,27 @@ pub struct UpsertScheduleRequest {
     #[schema(minimum = 0)]
     pub catchup_window_ms: Option<i64>,
     /// Create / keep the schedule paused. Omit to keep the current state of an
-    /// existing schedule (new schedules default to active).
+    /// existing schedule (new schedules default to active). `false` also
+    /// clears `paused_reason`.
     #[serde(default)]
     pub paused: Option<bool>,
+}
+
+/// Request body of `pauseSchedule`.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PauseScheduleRequest {
+    /// Why the schedule is paused, stored in its `paused_reason` until it is
+    /// resumed. Without one, pausing an already paused schedule keeps its
+    /// reason.
+    #[serde(default)]
+    #[schema(
+        min_length = 1,
+        max_length = 1024,
+        pattern = r"^[^\u0000-\u001F\u007F]+$",
+        example = "disk migration"
+    )]
+    pub reason: Option<String>,
 }
 
 /// A cron schedule that starts runs.
@@ -1107,6 +1148,10 @@ pub struct Schedule {
     pub overlap_policy: OverlapPolicy,
     pub catchup_window_ms: i64,
     pub paused: bool,
+    /// The `reason` given when the schedule was paused; `null` while it is
+    /// active or when no reason was given.
+    #[schema(required = true)]
+    pub paused_reason: Option<String>,
     /// Next time the schedule fires; `null` while paused.
     #[serde(serialize_with = "ts::option::serialize")]
     #[schema(required = true)]

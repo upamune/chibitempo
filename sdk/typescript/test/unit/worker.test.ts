@@ -558,6 +558,7 @@ describe('schedules', () => {
         overlap_policy: 'skip',
         catchup_window_ms: 86_400_000,
         paused: false,
+        paused_reason: null,
         next_fire_at: null,
         last_fire_at: null,
         last_run_id: null,

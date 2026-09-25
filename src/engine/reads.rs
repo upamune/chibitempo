@@ -156,7 +156,8 @@ fn ensure_run_exists(conn: &Connection, run_id: &str) -> Result<()> {
 
 /// Validated `list_runs` parameters.
 pub(crate) struct RunFilter {
-    pub(crate) status: Option<RunStatus>,
+    /// Runs in any of these statuses (see [`status_set`]); empty: any status.
+    pub(crate) statuses: Vec<RunStatus>,
     pub(crate) workflow: Option<String>,
     pub(crate) queue: Option<String>,
     pub(crate) schedule_id: Option<String>,
@@ -166,24 +167,39 @@ pub(crate) struct RunFilter {
     pub(crate) limit: u32,
 }
 
+/// A status filter without duplicates, in [`RunStatus::ALL`] order; empty
+/// (no filter) when it names every status.
+pub(crate) fn status_set(mut statuses: Vec<RunStatus>) -> Vec<RunStatus> {
+    statuses.sort_by_key(|s| RunStatus::ALL.iter().position(|a| a == s));
+    statuses.dedup();
+    if statuses.len() == RunStatus::ALL.len() {
+        statuses.clear();
+    }
+    statuses
+}
+
 /// The `list_runs` query for the given `column = ?` / `id < ?` conditions
 /// (combined with AND), newest first, with the page size as last parameter.
-pub(crate) fn list_runs_sql(conditions: &[&str]) -> String {
-    let mut sql = String::from(concat!("SELECT ", summary_cols!(), " FROM runs"));
+///
+/// With `arms > 1` the query is repeated `arms` times, taking the
+/// parameters of each arm in turn (one arm per status), and the arms are
+/// merged in id order. Each arm walks an index in id order, so a page reads
+/// about `limit` rows however many runs match, where `status IN (…)` would
+/// read and sort all of them.
+pub(crate) fn list_runs_sql(conditions: &[&str], arms: usize) -> String {
+    let mut arm = String::from(concat!("SELECT ", summary_cols!(), " FROM runs"));
     for (i, condition) in conditions.iter().enumerate() {
-        sql.push_str(if i == 0 { " WHERE " } else { " AND " });
-        sql.push_str(condition);
+        arm.push_str(if i == 0 { " WHERE " } else { " AND " });
+        arm.push_str(condition);
     }
+    let mut sql = vec![arm; arms.max(1)].join(" UNION ALL ");
     sql.push_str(" ORDER BY id DESC LIMIT ?");
     sql
 }
 
 /// Runs newest first, filtered and paginated by id.
 pub(crate) fn list_runs(conn: &Connection, filter: &RunFilter) -> Result<RunList> {
-    let mut args: Vec<&dyn ToSql> = Vec::with_capacity(7);
-    let status = filter.status.map(RunStatus::as_str);
-    let conditions: [(&str, Option<&dyn ToSql>); 6] = [
-        ("status = ?", status.as_ref().map(|s| s as &dyn ToSql)),
+    let conditions: [(&str, Option<&dyn ToSql>); 5] = [
         (
             "workflow = ?",
             filter.workflow.as_ref().map(|s| s as &dyn ToSql),
@@ -199,17 +215,32 @@ pub(crate) fn list_runs(conn: &Connection, filter: &RunFilter) -> Result<RunList
         ),
         ("id < ?", filter.before_id.as_ref().map(|s| s as &dyn ToSql)),
     ];
-    let mut active = Vec::with_capacity(conditions.len());
+    let mut active = Vec::with_capacity(conditions.len() + 1);
+    let mut values = Vec::with_capacity(conditions.len());
+    if !filter.statuses.is_empty() {
+        active.push("status = ?");
+    }
     for (condition, value) in conditions {
         if let Some(value) = value {
             active.push(condition);
-            args.push(value);
+            values.push(value);
         }
     }
-    let sql = list_runs_sql(&active);
+    // One arm per status, or a single arm without a status condition.
+    let statuses: Vec<&str> = filter.statuses.iter().map(|s| s.as_str()).collect();
+    let arms = statuses.len().max(1);
+    let mut args: Vec<&dyn ToSql> = Vec::with_capacity(arms * (values.len() + 1) + 1);
+    for arm in 0..arms {
+        if let Some(status) = statuses.get(arm) {
+            args.push(status);
+        }
+        args.extend(values.iter().copied());
+    }
+    let sql = list_runs_sql(&active, arms);
     let fetch = i64::from(filter.limit) + 1;
     args.push(&fetch);
-    // At most 2^6 distinct statements, all served by the statement cache.
+    // 2^5 combinations of the other filters times 1-5 arms: the frequent
+    // ones are served by the statement cache.
     let mut items = conn
         .prepare_cached(&sql)?
         .query_map(params_from_iter(args), rows::run_summary)?

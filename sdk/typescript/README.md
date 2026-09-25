@@ -270,7 +270,8 @@ await client.getHandle(runId).signal('decision', { approved: true }, { idempoten
 - ワークフローが待ち始める前に届いたシグナルはバッファされ、`waitForSignal` の時点で即座に消費されます。
 - 待っている間 run は suspend され、シグナルが届くとすぐに再開されます。
 - ステップキーの既定値は `signal:<name>` です。同じ名前を複数回待つと `signal:<name>#2` ... になります。
-- `idempotencyKey` を付けると同じシグナルの二重送信を防げます。
+- `idempotencyKey` を付けると同じシグナルの二重送信を防げます。同じキーで送り直すと何も届けずに最初の送信結果
+  (`duplicate: true`)が返ります。そのシグナルで run が終わった後でも同じなので、応答が失われた送信は安全にリトライできます。
 
 ## スケジュール (cron)
 
@@ -596,6 +597,7 @@ await client.runs.get(runId);
 await client.runs.summary(runId);              // input / output を含まない軽い取得(状態のポーリング向け)
 await client.runs.list({ status, workflow, queue, scheduleId, parentRunId, limit, cursor });
 for await (const run of client.runs.iterate({ status: 'failed' })) { /* 全ページを遅延取得 */ }
+await client.runs.list({ status: ['pending', 'running', 'suspended'] }); // status は配列でも指定可(この例は未完了の run)
 await client.runs.cancel(runId, reason);
 await client.runs.retry(runId);
 await client.runs.signal(runId, name, payload);
@@ -606,6 +608,7 @@ await client.runs.events(runId, { after, limit });
 await client.runs.delete(runId);
 
 await client.schedules.upsert(id, options);  // get / list / delete / pause / resume / trigger
+await client.schedules.pause(id, { reason: 'ディスク移行中' }); // 理由は再開まで Schedule.paused_reason に残る
 await client.workers();
 await client.stats();
 client.api;                                  // 生成された低レベル SDK (ChibitempoApi)

@@ -82,6 +82,10 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       listed.push(summary.id);
     }
     expect(listed).toEqual([handle.id]);
+    const finished = await client.runs.list({ workflow: 'e2e-basic', status: ['completed', 'failed'] });
+    expect(finished.items.map((r) => r.id)).toEqual([handle.id]);
+    const unfinished = await client.runs.list({ workflow: 'e2e-basic', status: ['pending', 'running', 'suspended'] });
+    expect(unfinished.items).toEqual([]);
   });
 
   it('runs parallel branches with Promise.all while one branch sleeps durably', async () => {
@@ -296,6 +300,9 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       const sent = await handle.signal('decision', { approved: false }, { idempotencyKey: 'once' });
       expect(sent.delivered_to_step).toBe('signal:decision');
       await expect(handle.result({ timeout: '30s' })).resolves.toBe('rejected');
+      // Retrying the delivery (its response lost) after the run finished.
+      const again = await handle.signal('decision', { approved: false }, { idempotencyKey: 'once' });
+      expect(again).toEqual({ ...sent, duplicate: true });
     });
 
     it('throws SignalTimeoutError when the wait times out', async () => {
@@ -429,8 +436,10 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       expect(fired).toHaveLength(firedBefore + 1);
       expect((await client.schedules.get(id)).last_run_id).toBe(triggered.id);
 
+      const reasoned = await client.schedules.pause(id, { reason: 'e2e maintenance' });
+      expect(reasoned).toMatchObject({ paused: true, paused_reason: 'e2e maintenance' });
       const resumed = await client.schedules.resume(id);
-      expect(resumed.paused).toBe(false);
+      expect(resumed).toMatchObject({ paused: false, paused_reason: null });
       await waitFor(() => fired.length >= firedBefore + 2, 20_000, 'a firing after resume');
       expect((await client.schedules.list()).map((s) => s.id)).toContain(id);
     } finally {

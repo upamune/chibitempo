@@ -505,12 +505,8 @@ pub(crate) fn send_signal(
     signal: &SignalArgs<'_>,
 ) -> Result<SendSignalResponse> {
     let status = run_status(tx.conn, run_id)?.ok_or_else(|| not_found(run_id))?;
-    if status.is_terminal() {
-        return Err(EngineError::InvalidState(format!(
-            "run {run_id} is {} and cannot receive signals",
-            status.as_str()
-        )));
-    }
+    // The key is checked before the run's state: a retry of a delivery that
+    // let the run finish (its response lost) must still see that delivery.
     if let Some(key) = signal.idempotency_key {
         let duplicate = tx
             .conn
@@ -526,6 +522,12 @@ pub(crate) fn send_signal(
                 duplicate: true,
             });
         }
+    }
+    if status.is_terminal() {
+        return Err(EngineError::InvalidState(format!(
+            "run {run_id} is {} and cannot receive signals",
+            status.as_str()
+        )));
     }
     // A wait whose timeout has passed is timed out (resolved at the next
     // claim), so it no longer accepts the signal.

@@ -228,8 +228,11 @@ fn dev_banner(addr: SocketAddr, headless: bool, db: &str, has_token: bool) -> St
         "  Auth       {}\n\n",
         if has_token {
             "token required (CHIBITEMPO_AUTH_TOKEN / CHIBITEMPO_AUTH_TOKEN_FILE)"
-        } else {
+        } else if addr.ip().is_loopback() {
             "none (loopback only)"
+        } else {
+            // Only with --insecure-no-auth (see `check_exposure`).
+            "none (NOT loopback: anyone who can reach this port controls the server)"
         }
     ));
     if url != crate::cli::client::DEFAULT_URL {
@@ -611,6 +614,30 @@ mod tests {
         }
         check_exposure(local, false, false).expect("loopback");
         check_exposure(local6, false, false).expect("loopback v6");
+    }
+
+    #[test]
+    fn the_dev_banner_tells_who_can_reach_an_unauthenticated_server() {
+        let auth = |addr: &str, has_token: bool| {
+            let banner = dev_banner(addr.parse().expect("addr"), true, "dev.db", has_token);
+            let line = banner
+                .lines()
+                .find(|l| l.contains("Auth"))
+                .expect("auth line");
+            line.to_owned()
+        };
+        for addr in ["127.0.0.1:7777", "[::1]:7777"] {
+            assert!(
+                auth(addr, false).ends_with("none (loopback only)"),
+                "{addr}"
+            );
+        }
+        for addr in ["0.0.0.0:7777", "[::]:7777", "192.168.1.5:7777"] {
+            let line = auth(addr, false);
+            assert!(!line.contains("loopback only"), "{addr}: {line}");
+            assert!(line.contains("NOT loopback"), "{addr}: {line}");
+        }
+        assert!(auth("0.0.0.0:7777", true).contains("token required"));
     }
 
     #[test]

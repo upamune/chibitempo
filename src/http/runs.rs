@@ -247,7 +247,11 @@ pub async fn retry_run(
 /// Send a signal to a run.
 ///
 /// If the run is waiting for a signal with this name it is resumed immediately;
-/// otherwise the signal is buffered until the workflow waits for it.
+/// otherwise the signal is buffered until the workflow waits for it. With
+/// `idempotency_key`, sending the same key to the run again returns the
+/// original delivery (`200`, `duplicate: true`) without changes, even after
+/// the run has finished, so a request whose response was lost is safe to
+/// retry.
 #[utoipa::path(
     post,
     path = "/v1/runs/{run_id}/signals",
@@ -257,6 +261,7 @@ pub async fn retry_run(
     request_body = SendSignalRequest,
     responses(
         (status = 202, description = "Signal accepted", body = SendSignalResponse),
+        (status = 200, description = "Signal already sent with this `idempotency_key`", body = SendSignalResponse),
         (status = 400, response = BadRequest),
         (status = 401, response = Unauthorized),
         (status = 404, response = NotFound),
@@ -269,7 +274,12 @@ pub async fn send_signal(
     ApiJson(req): ApiJson<SendSignalRequest>,
 ) -> ApiResult<(StatusCode, Json<SendSignalResponse>)> {
     let res = s.engine.send_signal(&run_id, req).await?;
-    Ok((StatusCode::ACCEPTED, Json(res)))
+    let status = if res.duplicate {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(res)))
 }
 
 /// Wait for a run to finish.

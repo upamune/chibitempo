@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 
 use super::AppState;
 use super::error::{ApiResult, BadRequest, NotFound, Unauthorized};
-use super::extract::{ApiJson, ApiPath};
+use super::extract::{ApiJson, ApiPath, OptionalJson};
 use crate::model::*;
 
 /// Create or replace a schedule.
@@ -100,14 +100,19 @@ pub async fn delete_schedule(
 }
 
 /// Pause a schedule.
+///
+/// Stops firing until the schedule is resumed. Idempotent. An optional
+/// `reason` is kept in the schedule's `paused_reason` until it is resumed.
 #[utoipa::path(
     post,
     path = "/v1/schedules/{schedule_id}/pause",
     tag = "schedules",
     operation_id = "pauseSchedule",
     params(("schedule_id" = String, Path, description = "Schedule id (1-128 chars of `A-Za-z0-9._:-`)", pattern = "^[A-Za-z0-9._:-]{1,128}$")),
+    request_body(content = Option<PauseScheduleRequest>, description = "Optional reason for pausing"),
     responses(
         (status = 200, description = "The paused schedule", body = Schedule),
+        (status = 400, response = BadRequest),
         (status = 401, response = Unauthorized),
         (status = 404, response = NotFound),
     )
@@ -115,8 +120,9 @@ pub async fn delete_schedule(
 pub async fn pause_schedule(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,
+    OptionalJson(req): OptionalJson<PauseScheduleRequest>,
 ) -> ApiResult<Json<Schedule>> {
-    Ok(Json(s.engine.pause_schedule(&id).await?))
+    Ok(Json(s.engine.pause_schedule(&id, req).await?))
 }
 
 /// Resume a paused schedule. Firings missed while paused are not caught up.
