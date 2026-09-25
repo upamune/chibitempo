@@ -144,6 +144,16 @@ pub(crate) fn error_json(name: &str, message: &str) -> String {
         .finish()
 }
 
+/// Reserves the run's next step resolution number (`steps.seq`, docs/DESIGN.md
+/// §2). Called exactly once for every step that becomes `completed`,
+/// `failed` or `timed_out`, in the transaction that resolves it.
+pub(crate) fn next_step_seq(tx: &Tx<'_>, run_id: &str) -> Result<i64> {
+    Ok(tx
+        .conn
+        .prepare_cached("UPDATE runs SET step_seq = step_seq + 1 WHERE id = ?1 RETURNING step_seq")?
+        .query_row([run_id], |row| row.get(0))?)
+}
+
 /// How a run ends.
 pub(crate) struct Finish<'a> {
     /// `completed`, `failed` or `cancelled`.
@@ -285,13 +295,21 @@ fn propagate_to_parent(
         None => (StepStatus::Completed, output),
         Some(_) => (StepStatus::Failed, None),
     };
-    let updated = tx
+    let waiting = tx
         .conn
         .prepare_cached(
+            "SELECT 1 FROM steps WHERE run_id = ?1 AND key = ?2 AND kind = 'invoke' \
+             AND status = 'waiting' AND child_run_id = ?3",
+        )?
+        .exists(params![parent_id, step_key, child.id])?;
+    if !waiting {
+        return Ok(());
+    }
+    let seq = next_step_seq(tx, parent_id)?;
+    tx.conn
+        .prepare_cached(
             "UPDATE steps SET status = ?3, output = ?4, error = ?5, completed_at = ?6, \
-             updated_at = ?6 \
-             WHERE run_id = ?1 AND key = ?2 AND kind = 'invoke' AND status = 'waiting' \
-             AND child_run_id = ?7",
+             updated_at = ?6, seq = ?7 WHERE run_id = ?1 AND key = ?2",
         )?
         .execute(params![
             parent_id,
@@ -300,11 +318,8 @@ fn propagate_to_parent(
             output,
             step_error,
             tx.now,
-            child.id
+            seq
         ])?;
-    if updated == 0 {
-        return Ok(());
-    }
     let (event, data) = match &step_error {
         None => (
             RunEventType::StepCompleted,
@@ -414,9 +429,21 @@ pub(crate) fn retry_run(tx: &mut Tx<'_>, run_id: &str) -> Result<Run> {
     let deadline_at = timeout_ms
         .map(|t| add_ms(now, t, "the run deadline"))
         .transpose()?;
-    tx.conn
+    let deleted = tx
+        .conn
         .prepare_cached("DELETE FROM steps WHERE run_id = ?1 AND status = 'failed'")?
         .execute([run_id])?;
+    if deleted > 0 {
+        // Close the gaps in `seq` left by the deleted steps, keeping the order.
+        tx.conn
+            .prepare_cached(
+                "UPDATE steps SET seq = kept.n FROM (SELECT id, \
+                   row_number() OVER (ORDER BY seq) AS n FROM steps \
+                   WHERE run_id = ?1 AND seq IS NOT NULL) AS kept \
+                 WHERE steps.id = kept.id AND steps.seq <> kept.n",
+            )?
+            .execute([run_id])?;
+    }
     let mut run = tx
         .conn
         .prepare_cached(concat!(
@@ -424,7 +451,8 @@ pub(crate) fn retry_run(tx: &mut Tx<'_>, run_id: &str) -> Result<Run> {
              error = NULL, completed_at = NULL, deadline_at = ?3, updated_at = ?2, \
              history_bytes = (SELECT COALESCE(SUM(",
             step_size_sql!(),
-            "), 0) FROM steps WHERE run_id = ?1) \
+            "), 0) FROM steps WHERE run_id = ?1), \
+             step_seq = (SELECT COUNT(seq) FROM steps WHERE run_id = ?1) \
              WHERE id = ?1 RETURNING ",
             run_row_cols!()
         ))?
@@ -532,12 +560,13 @@ pub(crate) fn send_signal(
         Some(&data),
     )?;
     if let Some(key) = &step_key {
+        let seq = next_step_seq(tx, run_id)?;
         tx.conn
             .prepare_cached(
                 "UPDATE steps SET status = 'completed', output = ?3, completed_at = ?4, \
-                 updated_at = ?4 WHERE run_id = ?1 AND key = ?2",
+                 updated_at = ?4, seq = ?5 WHERE run_id = ?1 AND key = ?2",
             )?
-            .execute(params![run_id, key, signal.payload, tx.now])?;
+            .execute(params![run_id, key, signal.payload, tx.now, seq])?;
         let data = JsonObject::new().str("signal", signal.name).finish();
         tx.event(run_id, RunEventType::StepCompleted, Some(key), Some(&data))?;
         wake_run(tx, run_id)?;

@@ -532,6 +532,7 @@ async fn complete_step_records_once() {
     assert_eq!(step["signal"], Value::Null);
     assert_eq!(step["child_run_id"], Value::Null);
     assert!(ms(&step["completed_at"]) >= before);
+    assert_eq!(step["seq"], 1, "the first step resolved in the run");
     assert!(ms(&step["created_at"]) >= before);
 
     // A second completion returns the stored result (first wins).
@@ -663,6 +664,7 @@ async fn fail_step_retry_then_complete() {
     assert_eq!(step["attempts"], 1);
     assert_eq!(step["error"], err("TypeError", "nope"));
     assert_eq!(step["completed_at"], Value::Null);
+    assert_eq!(step["seq"], Value::Null, "an open step has no seq");
     let wake = ms(&step["wake_at"]);
     assert_between(wake, before + 200, now_ms() + 200);
 
@@ -714,6 +716,7 @@ async fn fail_step_retry_then_complete() {
     assert_eq!(done["output"], "ok");
     assert_eq!(done["error"], Value::Null);
     assert_eq!(done["wake_at"], Value::Null);
+    assert_eq!(done["seq"], 1);
 
     // Now that it completed, failing it again is invalid.
     app.post(

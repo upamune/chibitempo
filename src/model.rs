@@ -439,6 +439,14 @@ pub struct Step {
     #[serde(serialize_with = "ts::option::serialize")]
     #[schema(required = true)]
     pub completed_at: Option<DateTime<Utc>>,
+    /// Resolution order within the run: 1, 2, 3, … in the order in which the
+    /// run's steps became `completed`, `failed` or `timed_out`; `null` while
+    /// the step is `waiting` or `retrying`. Assigned in the transaction that
+    /// resolves the step, so unlike `completed_at` it does not depend on the
+    /// server clock. `retry_run` renumbers the remaining steps 1…n, keeping
+    /// their order.
+    #[schema(required = true, minimum = 1, example = 3)]
+    pub seq: Option<i64>,
 }
 
 /// All steps of a run in creation order.

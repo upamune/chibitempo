@@ -2375,6 +2375,204 @@ async fn assert_derived_counters(h: &Harness) {
         .expect("recount");
     assert_eq!(counts, recount, "run_counts");
     assert_eq!(history, recomputed, "history_bytes");
+    assert_step_seqs(h).await;
+}
+
+/// Asserts that every run's resolved steps are numbered exactly
+/// `1..=runs.step_seq` and that open steps have no `seq`.
+async fn assert_step_seqs(h: &Harness) {
+    let bad: Vec<String> = h
+        .engine
+        .inner
+        .read(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT run_id || '/' || key FROM steps WHERE \
+                       (status IN ('completed', 'failed', 'timed_out')) <> (seq IS NOT NULL) \
+                     UNION ALL \
+                     SELECT r.id FROM runs r LEFT JOIN (SELECT run_id, COUNT(seq) AS n, \
+                       COUNT(DISTINCT seq) AS distinct_n, MIN(seq) AS lo, MAX(seq) AS hi \
+                       FROM steps GROUP BY run_id) s ON s.run_id = r.id \
+                     WHERE r.step_seq <> COALESCE(s.n, 0) \
+                       OR r.step_seq <> COALESCE(s.distinct_n, 0) \
+                       OR r.step_seq <> COALESCE(s.hi, 0) OR COALESCE(s.lo, 1) < 1",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .expect("check seqs");
+    assert!(bad.is_empty(), "step seq invariant violated by {bad:?}");
+}
+
+/// `(key, seq)` of a run's steps in creation order.
+async fn step_seqs(h: &Harness, run_id: &str) -> Vec<(String, Option<i64>)> {
+    h.engine
+        .list_steps(run_id)
+        .await
+        .expect("list steps")
+        .items
+        .into_iter()
+        .map(|s| (s.key, s.seq))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_step_resolution_takes_the_next_seq_of_its_run() {
+    let h = manual().await;
+    h.start("parent").await;
+    let task = h.claim("parent").await;
+    let pid = task.run.summary.id.clone();
+
+    // Open steps have no seq.
+    let open = [
+        h.fail_step(&task, "flaky", 1, Some(1_000))
+            .await
+            .expect("retrying"),
+        h.wait_signal(&task, "sig", "go", None).await.expect("wait"),
+        h.sleep(&task, "nap", 60_000).await.expect("sleep"),
+        h.invoke(&task, "kid", "child").await.expect("invoke"),
+        h.invoke(&task, "doomed", "child").await.expect("invoke"),
+    ];
+    assert!(open.iter().all(|s| s.seq.is_none()), "{open:?}");
+    let doomed = open[4].child_run_id.clone().expect("child");
+
+    // complete_step of a new step; repeating it changes nothing.
+    let a = h.complete_step(&task, "a", "1").await.expect("a");
+    assert_eq!(a.seq, Some(1));
+    let again = h.complete_step(&task, "a", "2").await.expect("again");
+    assert_eq!(again.seq, Some(1));
+    // A child run completing / being cancelled resolves the parent's step.
+    let child = h.claim("child").await;
+    h.complete_run(&child, "3").await.expect("child done");
+    h.cancel(&doomed, None).await.expect("cancel child");
+    assert_eq!(h.step(&pid, "kid").await.seq, Some(2));
+    assert_eq!(h.step(&pid, "doomed").await.seq, Some(3));
+
+    // The server clock stepping backwards does not affect the order.
+    h.advance(-3_600_000);
+    // complete_step of a retrying step.
+    let flaky = h.complete_step(&task, "flaky", "4").await.expect("flaky");
+    assert_eq!(flaky.seq, Some(4));
+    assert!(flaky.completed_at < a.completed_at);
+    // fail_step without a retry, of a new and of a retrying step; a
+    // duplicate report changes nothing.
+    assert_eq!(
+        h.fail_step(&task, "bad", 1, None).await.expect("bad").seq,
+        Some(5)
+    );
+    assert_eq!(
+        h.fail_step(&task, "bad", 1, None).await.expect("dup").seq,
+        Some(5)
+    );
+    h.fail_step(&task, "flaky2", 1, Some(1))
+        .await
+        .expect("retrying");
+    assert_eq!(
+        h.fail_step(&task, "flaky2", 2, None)
+            .await
+            .expect("failed")
+            .seq,
+        Some(6)
+    );
+    // A sleep that is already due completes at once.
+    assert_eq!(h.sleep(&task, "zero", 0).await.expect("zero").seq, Some(7));
+    // A signal delivered to a waiting step.
+    h.signal(&pid, "go", "8", None).await.expect("signal");
+    assert_eq!(h.step(&pid, "sig").await.seq, Some(8));
+    // A buffered signal consumed by a new wait.
+    h.signal(&pid, "early", "9", None).await.expect("buffer");
+    let sig2 = h
+        .wait_signal(&task, "sig2", "early", None)
+        .await
+        .expect("consume");
+    assert_eq!(sig2.seq, Some(9));
+    assert_derived_counters(&h).await;
+
+    // retry_run drops the failed steps and renumbers the rest in order.
+    h.fail_run(&task).await.expect("fail run");
+    h.engine.retry_run(&pid).await.expect("retry");
+    let expected = [
+        ("flaky", Some(3)),
+        ("sig", Some(5)),
+        ("nap", None),
+        ("kid", Some(2)),
+        ("a", Some(1)),
+        ("zero", Some(4)),
+        ("sig2", Some(6)),
+    ]
+    .map(|(k, s)| (k.to_owned(), s));
+    assert_eq!(step_seqs(&h, &pid).await, expected);
+    assert_derived_counters(&h).await;
+    let task = h.claim("parent").await;
+    assert_eq!(
+        h.complete_step(&task, "after", "10")
+            .await
+            .expect("after")
+            .seq,
+        Some(7)
+    );
+    assert_derived_counters(&h).await;
+}
+
+#[tokio::test]
+async fn due_timers_are_numbered_in_wake_order_at_claim() {
+    let h = manual().await;
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    let id = task.run.summary.id.clone();
+    // Created in the order b, a, c; due in the order a / c (same time, `a`
+    // created first), b.
+    h.sleep(&task, "b", 20_000).await.expect("b");
+    h.wait_signal(&task, "a", "go", Some(10_000))
+        .await
+        .expect("a");
+    h.sleep(&task, "c", 10_000).await.expect("c");
+    h.sleep(&task, "later", 60_000).await.expect("later");
+    h.complete_step(&task, "first", "1").await.expect("first");
+    h.suspend(&task).await.expect("suspend");
+    h.advance(30_000);
+
+    let task = h.claim("wf").await;
+    let seqs: Vec<_> = task
+        .steps
+        .iter()
+        .map(|s| (s.key.as_str(), s.status, s.seq))
+        .collect();
+    assert_eq!(
+        seqs,
+        [
+            ("b", StepStatus::Completed, Some(4)),
+            ("a", StepStatus::TimedOut, Some(2)),
+            ("c", StepStatus::Completed, Some(3)),
+            ("later", StepStatus::Waiting, None),
+            ("first", StepStatus::Completed, Some(1)),
+        ]
+    );
+    // The events follow the same order.
+    let events = h
+        .engine
+        .list_events(&id, ListEventsParams::default())
+        .await
+        .expect("events")
+        .items;
+    let started = events
+        .iter()
+        .rposition(|e| e.event_type == RunEventType::RunStarted)
+        .expect("run.started");
+    let resolved: Vec<_> = events[started + 1..]
+        .iter()
+        .map(|e| (e.event_type, e.step_key.as_deref()))
+        .collect();
+    assert_eq!(
+        resolved,
+        [
+            (RunEventType::StepTimedOut, Some("a")),
+            (RunEventType::StepCompleted, Some("c")),
+            (RunEventType::StepCompleted, Some("b")),
+        ]
+    );
+    assert_derived_counters(&h).await;
 }
 
 #[tokio::test]
@@ -2869,8 +3067,12 @@ async fn list_runs_queries_use_their_indexes() {
 #[tokio::test]
 async fn hot_queries_use_their_indexes() {
     let h = manual().await;
-    let cases: [(&str, &[&str]); 10] = [
+    let cases: [(&str, &[&str]); 11] = [
         (worker::READY_SQL, &["COVERING INDEX runs_ready"]),
+        (
+            worker::DUE_TIMERS_SQL,
+            &["SEARCH steps USING INDEX sqlite_autoindex_steps_1 (run_id=?)"],
+        ),
         (
             schedules::ACTIVE_SCHEDULE_RUN_SQL,
             &["COVERING INDEX runs_schedule_active (schedule_id=?"],
@@ -2893,6 +3095,7 @@ async fn hot_queries_use_their_indexes() {
             assert!(plan.contains(index), "{sql}\n{plan}");
         }
         assert!(!plan.contains("runs_status"), "{sql}\n{plan}");
+        assert!(!plan.contains("SCAN steps"), "{sql}\n{plan}");
         assert!(
             !plan.lines().any(|l| l.trim() == "SCAN runs"),
             "full table scan: {sql}\n{plan}"

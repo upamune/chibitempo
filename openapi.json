@@ -2945,7 +2945,8 @@
           "child_run_id",
           "created_at",
           "updated_at",
-          "completed_at"
+          "completed_at",
+          "seq"
         ],
         "properties": {
           "key": {
@@ -3014,6 +3015,16 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Resolution order within the run: 1, 2, 3, … in the order in which the\nrun's steps became `completed`, `failed` or `timed_out`; `null` while\nthe step is `waiting` or `retrying`. Assigned in the transaction that\nresolves the step, so unlike `completed_at` it does not depend on the\nserver clock. `retry_run` renumbers the remaining steps 1…n, keeping\ntheir order.",
+            "example": 3,
+            "minimum": 1
           }
         }
       },

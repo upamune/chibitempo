@@ -615,6 +615,19 @@ const INVARIANTS: &[(&str, &str)] = &[
            + COALESCE(octet_length(error), 0)) FROM steps WHERE run_id = r.id), 0)",
     ),
     (
+        "resolved steps have a seq, open ones do not",
+        "SELECT run_id || '/' || key FROM steps WHERE \
+         (status IN ('completed', 'failed', 'timed_out')) <> (seq IS NOT NULL)",
+    ),
+    (
+        "the seqs of a run's steps are exactly 1..step_seq",
+        "SELECT r.id FROM runs r LEFT JOIN (SELECT run_id, COUNT(seq) AS n, \
+           COUNT(DISTINCT seq) AS distinct_n, MIN(seq) AS lo, MAX(seq) AS hi \
+           FROM steps GROUP BY run_id) s ON s.run_id = r.id \
+         WHERE r.step_seq <> COALESCE(s.n, 0) OR r.step_seq <> COALESCE(s.distinct_n, 0) \
+         OR r.step_seq <> COALESCE(s.hi, 0) OR COALESCE(s.lo, 1) < 1",
+    ),
+    (
         "inputs belong to existing runs",
         "SELECT run_id FROM run_inputs WHERE run_id NOT IN (SELECT id FROM runs)",
     ),
