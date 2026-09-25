@@ -4,6 +4,9 @@
 use rusqlite::{Connection, OptionalExtension as _, params};
 use uuid::Uuid;
 
+use std::sync::Arc;
+
+use super::budget::{ByteBudget, Reservation};
 use super::json::JsonObject;
 use super::reads::{load_input, run_status, run_steps};
 use super::rows::{self, STEP_OVERHEAD_BYTES, run_row_cols, step_cols, summary_cols, timestamp};
@@ -24,6 +27,8 @@ pub(crate) struct PollSpec {
     pub(crate) lease_ms: i64,
     /// Server limit on a run's step history (`history_bytes`).
     pub(crate) max_history_bytes: i64,
+    /// Server-wide memory for tasks being handed out.
+    pub(crate) budget: Arc<ByteBudget>,
 }
 
 /// A poll stops leasing further runs once the tasks gathered so far carry
@@ -35,11 +40,15 @@ pub(crate) const MAX_POLL_BYTES: i64 = 16 * 1024 * 1024;
 /// Result of one claim attempt.
 #[derive(Debug)]
 pub(crate) enum Claim {
-    /// Leased runs (never empty).
-    Tasks(Vec<Task>),
-    /// Nothing claimable; the earliest future `wake_at` of the polled
-    /// workflows, if any.
-    Idle { next_wake_at: Option<i64> },
+    /// Leased runs (never empty), with the memory reserved for them.
+    Tasks(Vec<Task>, Reservation),
+    /// Nothing leased; the earliest future `wake_at` of the polled
+    /// workflows, if any, and whether runs were ready but the server-wide
+    /// task budget ([`ByteBudget`]) had no room for them.
+    Idle {
+        next_wake_at: Option<i64>,
+        budget_exhausted: bool,
+    },
 }
 
 fn internal(msg: &str) -> EngineError {
@@ -108,7 +117,10 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
         }
     }
     if ready.is_empty() {
-        return Ok(Claim::Idle { next_wake_at });
+        return Ok(Claim::Idle {
+            next_wake_at,
+            budget_exhausted: false,
+        });
     }
     ready.sort_unstable();
     ready.truncate(spec.max_tasks as usize);
@@ -139,22 +151,34 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
     }
     let mut tasks = Vec::with_capacity(sizes.len());
     let mut bytes = 0;
+    let mut reservation = Reservation::new(&spec.budget);
+    let mut budget_exhausted = false;
     for (run_id, size) in sizes {
         if bytes >= MAX_POLL_BYTES {
+            break;
+        }
+        if !reservation.try_add(size) {
+            budget_exhausted = true;
             break;
         }
         // `None`: cancelled above together with an oversized ancestor.
         if let Some(task) = claim_one(tx, run_id, spec)? {
             tasks.push(task);
             bytes += size;
+        } else {
+            reservation.give_back(size);
         }
     }
     Ok(if tasks.is_empty() {
-        // Only oversized runs (and their descendants), now finished; the
-        // notification sent for them makes the poll look again right away.
-        Claim::Idle { next_wake_at }
+        // Only oversized runs (and their descendants), now finished (the
+        // notification sent for them makes the poll look again right
+        // away), or no room in the budget.
+        Claim::Idle {
+            next_wake_at,
+            budget_exhausted,
+        }
     } else {
-        Claim::Tasks(tasks)
+        Claim::Tasks(tasks, reservation)
     })
 }
 

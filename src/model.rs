@@ -723,6 +723,21 @@ pub struct Task {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PollResponse {
     pub tasks: Vec<Task>,
+    /// Server memory reserved for `tasks` until the response is dropped
+    /// (once serialized); not part of the wire format.
+    #[serde(skip)]
+    #[allow(dead_code)] // Held for its `Drop`.
+    pub(crate) reservation: Option<crate::engine::Reservation>,
+}
+
+impl PollResponse {
+    /// No tasks.
+    pub(crate) fn empty() -> Self {
+        PollResponse {
+            tasks: Vec::new(),
+            reservation: None,
+        }
+    }
 }
 
 /// Identifies a lease held by a worker.

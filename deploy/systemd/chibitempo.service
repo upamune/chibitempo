@@ -42,7 +42,12 @@ RestartSec=2s
 # The server drains HTTP requests for up to 10s, then flushes SQLite.
 TimeoutStopSec=30s
 
-# Resource guard rails (the server idles at a few MB).
+# Resource guard rails. The server idles at a few MB. Tasks handed out at once
+# carry at most about 32 MiB of run input and step history (more only for a
+# single run above that size), which takes about three times that in memory
+# while it is loaded and serialized: 6 workers polling runs with 27 MiB
+# histories at once peaked at about 140 MB. Each wait_runs response carries
+# up to 16 MiB. Raise both limits with --max-history-bytes / --max-body-bytes.
 MemoryHigh=128M
 MemoryMax=256M
 TasksMax=64

@@ -342,7 +342,8 @@ Validation common to all operations (→ `400 invalid_request`):
   (default 32 MiB): every claim loads the whole history and sends it to the
   worker, so without a limit one run could exhaust the server's memory — and
   do so again after every restart, since its lease expires and it is claimed
-  again. See `complete_step` and `poll`.
+  again. See `complete_step` and `poll`. How many such histories are in
+  memory at once is bounded server-wide by the task budget (`poll`).
 
 Every successful mutation writes the listed history events (table `events`)
 in the same transaction and bumps the relevant `Metrics` counters. Every step
@@ -484,10 +485,23 @@ costs server memory and counts against `--max-connections`).
       * Stop leasing further runs once the tasks gathered so far carry 16 MiB
         of input and history (at least one task is always returned); the
         rest stays claimable for the next poll.
+      * **Task budget**: before leasing a run, reserve its input and history
+        bytes in a server-wide budget (`EngineConfig::task_budget_bytes`,
+        32 MiB), released when the poll response has been serialized (or
+        the claim is dropped). A run that does not fit is not leased and
+        ends the claim; a run larger than the whole budget is leased only
+        while nothing else is reserved. So after a restart, when every
+        lease expires at once and every worker slot polls together, the
+        server holds about 32 MiB of tasks (about three times that in memory
+        while loading and serializing) instead of one full history per poll
+        (measured: 6 concurrent polls of 27 MiB histories peaked at 142 MB
+        instead of 283 MB).
       If nothing was claimable, the job instead returns the earliest future
-      `wake_at` for this queue + workflows (or none).
+      `wake_at` for this queue + workflows (or none), and whether the
+      budget stopped it.
    d. Tasks found → return them. Otherwise wait for: the queue notification,
-      the earliest `wake_at`, the deadline, or shutdown — whichever is first — and loop.
+      the earliest `wake_at`, a release of the task budget (only when it
+      stopped the claim), the deadline, or shutdown — whichever is first — and loop.
       A request from the HTTP server to yield (see "HTTP server") also ends
       the wait with an empty task list (never a claim in progress).
 3. **Lost responses**: if the HTTP request is dropped (client disconnected)

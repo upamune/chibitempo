@@ -3256,6 +3256,44 @@ async fn a_poll_stops_leasing_once_its_response_is_large() {
     assert_eq!(h.poll(&["big"], 5).await.len(), 5 - tasks.len());
 }
 
+/// Tasks being handed out share a server-wide memory budget: a poll that
+/// finds no room waits until a response holding it has been serialized.
+#[tokio::test]
+async fn polls_wait_for_room_in_the_task_budget() {
+    let h = open_configured(tempfile::tempdir().expect("tempdir"), Clock::System, |c| {
+        c.task_budget_bytes = 10_000;
+    })
+    .await;
+    let input = format!("\"{}\"", "i".repeat(6_000));
+    for _ in 0..3 {
+        let mut req = start_req("wf");
+        req.input = Some(json(&input));
+        h.engine.start_run(req).await.expect("start");
+    }
+    let first = h.engine.poll(poll_req(&["wf"], 1, 0)).await.expect("poll");
+    assert_eq!(first.tasks.len(), 1);
+    // A second task does not fit while the first response is held.
+    let engine = h.engine.clone();
+    let second = tokio::spawn(async move { engine.poll(poll_req(&["wf"], 1, 30_000)).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!second.is_finished(), "waits for room");
+    let started = std::time::Instant::now();
+    drop(first); // serialized and sent
+    let second = second.await.expect("join").expect("poll");
+    assert_eq!(second.tasks.len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // One poll takes only what fits (at least one task, whatever its size).
+    drop(second);
+    let mut req = start_req("wf");
+    req.input = Some(json(&format!("\"{}\"", "b".repeat(20_000))));
+    h.engine.start_run(req).await.expect("start");
+    let both = h.engine.poll(poll_req(&["wf"], 5, 0)).await.expect("poll");
+    assert_eq!(both.tasks.len(), 1, "the 6 KB run, not the 20 KB one too");
+    drop(both);
+    let big = h.engine.poll(poll_req(&["wf"], 5, 0)).await.expect("poll");
+    assert_eq!(big.tasks.len(), 1, "larger than the budget, alone");
+}
+
 /// Frames in the write-ahead log (pages written since it was last reset).
 async fn wal_frames(h: &Harness, reset: bool) -> i64 {
     let path = h.dir.path().join("test.db");
