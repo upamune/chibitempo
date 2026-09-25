@@ -2,10 +2,16 @@
 # (see the SDK README, "Shell jobs"), sandboxed.
 #
 #   sudo npm install --prefix /opt/chibitempo-shell chibitempo
-#   sudo install -m 0644 jobs.json /etc/chibitempo/jobs.json
-#   sudo chibitempo-shell validate --config /etc/chibitempo/jobs.json   # optional check
+#   sudo install -D -m 0644 jobs.json /etc/chibitempo/jobs.json
+#   /opt/chibitempo-shell/node_modules/.bin/chibitempo-shell validate \
+#     --config /etc/chibitempo/jobs.json                               # optional check
 #   sudo install -m 0644 deploy/systemd/chibitempo-shell.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo-shell
+#
+# The unit authenticates with the server's token, /etc/chibitempo/auth-token,
+# which chibitempo.service creates and loads (see there): without that file
+# the unit fails to start (status 243/CREDENTIALS). Anyone who can reach the
+# server without a token can start these jobs, so keep the token on.
 #
 # After editing jobs.json: `systemctl restart chibitempo-shell`. Running steps
 # are handed back to the server and resumed by the new process; finished
@@ -17,16 +23,30 @@
 # `$CREDENTIALS_DIRECTORY/db-password` in the command.
 #
 # Commands run as an unprivileged dynamic user with a read-only view of the
-# system. Grant exactly what the jobs need with a drop-in
-# (`systemctl edit chibitempo-shell`), for example:
+# system, a private /tmp and /var/tmp, and a writable state directory
+# (below). Grant exactly what the jobs need with a drop-in
+# (`systemctl edit chibitempo-shell`). ReadWritePaths= only makes a path
+# writable in the unit's view; the file permissions still apply, and the
+# dynamic user owns nothing outside the state directory (its uid can change
+# between starts, so it must not own files elsewhere either). Jobs that
+# write elsewhere, like the example jobs.json (/var/backups/app,
+# /var/tmp/app-scratch), therefore run as a fixed account that owns (or
+# whose group may write) those directories:
 #
 #   [Service]
-#   ReadWritePaths=/var/backups/app /var/tmp/app-scratch
+#   DynamicUser=no
+#   User=backup
+#   ReadWritePaths=/var/backups/app
+#   # /var/tmp inside the unit is private: bind the host's directory in.
+#   BindPaths=/var/tmp/app-scratch
 #   BindReadOnlyPaths=/srv/app/data
 #   # Files readable by a group only: SupplementaryGroups=app
-#   # Or run as a fixed account instead of a dynamic one:
-#   #   DynamicUser=no
-#   #   User=backup
+#
+# Most distributions already have a `backup` account; otherwise create one
+# (`sudo useradd --system --no-create-home --shell /usr/sbin/nologin backup`)
+# and give it the directories (`sudo install -d -o backup -g backup -m 0750
+# /var/backups/app /var/tmp/app-scratch`). systemd hands the state directory
+# to that account on the next start.
 #
 # Stopping: SIGTERM reaches only chibitempo-shell (KillMode=mixed). It stops
 # polling, lets running steps finish for --shutdown-grace (default 30s), then
@@ -52,7 +72,8 @@ Environment=NODE_ENV=production
 # token appears neither in the unit, the environment nor `ps`. The commands do
 # not get CHIBITEMPO_AUTH_TOKEN; they do get CHIBITEMPO_AUTH_TOKEN_FILE, so a
 # step can itself run `chibitempo-shell start <job>`. Remove both lines only if
-# the server runs without a token.
+# the server runs without a token (chibitempo.service without its credential
+# lines), which lets every local user and process start these jobs.
 LoadCredential=auth-token:/etc/chibitempo/auth-token
 Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
 Restart=always
@@ -77,8 +98,13 @@ IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 
 # Hardening, as for chibitempo-worker@.service. V8 needs writable + executable
-# memory (no MemoryDenyWriteExecute). Unlike there, @resources is allowed:
-# shell commands commonly use nice, ionice and ulimit.
+# memory (no MemoryDenyWriteExecute). Unlike there, @resources is allowed
+# (shell commands commonly use nice, ionice and ulimit) and so is @chown:
+# cp -a / cp -p, mv across file systems, tar -x and rsync -a set a file's
+# group, which an unprivileged user may do for its own groups (changing the
+# owner still fails: no CAP_CHOWN). Other system calls outside the filter
+# fail with EPERM, which commands report, instead of killing the command
+# with SIGSYS.
 DynamicUser=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=
@@ -104,6 +130,8 @@ UMask=0077
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
+SystemCallFilter=@chown
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

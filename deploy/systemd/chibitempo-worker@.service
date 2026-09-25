@@ -27,13 +27,14 @@ Type=exec
 WorkingDirectory=/opt/%i
 Environment=CHIBITEMPO_URL=http://127.0.0.1:7777
 Environment=NODE_ENV=production
-# Auth token: put it in /etc/chibitempo/auth-token (mode 0600, root) and
-# uncomment the next two lines. systemd hands the file to the service as a
-# credential (readable only by the service, under $CREDENTIALS_DIRECTORY = %d)
-# and the SDK reads the token from the file CHIBITEMPO_AUTH_TOKEN_FILE names,
-# so the token itself appears neither in the unit nor in the environment.
-#LoadCredential=auth-token:/etc/chibitempo/auth-token
-#Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
+# Auth token: the server's, /etc/chibitempo/auth-token (mode 0600, root; see
+# chibitempo.service). systemd hands the file to the service as a credential
+# (readable only by the service, under $CREDENTIALS_DIRECTORY = %d) and the
+# SDK reads the token from the file CHIBITEMPO_AUTH_TOKEN_FILE names, so the
+# token itself appears neither in the unit nor in the environment. Remove
+# both lines only if the server runs without a token.
+LoadCredential=auth-token:/etc/chibitempo/auth-token
+Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
 ExecStart=/usr/bin/env node --enable-source-maps worker.js
 Restart=always
 RestartSec=2s

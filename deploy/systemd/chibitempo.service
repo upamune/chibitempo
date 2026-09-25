@@ -1,12 +1,19 @@
 # chibitempo server as a hardened systemd service.
 #
 #   sudo install -m 0755 chibitempo /usr/local/bin/chibitempo
+#   sudo install -d -m 0755 /etc/chibitempo
+#   openssl rand -hex 32 | sudo install -m 0600 /dev/stdin /etc/chibitempo/auth-token
 #   sudo install -m 0644 deploy/systemd/chibitempo.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo
+#   curl -H "Authorization: Bearer $(sudo cat /etc/chibitempo/auth-token)" \
+#     http://127.0.0.1:7777/v1/stats
 #
-# The database lives in /var/lib/chibitempo (StateDirectory). To require a
-# bearer token, put it in /etc/chibitempo/auth-token (mode 0600, root) and
-# uncomment the two credential lines below.
+# The database lives in /var/lib/chibitempo (StateDirectory). The API
+# requires the bearer token in /etc/chibitempo/auth-token (mode 0600, root);
+# the worker units read the same file. Without a token every local user and
+# process could start runs, including the commands of chibitempo-shell
+# jobs, and read their output. To run without one anyway (a single-user
+# machine), remove the two credential lines below.
 #
 # Backup while running (the copy is created with mode 0600):
 #   sudo chibitempo backup --db /var/lib/chibitempo/chibitempo.db /root/chibitempo-backup.db
@@ -31,8 +38,11 @@ Environment=CHIBITEMPO_LOG_FORMAT=json
 # instead of staying resident. This applies to every official build: the
 # release binaries (`make static`, the image) are statically linked glibc.
 Environment=MALLOC_ARENA_MAX=2
-#LoadCredential=auth-token:/etc/chibitempo/auth-token
-#Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
+# The token file is handed to the service as a credential (readable only by
+# the service, under $CREDENTIALS_DIRECTORY = %d); a missing file stops the
+# unit from starting (status 243/CREDENTIALS).
+LoadCredential=auth-token:/etc/chibitempo/auth-token
+Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
 
 DynamicUser=yes
 StateDirectory=chibitempo

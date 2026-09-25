@@ -4,7 +4,7 @@
 #   (umask 077; openssl rand -hex 32 > auth-token)   # the API token
 #   sudo chown 65532:65532 auth-token                 # readable by the container user only
 #   docker compose up -d
-#   curl -H "Authorization: Bearer $(cat auth-token)" http://127.0.0.1:7777/v1/stats
+#   curl -H "Authorization: Bearer $(sudo cat auth-token)" http://127.0.0.1:7777/v1/stats
 #
 # Workers and clients use the same token (CHIBITEMPO_AUTH_TOKEN or
 # CHIBITEMPO_AUTH_TOKEN_FILE). A worker container on the same Compose network
