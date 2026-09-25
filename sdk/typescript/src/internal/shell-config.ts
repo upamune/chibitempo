@@ -64,13 +64,20 @@ export interface ShellJob {
   readonly timeout?: Duration;
   readonly retry?: RetryPolicy;
   readonly env?: Readonly<Record<string, string>>;
-  /** Variables a run's input (`env`) may set; `true`: any. Default: none. */
-  readonly inputEnv?: readonly string[] | true;
+  /** Variables a run's input (`env`) may set (see {@link InputEnv}). Default: none. */
+  readonly inputEnv?: InputEnv;
   readonly cwd?: string;
   readonly killGracePeriod?: Duration;
   readonly schedules: readonly ShellJobSchedule[];
   readonly steps: readonly ShellStep[];
 }
+
+/**
+ * The variables a run's input (`env`) may set for fixed steps: a list of
+ * names; an object mapping each name to a regular expression its whole
+ * value must match (`""` for any value); or `true` for any variable.
+ */
+export type InputEnv = readonly string[] | Readonly<Record<string, string>> | true;
 
 /** A validated job file. */
 export interface ShellJobsConfig {
@@ -301,21 +308,15 @@ export function parseStep(value: unknown, path: string, baseDir?: string): Shell
 }
 
 /**
- * The variables a run's input may set for fixed steps: a list of names, or
- * `true` for any.
+ * The variables a run's input may set for fixed steps (see {@link InputEnv}),
+ * validated: names like environment variables and not reserved, patterns
+ * valid regular expressions.
  */
-export function parseInputEnv(value: unknown, path: string): string[] | true {
+export function parseInputEnv(value: unknown, path: string): InputEnv {
   if (value === true) {
     return true;
   }
-  if (!Array.isArray(value)) {
-    throw new ShellConfigError(
-      path,
-      `expected an array of environment variable names (or true for any), got ${describe(value)}`,
-    );
-  }
-  return value.map((name, i) => {
-    const p = at(path, i);
+  const checkName = (name: unknown, p: string): string => {
     if (typeof name !== 'string' || !ENV_NAME.test(name)) {
       throw new ShellConfigError(p, `expected an environment variable name, got ${describe(name)}`);
     }
@@ -323,29 +324,77 @@ export function parseInputEnv(value: unknown, path: string): string[] | true {
       throw new ShellConfigError(p, 'is set by the runner for every command and cannot be configured');
     }
     return name;
-  });
+  };
+  if (Array.isArray(value)) {
+    return value.map((name, i) => checkName(name, at(path, i)));
+  }
+  if (typeof value !== 'object' || value === null) {
+    throw new ShellConfigError(
+      path,
+      `expected an array of environment variable names, an object of names and value patterns, or true for any, got ${describe(value)}`,
+    );
+  }
+  const patterns: Record<string, string> = {};
+  for (const [name, pattern] of Object.entries(value)) {
+    const p = at(path, name);
+    checkName(name, p);
+    if (typeof pattern !== 'string') {
+      throw new ShellConfigError(
+        p,
+        `expected a regular expression for the value (or "" for any), got ${describe(pattern)}`,
+      );
+    }
+    try {
+      valuePattern(pattern);
+    } catch (err) {
+      throw new ShellConfigError(p, `invalid regular expression: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    patterns[name] = pattern;
+  }
+  return patterns;
+}
+
+function isNameList(allowed: InputEnv | undefined): allowed is readonly string[] {
+  return Array.isArray(allowed);
+}
+
+/** The regular expression a whole value must match, or `undefined` for any value. */
+function valuePattern(pattern: string): RegExp | undefined {
+  return pattern === '' ? undefined : new RegExp(`^(?:${pattern})$`, 'u');
 }
 
 /**
- * Checks that the variables of `env` (a run's input) are among `allowed`.
+ * Checks that the variables of `env` (a run's input) are allowed by
+ * `allowed` (the `inputEnv` of the job) and that their values match its
+ * patterns.
  *
  * @throws {ShellConfigError} for the first one that is not.
  */
 export function checkInputEnv(
   env: Readonly<Record<string, string>>,
-  allowed: readonly string[] | true | undefined,
+  allowed: InputEnv | undefined,
   path: string,
 ): void {
   if (allowed === true) {
     return;
   }
-  for (const name of Object.keys(env)) {
-    if (!allowed?.includes(name)) {
+  const list = isNameList(allowed) ? allowed : undefined;
+  const patterns: Readonly<Record<string, string>> = isNameList(allowed) ? {} : (allowed ?? {});
+  const names: readonly string[] = list ?? Object.keys(patterns);
+  for (const [name, value] of Object.entries(env)) {
+    if (!names.includes(name)) {
       throw new ShellConfigError(
         at(path, name),
-        allowed === undefined || allowed.length === 0
+        names.length === 0
           ? 'not allowed: this job takes no environment variables from its input (see inputEnv)'
-          : `not allowed: this job takes only ${allowed.join(', ')} from its input (see inputEnv)`,
+          : `not allowed: this job takes only ${names.join(', ')} from its input (see inputEnv)`,
+      );
+    }
+    const pattern = Object.hasOwn(patterns, name) ? patterns[name] : undefined;
+    if (pattern !== undefined && valuePattern(pattern)?.test(value) === false) {
+      throw new ShellConfigError(
+        at(path, name),
+        `not allowed: the value must match ${JSON.stringify(pattern)} (see inputEnv)`,
       );
     }
   }

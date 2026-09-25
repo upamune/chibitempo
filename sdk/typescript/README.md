@@ -351,6 +351,7 @@ const worker = new Worker({
   leaseMs: 30_000,           // リース期間。heartbeat は leaseMs / 3 ごと。サーバーの --lease-timeout ではなくこの値が使われる
   pollWaitMs: 30_000,        // ロングポーリングの待ち時間
   shutdownGraceMs: 30_000,   // 停止時に実行中の run を待つ時間
+  stepStopTimeoutMs: 15_000, // 中断したステップ関数が戻るのを待つ上限(下記)
   workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>。Worker ごとに一意にすること(下記)
   logger,                    // 既定はコンソール
   handleSignals: true,       // SIGINT / SIGTERM を処理する
@@ -372,9 +373,15 @@ await worker.run();
   heartbeat のタイムアウトはリースの残り時間に収まるように決まり、失敗したらすぐにバックオフ付きで再送するので、
   1 回の応答の遅れでリースを失うことはありません。
 - **graceful shutdown**: `SIGINT` / `SIGTERM`(または `worker.shutdown()`)でポーリングを止め、
-  実行中の run を最大 `shutdownGraceMs` 待ちます。残った run は `AbortSignal`(理由 `WorkerShutdownError`)で中断され、
-  サーバーに返却(release)されるので、別のワーカーが最後のチェックポイントからすぐに再開します。
-  シグナルをもう一度送ると待たずに返却します。最後にポーリングを中断したうえでサーバーに登録解除
+  実行中の run を最大 `shutdownGraceMs` 待ちます。この間、run は**新しいステップを開始しません**。実行中のステップは
+  最後まで実行されて記録され、次のステップの手前で run はサーバーに返却されます(次のワーカーがそのステップから始めます)。
+  猶予が過ぎても残った run は `AbortSignal`(理由 `WorkerShutdownError`)で中断され、サーバーに返却(release)されるので、
+  別のワーカーが最後のチェックポイントからすぐに再開します。シグナルをもう一度送ると猶予を待たずに中断します。
+- 中断(キャンセル、リースの喪失、停止)されたステップ関数が実際に戻るまで、run はワーカーのスロット(ワークフローの
+  `concurrency` の枠も)を使い続け、停止時の返却もその後になります(その間もリースは延長されます)。同じステップの
+  新しい試行が、止めている最中の古い試行と同時に動かないようにするためです。待つのは最大 `stepStopTimeoutMs`
+  (既定 15 秒。`chibitempo/shell` のワークフローは自動的に `killGracePeriod` + 3 秒以上になります)なので、
+  ステップ関数は `signal` を尊重し、それより早く戻るようにしてください。最後にポーリングを中断したうえでサーバーに登録解除
   (`deregisterWorker`)を送るので、中断したポーリングにサーバーがリースしていた run(応答が届かなかったもの)も
   リース期限を待たずにすぐ別のワーカーへ渡ります(登録解除に失敗しても停止は妨げません)。
   登録解除はその `workerId` にリースされているすべての run を返却するので、`workerId` は `Worker` インスタンスごとに
@@ -442,7 +449,7 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `timeout` | run 全体のタイムアウト(`"4h"` など) |
 | `retry` | ステップの既定リトライポリシー `{ maxAttempts, initialInterval, backoffCoefficient, maxInterval, nonRetryableErrors }` |
 | `env` | 全ステップの環境変数 |
-| `inputEnv` | run の入力(`start -e` や `--input`)で上書きしてよい環境変数名のリスト。既定は空(下記「セキュリティ」) |
+| `inputEnv` | run の入力(`start -e` や `--input`)で上書きしてよい環境変数。名前のリスト、または名前と値の正規表現のオブジェクト(`{ "KEEP": "[0-9]{1,3}" }`。値全体が一致する必要があり、`""` は任意の値)。既定は空(下記「セキュリティ」) |
 | `cwd` | 作業ディレクトリ。相対パスは定義ファイルのディレクトリ基準(既定はワーカーのカレントディレクトリ) |
 | `killGracePeriod` | 停止時に SIGTERM を送ってから SIGKILL するまでの猶予(既定 `"10s"`) |
 | `schedules` | cron スケジュールの配列 `{ id?, cron, timezone?, overlapPolicy?, catchupWindow?, timeout?, paused?, env? }`。`id` の既定はジョブ名(複数あるときは `<name>:1`, `<name>:2`, ...)。`env` はそのスケジュールが起動する run の入力になる |
@@ -472,9 +479,17 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 - 終了コードが 0 以外・シグナルでの終了・タイムアウトは `ShellCommandFailed` エラーになり、リトライポリシーに従って再試行されます。
   エラーの `data` に `exitCode`、`signal`、`timedOut`、`stdoutTail`、`stderrTail` が入ります。
 - コマンドが終了した時点で、そのプロセスグループに残っているプロセス(`&` でバックグラウンドに回したものなど)は SIGKILL されます。
-  ステップより長生きするプロセスを残したい場合は `setsid` などで別セッションにしてください。
+  また、コマンドの終了から 2 秒後に stdout / stderr のパイプを閉じるので、それを持ったまま残ったプロセスは次の書き込みで
+  SIGPIPE により終了します。ステップより長生きするプロセスは、できれば専用の systemd ユニットなどサービスマネージャーから
+  起動してください。どうしてもステップから切り離す場合は、`&` ではなく前景で `setsid -f cmd </dev/null >/dev/null 2>&1` のように
+  新しいセッションで起動し、3 つの標準入出力をすべてリダイレクトしてください(`setsid cmd &` では `setsid` が新しいセッションに
+  移る前にシェルが終了してグループごと SIGKILL されることがあります)。同梱の systemd ユニットでは、そうしたプロセスも
+  ユニットの cgroup に属するので、ユニットの停止・再起動で止まります。
 - run のキャンセル、リースの喪失、ワーカーの停止ではプロセスグループ全体に SIGTERM を送り、`killGracePeriod` 後に SIGKILL します。
   この中断は失敗した試行としては数えられず、run は別のワーカー(再起動後のワーカー)で中断したステップから再開します。
+  run が返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に実行されることはありません。
+- ワーカーの停止中(`--shutdown-grace` の間)は新しいステップを開始しません。実行中のコマンドは最後まで実行され、
+  次のステップの手前で run が返却されます。
 
 コマンドには次の環境変数が渡されます(優先度の低い順: ワーカーの環境 → ジョブの `env` → ステップの `env` → run の入力の `env`)。
 
@@ -485,12 +500,16 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `CHIBITEMPO_STEP_KEY` | ステップキー(ステップ名) |
 | `CHIBITEMPO_ATTEMPT` | このステップの試行回数(1 から) |
 | `CHIBITEMPO_IDEMPOTENCY_KEY` | `<run ID>:<ステップキー>`。リトライや再開をまたいで同じ値 |
+| `CHIBITEMPO_SHELL_CONFIG` | ワーカーの定義ファイルの絶対パス(`chibitempo-shell` のワーカーのみ。`start` の `--config` の既定値) |
 
 ステップは **at-least-once** です(コマンドが終わってから結果が記録されるまでの間にワーカーが落ちると、もう一度実行されます)。
 `CHIBITEMPO_RUN_ID` / `CHIBITEMPO_IDEMPOTENCY_KEY` を出力ファイル名や外部 API の冪等キーに使い、
 2 回実行されても問題ないスクリプトにしてください(例: `[ -s "$out" ] && exit 0` で完成済みの成果物を再利用する)。
-ワーカー自身の `CHIBITEMPO_AUTH_TOKEN` はコマンドには渡されません(`CHIBITEMPO_URL` と `CHIBITEMPO_AUTH_TOKEN_FILE` は渡されるので、
-ステップから `chibitempo-shell start other-job` を呼べます)。
+ワーカー自身の `CHIBITEMPO_AUTH_TOKEN` はコマンドには渡されません。代わりに `chibitempo-shell` のワーカーは、接続先とトークンファイル
+(`--url` / `--token-file` で指定した場合も)を `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN_FILE` として、定義ファイルの絶対パスを
+`CHIBITEMPO_SHELL_CONFIG` としてコマンドに渡します。そのため、ステップから `chibitempo-shell start other-job` を呼ぶと、同じサーバーに、
+同じファイルのジョブのキューとタイムアウトで run を開始できます(`chibitempo-shell` が `PATH` に無ければフルパスで。同梱の systemd ユニットでは
+`/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell`)。トークンを `--token` で直接渡したワーカーのコマンドは認証できません。
 
 ### コマンドラインリファレンス
 
@@ -505,10 +524,11 @@ chibitempo-shell validate --config <file>          定義ファイルを検証�
 | `--url` / `--token` / `--token-file` | 接続先とトークン(既定は `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN` / `CHIBITEMPO_AUTH_TOKEN_FILE`)。`--token` は `ps` から見えるので `--token-file` を推奨 |
 | `--concurrency <n>` | 同時に実行する run の数(キューごと、既定 4) |
 | `--prune-schedules` | このファイルのジョブのスケジュールのうち、ファイルに無くなったものを起動時に削除する |
-| `--shutdown-grace <time>` | 停止時に実行中のステップの完了を待つ時間(既定 30s)。過ぎたらコマンドを止めて run をサーバーに返却する |
+| `--shutdown-grace <time>` | 停止時(SIGTERM / SIGINT / SIGHUP)に実行中のステップの完了を待つ時間(既定 30s)。この間は新しいステップを始めない。過ぎたらコマンドを止め、終了したら run をサーバーに返却する。2 回目の SIGTERM / SIGINT で猶予を打ち切り、3 回目で残ったコマンドを SIGKILL する |
 | `--lease <time>` / `--worker-id <id>` | リース期間(既定 30s)/ ワーカー ID |
 | `--log-level` / `--log-format` | `debug` / `info` / `warn` / `error`、`text` / `json`(journald なら `json` が便利) |
-| `start`: `--config <file>` | ジョブのキューとタイムアウトをファイルから取り、入力を事前に検証する |
+| `start`: `--config <file>` | ジョブのキューとタイムアウトをファイルから取り、入力を事前に検証する(既定は `CHIBITEMPO_SHELL_CONFIG`。ワーカーのコマンドの中ではワーカーの定義ファイル) |
+| `start`: `--queue <queue>` | run のキュー(既定: 定義ファイルのジョブの `queue`、無ければ `default`)。`default` 以外のキューのジョブは、定義ファイルか `--queue` が無いとどのワーカーにも実行されません(その場合は警告を表示) |
 | `start`: `--input <json>` / `-e KEY=VALUE` | run の入力(`{"env":{...}}`)。`-e` は繰り返し指定可 |
 | `start`: `--idempotency-key <key>` | 同じキーで 2 回目以降は既存の run を返す(cron からの二重起動防止) |
 | `start`: `--wait [--timeout <time>]` | 完了まで待ち、出力(JSON)を stdout に書く |
@@ -521,6 +541,10 @@ chibitempo-shell validate --config <file>          定義ファイルを検証�
 - run を開始できる人(API トークンを持つ人)は、ジョブの入力を自由に決められます。`PATH`、`LD_PRELOAD`、`BASH_ENV`、
   `GIT_SSH_COMMAND` のような環境変数は固定のコマンドにも任意の処理を実行させられるため、入力からの環境変数は
   **ジョブの `inputEnv` に列挙した名前だけ**受け付けます(既定はなし。`true` で無制限)。許可されていない変数を含む run は失敗します。
+- 許可した変数の**値**はそのままコマンドに渡ります。`inputEnv` をオブジェクトにして値の正規表現を指定し(例:
+  `{ "KEEP": "[1-9][0-9]{0,2}", "SOURCE": "/srv/app/[A-Za-z0-9_-]+" }`。一致しない値の run は失敗します)、
+  コマンドの中では必ず `"$KEEP"` のように引用符で囲んでください。`$((KEEP + 1))` のような算術展開には使わないでください
+  (`/bin/sh` が bash の環境では値が式として評価され、`KEEP='a[$(コマンド)]'` でコマンドが実行されます)。`eval` や引用符なしの展開も同様です。
 - サーバーは `--auth-token` 付きで起動し、ワーカーにはトークンを `--token-file` / `CHIBITEMPO_AUTH_TOKEN_FILE`(systemd の `LoadCredential`)で渡してください。
 - ワーカーを `kill -9` した場合、実行中のコマンドは孤児プロセスとして残ります。systemd で動かせばユニットの停止・再起動時に
   cgroup ごと止まります(同梱のユニットは `KillMode=mixed`)。
@@ -548,6 +572,7 @@ await new Worker({ client: new Client(), workflows: [backup] }).run();
 この場合は run を開始できる人がワーカー上で任意のコマンドを実行できるので、信頼できるクライアントだけで使ってください。
 自前のワークフローの中でコマンドを実行したい場合は `runShellCommand({ run, cwd, env, timeoutMs, signal, onOutput })` を
 `ctx.step` の中で呼べます(プロセスグループの停止、出力の末尾の記録、`ShellCommandFailed` は同じです)。
+`env` を省略した場合も、ワーカーの `CHIBITEMPO_AUTH_TOKEN` はコマンドに渡されません(必要なら `env` で明示的に渡してください)。
 
 ## Client API
 

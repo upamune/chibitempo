@@ -49,12 +49,15 @@
 # to that account on the next start.
 #
 # Stopping: SIGTERM reaches only chibitempo-shell (KillMode=mixed). It stops
-# polling, lets running steps finish for --shutdown-grace (default 30s), then
-# sends SIGTERM to the process groups of the remaining commands (SIGKILL after
-# each job's killGracePeriod, default 10s) and hands their runs back to the
-# server, which resumes them from the interrupted step. A step interrupted this
-# way does not count as a failed attempt. TimeoutStopSec covers both periods;
-# whatever is left after it is killed together with the unit's cgroup.
+# polling and starting new steps, lets running steps finish for
+# --shutdown-grace (default 30s; a run whose step finished is handed back
+# before its next step), then sends SIGTERM to the process groups of the
+# remaining commands (SIGKILL after each job's killGracePeriod, default 10s)
+# and, once they have exited, hands their runs back to the server, which
+# resumes them from the interrupted step (never while the old command still
+# runs). A step interrupted this way does not count as a failed attempt.
+# TimeoutStopSec covers both periods (plus a few seconds); whatever is left
+# after it is killed together with the unit's cgroup.
 
 [Unit]
 Description=chibitempo shell jobs
@@ -70,10 +73,13 @@ Environment=NODE_ENV=production
 # names, mode 0600, root). systemd hands it to the service as a credential
 # (readable only by the service, under $CREDENTIALS_DIRECTORY = %d), so the
 # token appears neither in the unit, the environment nor `ps`. The commands do
-# not get CHIBITEMPO_AUTH_TOKEN; they do get CHIBITEMPO_AUTH_TOKEN_FILE, so a
-# step can itself run `chibitempo-shell start <job>`. Remove both lines only if
-# the server runs without a token (chibitempo.service without its credential
-# lines), which lets every local user and process start these jobs.
+# not get CHIBITEMPO_AUTH_TOKEN; they do get CHIBITEMPO_AUTH_TOKEN_FILE,
+# CHIBITEMPO_URL and CHIBITEMPO_SHELL_CONFIG (the job file), so a step can
+# itself run `/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell start
+# <job>` (not on PATH), which takes the job's queue and timeout from the same
+# file. Remove both lines only if the server runs without a token
+# (chibitempo.service without its credential lines), which lets every local
+# user and process start these jobs.
 LoadCredential=auth-token:/etc/chibitempo/auth-token
 Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
 Restart=always

@@ -4,6 +4,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Client } from '../client.js';
 import { toMillis } from '../duration.js';
@@ -28,7 +29,7 @@ import {
   type ShellJob,
   type ShellJobsConfig,
 } from './shell-config.js';
-import { waitForShellCommands } from './shell-process.js';
+import { killShellCommands, waitForShellCommands } from './shell-process.js';
 
 /** Exit codes. */
 export const EXIT = {
@@ -44,6 +45,13 @@ export const EXIT = {
   /** `start --wait` was interrupted (the run keeps going). */
   interrupted: 130,
 } as const;
+
+/**
+ * Set by the worker for its commands: the absolute path of its job file.
+ * `start` takes the job's queue and timeout from it when `--config` is not
+ * given, so that a step can start another job of the same file.
+ */
+export const CONFIG_ENV = 'CHIBITEMPO_SHELL_CONFIG';
 
 /** Default number of runs a worker executes at once (per queue). */
 const DEFAULT_CONCURRENCY = 4;
@@ -63,16 +71,18 @@ run:
   -c, --config <file>      job file (JSON)
   --concurrency <n>        runs executing at once, per queue (default ${DEFAULT_CONCURRENCY})
   --prune-schedules        delete schedules of these jobs that the file no longer declares
-  --shutdown-grace <time>  on SIGTERM / SIGINT, let running steps finish this long before
-                           stopping them (default 30s; a second signal stops them at once)
+  --shutdown-grace <time>  on SIGTERM / SIGINT / SIGHUP, let running steps finish this long
+                           (starting no new ones) before stopping them (default 30s; a
+                           second SIGTERM / SIGINT stops them at once, a third kills them)
   --lease <time>           lease duration (default 30s)
   --worker-id <id>         worker id (default <hostname>:<pid>:<random>)
   --log-level <level>      debug, info, warn or error (env CHIBITEMPO_LOG_LEVEL, default info)
   --log-format <format>    text or json (default text)
 
 start <job>:
-  -c, --config <file>      take the job's queue and timeout from this file (and check the input)
-  --queue <queue>          queue of the run (default: from --config, else "default")
+  -c, --config <file>      take the job's queue and timeout from this file (and check the input);
+                           default: env CHIBITEMPO_SHELL_CONFIG (set for the commands of a worker)
+  --queue <queue>          queue of the run (default: from the job file, else "default")
   --input <json>           run input, e.g. '{"env":{"TARGET":"/srv/data"}}'
   -e, --env <KEY=VALUE>    add a variable to the input's env (repeatable)
   --idempotency-key <key>  start at most one run with this key (a second start returns it)
@@ -335,6 +345,7 @@ async function runWorkers(config: ShellJobsConfig, values: Values, io: CliIo): P
     }
   }
   const api = client(values);
+  exportToCommands(values);
   const workerId = values['worker-id'];
   let workers: Worker[];
   try {
@@ -355,22 +366,61 @@ async function runWorkers(config: ShellJobsConfig, values: Values, io: CliIo): P
   } catch (err) {
     throw new UsageError(err instanceof Error ? err.message : String(err));
   }
-  const results = await Promise.allSettled(
-    workers.map((worker) =>
-      worker.run().catch((err: unknown) => {
-        // One queue's worker failed to start (e.g. a schedule was rejected): stop the others too.
-        for (const other of workers) {
-          void other.shutdown();
+  // The workers handle SIGINT / SIGTERM (graceful, then without grace).
+  // Here: SIGHUP (the terminal went away) shuts down gracefully too, a third
+  // signal kills the commands still running, and so does any signal once
+  // the workers have stopped. Without a handler, a signal would end the
+  // process at once, leaving its commands (in sessions of their own)
+  // running with nobody to record their results.
+  let signals = 0;
+  let workersStopped = false;
+  const onSignal = (signal: NodeJS.Signals): void => {
+    signals++;
+    if (!workersStopped && signals < 3) {
+      if (signal === 'SIGHUP') {
+        log.info('received SIGHUP, shutting down gracefully');
+        for (const worker of workers) {
+          void worker.shutdown();
         }
-        throw err;
-      }),
-    ),
-  );
-  // Commands stopped during shutdown get their kill grace period to exit.
-  const left = await waitForShellCommands(killGraceMs + 1_000);
-  if (left > 0) {
-    log.warn('commands still running at exit; killing them', { commands: left });
+      }
+      return;
+    }
+    const killed = killShellCommands();
+    log.warn(`received ${signal}; killing the commands still running`, { commands: killed });
+  };
+  const handled: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const signal of handled) {
+    process.on(signal, onSignal);
   }
+  try {
+    const results = await Promise.allSettled(
+      workers.map((worker) =>
+        worker.run().catch((err: unknown) => {
+          // One queue's worker failed to start (e.g. a schedule was rejected): stop the others too.
+          for (const other of workers) {
+            void other.shutdown();
+          }
+          throw err;
+        }),
+      ),
+    );
+    workersStopped = true;
+    // The workers hand runs back once their commands have exited; wait for
+    // any command that outlived that (up to its kill grace period).
+    const left = await waitForShellCommands(killGraceMs + 1_000);
+    if (left > 0) {
+      log.warn('commands still running at exit; killing them', { commands: left });
+    }
+    return exitCode(results, io);
+  } finally {
+    for (const signal of handled) {
+      process.off(signal, onSignal);
+    }
+  }
+}
+
+/** The exit code of a worker process, from the outcomes of its workers. */
+function exitCode(results: ReadonlyArray<PromiseSettledResult<void>>, io: CliIo): number {
   const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
   if (failure !== undefined) {
     const err = failure.reason;
@@ -378,6 +428,26 @@ async function runWorkers(config: ShellJobsConfig, values: Values, io: CliIo): P
     return err instanceof ApiError || err instanceof ConnectionError ? EXIT.server : EXIT.failed;
   }
   return EXIT.ok;
+}
+
+/**
+ * Makes the worker's connection and job file known to its commands, whose
+ * environment is the worker's (without `CHIBITEMPO_AUTH_TOKEN`): the
+ * `--url` and `--token-file` given as options, and the job file as
+ * `CHIBITEMPO_SHELL_CONFIG`. A step can then run `chibitempo-shell start
+ * <job>` against the same server, and the run gets the job's queue and
+ * timeout.
+ */
+function exportToCommands(values: Values): void {
+  if (values.config !== undefined) {
+    process.env[CONFIG_ENV] = resolve(values.config);
+  }
+  if (values.url !== undefined) {
+    process.env['CHIBITEMPO_URL'] = values.url;
+  }
+  if (values['token-file'] !== undefined) {
+    process.env['CHIBITEMPO_AUTH_TOKEN_FILE'] = resolve(values['token-file']);
+  }
 }
 
 /** `start <job>`: starts a run and, with `--wait`, waits for its result. */
@@ -388,6 +458,18 @@ async function start(name: string, values: Values, io: CliIo): Promise<number> {
     if (job === undefined) {
       throw new UsageError(`${values.config} has no job named ${JSON.stringify(name)}`);
     }
+  } else {
+    // In a command of a worker: the worker's job file, if it has the job
+    // (the job may as well belong to another worker's file).
+    const inherited = process.env[CONFIG_ENV];
+    if (inherited !== undefined && inherited !== '') {
+      job = loadConfig(inherited).jobs.find((j) => j.name === name);
+    }
+  }
+  if (job === undefined && values.queue === undefined) {
+    io.stderr(
+      `chibitempo-shell: no job file (--config) with ${JSON.stringify(name)} and no --queue: the run goes to queue "default", without the job's timeout\n`,
+    );
   }
   const input = startInput(values, job);
   const waitTimeoutMs = duration(values.timeout, 'timeout');

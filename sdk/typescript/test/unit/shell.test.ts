@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { EXIT, jobWorkflow, loadConfig, main } from '../../src/internal/shell-cli.js';
-import { parseJobsConfig } from '../../src/internal/shell-config.js';
+import { CONFIG_ENV, EXIT, jobWorkflow, loadConfig, main } from '../../src/internal/shell-cli.js';
+import { checkInputEnv, parseInputEnv, parseJobsConfig } from '../../src/internal/shell-config.js';
 import { LineSplitter, TailBuffer } from '../../src/internal/shell-process.js';
 import {
   defineShellWorkflow,
@@ -126,6 +126,30 @@ describe('runShellCommand', () => {
     expect(lines.sort()).toEqual(['stderr: oops', 'stdout: hello world']);
   });
 
+  it("withholds the worker's API token from the default environment", async () => {
+    const saved = process.env['CHIBITEMPO_AUTH_TOKEN'];
+    process.env['CHIBITEMPO_AUTH_TOKEN'] = 'worker-secret';
+    try {
+      const inherited = await runShellCommand({
+        run: 'echo "token=$CHIBITEMPO_AUTH_TOKEN"; [ -n "$PATH" ] && echo path',
+      });
+      // The rest of the environment is inherited.
+      expect(inherited.stdoutTail).toBe('token=\npath\n');
+      // An explicit environment is used as given.
+      const explicit = await runShellCommand({
+        run: 'echo "token=$CHIBITEMPO_AUTH_TOKEN"',
+        env: { CHIBITEMPO_AUTH_TOKEN: 'given' },
+      });
+      expect(explicit.stdoutTail).toBe('token=given\n');
+    } finally {
+      if (saved === undefined) {
+        delete process.env['CHIBITEMPO_AUTH_TOKEN'];
+      } else {
+        process.env['CHIBITEMPO_AUTH_TOKEN'] = saved;
+      }
+    }
+  });
+
   it('runs an argument vector without a shell', async () => {
     const result = await runShellCommand({ run: ['printf', '%s|', 'a b', '$HOME', '*'], cwd: dir });
     expect(result.stdoutTail).toBe('a b|$HOME|*|');
@@ -233,6 +257,19 @@ describe('runShellCommand', () => {
     await waitUntil(() => !alive(pidFrom(pidFile)), 'the background process to be killed');
   });
 
+  it('leaves a process detached as documented (setsid -f, streams redirected) running', async () => {
+    const marker = join(dir, 'detached');
+    const result = await runShellCommand({
+      run: `command -v setsid >/dev/null || exit 0; setsid -f sh -c 'sleep 0.3; touch "${marker}"' </dev/null >/dev/null 2>&1 || exit 0; echo detached`,
+    });
+    if (result.stdoutTail !== 'detached\n') {
+      return; // no setsid with -f here
+    }
+    // The step did not wait for it, and it was not killed with the group.
+    expect(result.durationMs).toBeLessThan(250);
+    await waitUntil(() => existsSync(marker), 'the detached process to finish');
+  });
+
   it('lets callers wait for commands still running', async () => {
     const controller = new AbortController();
     const running = runShellCommand({ run: 'sleep 30', signal: controller.signal }).catch(() => 'stopped');
@@ -256,6 +293,35 @@ describe('job files', () => {
     for (const job of config.jobs) {
       expect(jobWorkflow(job).name).toBe(job.name);
     }
+  });
+
+  it('keeps the inputs of the example to plain values', () => {
+    const backup = loadConfig(join(PACKAGE_DIR, 'examples/jobs.json')).jobs[0];
+    const check = (env: Record<string, string>): void => checkInputEnv(env, backup?.inputEnv, 'input.env');
+    check({ KEEP: '30', SOURCE: '/srv/app/uploads' });
+    // KEEP goes into $((...)): bash would run the command in an array subscript.
+    expect(() => check({ KEEP: 'a[$(echo INJECTED >&2)]' })).toThrow('input.env.KEEP: not allowed: the value');
+    // Keeping no archive would delete the one just made.
+    expect(() => check({ KEEP: '0' })).toThrow('input.env.KEEP: not allowed');
+    expect(() => check({ SOURCE: '/etc' })).toThrow('input.env.SOURCE: not allowed');
+    expect(() => check({ SOURCE: '/srv/app/../../etc' })).toThrow('input.env.SOURCE: not allowed');
+  });
+
+  it('checks the input env against the patterns of inputEnv', () => {
+    const allowed = parseInputEnv({ KEEP: '[1-9][0-9]*', NOTE: '' }, 'inputEnv');
+    checkInputEnv({ KEEP: '7', NOTE: 'anything $(at all)' }, allowed, 'input.env');
+    // The pattern must match the whole value.
+    expect(() => checkInputEnv({ KEEP: '7; rm -rf /' }, allowed, 'input.env')).toThrow(
+      'input.env.KEEP: not allowed: the value must match "[1-9][0-9]*" (see inputEnv)',
+    );
+    expect(() => checkInputEnv({ KEEP: '7\n8' }, allowed, 'input.env')).toThrow('input.env.KEEP');
+    expect(() => checkInputEnv({ OTHER: '1' }, allowed, 'input.env')).toThrow(
+      'input.env.OTHER: not allowed: this job takes only KEEP, NOTE from its input',
+    );
+    // Alternatives are anchored as a whole.
+    const either = parseInputEnv({ MODE: 'fast|slow' }, 'inputEnv');
+    checkInputEnv({ MODE: 'slow' }, either, 'input.env');
+    expect(() => checkInputEnv({ MODE: 'slow; id' }, either, 'input.env')).toThrow('input.env.MODE');
   });
 
   it('resolves relative working directories against the file', () => {
@@ -307,6 +373,22 @@ describe('job files', () => {
     ['reserved env', job({ env: { CHIBITEMPO_RUN_ID: 'x' } }), 'jobs[0].env.CHIBITEMPO_RUN_ID: is set by the runner'],
     ['bad inputEnv', job({ inputEnv: 'TARGET' }), 'jobs[0].inputEnv: expected an array of environment variable names'],
     ['bad inputEnv name', job({ inputEnv: ['A B'] }), 'jobs[0].inputEnv[0]: expected an environment variable name'],
+    [
+      'inputEnv pattern of a wrong type',
+      job({ inputEnv: { KEEP: 3 } }),
+      'jobs[0].inputEnv.KEEP: expected a regular expression for the value',
+    ],
+    [
+      'invalid inputEnv pattern',
+      job({ inputEnv: { KEEP: '[0-9' } }),
+      'jobs[0].inputEnv.KEEP: invalid regular expression',
+    ],
+    ['bad inputEnv name in an object', job({ inputEnv: { 'A B': '' } }), 'jobs[0].inputEnv.A B: expected'],
+    [
+      'schedule env not matching its inputEnv pattern',
+      job({ inputEnv: { KEEP: '[0-9]+' }, schedules: [{ cron: '@daily', env: { KEEP: '1 2' } }] }),
+      'jobs[0].schedules[0].env.KEEP: not allowed: the value must match "[0-9]+"',
+    ],
     [
       'schedule env not in inputEnv',
       job({ inputEnv: ['A'], schedules: [{ cron: '@daily', env: { A: '1', B: '2' } }] }),
@@ -470,6 +552,36 @@ describe('chibitempo-shell (no server)', () => {
     const result = await cli('start', 'j', '--url', 'http://127.0.0.1:9');
     expect(result.code).toBe(EXIT.server);
   });
+
+  it("start without a job file says the run goes to queue default; in a worker's command it uses the worker's file", async () => {
+    const unreachable = ['--url', 'http://127.0.0.1:9'];
+    const blind = await cli('start', 'nightly-backup', ...unreachable);
+    expect(blind.stderr).toContain(
+      'no job file (--config) with "nightly-backup" and no --queue: the run goes to queue "default"',
+    );
+    expect((await cli('start', 'nightly-backup', '--queue', 'shell', ...unreachable)).stderr).not.toContain(
+      'no job file',
+    );
+    const saved = process.env[CONFIG_ENV];
+    process.env[CONFIG_ENV] = join(PACKAGE_DIR, 'examples/jobs.json');
+    try {
+      const inWorker = await cli('start', 'nightly-backup', ...unreachable);
+      expect(inWorker.code).toBe(EXIT.server);
+      expect(inWorker.stderr).not.toContain('no job file');
+      // The job's input rules apply.
+      const rejected = await cli('start', 'nightly-backup', '-e', 'KEEP=0', ...unreachable);
+      expect(rejected.code).toBe(EXIT.usage);
+      expect(rejected.stderr).toContain('input.env.KEEP: not allowed');
+      // A job of another file is started as without a file.
+      expect((await cli('start', 'elsewhere', ...unreachable)).stderr).toContain('no job file');
+    } finally {
+      if (saved === undefined) {
+        delete process.env[CONFIG_ENV];
+      } else {
+        process.env[CONFIG_ENV] = saved;
+      }
+    }
+  });
 });
 
 describe('defineShellWorkflow', () => {
@@ -532,7 +644,12 @@ describe('defineShellWorkflow', () => {
       inputEnv: true,
       steps: [{ name: 'a', run: 'echo "$X"' }],
     });
-    h.startWorker([strict, listed, any]);
+    const patterned = defineShellWorkflow({
+      name: 'shell-patterned-env',
+      inputEnv: { TARGET: '/srv/[a-z]+' },
+      steps: [{ name: 'a', run: 'echo "$TARGET"' }],
+    });
+    h.startWorker([strict, listed, any, patterned]);
     await expect((await h.client.start(strict, { env: { GIT_SSH_COMMAND: 'evil' } })).result()).rejects.toThrow(
       'input.env.GIT_SSH_COMMAND: not allowed: this job takes no environment variables from its input',
     );
@@ -542,11 +659,17 @@ describe('defineShellWorkflow', () => {
     const ok = await h.client.start(listed, { env: { TARGET: '/srv' } });
     await ok.result();
     expect(h.server.stepsOf(ok.id)[0]?.output).toMatchObject({ stdoutTail: '/srv\n' });
+    await expect((await h.client.start(patterned, { env: { TARGET: '/etc' } })).result()).rejects.toThrow(
+      'input.env.TARGET: not allowed: the value must match "/srv/[a-z]+"',
+    );
+    const matching = await h.client.start(patterned, { env: { TARGET: '/srv/www' } });
+    await matching.result();
+    expect(h.server.stepsOf(matching.id)[0]?.output).toMatchObject({ stdoutTail: '/srv/www\n' });
     const anything = await h.client.start(any, { env: { X: 'y' } });
     await anything.result();
     expect(h.server.stepsOf(anything.id)[0]?.output).toMatchObject({ stdoutTail: 'y\n' });
     // Nothing ran for the rejected inputs.
-    expect(h.server.callsOf('completeStep')).toHaveLength(2);
+    expect(h.server.callsOf('completeStep')).toHaveLength(3);
     // Schedules are checked when the workflow is defined.
     expect(() =>
       defineShellWorkflow({
@@ -611,6 +734,24 @@ describe('defineShellWorkflow', () => {
     const failing = await h.client.start(strict);
     await expect(failing.result()).rejects.toThrow(/step "required" failed after 1 attempt\(s\): ShellCommandFailed/);
     expect(h.server.stepsOf(failing.id).map((s) => s.key)).toEqual(['required']);
+  });
+
+  it('reports no exit code for a timed-out step, even if the command exited cleanly when stopped', async () => {
+    const wf = defineShellWorkflow({
+      name: 'shell-timeout-summary',
+      retry: { maxAttempts: 1 },
+      steps: [
+        { name: 'slow', timeout: '200ms', continueOnError: true, run: "trap 'exit 0' TERM; sleep 5 & wait" },
+        { name: 'after', run: 'true' },
+      ],
+    });
+    h.startWorker([wf]);
+    const output = (await (await h.client.start(wf)).result()) as ShellWorkflowOutput;
+    expect(output.steps[0]).toMatchObject({ name: 'slow', ok: false, exitCode: null });
+    expect(output.steps[0]?.error).toMatch(/timed out after 200 ms/);
+    // The failure details keep what the command did.
+    const failed = h.server.callsOf('failStep')[0]?.body as { error: { data: Record<string, unknown> } };
+    expect(failed.error.data).toMatchObject({ timedOut: true, exitCode: 0 });
   });
 
   it('takes the steps from the input when it has no fixed ones', async () => {

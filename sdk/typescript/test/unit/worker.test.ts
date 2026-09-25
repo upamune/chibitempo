@@ -270,6 +270,135 @@ describe('graceful shutdown', () => {
     await again.shutdown();
   });
 
+  /** A step function that takes `stopMs` to return once its signal is aborted (like a command in its kill grace). */
+  function slowToStop(events: string[], label: string, stopMs: number) {
+    return ({ signal }: { signal: AbortSignal }): Promise<string> => {
+      events.push(`${label}:start`);
+      return new Promise((_, reject) =>
+        signal.addEventListener('abort', () =>
+          setTimeout(() => {
+            events.push(`${label}:stopped`);
+            reject(signal.reason);
+          }, stopMs),
+        ),
+      );
+    };
+  }
+
+  it('hands a run back only once its stopped step has returned, keeping the lease until then', async () => {
+    const events: string[] = [];
+    const slow = defineWorkflow({ name: 'slow-stop', run: (ctx) => ctx.step('w', slowToStop(events, 'a', 1_500)) });
+    const a = h.startWorker([slow], { shutdownGraceMs: 50 });
+    const handle = await h.client.start(slow);
+    await h.server.until(() => events.includes('a:start'));
+    const other = defineWorkflow({
+      name: 'slow-stop',
+      run: (ctx) =>
+        ctx.step('w', () => {
+          events.push('b:start');
+          return 'b';
+        }),
+    });
+    h.startWorker([other], { workerId: 'b' });
+    // The stop takes longer than the 1 s lease: it is kept alive meanwhile.
+    await a.shutdown();
+    expect(events.slice(0, 2)).toEqual(['a:start', 'a:stopped']);
+    await expect(handle.result()).resolves.toBe('b');
+    expect(events).toEqual(['a:start', 'a:stopped', 'b:start']);
+    expect(h.server.callsOf('releaseRun')).toHaveLength(1);
+    expect(h.server.callsOf('failStep')).toHaveLength(0);
+  });
+
+  it('does not wait longer than stepStopTimeoutMs for a step that ignores its signal', async () => {
+    const wf = defineWorkflow({ name: 'stubborn', run: (ctx) => ctx.step('w', () => new Promise<never>(() => {})) });
+    const worker = h.startWorker([wf], { shutdownGraceMs: 50, stepStopTimeoutMs: 200 });
+    const handle = await h.client.start(wf);
+    await h.server.until(() => worker.activeRuns === 1);
+    const startedAt = Date.now();
+    await worker.shutdown();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(h.server.run(handle.id)).toMatchObject({ status: 'pending', lease_id: null });
+    expect(h.logs).toContainEqual(
+      expect.objectContaining({
+        level: 'warn',
+        message: 'steps still running after the run was stopped; not waiting for them any longer',
+        fields: expect.objectContaining({ steps: ['w'], waited_ms: 200 }),
+      }),
+    );
+  });
+
+  it("keeps a stopped run's concurrency slot until its step has returned", async () => {
+    const events: string[] = [];
+    const wf = defineWorkflow<string>({
+      name: 'one-at-a-time',
+      concurrency: 1,
+      run: (ctx, label) => ctx.step('w', label === 'first' ? slowToStop(events, 'first', 500) : () => 'second'),
+    });
+    h.startWorker([wf]);
+    const first = await h.client.start(wf, 'first');
+    await h.server.until(() => events.includes('first:start'));
+    await first.cancel('enough');
+    const second = await h.client.start(wf, 'second');
+    await expect(second.result()).resolves.toBe('second');
+    expect(events).toEqual(['first:start', 'first:stopped']);
+    // The second run was leased only once the cancelled one had stopped its step.
+    expect(
+      h.logs.findIndex((l) => l.message === 'execution finished' && l.fields?.['run_id'] === first.id),
+    ).toBeLessThan(h.logs.findIndex((l) => l.message === 'run leased' && l.fields?.['run_id'] === second.id));
+  });
+
+  it('starts a run leased again only once the stale execution of it has stopped its step', async () => {
+    const events: string[] = [];
+    let calls = 0;
+    const wf = defineWorkflow({
+      name: 'leased-again',
+      run: (ctx) =>
+        ctx.step('w', async () => {
+          const n = ++calls;
+          events.push(`start:${n}`);
+          // Ignores its signal, like a command in its kill grace period.
+          await delay(600);
+          events.push(`end:${n}`);
+          return n;
+        }),
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await h.server.until(() => events.includes('start:1'));
+    // The lease expires (e.g. heartbeats were lost) and the run is leased to this worker again.
+    h.server.run(handle.id).lease_expires_at = Date.now() - 1;
+    h.server.notifyChange();
+    await expect(handle.result()).resolves.toBe(2);
+    expect(events).toEqual(['start:1', 'end:1', 'start:2', 'end:2']);
+  });
+
+  it('starts no new step once shutdown began: the run is handed back at the step boundary', async () => {
+    const events: string[] = [];
+    const wf = defineWorkflow({
+      name: 'two-steps',
+      async run(ctx) {
+        await ctx.step('one', () => delay(200).then(() => events.push('one')));
+        await ctx.step('two', () => events.push('two'));
+        return 'done';
+      },
+    });
+    const worker = h.startWorker([wf], { shutdownGraceMs: 5_000 });
+    const handle = await h.client.start(wf);
+    await h.server.until(() => worker.activeRuns === 1);
+    const startedAt = Date.now();
+    await worker.shutdown();
+    // Did not wait for the grace period, and step one finished and was recorded.
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(events).toEqual(['one']);
+    expect(h.server.stepsOf(handle.id).map((s) => [s.key, s.status])).toEqual([['one', 'completed']]);
+    expect(h.server.run(handle.id)).toMatchObject({ status: 'pending', lease_id: null });
+    expect(h.server.callsOf('suspendRun')).toHaveLength(0);
+    // The next worker goes on with step two.
+    h.startWorker([wf]);
+    await expect(handle.result()).resolves.toBe('done');
+    expect(events).toEqual(['one', 'two']);
+  });
+
   it('can be shut down before it was started', async () => {
     const worker = new Worker({ client: h.client, workflows: [defineWorkflow({ name: 'x', run: () => 1 })] });
     await worker.shutdown();
@@ -315,10 +444,15 @@ describe('resilience', () => {
 
   it('retries a hung heartbeat before the leases expire', async () => {
     let heartbeats = 0;
+    // Held here: a `Request`'s signal follows the caller's only through a weak
+    // reference, so a hung request nothing else refers to could be garbage
+    // collected before its timeout aborts it, and then it would never settle.
+    const hung: Request[] = [];
     // The second heartbeat request never gets an answer.
     const fetchWithHungHeartbeat: typeof fetch = (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       if (new URL(request.url).pathname === '/v1/worker/heartbeat' && ++heartbeats === 2) {
+        hung.push(request);
         return new Promise((_, reject) =>
           request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true }),
         );

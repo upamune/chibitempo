@@ -51,6 +51,35 @@ export interface ExecutionOptions {
   readonly userLogger: Logger;
   /** Source of randomness for retry jitter (tests inject a fixed one). */
   readonly random?: () => number;
+  /**
+   * After the execution was stopped, how long to wait at most for step
+   * functions still running (see {@link Execution.abort}). Default
+   * {@link DEFAULT_STEP_STOP_TIMEOUT_MS}.
+   */
+  readonly stepStopTimeoutMs?: number;
+}
+
+/** Default of {@link ExecutionOptions.stepStopTimeoutMs}. */
+export const DEFAULT_STEP_STOP_TIMEOUT_MS = 15_000;
+
+/**
+ * How long the step functions of a workflow may take to return once their
+ * signal was aborted, where the workflow knows (e.g. a shell workflow: its
+ * commands' kill grace period plus a margin). For runs of such a workflow,
+ * the worker waits up to this long, or its own `stepStopTimeoutMs` if that
+ * is longer, before it gives a stopped run's slot to another run or hands
+ * the run back.
+ */
+const stepStopTimeouts = new WeakMap<AnyWorkflow, number>();
+
+/** Declares how long the step functions of `workflow` take to stop (see {@link stepStopTimeouts}). */
+export function setStepStopTimeout(workflow: AnyWorkflow, ms: number): void {
+  stepStopTimeouts.set(workflow, ms);
+}
+
+/** The time declared with {@link setStepStopTimeout}, if any. */
+export function stepStopTimeoutOf(workflow: AnyWorkflow): number | undefined {
+  return stepStopTimeouts.get(workflow);
 }
 
 /**
@@ -190,6 +219,7 @@ export class Execution {
   private readonly userLogger: Logger;
   private readonly random: () => number;
   private readonly serverTimeMs: number;
+  private readonly stepStopTimeoutMs: number;
 
   /** Recorded steps by key (updated with every server response). */
   private readonly steps = new Map<string, Step>();
@@ -216,6 +246,20 @@ export class Execution {
    */
   private state: 'running' | 'finishing' | 'done' = 'running';
   private terminating = false;
+  /**
+   * Set when the worker shuts down: steps that are not running yet are not
+   * started; once nothing else is going on, the run is handed back instead
+   * (see {@link drain}).
+   */
+  private draining = false;
+  /** Branches waiting for a step that was not started because of {@link draining}. */
+  private heldSteps = 0;
+  /** Step functions running (by call id: step key), including ones whose result is no longer awaited. */
+  private readonly stepFunctions = new Map<number, string>();
+  private stepFunctionIds = 0;
+  private stepFunctionWaiters: Array<() => void> = [];
+  /** `true` while the stopped execution still holds the run's lease (it is releasing the run). */
+  private releasing = false;
   private activity = 0;
   private blocked = 0;
   /** Bumped on every change of `activity` / `blocked` / deliveries; used by the idle check. */
@@ -269,6 +313,7 @@ export class Execution {
     this.log = options.logger;
     this.userLogger = options.userLogger;
     this.random = options.random ?? Math.random;
+    this.stepStopTimeoutMs = options.stepStopTimeoutMs ?? DEFAULT_STEP_STOP_TIMEOUT_MS;
     this.serverTimeMs = Date.parse(options.task.server_time);
     for (const step of options.task.steps) {
       this.steps.set(step.key, step);
@@ -294,11 +339,29 @@ export class Execution {
     return this.state === 'done';
   }
 
+  /** Resolves like {@link run} once the execution has finished (never rejects). */
+  get finished(): Promise<ExecutionOutcome> {
+    return this.done;
+  }
+
+  /**
+   * `true` while the lease must be kept alive: the execution runs, or it was
+   * stopped and hands the run back once its step functions have returned.
+   */
+  get holdsLease(): boolean {
+    return this.state !== 'done' || this.releasing;
+  }
+
   /**
    * Starts the workflow function. Resolves once the run has been completed,
-   * failed or suspended, or the execution was aborted. Never rejects.
+   * failed or suspended, or the execution was aborted and its step functions
+   * have returned (see {@link abort}). Never rejects.
    */
   run(): Promise<ExecutionOutcome> {
+    if (this.state === 'done') {
+      // Aborted before it started.
+      return this.done;
+    }
     const ctx = this.createContext();
     let result: Promise<unknown>;
     try {
@@ -316,31 +379,96 @@ export class Execution {
   /**
    * Discards the execution: aborts workflow and step signals and in-flight API
    * calls. Makes no further API calls. Idempotent.
+   *
+   * A step function still running gets an aborted `signal`, but may take a
+   * while to stop (a shell command gets its kill grace period). The
+   * execution finishes (the promise of {@link run} resolves, which frees
+   * its slot in the worker) only once they have returned, or after
+   * `stepStopTimeoutMs`: so that a step is not started again, by this
+   * worker, while the attempt it replaces is still running.
    */
   abort(reason: unknown): void {
+    this.stop(reason);
+  }
+
+  /**
+   * Aborts the execution because the worker shuts down and hands the run back
+   * to the server (`releaseRun`) so another worker can resume it right away:
+   * once its step functions have returned (see {@link abort}), keeping the
+   * lease until then, so that no other worker starts a step while the
+   * attempt it replaces is still running. Resolves once the execution has
+   * finished (also one that was stopped otherwise before).
+   */
+  async shutdown(): Promise<void> {
+    this.stop(new WorkerShutdownError(), () => this.release(0));
+    await this.done;
+  }
+
+  /**
+   * The worker shuts down: from now on, steps that would start (a new step,
+   * or the due retry of one) are not started; their branches wait. Steps
+   * already running finish and are recorded. Once nothing else is going on,
+   * a run with such a waiting branch is handed back to the server (so that
+   * the next worker starts the step) instead of being suspended.
+   */
+  drain(): void {
+    this.draining = true;
+    // A branch may already be waiting for a step that was not started.
+    this.scheduleIdleCheck();
+  }
+
+  /**
+   * Stops the execution (see {@link abort}); once its step functions have
+   * returned, runs `release` (the lease is kept alive meanwhile) and
+   * resolves {@link done}.
+   */
+  private stop(reason: unknown, release?: () => Promise<void>): void {
     if (this.state === 'done') {
       return;
     }
     this.log.debug('execution aborted', { reason: reason instanceof Error ? reason.message : String(reason) });
     this.state = 'done';
+    this.releasing = release !== undefined;
     this.ctxController.abort(reason);
     this.lifeController.abort(reason);
     this.deliveries.clear();
     this.externalWaits.clear();
     this.flushActivityWaiters();
-    this.resolveDone('aborted');
+    void (async () => {
+      try {
+        await this.stepFunctionsReturned();
+        await release?.();
+      } finally {
+        this.releasing = false;
+        this.resolveDone('aborted');
+      }
+    })();
   }
 
   /**
-   * Aborts the execution because the worker shuts down and hands the run back
-   * to the server (`releaseRun`) so another worker can resume it right away.
+   * Resolves once no step function of this execution is running, or after
+   * `stepStopTimeoutMs` (logging the steps still running).
    */
-  async shutdown(): Promise<void> {
-    if (this.state === 'done') {
-      return;
+  private stepFunctionsReturned(): Promise<void> {
+    if (this.stepFunctions.size === 0) {
+      return Promise.resolve();
     }
-    this.abort(new WorkerShutdownError());
-    await this.release(0);
+    this.log.debug('waiting for running steps to stop', { steps: [...this.stepFunctions.values()] });
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        this.stepFunctionWaiters = this.stepFunctionWaiters.filter((w) => w !== done);
+        this.log.warn('steps still running after the run was stopped; not waiting for them any longer', {
+          steps: [...this.stepFunctions.values()],
+          waited_ms: this.stepStopTimeoutMs,
+        });
+        resolve();
+      }, this.stepStopTimeoutMs);
+      this.stepFunctionWaiters.push(done);
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -416,6 +544,11 @@ export class Execution {
           return BLOCKED;
         }
         attempt = recorded.attempts + 1;
+      }
+      if (this.draining) {
+        // Not started: the run is handed back once nothing else is going on.
+        this.heldSteps++;
+        return BLOCKED;
       }
       return this.executeStep(stepKey, attempt, policy, timeoutMs, fn);
     });
@@ -702,8 +835,22 @@ export class Execution {
       idempotencyKey: `${this.runId}:${stepKey}`,
     };
     let cancelTimer: (() => void) | undefined;
+    const id = ++this.stepFunctionIds;
+    this.stepFunctions.set(id, stepKey);
+    const returned = (): void => {
+      this.stepFunctions.delete(id);
+      if (this.stepFunctions.size === 0) {
+        const waiters = this.stepFunctionWaiters;
+        this.stepFunctionWaiters = [];
+        for (const wake of waiters) {
+          wake();
+        }
+      }
+    };
     try {
       const work = (async () => fn(stepContext))();
+      // Tracked until the function really returns, also past a timeout.
+      work.then(returned, returned);
       if (timeoutMs === undefined) {
         return { ok: true, value: await work };
       }
@@ -1160,6 +1307,13 @@ export class Execution {
   }
 
   private async suspend(): Promise<void> {
+    if (this.heldSteps > 0) {
+      // A step was not started because the worker shuts down: hand the run
+      // back rather than suspending it, so the next worker starts the step.
+      this.log.info('stopped at a step boundary for shutdown; handing the run back');
+      this.stop(new WorkerShutdownError(), () => this.release(0));
+      return;
+    }
     this.state = 'finishing';
     this.terminating = true;
     try {
@@ -1260,11 +1414,11 @@ export class Execution {
       return;
     }
     this.log.error('abandoning execution; the run will be retried', { reason });
-    this.abort(new Error(`execution abandoned: ${reason}`));
-    await this.release(ABANDON_RELEASE_DELAY_MS);
+    this.stop(new Error(`execution abandoned: ${reason}`), () => this.release(ABANDON_RELEASE_DELAY_MS));
+    await this.done;
   }
 
-  /** Best-effort `releaseRun` after the execution was aborted. */
+  /** Best-effort `releaseRun` after the execution was stopped. */
   private async release(delayMs: number): Promise<void> {
     try {
       await this.transport.call(

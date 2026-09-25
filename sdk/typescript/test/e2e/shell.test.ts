@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -16,9 +16,14 @@ class ShellWorker {
   private readonly exited: Promise<number | null>;
   private output = '';
 
-  constructor(serverUrl: string, config: string, args: readonly string[] = []) {
+  constructor(
+    serverUrl: string,
+    config: string,
+    args: readonly string[] = [],
+    env: Readonly<Record<string, string>> = {},
+  ) {
     this.child = spawn(process.execPath, [CLI, '--config', config, '--lease', '1s', ...args], {
-      env: { ...process.env, CHIBITEMPO_URL: serverUrl, CHIBITEMPO_LOG_LEVEL: 'info' },
+      env: { ...process.env, CHIBITEMPO_URL: serverUrl, CHIBITEMPO_LOG_LEVEL: 'info', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     this.child.stdout?.on('data', (d: Buffer) => {
@@ -34,12 +39,32 @@ class ShellWorker {
     return this.output;
   }
 
+  /** Sends `signal` (without waiting for anything). */
+  send(signal: NodeJS.Signals): void {
+    this.child.kill(signal);
+  }
+
   /** Sends `signal` and waits for the process to exit; returns the exit code. */
   async kill(signal: NodeJS.Signals): Promise<number | null> {
     if (this.child.exitCode === null && this.child.signalCode === null) {
       this.child.kill(signal);
     }
     return this.exited;
+  }
+}
+
+/** `true` while a process with this pid exists and has not terminated (is no zombie). */
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z';
+  } catch {
+    return false;
   }
 }
 
@@ -71,8 +96,12 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
   let side: string;
   const workers: ShellWorker[] = [];
 
-  function worker(config: string, args: readonly string[] = []): ShellWorker {
-    const w = new ShellWorker(server.url, config, args);
+  function worker(
+    config: string,
+    args: readonly string[] = [],
+    env: Readonly<Record<string, string>> = {},
+  ): ShellWorker {
+    const w = new ShellWorker(server.url, config, args, env);
     workers.push(w);
     return w;
   }
@@ -285,6 +314,129 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     const again = await cli(server.url, ['start', 'e2e-greet', '--idempotency-key', 'greet-once', '--wait']);
     expect(again.code).toBe(0);
     expect(again.stderr).toContain('waiting for existing run');
+  });
+
+  it('lets a step start another job of the same file, on its queue, with the connection the worker was given', async () => {
+    const config = jobFile([
+      {
+        name: 'e2e-parent',
+        queue: 'e2e-shell-queue',
+        steps: [
+          {
+            name: 'start-child',
+            // No --config, --queue or --url: all come from the worker.
+            run: [process.execPath, CLI, 'start', 'e2e-child', '-e', 'WHO=parent', '--wait', '--timeout', '20s'],
+          },
+        ],
+      },
+      {
+        name: 'e2e-child',
+        queue: 'e2e-shell-queue',
+        timeout: '1h',
+        inputEnv: { WHO: '[a-z]+' },
+        steps: [{ name: 'greet', run: 'echo "child of $WHO" >> "$SIDE/log"' }],
+      },
+    ]);
+    // The worker gets its server by option only (the environment points nowhere).
+    worker(config, ['--url', server.url], { CHIBITEMPO_URL: 'http://127.0.0.1:9' });
+    const started = await cli(server.url, ['start', 'e2e-parent', '--config', config, '--wait', '--timeout', '30s']);
+    expect(started.code, started.stderr).toBe(0);
+    expect(lines()).toEqual(['child of parent']);
+    const children = await client.runs.list({ workflow: 'e2e-child' });
+    expect(children.items.map((r) => [r.queue, r.status])).toEqual([['e2e-shell-queue', 'completed']]);
+  });
+
+  it('hands a stopped step to another worker only once its command has exited', async () => {
+    const config = jobFile([
+      {
+        name: 'e2e-overlap',
+        killGracePeriod: '2s',
+        steps: [
+          {
+            name: 'work',
+            // Ignores SIGTERM: it ends only with the SIGKILL after the kill grace period.
+            run: 'echo "start $$" >> "$SIDE/log"; if [ -f "$SIDE/release" ]; then exit 0; fi; trap \'\' TERM; sleep 60 & wait',
+          },
+        ],
+      },
+    ]);
+    const a = worker(config, ['--shutdown-grace', '200ms']);
+    const handle = client.getHandle<unknown>((await cli(server.url, ['start', 'e2e-overlap'])).stdout.trim());
+    await waitFor(() => lines().length === 1, 20_000, 'the step to start on worker A');
+    const first = Number(lines()[0]?.split(' ')[1]);
+    worker(config);
+    writeFileSync(join(side, 'release'), '');
+    const stoppedAt = Date.now();
+    const stopping = a.kill('SIGTERM');
+    await waitFor(() => lines().length === 2, 20_000, 'the step to start again on worker B');
+    // Not before A's command was gone (SIGKILL after its 2 s kill grace period).
+    expect(isRunning(first)).toBe(false);
+    expect(Date.now() - stoppedAt).toBeGreaterThanOrEqual(1_900);
+    expect(await stopping).toBe(0);
+    await expect(handle.result({ timeout: '30s' })).resolves.toMatchObject({ steps: [{ name: 'work', ok: true }] });
+  });
+
+  it('starts no new step after SIGTERM: the run is handed back at the step boundary', async () => {
+    const config = jobFile([
+      {
+        name: 'e2e-boundary',
+        steps: [
+          { name: 'one', run: 'echo one-start >> "$SIDE/log"; sleep 1; echo one >> "$SIDE/log"' },
+          { name: 'two', run: 'echo two >> "$SIDE/log"' },
+        ],
+      },
+    ]);
+    const first = worker(config, ['--shutdown-grace', '20s']);
+    const handle = client.getHandle<unknown>((await cli(server.url, ['start', 'e2e-boundary'])).stdout.trim());
+    await waitFor(() => lines().includes('one-start'), 20_000, 'step one to start');
+    const stoppedAt = Date.now();
+    expect(await first.kill('SIGTERM')).toBe(0);
+    // Step one finished and was recorded; step two was not started, and the
+    // worker did not wait for the grace period.
+    expect(Date.now() - stoppedAt).toBeLessThan(10_000);
+    expect(lines()).toEqual(['one-start', 'one']);
+    expect((await client.runs.steps(handle.id)).map((s) => [s.key, s.status])).toEqual([['one', 'completed']]);
+    expect((await handle.describe()).status).toBe('pending');
+    worker(config);
+    await expect(handle.result({ timeout: '30s' })).resolves.toMatchObject({ steps: [{ ok: true }, { ok: true }] });
+    expect(lines()).toEqual(['one-start', 'one', 'two']);
+  });
+
+  it('kills the commands on a third signal, and shuts down gracefully on SIGHUP', async () => {
+    const config = jobFile([
+      {
+        name: 'e2e-stubborn',
+        killGracePeriod: '60s',
+        steps: [{ name: 'work', run: 'echo $$ >> "$SIDE/pids"; trap \'\' TERM; sleep 120 & wait' }],
+      },
+      {
+        name: 'e2e-hangup',
+        steps: [{ name: 'work', run: 'echo $$ >> "$SIDE/hangup-pid"; sleep 120' }],
+      },
+    ]);
+    const pids = (): number[] => readLines(join(side, 'pids')).map(Number);
+    const stubborn = worker(config, ['--shutdown-grace', '100ms']);
+    const stubbornRun = (await cli(server.url, ['start', 'e2e-stubborn'])).stdout.trim();
+    await waitFor(() => pids().length === 1, 20_000, 'the stubborn command to start');
+    stubborn.send('SIGINT');
+    await new Promise((r) => setTimeout(r, 300));
+    stubborn.send('SIGINT');
+    await new Promise((r) => setTimeout(r, 300));
+    const killedAt = Date.now();
+    expect(await stubborn.kill('SIGINT')).toBe(0);
+    // Not after the 60 s kill grace period, and nothing is left behind.
+    expect(Date.now() - killedAt).toBeLessThan(10_000);
+    expect(isRunning(pids()[0] ?? 0)).toBe(false);
+    expect(stubborn.log).toContain('killing the commands still running');
+    await client.runs.cancel(stubbornRun, 'test over');
+
+    const hangup = worker(config);
+    await cli(server.url, ['start', 'e2e-hangup']);
+    const hangupPid = (): number => Number(readLines(join(side, 'hangup-pid'))[0] ?? 0);
+    await waitFor(() => hangupPid() > 0, 20_000, 'the second command to start');
+    expect(await hangup.kill('SIGHUP')).toBe(0);
+    expect(hangup.log).toContain('received SIGHUP, shutting down gracefully');
+    expect(isRunning(hangupPid())).toBe(false);
   });
 
   it('hands a running step back on SIGTERM and finishes it after a restart', async () => {

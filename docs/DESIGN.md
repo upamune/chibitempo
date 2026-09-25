@@ -293,6 +293,29 @@ its result — or its failed attempt — is recorded), then calls `completeRun` 
 `failRun`. A signal wait or child run still blocked at that point is simply
 abandoned (the run's children are cancelled by `complete_run` / `fail_run`).
 
+When an execution is discarded (the run was cancelled, its lease was lost,
+the worker shuts down, an unexpected server response), step functions still
+running get an aborted `AbortSignal` but may take a while to return (a shell
+command gets its kill grace period). The execution counts as finished — its
+slot in the worker and in its workflow's `concurrency` is given to another
+run, and a run leased to the worker again starts executing — only once they
+have returned, or after the worker's `stepStopTimeoutMs` (default 15 s;
+shell workflows raise it for their runs to `killGracePeriod` + 3 s). On
+shutdown the run is released only then, and its lease is heartbeated
+meanwhile: so that the same step is not started again, by this or another
+worker, while the attempt it replaces is still running. (A step function
+that outlives the bound, or a `ctx.step` `timeout` whose function ignores
+its signal, can still overlap a retry; step functions must honour their
+signal.)
+
+Once a worker shuts down, its executions start no new steps: a step that
+would start (a new one, or the due retry of one) is not started and its
+branch waits. Steps already running finish and are recorded. When nothing
+else is going on (the idle condition above) and such a branch exists, the
+run is released (`releaseRun`) instead of suspended, so the next worker
+starts that step at once. Sleeps, signal waits and child runs still suspend
+the run as usual.
+
 A step whose output the server rejects with `413 payload_too_large` (the
 request exceeds `--max-body-bytes`, or the output would grow the run's history
 beyond `--max-history-bytes`, see `complete_step`) is failed at once, without
@@ -909,7 +932,11 @@ handlers.
     at most 128 connections per client, idle connections closed after 5 s,
     i.e. before the server's 15 s idle timeout, and unref'd so they never
     keep the process alive; bodies are read completely before the response
-    is handed on). The built-in `fetch` (undici) costs several times the CPU
+    is handed on). A connection whose response arrived before the request
+    body was completely sent, or that answered 413 / 408, is not reused:
+    the server closes it without reading the rest of the body, and a write
+    failing after the response (EPIPE) is ignored rather than thrown as an
+    uncaught exception. The built-in `fetch` (undici) costs several times the CPU
     and short-lived memory per request, which dominated a worker's cost.
     Other runtimes use `globalThis.fetch`.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
@@ -977,7 +1004,7 @@ handlers.
     A run without input stores `null` (as does an explicit `null` input);
     the executor hands `undefined` to `run` and `ctx.input` for it, matching
     an optional input (`input?: T`).
-  * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, workerId?, logger?, handleSignals?, pruneSchedules? })`
+  * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, stepStopTimeoutMs?, workerId?, logger?, handleSignals?, pruneSchedules? })`
     with `run()` / `shutdown()`: one poll loop requesting `min(free slots)` tasks
     and per-workflow `max_tasks` for workflow-level concurrency. A poll in
     flight is never aborted to change its request (the server may already
@@ -987,8 +1014,11 @@ handlers.
     loop every `leaseMs / 3` for all active leases (`leaseMs`, default 30 s,
     is always sent as `lease_ms`, so the server's `--lease-timeout` default
     does not apply to SDK workers); graceful shutdown on
-    SIGINT/SIGTERM (stop polling, wait up to `shutdownGraceMs` for runs, then
-    abort their `AbortSignal`s and `releaseRun` whatever is left; finally,
+    SIGINT/SIGTERM (stop polling and starting new steps (§3), wait up to
+    `shutdownGraceMs` for runs, then abort their `AbortSignal`s and
+    `releaseRun` whatever is left once its step functions have returned
+    (bounded by `stepStopTimeoutMs`, §3; the leases are heartbeated
+    meanwhile); a second signal skips the rest of the grace period; finally,
     with the polls aborted, `deregisterWorker` with a 2 s timeout, best
     effort, logging released runs at info); upserts declared schedules on
     start. A worker polling a queue other than `default` warns at start
@@ -1028,8 +1058,12 @@ handlers.
       bring steps, and its `env` may set only the variables named in
       `inputEnv` (default none; `true`: any), since variables like `PATH`,
       `LD_PRELOAD`, `BASH_ENV` or `GIT_SSH_COMMAND` make a fixed command run
-      anything; without fixed steps every run brings its own (whoever can
-      start runs can then run any command on the worker). A step is
+      anything. `inputEnv` is a list of names or an object mapping names to
+      regular expressions (JavaScript syntax, `u` flag) that the whole value
+      must match (`""`: any value): values reach the commands verbatim, and
+      e.g. bash evaluates a variable inside `$((...))` as an expression that
+      can run commands. Without fixed steps every run brings its own
+      (whoever can start runs can then run any command on the worker). A step is
       `{ name, run, cwd?, env?, timeout?, retry?, continueOnError? }`:
       `run` is a string for `/bin/sh -c` or an argument vector executed
       directly; `name` is the step key (1-512 characters, unique). Options,
@@ -1040,7 +1074,9 @@ handlers.
       command in a new session and process group (`setsid`), with stdin
       `/dev/null` and stdout / stderr piped; their lines are logged at
       `info` with `step` and `stream` fields (lines longer than 8192
-      characters are split), and the last `outputTailBytes` (4096) bytes of
+      characters are split; the console logger's text format writes control
+      characters other than tab as `\xNN`, so output cannot forge log lines
+      or send escape sequences to a terminal), and the last `outputTailBytes` (4096) bytes of
       each, cut at a UTF-8 character boundary, are kept. Exit code 0: the
       step output is `{ exitCode, durationMs, stdoutTail, stderrTail }`.
       Otherwise the attempt fails with `ShellCommandFailed` (name
@@ -1048,9 +1084,15 @@ handlers.
       last stderr line, `data: { exitCode, signal, timedOut, durationMs,
       stdoutTail, stderrTail, code? }`), which the retry policy retries.
       When the command exits, whatever it left running in its process group
-      is killed with SIGKILL (processes that start their own session, such
-      as daemons, are not in it); the output pipes are then read to the end
-      (or closed after 2 s if a process outside the group holds them).
+      is killed with SIGKILL (processes that have moved to a session of
+      their own by then are not in it); the output pipes are then read to
+      the end (or closed after 2 s if a process outside the group holds
+      them, which then dies of SIGPIPE on its next write). A process meant to
+      outlive its step must therefore be detached in the foreground with all
+      standard streams redirected (`setsid -f cmd </dev/null >/dev/null
+      2>&1`: with `setsid cmd &` the shell may exit, and the group be killed,
+      before `setsid` has left it), or better be started by the service
+      manager.
     * The step `timeout` is enforced inside the step function, not by
       `ctx.step`: SIGTERM to the process group, SIGKILL after
       `killGracePeriod` (default 10 s), and the attempt fails
@@ -1058,12 +1100,18 @@ handlers.
       overlaps the attempt it replaces. The step's `AbortSignal`
       (cancellation, lost lease, worker shutdown) stops the command the same
       way; the step function then rejects with the signal's reason, which
-      the executor does not record as a failed attempt. When the process
-      exits, the process groups of commands still running are killed
-      (`SIGKILL`, from an `exit` handler).
+      the executor does not record as a failed attempt. The executor waits
+      for the step function to return (§3; a shell workflow declares
+      `killGracePeriod` + 3 s as its runs' `stepStopTimeoutMs`) before it
+      reuses the run's slot or releases the run, so a stopped command and a
+      new attempt of its step never run at once. When the process exits,
+      the process groups of commands still running are killed (`SIGKILL`,
+      from an `exit` handler; `killShellCommands()` does the same).
     * Environment: the worker's own without `CHIBITEMPO_AUTH_TOKEN`
       (`CHIBITEMPO_URL` and `CHIBITEMPO_AUTH_TOKEN_FILE` stay, so a step can
-      start other jobs), then `env` of the definition, of the step and of
+      start other jobs; `chibitempo-shell` sets them from its `--url` /
+      `--token-file` options too, and `CHIBITEMPO_SHELL_CONFIG` to the
+      absolute path of its job file), then `env` of the definition, of the step and of
       the run input (later ones win), then `CHIBITEMPO_RUN_ID`,
       `CHIBITEMPO_WORKFLOW`, `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` and
       `CHIBITEMPO_IDEMPOTENCY_KEY` (`<run id>:<step key>`), which cannot be
@@ -1073,7 +1121,9 @@ handlers.
       unless it has `continueOnError`, then the next step runs. The run
       output is `{ steps: [{ name, ok, exitCode, durationMs, error? }] }`.
       `runShellCommand(options)` (the step body) and
-      `waitForShellCommands(ms)` are exported for use in own workflows.
+      `waitForShellCommands(ms)` are exported for use in own workflows;
+      without an explicit `env`, `runShellCommand` also withholds
+      `CHIBITEMPO_AUTH_TOKEN` from the command.
     * `chibitempo-shell [run] --config <file>` runs a worker for the jobs of
       a JSON file `{ env?, jobs: [...] }`; a job is `{ name, description?,
       queue?, concurrency?, timeout?, retry?, env?, inputEnv?, cwd?,
@@ -1092,14 +1142,21 @@ handlers.
       `--log-format` map onto the worker options; `--url`, `--token`,
       `--token-file` default to `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`,
       `CHIBITEMPO_AUTH_TOKEN_FILE`. SIGINT / SIGTERM shut down like the
-      Worker; afterwards the command waits for stopped commands to exit (up
-      to the longest `killGracePeriod` + 1 s). Schedules of jobs removed
+      Worker (no new steps; runs are handed back once their commands have
+      exited), and so does SIGHUP; a third signal, or any signal after the
+      workers have stopped, kills the commands still running (`SIGKILL`),
+      so that none is left behind without a process to record its result.
+      After the workers have stopped, the command waits for any command
+      still running (up to the longest `killGracePeriod` + 1 s). Schedules of jobs removed
       from the file are not pruned (they start runs of a workflow nobody
       polls): delete them with `client.schedules.delete()`.
     * `chibitempo-shell start <job> [--config file] [--queue q] [--input
       json] [-e KEY=VALUE]... [--idempotency-key k] [--wait [--timeout t]]`
-      starts a run (queue and timeout from the job file when given, which
-      also checks the input); it prints the run id, or with `--wait` the
+      starts a run (queue and timeout from the job file, which also checks
+      the input; the file defaults to `CHIBITEMPO_SHELL_CONFIG`, so a step
+      starting another job of its worker's file needs no options, and a job
+      missing from that file is started as without one; without a job file
+      and `--queue` the run goes to `default`, with a warning on stderr); it prints the run id, or with `--wait` the
       run output as JSON. Exit codes: 0 success, 1 run failed or cancelled
       (or the worker failed), 2 invalid usage or job file, 3 server error
       or unreachable, 124 `--wait` timed out, 130 `--wait` interrupted (the

@@ -28,9 +28,11 @@
 
 import { type Duration, toMillis } from './duration.js';
 import { StepFailedError } from './errors.js';
+import { setStepStopTimeout } from './internal/execution.js';
 import {
   checkInputEnv,
   expectObject,
+  type InputEnv,
   parseDuration,
   parseEnv,
   parseInputEnv,
@@ -42,14 +44,17 @@ import {
 import {
   DEFAULT_KILL_GRACE_MS,
   DEFAULT_TAIL_BYTES,
+  inheritedEnv,
+  PIPE_DRAIN_MS,
   runShellCommand,
   type ShellCommandFailure,
 } from './internal/shell-process.js';
 import type { RetryPolicy } from './retry.js';
 import { defineWorkflow, type ScheduleDefinition, type WorkflowContext, type WorkflowDefinition } from './workflow.js';
 
-export { ShellConfigError } from './internal/shell-config.js';
+export { type InputEnv, ShellConfigError } from './internal/shell-config.js';
 export {
+  killShellCommands,
   runningShellCommands,
   runShellCommand,
   ShellCommandFailed,
@@ -145,14 +150,20 @@ export interface ShellWorkflowOptions {
   /** Environment variables of every step (over the worker's environment). */
   readonly env?: Readonly<Record<string, string>>;
   /**
-   * With fixed `steps`: the variables a run's input (`env`) may set, or
-   * `true` for any. Default: none. Whoever can start runs chooses the input,
-   * and variables such as `PATH`, `LD_PRELOAD`, `BASH_ENV` or
-   * `GIT_SSH_COMMAND` can make a fixed command run anything, so list only
-   * plain parameters. A run whose input sets another variable fails.
+   * With fixed `steps`: the variables a run's input (`env`) may set, as a
+   * list of names, or as an object mapping each name to a regular expression
+   * (JavaScript syntax) that its whole value must match (`""`: any value);
+   * or `true` for any variable. Default: none. Whoever can start runs
+   * chooses the input, and variables such as `PATH`, `LD_PRELOAD`,
+   * `BASH_ENV` or `GIT_SSH_COMMAND` can make a fixed command run anything, so
+   * list only plain parameters. Their values reach the commands verbatim:
+   * give them a pattern (e.g. `{ KEEP: "[0-9]{1,3}" }`), quote them in the
+   * command, and never use them in `$((...))` (bash evaluates the value as an
+   * expression, which can run commands), `eval` or unquoted. A run whose
+   * input sets another variable, or a value that does not match, fails.
    * (Without fixed steps, the input chooses the commands anyway.)
    */
-  readonly inputEnv?: readonly string[] | true;
+  readonly inputEnv?: InputEnv;
   /** Working directory of every step. Default: the worker's current directory. */
   readonly cwd?: string;
   /** Time between SIGTERM and SIGKILL when a command is stopped. Default `"10s"`. */
@@ -162,13 +173,6 @@ export interface ShellWorkflowOptions {
   /** Log every output line of the commands at info level (with the step name). Default `true`. */
   readonly logOutput?: boolean;
 }
-
-/**
- * Environment variables the worker's process has but commands do not get:
- * the worker's own credentials. (`CHIBITEMPO_AUTH_TOKEN_FILE` and
- * `CHIBITEMPO_URL` stay, so a step can start other jobs.)
- */
-const WITHHELD_ENV = ['CHIBITEMPO_AUTH_TOKEN'];
 
 /**
  * Defines a workflow whose steps are shell commands. Each step runs as a
@@ -229,7 +233,7 @@ export function defineShellWorkflow(
     }
   });
 
-  return defineWorkflow<ShellWorkflowInput | undefined, ShellWorkflowOutput>({
+  const workflow = defineWorkflow<ShellWorkflowInput | undefined, ShellWorkflowOutput>({
     name: options.name,
     ...(options.queue === undefined ? {} : { queue: options.queue }),
     ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
@@ -272,7 +276,8 @@ export function defineShellWorkflow(
           summaries.push({
             name: step.name,
             ok: false,
-            exitCode: typeof data.exitCode === 'number' ? data.exitCode : null,
+            // A timed-out command's own exit code (e.g. 0 from a SIGTERM trap) is no result.
+            exitCode: typeof data.exitCode === 'number' && data.timedOut !== true ? data.exitCode : null,
             durationMs: typeof data.durationMs === 'number' ? data.durationMs : null,
             error: `${err.info.name}: ${err.info.message}`,
           });
@@ -281,13 +286,21 @@ export function defineShellWorkflow(
       return { steps: summaries };
     },
   });
+  // A stopped command gets its kill grace period (and its pipes a moment to
+  // drain) before its step function returns: the worker waits that long
+  // before the run's slot is reused or the run handed back.
+  setStepStopTimeout(workflow, killGraceMs + PIPE_DRAIN_MS + STOP_MARGIN_MS);
+  return workflow;
 }
+
+/** Added to the time a stopped command may take to exit (see `setStepStopTimeout`). */
+const STOP_MARGIN_MS = 1_000;
 
 /** The steps and environment of a run: validated input (at `path`) over the definition. */
 function parseInput(
   input: unknown,
   fixedSteps: readonly ShellStep[] | undefined,
-  allowedEnv: readonly string[] | true | undefined,
+  allowedEnv: InputEnv | undefined,
   path = 'input',
 ): { steps: readonly ShellStep[]; env: Record<string, string> | undefined } {
   const stepsPath = `${path}.steps`;
@@ -324,10 +337,7 @@ function commandEnv(
   layers: ReadonlyArray<Readonly<Record<string, string>> | undefined>,
   fixed: Readonly<Record<(typeof RESERVED_ENV)[number], string>>,
 ): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env };
-  for (const name of WITHHELD_ENV) {
-    delete env[name];
-  }
+  const env = inheritedEnv();
   for (const layer of layers) {
     Object.assign(env, layer);
   }

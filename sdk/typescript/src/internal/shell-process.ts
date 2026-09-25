@@ -11,7 +11,7 @@ export const DEFAULT_KILL_GRACE_MS = 10_000;
 /** Longest line handed to the output callback; longer lines are split. */
 const MAX_LINE_CHARS = 8192;
 /** After the command exited, how long its output pipes may stay open (held by a process outside its group). */
-const PIPE_DRAIN_MS = 2_000;
+export const PIPE_DRAIN_MS = 2_000;
 
 /**
  * A command failed: it exited with a non-zero code, was killed by a signal,
@@ -60,13 +60,34 @@ export interface ShellCommandResult {
   readonly stderrTail: string;
 }
 
+/**
+ * Environment variables of the worker's process that commands do not
+ * inherit: the worker's own credentials. (`CHIBITEMPO_AUTH_TOKEN_FILE` and
+ * `CHIBITEMPO_URL` stay, so that a command can start other runs with a
+ * token the operator chose to share through a file.)
+ */
+export const WITHHELD_ENV: readonly string[] = ['CHIBITEMPO_AUTH_TOKEN'];
+
+/** `process.env` without the {@link WITHHELD_ENV} variables. */
+export function inheritedEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const name of WITHHELD_ENV) {
+    delete env[name];
+  }
+  return env;
+}
+
 /** Options of {@link runShellCommand}. */
 export interface ShellCommandOptions {
   /** A command line run with `/bin/sh -c`, or an argument vector executed directly (no shell). */
   readonly run: string | readonly string[];
   /** Working directory. Default: the current directory of the process. */
   readonly cwd?: string | undefined;
-  /** The complete environment of the command. Default: `process.env`. */
+  /**
+   * The complete environment of the command. Default: `process.env` without
+   * `CHIBITEMPO_AUTH_TOKEN` (the worker's API token is not handed to
+   * commands; pass it here explicitly if a command needs it).
+   */
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   /** Stop the command (like an abort) after this many milliseconds and fail with `timedOut`. */
   readonly timeoutMs?: number | undefined;
@@ -91,8 +112,12 @@ export interface ShellCommandOptions {
  * lines go to `onOutput` and their last `tailBytes` bytes (cut at a UTF-8
  * character boundary) are returned. When the command exits, processes it
  * left behind in its process group are killed, so a finished command leaves
- * nothing running (a process that starts its own session, like a daemon, is
- * not affected). Stopping it (`signal`, `timeoutMs`) sends SIGTERM to the
+ * nothing running. A process that has moved to a session of its own by
+ * then is not affected, but the output pipes are closed 2 s after the
+ * command exited, so it must not hold them: detach it in the foreground
+ * with all three standard streams redirected (`setsid -f daemon </dev/null
+ * >/dev/null 2>&1`; with `setsid daemon &` the shell can exit, and the group
+ * be killed, before `setsid` left it). Stopping it (`signal`, `timeoutMs`) sends SIGTERM to the
  * whole group and SIGKILL after `killGraceMs`; the promise settles only once
  * the command has exited.
  *
@@ -135,7 +160,7 @@ export async function runShellCommand(options: ShellCommandOptions): Promise<She
   try {
     child = spawn(file, args, {
       cwd: options.cwd,
-      env: (options.env ?? process.env) as NodeJS.ProcessEnv,
+      env: (options.env ?? inheritedEnv()) as NodeJS.ProcessEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       // A new session and process group, so the whole tree can be signalled.
       detached: true,
@@ -271,13 +296,7 @@ function track(pid: number): () => void {
     // Nobody would collect the results of commands still running when the
     // process exits: do not leave them behind.
     process.once('exit', () => {
-      for (const group of running.keys()) {
-        try {
-          process.kill(-group, 'SIGKILL');
-        } catch {
-          // already gone
-        }
-      }
+      killShellCommands();
     });
   }
   return () => {
@@ -287,6 +306,24 @@ function track(pid: number): () => void {
       wake();
     }
   };
+}
+
+/**
+ * Kills the process groups of all commands started by
+ * {@link runShellCommand} that are still running (SIGKILL). Returns their
+ * number.
+ */
+export function killShellCommands(): number {
+  let n = 0;
+  for (const group of running.keys()) {
+    try {
+      process.kill(-group, 'SIGKILL');
+      n++;
+    } catch {
+      // already gone
+    }
+  }
+  return n;
 }
 
 /** Number of commands started by {@link runShellCommand} that are still running. */

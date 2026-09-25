@@ -4,7 +4,7 @@ import { type Client, scheduleRequest } from './client.js';
 import { isApiError, LeaseLostError } from './errors.js';
 import type { PollRequest, PollWorkflow, Task } from './gen/types.gen.js';
 import { linkSignals, sleep } from './internal/async.js';
-import { Execution } from './internal/execution.js';
+import { DEFAULT_STEP_STOP_TIMEOUT_MS, Execution, stepStopTimeoutOf } from './internal/execution.js';
 import { isTransient, retryTransient, type Transport } from './internal/transport.js';
 import { createConsoleLogger, type Logger, withFields } from './logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
@@ -36,8 +36,25 @@ export interface WorkerOptions {
   leaseMs?: number;
   /** Long-poll duration when no work is available (100-60000). Default `30000`. */
   pollWaitMs?: number;
-  /** On shutdown, how long to wait for executing runs before releasing them. Default `30000`. */
+  /**
+   * On shutdown, how long to wait for executing runs before stopping them
+   * and handing them back to the server. Default `30000`. Meanwhile, runs do
+   * not start new steps: a run whose next step would start is handed back
+   * at that step boundary (steps already running finish and are recorded).
+   */
   shutdownGraceMs?: number;
+  /**
+   * When a run's execution is stopped (cancelled, lease lost, shutdown),
+   * how long to wait at most for its step functions still running (their
+   * `signal` is aborted) to return. Until then the run keeps its slot (and
+   * its workflow's `concurrency` slot), and on shutdown it is handed back to
+   * the server only afterwards, with its lease kept alive: so that the same
+   * step is not started again while the attempt it replaces is still
+   * running. Default `15000`; shell workflows (`chibitempo/shell`) raise it
+   * for their runs to their kill grace period plus a few seconds. Set it
+   * above the time your step functions need to stop.
+   */
+  stepStopTimeoutMs?: number;
   /**
    * Worker identifier reported to the server. Default
    * `<hostname>:<pid>:<random>`. Must be unique per `Worker` instance, also
@@ -115,6 +132,7 @@ export class Worker {
   private readonly leaseMs: number;
   private readonly pollWaitMs: number;
   private readonly shutdownGraceMs: number;
+  private readonly stepStopTimeoutMs: number;
   private readonly logger: Logger;
   private readonly handleSignals: boolean;
   private readonly pruneSchedules: boolean;
@@ -170,6 +188,12 @@ export class Worker {
       0,
       Number.MAX_SAFE_INTEGER,
     );
+    this.stepStopTimeoutMs = positiveInteger(
+      'stepStopTimeoutMs',
+      options.stepStopTimeoutMs ?? DEFAULT_STEP_STOP_TIMEOUT_MS,
+      0,
+      2_147_483_647,
+    );
     this.workerId = options.workerId ?? `${hostname()}:${process.pid}:${randomBytes(3).toString('hex')}`;
     validateName('workerId', this.workerId);
     this.handleSignals = options.handleSignals ?? true;
@@ -208,9 +232,11 @@ export class Worker {
   }
 
   /**
-   * Stops the worker gracefully: stops polling, waits up to `shutdownGraceMs`
-   * for executing runs, then aborts the rest and releases them to the server.
-   * Resolves once the worker has stopped. Safe to call more than once.
+   * Stops the worker gracefully: stops polling and starting new steps, waits
+   * up to `shutdownGraceMs` for executing runs, then aborts the rest and
+   * releases them to the server once their step functions have returned
+   * (see `stepStopTimeoutMs`). Resolves once the worker has stopped. Safe to
+   * call more than once.
    */
   shutdown(): Promise<void> {
     if (this.state === 'idle') {
@@ -223,6 +249,16 @@ export class Worker {
 
   private async runLoops(): Promise<void> {
     this.installSignalHandlers();
+    // From the start of the shutdown on, runs start no new steps.
+    this.stopController.signal.addEventListener(
+      'abort',
+      () => {
+        for (const execution of this.executions.values()) {
+          execution.drain();
+        }
+      },
+      { once: true },
+    );
     this.logger.info('worker started', {
       worker_id: this.workerId,
       queue: this.queue,
@@ -569,24 +605,34 @@ export class Worker {
       return;
     }
     // A run we still consider active was leased to us again (our lease expired
-    // in the meantime): the old execution is stale.
-    this.executions.get(runId)?.abort(new LeaseLostError(runId, 'the run was leased again'));
+    // in the meantime): the old execution is stale. The new one starts once
+    // the old one's step functions have returned, so that a step does not
+    // run twice at once.
+    const stale = this.executions.get(runId);
+    stale?.abort(new LeaseLostError(runId, 'the run was leased again'));
     const execution = new Execution({
       transport: this.transport,
       task,
       workflow,
       logger: log,
       userLogger: this.logger,
+      stepStopTimeoutMs: Math.max(this.stepStopTimeoutMs, stepStopTimeoutOf(workflow) ?? 0),
     });
     this.executions.set(runId, execution);
+    if (this.stopController.signal.aborted) {
+      execution.drain();
+    }
     log.debug('run leased', { attempt: task.run.attempt, recorded_steps: task.steps.length });
-    void execution.run().then((outcome) => {
-      log.debug('execution finished', { outcome });
-      if (this.executions.get(runId) === execution) {
-        this.executions.delete(runId);
-      }
-      this.wake();
-    });
+    const previous: Promise<unknown> = stale?.finished ?? Promise.resolve();
+    void previous
+      .then(() => execution.run())
+      .then((outcome) => {
+        log.debug('execution finished', { outcome });
+        if (this.executions.get(runId) === execution) {
+          this.executions.delete(runId);
+        }
+        this.wake();
+      });
   }
 
   /**
@@ -613,7 +659,7 @@ export class Worker {
       } catch {
         return;
       }
-      const sent = [...this.executions.values()].filter((e) => !e.isDone);
+      const sent = [...this.executions.values()].filter((e) => e.holdsLease);
       const startedAt = Date.now();
       const timeoutMs = Math.max(minTimeout, Math.min(interval, extendedAt + this.leaseMs - startedAt));
       try {
@@ -682,7 +728,9 @@ export class Worker {
     }
     const remaining = [...this.executions.values()];
     if (remaining.length > 0) {
-      this.logger.warn('releasing runs that did not finish in time', { runs: remaining.map((e) => e.runId) });
+      this.logger.warn('stopping runs that did not finish in time; releasing them once their steps have stopped', {
+        runs: remaining.map((e) => e.runId),
+      });
       await Promise.all(remaining.map((e) => e.shutdown()));
       this.executions.clear();
     }
