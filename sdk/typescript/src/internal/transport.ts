@@ -58,7 +58,8 @@ export class Transport {
    *
    * @param invoke Receives the signal to pass to the generated function.
    * @throws {ApiError} for HTTP error statuses.
-   * @throws {ConnectionError} when no response was received (including timeouts).
+   * @throws {ConnectionError} when no (complete) response was received,
+   *   including timeouts and a success response whose body was cut off.
    * @throws the reason of `options.signal` if it was aborted.
    */
   async call<R extends CallResult<unknown>>(
@@ -88,6 +89,16 @@ export class Transport {
       const reason = abortReason(options.signal, timeout.signal);
       if (reason !== undefined) {
         throw reason;
+      }
+      if (result.response?.ok) {
+        // A success status whose body could not be read or parsed (the
+        // connection broke mid-body, e.g. a server restart): the response is
+        // lost like any other, although the server has processed the request.
+        // Only error statuses are ApiErrors; for those the status alone says
+        // what happened even if the problem body is unreadable.
+        throw new ConnectionError(`the response body could not be read: ${describe(result.error)}`, {
+          cause: result.error,
+        });
       }
       if (result.response) {
         throw new ApiError(result.response.status, asProblem(result.error), result.error);

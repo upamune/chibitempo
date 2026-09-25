@@ -809,6 +809,27 @@ describe('server interaction edge cases', () => {
     expect(h.server.callsOf('failRun')).toHaveLength(0);
   });
 
+  it('retries calls whose response body was cut off instead of failing the run', async () => {
+    h.server.inject('completeStep', 'truncated');
+    h.server.inject('sleepStep', 'truncated');
+    let calls = 0;
+    const wf = defineWorkflow({
+      name: 'truncated',
+      async run(ctx) {
+        const a = await ctx.step('a', () => ++calls);
+        await ctx.sleep('nap', 1);
+        const b = await ctx.step('b', () => ++calls);
+        return [a, b];
+      },
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await expect(handle.result()).resolves.toEqual([1, 2]);
+    expect(calls).toBe(2);
+    expect(h.server.callsOf('completeStep')).toHaveLength(3);
+    expect(h.server.callsOf('failRun')).toHaveLength(0);
+  });
+
   it('fails the run as non-deterministic when a key is reused with another kind', async () => {
     const wf = defineWorkflow({
       name: 'nondeterministic',

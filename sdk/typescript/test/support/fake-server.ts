@@ -87,6 +87,11 @@ export type Fault =
   | 'network'
   /** The server processes the request, then the response is lost. */
   | 'network-after'
+  /**
+   * The server processes the request and the response headers arrive, then
+   * the connection breaks while the body is read (e.g. a restart mid-body).
+   */
+  | 'truncated'
   /** HTTP 503 without processing. */
   | 503
   /** HTTP 500 without processing. */
@@ -322,6 +327,16 @@ export class FakeServer {
       }
       if (result.status === 204) {
         return new Response(null, { status: 204 });
+      }
+      if (fault === 'truncated') {
+        const bytes = new TextEncoder().encode(JSON.stringify(result.body));
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes.slice(0, Math.min(10, bytes.length - 1)));
+            controller.error(new TypeError('terminated', { cause: new Error('other side closed') }));
+          },
+        });
+        return new Response(stream, { status: result.status, headers: { 'content-type': 'application/json' } });
       }
       return new Response(JSON.stringify(result.body), {
         status: result.status,

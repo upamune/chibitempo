@@ -318,6 +318,20 @@ describe('RunHandle.result: shared waits', () => {
     expect(h.client.runWaiter.stats()).toEqual(idle);
   });
 
+  it('re-sends a request whose response body was cut off', async () => {
+    const runs = Array.from({ length: 3 }, () => h.server.startRun('x'));
+    h.server.inject('waitRuns', 'truncated');
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    await h.server.until(() => h.server.callsOf('waitRuns').length >= 1);
+    Object.assign(runs[0] as object, { status: 'completed', output: 0 });
+    await h.server.until(() => h.server.callsOf('waitRuns').length >= 2);
+    runs.forEach((r, i) => {
+      Object.assign(r, { status: 'completed', output: i });
+    });
+    await expect(results).resolves.toEqual([0, 1, 2]);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
   it('splits requests the server finds too large', async () => {
     h.server.maxBodyBytes = 2_000;
     const runs = Array.from({ length: 300 }, () => h.server.startRun('x'));
@@ -488,6 +502,35 @@ describe('transport', () => {
   it('rejects invalid server URLs up front', () => {
     expect(() => new Client({ baseUrl: 'localhost:7777' })).toThrow(/invalid chibitempo server URL/);
     expect(() => new Client({ baseUrl: 'not a url' })).toThrow(TypeError);
+  });
+
+  it('reports a 200 response whose body cannot be read as ConnectionError, not ApiError', async () => {
+    const body = (chunk: string) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(chunk));
+          controller.error(new TypeError('terminated'));
+        },
+      });
+    const json = { 'content-type': 'application/json' };
+    const cut = new Client({
+      baseUrl: 'http://example.test',
+      fetch: async () => new Response(body('{"runs":{"pen'), { status: 200, headers: json }),
+    });
+    const err = await cut.stats().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect((err as Error).message).toMatch(/response body could not be read.*terminated/);
+    const garbled = new Client({
+      baseUrl: 'http://example.test',
+      fetch: async () => new Response('{"runs":', { status: 200, headers: json }),
+    });
+    await expect(garbled.stats()).rejects.toBeInstanceOf(ConnectionError);
+    // An error status stays an ApiError even if its problem body is cut off.
+    const cutProblem = new Client({
+      baseUrl: 'http://example.test',
+      fetch: async () => new Response(body('{"code":'), { status: 503, headers: json }),
+    });
+    await expect(cutProblem.stats()).rejects.toMatchObject({ name: 'ApiError', status: 503 });
   });
 
   it('reports network failures and timeouts as ConnectionError', async () => {

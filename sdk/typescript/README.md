@@ -405,7 +405,7 @@ client.api;                                  // 生成された低レベル SDK 
   `POST /v1/runs/wait` ロングポーリング(1 本あたり最大 1000 run)を共有します。数千の run を同時に待っても
   接続数は数本で済み、サーバーの `--max-connections` を食いつぶしてワーカーを待たせることがありません。
   タイムアウトや `signal` で 1 つの待ちをやめても、他の待ちには影響しません。
-- **リトライ:** `handle.result()` 以外のメソッドはリクエストを 1 回だけ送り、失敗すると `ConnectionError`(応答なし。
+- **リトライ:** `handle.result()` 以外のメソッドはリクエストを 1 回だけ送り、失敗すると `ConnectionError`(応答なし、または応答の途中で切断。
   サーバーの再起動中など)か `ApiError` を投げます。必要なら呼び出し側でリトライしてください。`client.start()` をリトライするときは
   `idempotencyKey` を付けてください(応答だけが失われた場合に run が二重に作られません)。
 - **`idempotencyKey` のスコープ:** キーはワークフローをまたいでサーバー全体で一意です。同じキーで別のワークフローを
@@ -430,7 +430,7 @@ const { data, error } = await api.getStats(); // HTTP エラーでも throw せ�
 | クラス | いつ | 主なフィールド |
 |---|---|---|
 | `ApiError` | サーバーがエラーステータスを返した | `status`, `code` (`not_found`, `invalid_state`, ...), `problem` |
-| `ConnectionError` | レスポンスが得られない(接続失敗、タイムアウト) | `cause` |
+| `ConnectionError` | 完全なレスポンスが得られない(接続失敗、タイムアウト、成功レスポンスの本文を読んでいる途中で接続が切れた。最後の場合サーバーは処理済みのことがある) | `cause` |
 | `StepFailedError` | ステップが最終的に失敗した(ワークフロー内で投げられる) | `stepKey`, `attempts`, `info` (最後のエラー) |
 | `StepOutputTooLargeError` | ステップの戻り値がサーバーに大きすぎるとして拒否された(413)。リトライせずにステップを失敗させ、ワークフローには `info.name` がこの名前の `StepFailedError` として届く | `stepKey`, `data.detail` |
 | `ChildRunFailedError` | 子 run が失敗 / キャンセルされた(`StepFailedError` のサブクラス) | `childRunId`, `childError`, `cancelled` |

@@ -879,7 +879,8 @@ cannot drift from the handlers.
     `retrying`, the run is suspended and resumed at `wake_at`).
   * Durations accept milliseconds or strings like `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`, `"1h30m"`.
   * Errors (all extend `ChibitempoError`, `name` = class name): `ApiError`
-    (status, code, problem), `ConnectionError` (no response),
+    (status, code, problem; error statuses only), `ConnectionError` (no
+    complete response, including a success response whose body was cut off),
     `StepFailedError`, `ChildRunFailedError`, `StepTimeoutError` (an attempt
     exceeded the step's `timeout`; retried), `StepOutputTooLargeError` (§3;
     seen by the workflow as the `info` of a `StepFailedError`),
@@ -888,9 +889,9 @@ cannot drift from the handlers.
     `WaitTimeoutError`, `IdempotencyConflictError`, `SerializationError`
     (a value is not JSON-serializable), `LeaseLostError` /
     `WorkerShutdownError` (abort reasons).
-  * Transient failures — no response (`ConnectionError`, including request
-    timeouts), 408, 429 and 5xx — are retried with exponential back-off and
-    jitter by the worker (polls, heartbeats, schedule upserts and pruning)
+  * Transient failures — no complete response (`ConnectionError`, including
+    request timeouts and a body cut off mid-read), 408, 429 and 5xx — are
+    retried with exponential back-off and jitter by the worker (polls, heartbeats, schedule upserts and pruning)
     and by the executor (every lease-authenticated call of a run: recording
     steps, sleeps, signal waits, child starts, suspend, complete / fail run),
     and by `RunHandle.result()`. All other `Client` methods (`start`,
