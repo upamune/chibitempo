@@ -263,8 +263,8 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
 
 | グループ | エンドポイント |
 |---|---|
-| runs | `POST /v1/runs`, `GET /v1/runs`, `GET/DELETE /v1/runs/{id}`, `GET /v1/runs/{id}/summary`(input / output を含まない軽い取得), `GET /v1/runs/{id}/steps`(`?after_seq=N` で seq が N より後に確定したステップだけを seq 順に), `GET /v1/runs/{id}/events`, `POST /v1/runs/{id}/cancel`, `POST /v1/runs/{id}/retry`, `POST /v1/runs/{id}/signals`, `GET /v1/runs/{id}/wait`, `POST /v1/runs/wait`(複数 run の完了をまとめて待つ) |
-| schedules | `GET /v1/schedules`, `PUT/GET/DELETE /v1/schedules/{id}`, `POST /v1/schedules/{id}/pause`, `/resume`, `/trigger` |
+| runs | `POST /v1/runs`, `GET /v1/runs`(`?status=pending,running,suspended` のようにカンマ区切りで複数の状態を指定できます), `GET/DELETE /v1/runs/{id}`, `GET /v1/runs/{id}/summary`(input / output を含まない軽い取得), `GET /v1/runs/{id}/steps`(`?after_seq=N` で seq が N より後に確定したステップだけを seq 順に), `GET /v1/runs/{id}/events`, `POST /v1/runs/{id}/cancel`, `POST /v1/runs/{id}/retry`, `POST /v1/runs/{id}/signals`, `GET /v1/runs/{id}/wait`, `POST /v1/runs/wait`(複数 run の完了をまとめて待つ) |
+| schedules | `GET /v1/schedules`, `PUT/GET/DELETE /v1/schedules/{id}`, `POST /v1/schedules/{id}/pause`(任意の `{"reason": "..."}` は再開まで `paused_reason` に残ります), `/resume`, `/trigger` |
 | worker | `POST /v1/worker/poll`, `POST /v1/worker/heartbeat`, `POST /v1/worker/deregister`, `POST /v1/runs/{id}/steps/{complete,fail,sleep,wait-signal,invoke}`, `POST /v1/runs/{id}/{suspend,complete,fail,release}` |
 | system | `GET /v1/workers`, `GET /v1/stats` |
 | 運用 | `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /openapi.json`, `GET /docs`, `GET /`(Web UI) |

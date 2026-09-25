@@ -1404,9 +1404,14 @@ impl Engine {
         self.inner.write(move |tx| schedules::delete(tx, &id)).await
     }
 
-    pub async fn pause_schedule(&self, id: &str) -> Result<Schedule> {
+    pub async fn pause_schedule(&self, id: &str, req: PauseScheduleRequest) -> Result<Schedule> {
+        if let Some(reason) = &req.reason {
+            validate::pause_reason(reason)?;
+        }
         let id = id.to_owned();
-        self.inner.write(move |tx| schedules::pause(tx, &id)).await
+        self.inner
+            .write(move |tx| schedules::pause(tx, &id, req.reason.as_deref()))
+            .await
     }
 
     pub async fn resume_schedule(&self, id: &str) -> Result<Schedule> {

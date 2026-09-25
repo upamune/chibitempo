@@ -126,6 +126,7 @@ pub(crate) fn upsert(tx: &mut Tx<'_>, id: &str, def: &ScheduleDef) -> Result<(Sc
              timeout_ms = excluded.timeout_ms, metadata = excluded.metadata, \
              overlap_policy = excluded.overlap_policy, \
              catchup_window_ms = excluded.catchup_window_ms, paused = excluded.paused, \
+             paused_reason = CASE WHEN excluded.paused THEN paused_reason END, \
              next_fire_at = excluded.next_fire_at, updated_at = excluded.updated_at \
              RETURNING ",
             schedule_cols!()
@@ -158,16 +159,20 @@ fn not_found(id: &str) -> EngineError {
     EngineError::not_found("schedule", id)
 }
 
-/// `pause_schedule`: idempotent.
-pub(crate) fn pause(tx: &mut Tx<'_>, id: &str) -> Result<Schedule> {
+/// `pause_schedule`: idempotent. A `reason` replaces the stored one; without
+/// one, an already paused schedule keeps its reason (an active schedule has
+/// none).
+pub(crate) fn pause(tx: &mut Tx<'_>, id: &str, reason: Option<&str>) -> Result<Schedule> {
     tx.conn
         .prepare_cached(concat!(
             "UPDATE schedules SET paused = 1, next_fire_at = NULL, \
-             updated_at = CASE WHEN paused = 1 THEN updated_at ELSE ?2 END \
+             paused_reason = COALESCE(?3, paused_reason), \
+             updated_at = CASE WHEN paused = 1 AND (?3 IS NULL OR paused_reason IS ?3) \
+             THEN updated_at ELSE ?2 END \
              WHERE id = ?1 RETURNING ",
             schedule_cols!()
         ))?
-        .query_row(params![id, tx.now], rows::schedule)
+        .query_row(params![id, tx.now, reason], rows::schedule)
         .optional()?
         .ok_or_else(|| not_found(id))
 }
@@ -187,7 +192,8 @@ pub(crate) fn resume(tx: &mut Tx<'_>, id: &str) -> Result<Schedule> {
         let next = CronSpec::parse(&cron, &timezone)?.next_after(tx.now);
         tx.conn
             .prepare_cached(
-                "UPDATE schedules SET paused = 0, next_fire_at = ?2, updated_at = ?3 WHERE id = ?1",
+                "UPDATE schedules SET paused = 0, paused_reason = NULL, next_fire_at = ?2, \
+                 updated_at = ?3 WHERE id = ?1",
             )?
             .execute(params![id, next, tx.now])?;
         if let Some(at) = next {

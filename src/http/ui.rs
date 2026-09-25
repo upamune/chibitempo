@@ -433,4 +433,24 @@ mod tests {
             ".btn.danger.solid { background: var(--danger); border-color: var(--danger); color: var(--danger-fg); }"
         ));
     }
+
+    #[test]
+    fn paused_schedules_show_their_reason_as_text() {
+        // `h()` appends strings as text nodes, and nothing parses markup.
+        for sink in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!INDEX_HTML.contains(sink), "{sink}");
+        }
+        let view = &INDEX_HTML[INDEX_HTML
+            .find("function SchedulesView")
+            .expect("schedules view")..];
+        assert!(
+            view.contains("s.paused && s.paused_reason && h('span', { class: 'sub ellipsis', title: s.paused_reason }, s.paused_reason)"),
+            "the State column shows the pause reason"
+        );
+    }
 }

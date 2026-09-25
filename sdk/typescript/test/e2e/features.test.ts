@@ -436,8 +436,10 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       expect(fired).toHaveLength(firedBefore + 1);
       expect((await client.schedules.get(id)).last_run_id).toBe(triggered.id);
 
+      const reasoned = await client.schedules.pause(id, { reason: 'e2e maintenance' });
+      expect(reasoned).toMatchObject({ paused: true, paused_reason: 'e2e maintenance' });
       const resumed = await client.schedules.resume(id);
-      expect(resumed.paused).toBe(false);
+      expect(resumed).toMatchObject({ paused: false, paused_reason: null });
       await waitFor(() => fired.length >= firedBefore + 2, 20_000, 'a firing after resume');
       expect((await client.schedules.list()).map((s) => s.id)).toContain(id);
     } finally {

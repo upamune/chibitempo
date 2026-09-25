@@ -210,6 +210,18 @@ export type LeaseStatus = {
 export type OverlapPolicy = 'skip' | 'allow';
 
 /**
+ * Request body of `pauseSchedule`.
+ */
+export type PauseScheduleRequest = {
+    /**
+     * Why the schedule is paused, stored in its `paused_reason` until it is
+     * resumed. Without one, pausing an already paused schedule keeps its
+     * reason.
+     */
+    reason?: string | null;
+};
+
+/**
  * Request body of `pollTasks`.
  */
 export type PollRequest = {
@@ -465,6 +477,11 @@ export type Schedule = {
     overlap_policy: OverlapPolicy;
     catchup_window_ms: number;
     paused: boolean;
+    /**
+     * The `reason` given when the schedule was paused; `null` while it is
+     * active or when no reason was given.
+     */
+    paused_reason: string | null;
     /**
      * Next time the schedule fires; `null` while paused.
      */
@@ -742,7 +759,8 @@ export type UpsertScheduleRequest = {
     catchup_window_ms?: number | null;
     /**
      * Create / keep the schedule paused. Omit to keep the current state of an
-     * existing schedule (new schedules default to active).
+     * existing schedule (new schedules default to active). `false` also
+     * clears `paused_reason`.
      */
     paused?: boolean | null;
 };
@@ -1711,7 +1729,10 @@ export type UpsertScheduleResponses = {
 export type UpsertScheduleResult = UpsertScheduleResponses[keyof UpsertScheduleResponses];
 
 export type PauseScheduleData = {
-    body?: never;
+    /**
+     * Optional reason for pausing
+     */
+    body?: null | PauseScheduleRequest;
     path: {
         /**
          * Schedule id (1-128 chars of `A-Za-z0-9._:-`)
@@ -1739,6 +1760,14 @@ export type PauseScheduleErrors = {
      * Not found
      */
     404: Problem;
+    /**
+     * Request timeout
+     */
+    408: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
     /**
      * Internal error
      */

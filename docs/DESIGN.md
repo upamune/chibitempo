@@ -208,7 +208,8 @@ CREATE TABLE schedules (
   last_fire_at       INTEGER,
   last_run_id        TEXT,
   created_at         INTEGER NOT NULL,
-  updated_at         INTEGER NOT NULL
+  updated_at         INTEGER NOT NULL,
+  paused_reason      TEXT                  -- reason given to pause_schedule; NULL while active
 );
 CREATE INDEX schedules_due ON schedules(next_fire_at) WHERE next_fire_at IS NOT NULL;
 ```
@@ -769,8 +770,12 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   schedules have `next_fire_at = NULL`. Returns `(schedule, created)`. Notify
   the timer loop.
 * **pause / resume**: pause sets `paused=1, next_fire_at=NULL`; resume sets
-  `paused=0` and `next_fire_at` = next occurrence after now (missed fires while
-  paused are not caught up). Both idempotent.
+  `paused=0`, `paused_reason=NULL` and `next_fire_at` = next occurrence after
+  now (missed fires while paused are not caught up). Both idempotent. Pause
+  takes an optional body `{reason}` (1–1024 chars, no control chars; 400
+  otherwise), stored in `paused_reason`: a reason replaces the stored one,
+  none keeps it (an active schedule has none). An upsert that leaves the
+  schedule unpaused (`paused: false`) clears it as well.
 * **Firing** (timer loop) for each schedule with `next_fire_at <= now`:
   1. `latest` = the most recent occurrence `<= now` (≥ `next_fire_at`).
   2. If `now - latest > max(catchup_window_ms, 60 s)` → skip (metric
@@ -964,8 +969,10 @@ handlers.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
     `client.getHandle(runId)`, `client.runs.{get,summary,list,iterate,cancel,retry,signal,wait,steps,events,delete}`
-    (`summary`: the run without payloads; `steps(runId, { afterSeq? })`),
-    `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`,
+    (`summary`: the run without payloads; `steps(runId, { afterSeq? })`;
+    `list` / `iterate` take `status` as one status or an array of them),
+    `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`
+    (`pause(id, { reason? })`),
     `client.workers()`, `client.stats()`, and `client.api` (the raw generated SDK).
     `start` with an `idempotencyKey` that belongs to a run of another workflow
     (server `409 idempotency_conflict`, whose problem carries the owner's

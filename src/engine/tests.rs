@@ -360,6 +360,17 @@ impl Harness {
         self.engine.upsert_schedule(id, req).await
     }
 
+    async fn pause(&self, id: &str, reason: Option<&str>) -> Result<Schedule> {
+        self.engine
+            .pause_schedule(
+                id,
+                PauseScheduleRequest {
+                    reason: reason.map(str::to_owned),
+                },
+            )
+            .await
+    }
+
     async fn runs_of_schedule(&self, id: &str) -> Vec<RunSummary> {
         self.engine
             .list_runs(ListRunsParams {
@@ -2971,10 +2982,10 @@ async fn schedule_timezones() {
 async fn pause_resume_trigger_and_delete_schedules() {
     let h = manual().await;
     h.upsert("s", "* * * * *", |_| {}).await.expect("create");
-    let paused = h.engine.pause_schedule("s").await.expect("pause");
+    let paused = h.pause("s", None).await.expect("pause");
     assert!(paused.paused);
     assert_eq!(paused.next_fire_at, None);
-    let again = h.engine.pause_schedule("s").await.expect("pause again");
+    let again = h.pause("s", None).await.expect("pause again");
     assert_eq!(again.updated_at, paused.updated_at);
     h.advance(10 * MINUTE);
     h.tick().await;
@@ -2987,7 +2998,7 @@ async fn pause_resume_trigger_and_delete_schedules() {
     let again = h.engine.resume_schedule("s").await.expect("resume again");
     assert_eq!(ms(&again.next_fire_at), Some(expected_next));
 
-    h.engine.pause_schedule("s").await.expect("pause");
+    h.pause("s", None).await.expect("pause");
     let triggered = h.engine.trigger_schedule("s").await.expect("trigger");
     assert!(triggered.created);
     assert_eq!(triggered.run.summary.schedule_id.as_deref(), Some("s"));
@@ -3014,10 +3025,7 @@ async fn pause_resume_trigger_and_delete_schedules() {
         code(h.engine.delete_schedule("s").await),
         ErrorCode::NotFound
     );
-    assert_eq!(
-        code(h.engine.pause_schedule("s").await),
-        ErrorCode::NotFound
-    );
+    assert_eq!(code(h.pause("s", None).await), ErrorCode::NotFound);
     assert_eq!(
         code(h.engine.resume_schedule("s").await),
         ErrorCode::NotFound
@@ -3028,6 +3036,63 @@ async fn pause_resume_trigger_and_delete_schedules() {
     );
     // Runs keep their schedule id.
     assert_eq!(h.runs_of_schedule("s").await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_pause_reason_is_kept_until_the_schedule_is_resumed() {
+    let h = manual().await;
+    let (s, _) = h.upsert("s", "* * * * *", |_| {}).await.expect("create");
+    assert_eq!(s.paused_reason, None);
+    let paused = h.pause("s", Some("disk migration")).await.expect("pause");
+    assert!(paused.paused);
+    assert_eq!(paused.paused_reason.as_deref(), Some("disk migration"));
+    assert_eq!(
+        h.engine.get_schedule("s").await.expect("get").paused_reason,
+        paused.paused_reason
+    );
+    // Pausing again: without a reason keeps it, a new one replaces it.
+    h.advance(MINUTE);
+    let again = h.pause("s", None).await.expect("pause again");
+    assert_eq!(again.paused_reason.as_deref(), Some("disk migration"));
+    assert_eq!(again.updated_at, paused.updated_at, "unchanged");
+    let again = h.pause("s", Some("disk migration")).await.expect("same");
+    assert_eq!(again.updated_at, paused.updated_at, "unchanged");
+    let replaced = h.pause("s", Some("reindexing")).await.expect("replace");
+    assert_eq!(replaced.paused_reason.as_deref(), Some("reindexing"));
+    assert_eq!(ms(&Some(replaced.updated_at)), Some(h.now()));
+    // Re-declaring the paused schedule keeps it; resuming clears it.
+    let (s, _) = h
+        .upsert("s", "* * * * *", |r| r.paused = Some(true))
+        .await
+        .expect("redeclare");
+    assert_eq!(s.paused_reason.as_deref(), Some("reindexing"));
+    let (s, _) = h.upsert("s", "* * * * *", |_| {}).await.expect("keep");
+    assert_eq!(s.paused_reason.as_deref(), Some("reindexing"));
+    let resumed = h.engine.resume_schedule("s").await.expect("resume");
+    assert_eq!(resumed.paused_reason, None);
+    // A pause without a reason has none; unpausing by upsert clears it too.
+    assert_eq!(h.pause("s", None).await.expect("pause").paused_reason, None);
+    h.pause("s", Some("again")).await.expect("pause");
+    let (s, _) = h
+        .upsert("s", "* * * * *", |r| r.paused = Some(false))
+        .await
+        .expect("unpause");
+    assert!(!s.paused);
+    assert_eq!(s.paused_reason, None);
+
+    for reason in [String::new(), "a\nb".to_owned(), "x".repeat(1025)] {
+        assert_eq!(
+            code(h.pause("s", Some(&reason)).await),
+            ErrorCode::InvalidRequest
+        );
+    }
+    let long = "é".repeat(1024);
+    let paused = h.pause("s", Some(&long)).await.expect("1024 characters");
+    assert_eq!(paused.paused_reason, Some(long));
+    assert_eq!(
+        code(h.pause("missing", Some("x")).await),
+        ErrorCode::NotFound
+    );
 }
 
 // ----- retention, listing, stats ------------------------------------------------

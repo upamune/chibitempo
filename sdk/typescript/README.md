@@ -608,6 +608,7 @@ await client.runs.events(runId, { after, limit });
 await client.runs.delete(runId);
 
 await client.schedules.upsert(id, options);  // get / list / delete / pause / resume / trigger
+await client.schedules.pause(id, { reason: 'ディスク移行中' }); // 理由は再開まで Schedule.paused_reason に残る
 await client.workers();
 await client.stats();
 client.api;                                  // 生成された低レベル SDK (ChibitempoApi)

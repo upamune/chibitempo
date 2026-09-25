@@ -219,6 +219,11 @@ CREATE TABLE run_outputs (
 INSERT INTO run_outputs (run_id, output) SELECT id, output FROM runs WHERE output IS NOT NULL;
 ALTER TABLE runs DROP COLUMN output;
 "#,
+    // 10: why a schedule was paused (`pause_schedule` with a reason); NULL
+    // while it is active.
+    r#"
+ALTER TABLE schedules ADD COLUMN paused_reason TEXT;
+"#,
 ];
 
 /// Schema version of a fully migrated database.
@@ -441,5 +446,33 @@ mod tests {
                 ("r3".to_owned(), 0)
             ]
         );
+    }
+
+    /// Schedules paused before version 10 stay paused, without a reason.
+    #[test]
+    fn upgrading_from_version_9_adds_pause_reasons() {
+        let conn = Connection::open_in_memory().expect("open");
+        for sql in &MIGRATIONS[..9] {
+            conn.execute_batch(sql).expect("old migration");
+        }
+        conn.pragma_update(None, "user_version", 9)
+            .expect("version");
+        conn.execute_batch(
+            "INSERT INTO schedules (id, cron, timezone, workflow, queue, overlap_policy, \
+               catchup_window_ms, paused, created_at, updated_at) VALUES \
+               ('s', '@daily', 'UTC', 'w', 'default', 'skip', 0, 1, 0, 0);",
+        )
+        .expect("seed");
+
+        migrate(&conn).expect("migrate");
+
+        let row: (bool, Option<String>) = conn
+            .query_row(
+                "SELECT paused, paused_reason FROM schedules WHERE id = 's'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("schedule");
+        assert_eq!(row, (true, None));
     }
 }

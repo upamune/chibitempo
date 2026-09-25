@@ -1107,9 +1107,27 @@ pub struct UpsertScheduleRequest {
     #[schema(minimum = 0)]
     pub catchup_window_ms: Option<i64>,
     /// Create / keep the schedule paused. Omit to keep the current state of an
-    /// existing schedule (new schedules default to active).
+    /// existing schedule (new schedules default to active). `false` also
+    /// clears `paused_reason`.
     #[serde(default)]
     pub paused: Option<bool>,
+}
+
+/// Request body of `pauseSchedule`.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PauseScheduleRequest {
+    /// Why the schedule is paused, stored in its `paused_reason` until it is
+    /// resumed. Without one, pausing an already paused schedule keeps its
+    /// reason.
+    #[serde(default)]
+    #[schema(
+        min_length = 1,
+        max_length = 1024,
+        pattern = r"^[^\u0000-\u001F\u007F]+$",
+        example = "disk migration"
+    )]
+    pub reason: Option<String>,
 }
 
 /// A cron schedule that starts runs.
@@ -1130,6 +1148,10 @@ pub struct Schedule {
     pub overlap_policy: OverlapPolicy,
     pub catchup_window_ms: i64,
     pub paused: bool,
+    /// The `reason` given when the schedule was paused; `null` while it is
+    /// active or when no reason was given.
+    #[schema(required = true)]
+    pub paused_reason: Option<String>,
     /// Next time the schedule fires; `null` while paused.
     #[serde(serialize_with = "ts::option::serialize")]
     #[schema(required = true)]

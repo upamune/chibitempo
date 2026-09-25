@@ -529,6 +529,10 @@ describe('schedules API', () => {
     expect(created).toMatchObject({ id: 'daily-report', workflow: 'report', queue: 'reports', timeout_ms: 600_000 });
     expect((await h.client.schedules.pause('daily-report')).paused).toBe(true);
     expect((await h.client.schedules.resume('daily-report')).paused).toBe(false);
+    const paused = await h.client.schedules.pause('daily-report', { reason: 'disk migration' });
+    expect(paused).toMatchObject({ paused: true, paused_reason: 'disk migration' });
+    expect(h.server.callsOf('pauseSchedule').map((c) => c.body)).toEqual([{}, { reason: 'disk migration' }]);
+    expect((await h.client.schedules.resume('daily-report')).paused_reason).toBeNull();
     const handle = await h.client.schedules.trigger('daily-report');
     expect(h.server.run(handle.id).schedule_id).toBe('daily-report');
     expect(await h.client.schedules.list()).toHaveLength(1);

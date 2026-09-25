@@ -58,7 +58,8 @@ macro_rules! event_cols {
 macro_rules! schedule_cols {
     () => {
         "id, cron, timezone, workflow, queue, input, timeout_ms, metadata, overlap_policy, \
-         catchup_window_ms, paused, next_fire_at, last_fire_at, last_run_id, created_at, updated_at"
+         catchup_window_ms, paused, next_fire_at, last_fire_at, last_run_id, created_at, updated_at, \
+         paused_reason"
     };
 }
 
@@ -218,6 +219,7 @@ pub(crate) fn schedule(row: &Row<'_>) -> rusqlite::Result<Schedule> {
         overlap_policy: parsed(row, 8, OverlapPolicy::parse)?,
         catchup_window_ms: row.get(9)?,
         paused: row.get(10)?,
+        paused_reason: row.get(16)?,
         next_fire_at: ts_opt(row, 11)?,
         last_fire_at: ts_opt(row, 12)?,
         last_run_id: row.get(13)?,

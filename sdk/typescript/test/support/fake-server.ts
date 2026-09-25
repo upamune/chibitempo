@@ -470,10 +470,22 @@ export class FakeServer {
           },
         };
       }
-      if (b === 'pause')
-        return { op: 'pauseSchedule', handler: () => ok(Object.assign(this.mustSchedule(sid), { paused: true })) };
-      if (b === 'resume')
-        return { op: 'resumeSchedule', handler: () => ok(Object.assign(this.mustSchedule(sid), { paused: false })) };
+      if (b === 'pause') {
+        return {
+          op: 'pauseSchedule',
+          handler: (body) => {
+            const s = this.mustSchedule(sid);
+            const reason = (body['reason'] as string | null | undefined) ?? null;
+            return ok(Object.assign(s, { paused: true, paused_reason: reason ?? (s.paused ? s.paused_reason : null) }));
+          },
+        };
+      }
+      if (b === 'resume') {
+        return {
+          op: 'resumeSchedule',
+          handler: () => ok(Object.assign(this.mustSchedule(sid), { paused: false, paused_reason: null })),
+        };
+      }
       if (b === 'trigger') {
         return {
           op: 'triggerSchedule',
@@ -1048,6 +1060,7 @@ export class FakeServer {
       overlap_policy: req.overlap_policy ?? 'skip',
       catchup_window_ms: req.catchup_window_ms ?? 86_400_000,
       paused: req.paused ?? existing?.paused ?? false,
+      paused_reason: (req.paused ?? existing?.paused) ? (existing?.paused_reason ?? null) : null,
       next_fire_at: null,
       last_fire_at: existing?.last_fire_at ?? null,
       last_run_id: existing?.last_run_id ?? null,

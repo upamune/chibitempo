@@ -996,6 +996,7 @@
           "schedules"
         ],
         "summary": "Pause a schedule.",
+        "description": "Stops firing until the schedule is resumed. Idempotent. An optional\n`reason` is kept in the schedule's `paused_reason` until it is resumed.",
         "operationId": "pauseSchedule",
         "parameters": [
           {
@@ -1009,6 +1010,23 @@
             }
           }
         ],
+        "requestBody": {
+          "description": "Optional reason for pausing",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PauseScheduleRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "The paused schedule",
@@ -1031,6 +1049,12 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
@@ -2379,6 +2403,24 @@
           "allow"
         ]
       },
+      "PauseScheduleRequest": {
+        "type": "object",
+        "description": "Request body of `pauseSchedule`.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the schedule is paused, stored in its `paused_reason` until it is\nresumed. Without one, pausing an already paused schedule keeps its\nreason.",
+            "example": "disk migration",
+            "maxLength": 1024,
+            "minLength": 1,
+            "pattern": "^[^\\u0000-\\u001F\\u007F]+$"
+          }
+        },
+        "additionalProperties": false
+      },
       "PollRequest": {
         "type": "object",
         "description": "Request body of `pollTasks`.",
@@ -2881,6 +2923,7 @@
           "overlap_policy",
           "catchup_window_ms",
           "paused",
+          "paused_reason",
           "next_fire_at",
           "last_fire_at",
           "last_run_id",
@@ -2922,6 +2965,13 @@
           },
           "paused": {
             "type": "boolean"
+          },
+          "paused_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `reason` given when the schedule was paused; `null` while it is\nactive or when no reason was given."
           },
           "next_fire_at": {
             "type": [
@@ -3440,7 +3490,7 @@
               "boolean",
               "null"
             ],
-            "description": "Create / keep the schedule paused. Omit to keep the current state of an\nexisting schedule (new schedules default to active)."
+            "description": "Create / keep the schedule paused. Omit to keep the current state of an\nexisting schedule (new schedules default to active). `false` also\nclears `paused_reason`."
           }
         },
         "additionalProperties": false

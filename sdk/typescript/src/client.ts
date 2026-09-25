@@ -120,6 +120,16 @@ export interface SignalOptions {
   idempotencyKey?: string;
 }
 
+/** Options of {@link SchedulesApi.pause}. */
+export interface PauseScheduleOptions {
+  /**
+   * Why the schedule is paused (1-1024 characters, no control characters),
+   * kept in its `paused_reason` until it is resumed. Without one, pausing an
+   * already paused schedule keeps its reason.
+   */
+  reason?: string;
+}
+
 /**
  * Definition passed to {@link SchedulesApi.upsert}. With a workflow
  * definition, `input` is typed (and required) like the workflow's input.
@@ -542,9 +552,15 @@ export class SchedulesApi {
     await this.transport.call((signal) => this.transport.api.deleteSchedule({ path: { schedule_id: id }, signal }));
   }
 
-  /** Stops firing until resumed. Idempotent. */
-  pause(id: string): Promise<Schedule> {
-    return this.transport.call((signal) => this.transport.api.pauseSchedule({ path: { schedule_id: id }, signal }));
+  /** Stops firing until resumed, optionally recording why (`Schedule.paused_reason`). Idempotent. */
+  pause(id: string, options: PauseScheduleOptions = {}): Promise<Schedule> {
+    return this.transport.call((signal) =>
+      this.transport.api.pauseSchedule({
+        path: { schedule_id: id },
+        body: options.reason === undefined ? {} : { reason: options.reason },
+        signal,
+      }),
+    );
   }
 
   /** Resumes a paused schedule (missed occurrences are not caught up). Idempotent. */
