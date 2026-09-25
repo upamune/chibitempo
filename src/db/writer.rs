@@ -54,16 +54,19 @@ trait Job: Send {
     fn finish(self: Box<Self>, commit_error: Option<&str>);
 }
 
-struct TypedJob<T, F> {
+struct TypedJob<T, F, C> {
     work: Option<F>,
+    /// Runs on the writer thread once the batch has been committed.
+    on_commit: Option<C>,
     result: Option<Result<T>>,
     reply: oneshot::Sender<Result<T>>,
 }
 
-impl<T, F> Job for TypedJob<T, F>
+impl<T, F, C> Job for TypedJob<T, F, C>
 where
     T: Send,
     F: FnOnce(&Connection) -> Result<T> + Send,
+    C: FnOnce(&mut T) + Send,
 {
     fn execute(&mut self, conn: &Connection) -> bool {
         let Some(work) = self.work.take() else {
@@ -84,16 +87,32 @@ where
     }
 
     fn finish(self: Box<Self>, commit_error: Option<&str>) {
+        let TypedJob {
+            on_commit,
+            result,
+            reply,
+            ..
+        } = *self;
         let result = match commit_error {
             Some(msg) => Err(EngineError::Internal(anyhow!(
                 "committing write transaction: {msg}"
             ))),
-            None => self
-                .result
-                .unwrap_or_else(|| Err(EngineError::Internal(anyhow!("write job was not run")))),
+            None => {
+                let mut result = result.unwrap_or_else(|| {
+                    Err(EngineError::Internal(anyhow!("write job was not run")))
+                });
+                if let (Ok(value), Some(on_commit)) = (&mut result, on_commit) {
+                    // The data is committed whatever the hook does; a bug in
+                    // it must not take the writer thread down.
+                    if catch_unwind(AssertUnwindSafe(|| on_commit(value))).is_err() {
+                        tracing::error!("post-commit hook of a write job panicked");
+                    }
+                }
+                result
+            }
         };
         // The caller may have gone away; nothing to do then.
-        let _ = self.reply.send(result);
+        let _ = reply.send(result);
     }
 }
 
@@ -118,9 +137,24 @@ impl Writer {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
+        self.run_then(work, |_: &mut T| {}).await
+    }
+
+    /// Like [`Writer::run`], and additionally calls `on_commit` with the job's
+    /// successful result on the writer thread right after the transaction
+    /// has been committed, before the caller is answered. The hook runs even
+    /// if the caller has stopped waiting (its future was dropped), which makes
+    /// it the place for in-memory consequences of the committed data.
+    pub async fn run_then<T, F, C>(&self, work: F, on_commit: C) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+        C: FnOnce(&mut T) + Send + 'static,
+    {
         let (reply, rx) = oneshot::channel();
         let job = Box::new(TypedJob {
             work: Some(work),
+            on_commit: Some(on_commit),
             result: None,
             reply,
         });
@@ -319,6 +353,70 @@ mod tests {
         assert_eq!(failed, 101);
         assert_eq!(count(&dir), 199);
         assert_eq!(metrics.db_write_jobs.get(), 199);
+        writer.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commit_hook_runs_only_for_committed_jobs_even_without_a_caller() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (conn, metrics) = open(&dir);
+        let writer = Arc::new(Writer::spawn(conn, metrics).expect("spawn"));
+        let hooks = Arc::new(AtomicUsize::new(0));
+
+        // Occupy the writer so that the next job is still queued when its
+        // caller gives up.
+        let busy = {
+            let writer = writer.clone();
+            tokio::spawn(async move {
+                writer
+                    .run(|_| {
+                        std::thread::sleep(Duration::from_millis(200));
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let counter = hooks.clone();
+        let abandoned = writer.run_then(
+            |c| Ok(c.execute("INSERT INTO t (v) VALUES (1)", [])?),
+            move |rows: &mut usize| {
+                assert_eq!(*rows, 1);
+                counter.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), abandoned)
+                .await
+                .is_err()
+        );
+        busy.await.expect("join").expect("busy job");
+
+        // A failing job does not run its hook.
+        let counter = hooks.clone();
+        let failed = writer
+            .run_then(
+                |_| Err::<(), _>(EngineError::invalid("no")),
+                move |_: &mut ()| {
+                    counter.fetch_add(100, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert!(failed.is_err());
+        // Jobs are executed in order, so the abandoned one has committed.
+        assert_eq!(hooks.load(Ordering::SeqCst), 1);
+        assert_eq!(count(&dir), 1);
+
+        // A panicking hook neither loses the committed result nor the thread.
+        let value = writer
+            .run_then(|_| Ok(7), |_: &mut i32| panic!("hook bug"))
+            .await
+            .expect("committed");
+        assert_eq!(value, 7);
+        writer.run(|_| Ok(())).await.expect("writer still alive");
         writer.shutdown().await;
     }
 

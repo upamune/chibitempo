@@ -155,22 +155,29 @@ impl Inner {
 
     /// Runs `job` in a write transaction (group committed) and applies its
     /// effects (notifications, metrics) once it has been committed.
-    async fn write<T, F>(&self, job: F) -> Result<T>
+    ///
+    /// The effects are applied on the writer thread right after the commit,
+    /// not by the caller: a caller that stops waiting (an HTTP request whose
+    /// client disconnected) must not swallow the wake-ups of committed work.
+    async fn write<T, F>(self: &Arc<Self>, job: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Tx<'_>) -> Result<T> + Send + 'static,
     {
         self.ensure_open()?;
         let clock = self.clock.clone();
-        let (out, effects) = self
+        let inner = Arc::clone(self);
+        let (out, _) = self
             .writer
-            .run(move |conn| {
-                let mut tx = Tx::new(conn, clock.now_ms());
-                let out = job(&mut tx)?;
-                Ok((out, tx.fx))
-            })
+            .run_then(
+                move |conn| {
+                    let mut tx = Tx::new(conn, clock.now_ms());
+                    let out = job(&mut tx)?;
+                    Ok((out, tx.fx))
+                },
+                move |(_, effects): &mut (T, Effects)| inner.apply(std::mem::take(effects)),
+            )
             .await?;
-        self.apply(effects);
         Ok(out)
     }
 

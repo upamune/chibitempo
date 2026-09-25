@@ -103,7 +103,7 @@ async fn timer_loop(inner: Weak<Inner>, wake: Arc<Notify>, mut stop: watch::Rece
 impl Inner {
     /// One pass of the timer loop at the current clock time. Returns when the
     /// next pass is due (epoch ms).
-    pub(crate) async fn run_timers(&self, state: &mut TimerState) -> Result<i64> {
+    pub(crate) async fn run_timers(self: &Arc<Self>, state: &mut TimerState) -> Result<i64> {
         let now = self.clock.now_ms();
         let due = self.read(reads::next_due).await?;
         if due.lease_expiry.is_some_and(|t| t <= now) {
@@ -145,7 +145,7 @@ impl Inner {
     }
 
     /// Runs `job` repeatedly while it processes full batches.
-    async fn batches<F>(&self, batch: usize, job: F) -> Result<usize>
+    async fn batches<F>(self: &Arc<Self>, batch: usize, job: F) -> Result<usize>
     where
         F: Fn(&mut Tx<'_>) -> Result<usize> + Clone + Send + 'static,
     {
@@ -160,7 +160,7 @@ impl Inner {
     }
 
     /// Fires every due schedule, one write job per schedule.
-    async fn fire_schedules(&self) -> Result<()> {
+    async fn fire_schedules(self: &Arc<Self>) -> Result<()> {
         loop {
             let now = self.clock.now_ms();
             let ids = self
@@ -196,7 +196,7 @@ impl Inner {
 
     /// Deletes terminal runs that finished before `cutoff`, then returns
     /// free pages to the file system.
-    async fn purge(&self, cutoff: i64) -> Result<()> {
+    async fn purge(self: &Arc<Self>, cutoff: i64) -> Result<()> {
         let purged = self
             .batches(PURGE_BATCH, move |tx| purge_runs(tx, cutoff, PURGE_BATCH))
             .await?;

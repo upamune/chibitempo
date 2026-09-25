@@ -740,6 +740,49 @@ async fn dropped_poll_releases_claimed_runs() {
     assert_eq!(task.run.summary.attempt, 2);
 }
 
+/// Regression: the in-memory effects of a committed write (long-poll wake-ups,
+/// metrics) used to be applied by the caller after the commit, so a caller
+/// that stopped waiting (an HTTP client that disconnected) swallowed them and
+/// a long-poll slept through a run that was already claimable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn effects_of_a_committed_write_survive_a_dropped_caller() {
+    let h = system().await;
+    // Keep the writer busy so that the writes below queue up behind it.
+    let inner = Arc::clone(&h.engine.inner);
+    let blocker = tokio::spawn(async move {
+        inner
+            .write(|_| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A long-poll whose first claim is queued before the start below.
+    let engine = h.engine.clone();
+    let poller = tokio::spawn(async move { engine.poll(poll_req(&["wf"], 1, 10_000)).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The caller gives up while its write is still queued; the write commits.
+    let started = std::time::Instant::now();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(50),
+        h.engine.start_run(start_req("wf")),
+    )
+    .await;
+    assert!(dropped.is_err(), "the start must still be queued");
+    blocker.await.expect("join").expect("blocker");
+
+    let tasks = tokio::time::timeout(Duration::from_secs(5), poller)
+        .await
+        .expect("the long-poll was not woken by the committed start")
+        .expect("join")
+        .expect("poll")
+        .tasks;
+    assert_eq!(tasks.len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(h.metrics().runs_created.get(), 1);
+}
+
 // ----- leases -----------------------------------------------------------------
 
 #[tokio::test]
