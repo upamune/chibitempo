@@ -13,7 +13,12 @@ export default defineConfig({
   },
   plugins: [
     '@hey-api/client-fetch',
-    '@hey-api/typescript',
+    {
+      name: '@hey-api/typescript',
+      // Operation result aliases get a `Result` suffix so they do not collide
+      // with schemas named `…Response` (e.g. `StartRunResponse`).
+      responses: { response: '{{name}}Result' },
+    },
     {
       name: '@hey-api/sdk',
       operations: {

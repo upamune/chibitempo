@@ -809,7 +809,7 @@ export type ListRunsResponses = {
     200: RunList;
 };
 
-export type ListRunsResponse = ListRunsResponses[keyof ListRunsResponses];
+export type ListRunsResult = ListRunsResponses[keyof ListRunsResponses];
 
 export type StartRunData = {
     body: StartRunRequest;
@@ -842,7 +842,7 @@ export type StartRunResponses = {
     201: StartRunResponse;
 };
 
-export type StartRunResponse2 = StartRunResponses[keyof StartRunResponses];
+export type StartRunResult = StartRunResponses[keyof StartRunResponses];
 
 export type DeleteRunData = {
     body?: never;
@@ -880,7 +880,7 @@ export type DeleteRunResponses = {
     204: void;
 };
 
-export type DeleteRunResponse = DeleteRunResponses[keyof DeleteRunResponses];
+export type DeleteRunResult = DeleteRunResponses[keyof DeleteRunResponses];
 
 export type GetRunData = {
     body?: never;
@@ -914,7 +914,7 @@ export type GetRunResponses = {
     200: Run;
 };
 
-export type GetRunResponse = GetRunResponses[keyof GetRunResponses];
+export type GetRunResult = GetRunResponses[keyof GetRunResponses];
 
 export type ListRunStepsData = {
     body?: never;
@@ -948,7 +948,7 @@ export type ListRunStepsResponses = {
     200: StepList;
 };
 
-export type ListRunStepsResponse = ListRunStepsResponses[keyof ListRunStepsResponses];
+export type ListRunStepsResult = ListRunStepsResponses[keyof ListRunStepsResponses];
 
 export type ListRunEventsData = {
     body?: never;
@@ -995,7 +995,7 @@ export type ListRunEventsResponses = {
     200: EventList;
 };
 
-export type ListRunEventsResponse = ListRunEventsResponses[keyof ListRunEventsResponses];
+export type ListRunEventsResult = ListRunEventsResponses[keyof ListRunEventsResponses];
 
 export type CancelRunData = {
     /**
@@ -1036,7 +1036,7 @@ export type CancelRunResponses = {
     200: Run;
 };
 
-export type CancelRunResponse = CancelRunResponses[keyof CancelRunResponses];
+export type CancelRunResult = CancelRunResponses[keyof CancelRunResponses];
 
 export type RetryRunData = {
     body?: never;
@@ -1074,7 +1074,7 @@ export type RetryRunResponses = {
     200: Run;
 };
 
-export type RetryRunResponse = RetryRunResponses[keyof RetryRunResponses];
+export type RetryRunResult = RetryRunResponses[keyof RetryRunResponses];
 
 export type SendSignalData = {
     body: SendSignalRequest;
@@ -1116,7 +1116,7 @@ export type SendSignalResponses = {
     202: SendSignalResponse;
 };
 
-export type SendSignalResponse2 = SendSignalResponses[keyof SendSignalResponses];
+export type SendSignalResult = SendSignalResponses[keyof SendSignalResponses];
 
 export type WaitRunData = {
     body?: never;
@@ -1159,7 +1159,7 @@ export type WaitRunResponses = {
     200: Run;
 };
 
-export type WaitRunResponse = WaitRunResponses[keyof WaitRunResponses];
+export type WaitRunResult = WaitRunResponses[keyof WaitRunResponses];
 
 export type ListSchedulesData = {
     body?: never;
@@ -1184,7 +1184,7 @@ export type ListSchedulesResponses = {
     200: ScheduleList;
 };
 
-export type ListSchedulesResponse = ListSchedulesResponses[keyof ListSchedulesResponses];
+export type ListSchedulesResult = ListSchedulesResponses[keyof ListSchedulesResponses];
 
 export type DeleteScheduleData = {
     body?: never;
@@ -1218,7 +1218,7 @@ export type DeleteScheduleResponses = {
     204: void;
 };
 
-export type DeleteScheduleResponse = DeleteScheduleResponses[keyof DeleteScheduleResponses];
+export type DeleteScheduleResult = DeleteScheduleResponses[keyof DeleteScheduleResponses];
 
 export type GetScheduleData = {
     body?: never;
@@ -1252,7 +1252,7 @@ export type GetScheduleResponses = {
     200: Schedule;
 };
 
-export type GetScheduleResponse = GetScheduleResponses[keyof GetScheduleResponses];
+export type GetScheduleResult = GetScheduleResponses[keyof GetScheduleResponses];
 
 export type UpsertScheduleData = {
     body: UpsertScheduleRequest;
@@ -1290,7 +1290,7 @@ export type UpsertScheduleResponses = {
     201: Schedule;
 };
 
-export type UpsertScheduleResponse = UpsertScheduleResponses[keyof UpsertScheduleResponses];
+export type UpsertScheduleResult = UpsertScheduleResponses[keyof UpsertScheduleResponses];
 
 export type PauseScheduleData = {
     body?: never;
@@ -1324,7 +1324,7 @@ export type PauseScheduleResponses = {
     200: Schedule;
 };
 
-export type PauseScheduleResponse = PauseScheduleResponses[keyof PauseScheduleResponses];
+export type PauseScheduleResult = PauseScheduleResponses[keyof PauseScheduleResponses];
 
 export type ResumeScheduleData = {
     body?: never;
@@ -1358,7 +1358,7 @@ export type ResumeScheduleResponses = {
     200: Schedule;
 };
 
-export type ResumeScheduleResponse = ResumeScheduleResponses[keyof ResumeScheduleResponses];
+export type ResumeScheduleResult = ResumeScheduleResponses[keyof ResumeScheduleResponses];
 
 export type TriggerScheduleData = {
     body?: never;
@@ -1392,7 +1392,7 @@ export type TriggerScheduleResponses = {
     201: StartRunResponse;
 };
 
-export type TriggerScheduleResponse = TriggerScheduleResponses[keyof TriggerScheduleResponses];
+export type TriggerScheduleResult = TriggerScheduleResponses[keyof TriggerScheduleResponses];
 
 export type PollTasksData = {
     body: PollRequest;
@@ -1421,7 +1421,7 @@ export type PollTasksResponses = {
     200: PollResponse;
 };
 
-export type PollTasksResponse = PollTasksResponses[keyof PollTasksResponses];
+export type PollTasksResult = PollTasksResponses[keyof PollTasksResponses];
 
 export type HeartbeatData = {
     body: HeartbeatRequest;
@@ -1450,7 +1450,7 @@ export type HeartbeatResponses = {
     200: HeartbeatResponse;
 };
 
-export type HeartbeatResponse2 = HeartbeatResponses[keyof HeartbeatResponses];
+export type HeartbeatResult = HeartbeatResponses[keyof HeartbeatResponses];
 
 export type CompleteStepData = {
     body: CompleteStepRequest;
@@ -1492,7 +1492,7 @@ export type CompleteStepResponses = {
     200: Step;
 };
 
-export type CompleteStepResponse = CompleteStepResponses[keyof CompleteStepResponses];
+export type CompleteStepResult = CompleteStepResponses[keyof CompleteStepResponses];
 
 export type FailStepData = {
     body: FailStepRequest;
@@ -1534,7 +1534,7 @@ export type FailStepResponses = {
     200: Step;
 };
 
-export type FailStepResponse = FailStepResponses[keyof FailStepResponses];
+export type FailStepResult = FailStepResponses[keyof FailStepResponses];
 
 export type SleepStepData = {
     body: SleepStepRequest;
@@ -1576,7 +1576,7 @@ export type SleepStepResponses = {
     200: Step;
 };
 
-export type SleepStepResponse = SleepStepResponses[keyof SleepStepResponses];
+export type SleepStepResult = SleepStepResponses[keyof SleepStepResponses];
 
 export type WaitSignalStepData = {
     body: WaitSignalStepRequest;
@@ -1618,7 +1618,7 @@ export type WaitSignalStepResponses = {
     200: Step;
 };
 
-export type WaitSignalStepResponse = WaitSignalStepResponses[keyof WaitSignalStepResponses];
+export type WaitSignalStepResult = WaitSignalStepResponses[keyof WaitSignalStepResponses];
 
 export type InvokeStepData = {
     body: InvokeStepRequest;
@@ -1660,7 +1660,7 @@ export type InvokeStepResponses = {
     200: Step;
 };
 
-export type InvokeStepResponse = InvokeStepResponses[keyof InvokeStepResponses];
+export type InvokeStepResult = InvokeStepResponses[keyof InvokeStepResponses];
 
 export type SuspendRunData = {
     body: LeaseRequest;
@@ -1702,7 +1702,7 @@ export type SuspendRunResponses = {
     200: RunSummary;
 };
 
-export type SuspendRunResponse = SuspendRunResponses[keyof SuspendRunResponses];
+export type SuspendRunResult = SuspendRunResponses[keyof SuspendRunResponses];
 
 export type CompleteRunData = {
     body: CompleteRunRequest;
@@ -1744,7 +1744,7 @@ export type CompleteRunResponses = {
     200: RunSummary;
 };
 
-export type CompleteRunResponse = CompleteRunResponses[keyof CompleteRunResponses];
+export type CompleteRunResult = CompleteRunResponses[keyof CompleteRunResponses];
 
 export type FailRunData = {
     body: FailRunRequest;
@@ -1786,7 +1786,7 @@ export type FailRunResponses = {
     200: RunSummary;
 };
 
-export type FailRunResponse = FailRunResponses[keyof FailRunResponses];
+export type FailRunResult = FailRunResponses[keyof FailRunResponses];
 
 export type ReleaseRunData = {
     body: ReleaseRunRequest;
@@ -1828,7 +1828,7 @@ export type ReleaseRunResponses = {
     200: RunSummary;
 };
 
-export type ReleaseRunResponse = ReleaseRunResponses[keyof ReleaseRunResponses];
+export type ReleaseRunResult = ReleaseRunResponses[keyof ReleaseRunResponses];
 
 export type ListWorkersData = {
     body?: never;
@@ -1853,7 +1853,7 @@ export type ListWorkersResponses = {
     200: WorkerList;
 };
 
-export type ListWorkersResponse = ListWorkersResponses[keyof ListWorkersResponses];
+export type ListWorkersResult = ListWorkersResponses[keyof ListWorkersResponses];
 
 export type GetStatsData = {
     body?: never;
@@ -1878,4 +1878,4 @@ export type GetStatsResponses = {
     200: Stats;
 };
 
-export type GetStatsResponse = GetStatsResponses[keyof GetStatsResponses];
+export type GetStatsResult = GetStatsResponses[keyof GetStatsResponses];
