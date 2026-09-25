@@ -72,21 +72,14 @@ export interface Order {
  * execution runs (a signal arrives, a child run finishes).
  */
 interface External<T> {
-  /** Issues the call that created the step again (idempotent); returns the step as stored. */
-  readonly refresh: () => Promise<Step>;
-  /** For `invoke` steps: the child run, whose step is resolved once it is terminal. */
-  readonly childRunId: string | undefined;
-  /** Maps the re-read step onto what the workflow observes. */
+  /** Key of the blocked step. */
+  readonly key: string;
+  /** Maps the step, once the server resolved it, onto what the workflow observes. */
   readonly map: (step: Step) => Resolution<T>;
 }
 
-/** A registered {@link External} wait. */
-interface ExternalWait {
-  readonly refresh: () => Promise<Step>;
-  readonly childRunId: string | undefined;
-  /** Hands the resolved step to the blocked operation. */
-  readonly resolve: (step: Step) => void;
-}
+/** A registered {@link External} wait: hands the resolved step to the blocked operation. */
+type ExternalWait = (step: Step) => void;
 
 /** What a step operation resolved to. */
 type Resolution<T> =
@@ -138,15 +131,6 @@ const RELEASE_TIMEOUT_MS = 5_000;
  * its next step first.
  */
 const IDLE_SETTLE_ROUNDS = 2;
-/** Blocked waits re-read at once (see `refreshExternalWaits`). */
-const REFRESH_BATCH = 16;
-/** Most run ids one `waitRuns` request may list. */
-const MAX_WAIT_RUN_IDS = 1_000;
-/**
- * A `waitRuns` response this large may have been cut short by the server's
- * size cap (about 16 MiB of run payloads); smaller ones cannot have been.
- */
-const POSSIBLY_CAPPED_CHARS = 4 * 1024 * 1024;
 
 /**
  * Executes one leased run: replays the recorded steps, runs new ones and
@@ -183,20 +167,16 @@ const POSSIBLY_CAPPED_CHARS = 4 * 1024 * 1024;
  *   - the result is held back until every API call that was already in
  *     flight when it arrived has finished (responses can arrive out of
  *     order, and only a response tells its step's `seq`);
- *   - then blocked `signal` / `invoke` waits are re-read (the call that
- *     created them is idempotent): a signal or child run may have resolved
- *     one while the run is leased, which nothing else would reveal. Those
- *     that resolved earlier are released first, exactly as a later replay
- *     will order them. Child waits are only re-read once a read-only
- *     `waitRuns` shows their child run finished, and re-reading stops once
- *     every earlier resolution is known (see `refreshExternalWaits`).
+ *   - then the steps the server resolved after the known prefix of `seq`s
+ *     are read (one read-only `listRunSteps` with `after_seq`): a signal
+ *     or child run may have resolved a blocked `signal` / `invoke` wait
+ *     while the run is leased, which nothing else would reveal. Those that
+ *     resolved earlier are released first, exactly as a later replay will
+ *     order them. The read also reveals recorded waits that workflow code
+ *     has not reached yet but the server resolved during this lease: their
+ *     results are kept for when the code reaches them, which closes the
+ *     gap in `seq` they left (see `refreshExternalWaits`).
  *   Calls started after a result arrived cannot resolve earlier than it.
- *
- * A step the server resolved during this lease that workflow code has not
- * reached yet (a recorded wait it awaits only later) stays unknown; the gap
- * it leaves costs later live results the wait for earlier calls, and the
- * first of them a re-read (which rules the gap out until another wait is
- * registered).
  */
 export class Execution {
   readonly runId: string;
@@ -252,8 +232,14 @@ export class Execution {
   private callsStarted = 0;
   /** Ids of the lease calls in flight. */
   private readonly callsInFlight = new Set<number>();
-  /** Blocked `signal` / `invoke` operations that the server may resolve during this lease. */
-  private readonly externalWaits = new Set<ExternalWait>();
+  /** Blocked `signal` / `invoke` operations that the server may resolve during this lease, by step key. */
+  private readonly externalWaits = new Map<string, ExternalWait>();
+  /**
+   * Keys of recorded `signal` / `invoke` steps that were waiting when the run
+   * was leased and that workflow code has not reached yet: the server may
+   * resolve them during this lease.
+   */
+  private readonly unreachedWaits = new Set<string>();
   /** Bumped whenever an external wait is added. */
   private externalGeneration = 0;
   /**
@@ -264,8 +250,6 @@ export class Execution {
    * re-read started (for results without a `seq`).
    */
   private refreshed = { below: 0, upTo: 0, generation: -1 };
-  /** `false` once the server turned out not to have `waitRuns`. */
-  private childProbeSupported = true;
 
   /** Recorded steps that already have a final result (replayed without work). */
   private readonly resolvedRecorded: number;
@@ -289,6 +273,9 @@ export class Execution {
     for (const step of options.task.steps) {
       this.steps.set(step.key, step);
       this.noteSeq(step);
+      if (step.status === 'waiting' && (step.kind === 'signal' || step.kind === 'invoke')) {
+        this.unreachedWaits.add(step.key);
+      }
     }
     this.recordedSteps = new WeakSet(options.task.steps);
     this.resolvedRecorded = options.task.steps.filter((s) => isResolved(s)).length;
@@ -474,7 +461,7 @@ export class Execution {
         );
       const recorded = this.lookup(stepKey);
       const step = recorded ?? (await call());
-      return this.resolveStep<T>(step, 'signal', { refresh: call, timeoutMs });
+      return this.resolveStep<T>(step, 'signal', { timeoutMs });
     });
   }
 
@@ -504,7 +491,7 @@ export class Execution {
         );
       const recorded = this.lookup(stepKey);
       const step = recorded ?? (await call());
-      return this.resolveStep<T>(step, 'invoke', { refresh: call });
+      return this.resolveStep<T>(step, 'invoke', {});
     });
   }
 
@@ -536,7 +523,9 @@ export class Execution {
       );
     }
     const recorded = this.steps.get(stepKey);
-    if (recorded && isResolved(recorded)) {
+    this.unreachedWaits.delete(stepKey);
+    // A step read during this lease (see `refreshExternalWaits`) is new, not replayed.
+    if (recorded && isResolved(recorded) && this.recordedSteps.has(recorded)) {
       this.replayedResolved++;
     } else {
       this.newWorkStarted = true;
@@ -583,13 +572,13 @@ export class Execution {
   /**
    * Maps a recorded step onto what the workflow observes.
    *
-   * @param wait For `signal` / `invoke` steps: how to re-read the step while
-   *   it is blocked (see {@link External}), and the signal timeout.
+   * @param wait For `signal` / `invoke` steps, which the server may resolve
+   *   while they are blocked (see {@link External}); with the signal timeout.
    */
   private resolveStep<T>(
     step: Step,
     expected: StepKind,
-    wait?: { readonly refresh: () => Promise<Step>; readonly timeoutMs?: number | undefined },
+    wait?: { readonly timeoutMs?: number | undefined },
   ): Resolution<T> {
     this.steps.set(step.key, step);
     this.noteSeq(step);
@@ -627,8 +616,7 @@ export class Execution {
           ? {
               type: 'blocked',
               external: {
-                refresh: wait.refresh,
-                childRunId: expected === 'invoke' ? (step.child_run_id ?? undefined) : undefined,
+                key: step.key,
                 map: (refreshed) => this.resolveStep<T>(refreshed, expected, wait),
               },
             }
@@ -972,7 +960,7 @@ export class Execution {
         }
         if (
           next.order.live &&
-          this.externalWaits.size > 0 &&
+          (this.externalWaits.size > 0 || this.unreachedWaits.size > 0) &&
           this.state === 'running' &&
           this.hasGapBefore(next.order) &&
           this.needsRefresh(next)
@@ -987,7 +975,7 @@ export class Execution {
             upTo: this.enqueued,
             generation,
           };
-          await this.refreshExternalWaits(from, seq);
+          await this.refreshExternalWaits();
           continue;
         }
         this.deliveries.pop();
@@ -1050,93 +1038,65 @@ export class Execution {
   }
 
   /**
-   * Re-reads blocked `signal` / `invoke` steps (the call that created them is
-   * idempotent) and queues the results of those the server resolved.
-   *
-   * Each re-read is a write job on the server, so they are kept few: an
-   * `invoke` step is resolved in the transaction that makes its child run
-   * terminal, so one read-only `waitRuns` (timeout 0) over the children tells
-   * which child waits can have resolved, and only those are re-read (all of
-   * them if that fails). The rest are re-read in batches, in the order they
-   * were registered, and no further batch is sent once every `seq` in
-   * `[from, to)` is known.
+   * Reads the steps the server resolved after the known prefix of `seq`s
+   * (one read-only `listRunSteps` with `after_seq`) and hands blocked
+   * `signal` / `invoke` waits among them their results. Recorded waits that
+   * workflow code has not reached yet keep their result for when it does,
+   * which makes their `seq` known. Steps resolved by calls of this
+   * execution whose responses have not arrived are left alone: only their
+   * responses release their results.
    */
-  private async refreshExternalWaits(from: number, to: number): Promise<void> {
-    let waits = [...this.externalWaits];
-    const finished = await this.finishedChildren(waits);
-    if (finished !== undefined) {
-      waits = waits.filter((w) => w.childRunId === undefined || finished.has(w.childRunId));
-    }
-    for (let i = 0; i < waits.length; i += REFRESH_BATCH) {
-      if (this.state === 'done' || (i > 0 && !this.hasUnknownSeq(from, to))) {
+  private async refreshExternalWaits(): Promise<void> {
+    const afterSeq = this.seqPrefix;
+    const signal = this.lifeController.signal;
+    let steps: Step[];
+    try {
+      const list = await this.track(() =>
+        retryTransient(
+          () =>
+            this.transport.call(
+              (s) =>
+                this.transport.api.listRunSteps({
+                  path: { run_id: this.runId },
+                  query: { after_seq: afterSeq },
+                  signal: s,
+                }),
+              { signal },
+            ),
+          { signal, logger: this.log, what: 'listRunSteps' },
+        ),
+      );
+      steps = list.items;
+    } catch (err) {
+      if (signal.aborted) {
         return;
       }
-      await this.refreshBatch(waits.slice(i, i + REFRESH_BATCH));
-    }
-  }
-
-  /**
-   * The child runs of blocked `invoke` waits that are terminal or gone, or
-   * `undefined` if that could not be found out (then every wait is re-read).
-   */
-  private async finishedChildren(waits: readonly ExternalWait[]): Promise<Set<string> | undefined> {
-    const ids = [...new Set(waits.flatMap((w) => (w.childRunId === undefined ? [] : [w.childRunId])))];
-    if (ids.length === 0 || !this.childProbeSupported) {
-      return undefined;
-    }
-    const finished = new Set<string>();
-    try {
-      let pending = ids;
-      while (pending.length > 0) {
-        const runIds = pending.slice(0, MAX_WAIT_RUN_IDS);
-        pending = pending.slice(MAX_WAIT_RUN_IDS);
-        const response = await this.transport.call(
-          (signal) => this.transport.api.waitRuns({ body: { run_ids: runIds, timeout_ms: 0 }, signal }),
-          { signal: this.lifeController.signal },
-        );
-        for (const run of response.runs) {
-          finished.add(run.id);
-        }
-        for (const id of response.missing) {
-          finished.add(id);
-        }
-        // The server caps a response's size and leaves further terminal runs
-        // for the next call: after a large response, ask again for the rest.
-        if (response.runs.length > 0 && JSON.stringify(response.runs).length >= POSSIBLY_CAPPED_CHARS) {
-          pending = [...runIds.filter((id) => !finished.has(id)), ...pending];
-        }
+      if (err instanceof ApiError && err.status === 404) {
+        this.abort(new LeaseLostError(this.runId, err.problem?.detail));
+        return;
       }
-    } catch (err) {
-      if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
-        this.childProbeSupported = false;
-      } else if (!this.lifeController.signal.aborted) {
-        this.log.debug('checking child runs failed; re-reading every blocked wait', { error: err });
-      }
-      return undefined;
+      this.log.warn('reading the steps resolved during this lease failed', { error: err });
+      return;
     }
-    return finished;
-  }
-
-  private async refreshBatch(waits: readonly ExternalWait[]): Promise<void> {
-    await Promise.all(
-      waits.map(async (wait) => {
-        let step: Step;
-        try {
-          step = await wait.refresh();
-        } catch (err) {
-          if (!(err instanceof Stopped)) {
-            this.log.warn('re-reading a blocked step failed', { error: err });
-          }
-          return;
-        }
-        if (this.state !== 'done' && this.externalWaits.has(wait) && isResolved(step)) {
-          this.externalWaits.delete(wait);
-          this.blocked--;
-          this.progress++;
-          wait.resolve(step);
-        }
-      }),
-    );
+    for (const step of steps) {
+      if (this.state === 'done') {
+        return;
+      }
+      // Servers without `after_seq` return every step.
+      if (step.seq === null || step.seq === undefined || step.seq <= afterSeq || !isResolved(step)) {
+        continue;
+      }
+      const wait = this.externalWaits.get(step.key);
+      if (wait !== undefined) {
+        this.externalWaits.delete(step.key);
+        this.blocked--;
+        this.progress++;
+        wait(step);
+      } else if (this.unreachedWaits.delete(step.key)) {
+        this.steps.set(step.key, step);
+        this.noteSeq(step);
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1151,21 +1111,17 @@ export class Execution {
     this.blocked++;
     this.progress++;
     if (external !== undefined) {
-      this.externalWaits.add({
-        refresh: external.refresh,
-        childRunId: external.childRunId,
-        resolve: (step) => {
-          let res: Resolution<T>;
-          try {
-            res = external.map(step);
-          } catch (err) {
-            if (err instanceof Stopped) {
-              return;
-            }
-            throw err;
+      this.externalWaits.set(external.key, (step) => {
+        let res: Resolution<T>;
+        try {
+          res = external.map(step);
+        } catch (err) {
+          if (err instanceof Stopped) {
+            return;
           }
-          settle(res);
-        },
+          throw err;
+        }
+        settle(res);
       });
       this.externalGeneration++;
     }

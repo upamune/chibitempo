@@ -8,7 +8,8 @@
     "job-queue",
     "temporal",
     "sqlite",
-    "cron"
+    "cron",
+    "shell"
   ],
   "license": "MIT",
   "repository": {
@@ -27,10 +28,17 @@
       "types": "./dist/api.d.ts",
       "default": "./dist/api.js"
     },
+    "./shell": {
+      "types": "./dist/shell.d.ts",
+      "default": "./dist/shell.js"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "chibitempo-shell": "./dist/bin/chibitempo-shell.js"
+  },
   "files": [
     "dist",
     "src",
@@ -40,7 +48,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/bin/chibitempo-shell.js",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "biome check .",
     "format": "biome check --write .",

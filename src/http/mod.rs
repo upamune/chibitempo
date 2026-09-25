@@ -3,6 +3,7 @@
 pub mod error;
 pub mod extract;
 pub mod guard;
+pub mod json;
 pub mod runs;
 pub mod schedules;
 pub mod serve;
@@ -115,6 +116,7 @@ fn api_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(runs::start_run, runs::list_runs))
         .routes(routes!(runs::get_run, runs::delete_run))
+        .routes(routes!(runs::get_run_summary))
         .routes(routes!(runs::list_steps))
         .routes(routes!(runs::list_events))
         .routes(routes!(runs::cancel_run))

@@ -1,0 +1,78 @@
+{
+  "//": "Durable shell jobs for chibitempo-shell: chibitempo-shell --config jobs.json (see the README).",
+  "env": {
+    "BACKUP_DIR": "/var/backups/app"
+  },
+  "jobs": [
+    {
+      "name": "nightly-backup",
+      "description": "Archive /srv/app/data, check the archive, copy it off-site, prune old archives",
+      "queue": "shell",
+      "concurrency": 1,
+      "timeout": "4h",
+      "retry": { "maxAttempts": 4, "initialInterval": "1m", "backoffCoefficient": 2, "maxInterval": "30m" },
+      "env": { "SOURCE": "/srv/app/data", "KEEP": "14" },
+      "//inputEnv": "chibitempo-shell start nightly-backup -e SOURCE=/srv/other may override these",
+      "inputEnv": ["SOURCE", "KEEP"],
+      "schedules": [{ "cron": "30 3 * * *", "timezone": "Asia/Tokyo", "catchupWindow": "6h" }],
+      "steps": [
+        {
+          "//": "Named after the run, so a retried or resumed run reuses a finished archive.",
+          "name": "archive",
+          "timeout": "1h",
+          "run": "set -eu; mkdir -p \"$BACKUP_DIR\"; out=\"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\"; if [ -s \"$out\" ]; then echo \"reusing $out\"; exit 0; fi; tar -czf \"$out.part\" -C \"$SOURCE\" . && mv \"$out.part\" \"$out\"; ls -l \"$out\""
+        },
+        {
+          "name": "verify",
+          "run": "gzip -t \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" && tar -tzf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" | wc -l"
+        },
+        {
+          "name": "upload",
+          "timeout": "2h",
+          "retry": { "maxAttempts": 8, "initialInterval": "2m", "maxInterval": "1h" },
+          "run": "rclone copy --immutable \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" offsite:app-backups"
+        },
+        {
+          "name": "prune",
+          "continueOnError": true,
+          "run": "ls -1t \"$BACKUP_DIR\"/data-*.tar.gz | tail -n +$((KEEP + 1)) | xargs -r rm -v --"
+        }
+      ]
+    },
+    {
+      "name": "scratch-cleanup",
+      "description": "Delete scratch files older than a week, every hour",
+      "queue": "shell",
+      "schedules": [{ "cron": "7 * * * *" }],
+      "steps": [
+        {
+          "name": "delete-old-files",
+          "run": ["find", "/var/tmp/app-scratch", "-type", "f", "-mtime", "+7", "-print", "-delete"]
+        },
+        {
+          "name": "delete-empty-dirs",
+          "run": ["find", "/var/tmp/app-scratch", "-mindepth", "1", "-type", "d", "-empty", "-delete"]
+        }
+      ]
+    },
+    {
+      "name": "health-check",
+      "description": "Check the web app and the root file system every 5 minutes",
+      "queue": "shell",
+      "timeout": "3m",
+      "retry": { "maxAttempts": 3, "initialInterval": "10s" },
+      "schedules": [{ "cron": "*/5 * * * *", "catchupWindow": "0s" }],
+      "steps": [
+        {
+          "name": "http",
+          "timeout": "20s",
+          "run": "curl -fsS --max-time 10 -o /dev/null -w 'HTTP %{http_code} in %{time_total}s\\n' http://127.0.0.1:8080/healthz"
+        },
+        {
+          "name": "disk",
+          "run": "df -P / | awk 'NR == 2 { used = $5 + 0; print \"root file system \" used \"% used\"; exit (used >= 90) }'"
+        }
+      ]
+    }
+  ]
+}

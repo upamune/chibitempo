@@ -17,7 +17,8 @@
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
     "paths": {
-      "chibitempo": ["./src/index.ts"]
+      "chibitempo": ["./src/index.ts"],
+      "chibitempo/shell": ["./src/shell.ts"]
     },
     "noEmit": true
   },

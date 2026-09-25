@@ -10,6 +10,7 @@
 - ステップの自動リトライ(指数バックオフ + ジッター、durable)、durable sleep、シグナル、子ワークフロー、cron スケジュール
 - ワーカーの同時実行数制限(全体 / ワークフロー単位)、リース heartbeat、SIGINT / SIGTERM での graceful shutdown
 - 低レベル HTTP クライアントは OpenAPI から自動生成(`src/gen/`)
+- **シェルジョブ**: `chibitempo-shell` コマンドで、シェルスクリプトのジョブを JSON の定義だけで durable に(TypeScript 不要)
 
 ## 目次
 
@@ -23,6 +24,7 @@
 - [子ワークフロー](#子ワークフロー)
 - [キャンセル](#キャンセル)
 - [Worker と graceful shutdown](#worker-と-graceful-shutdown)
+- [シェルジョブ (chibitempo-shell)](#シェルジョブ-chibitempo-shell)
 - [Client API](#client-api)
 - [エラー型](#エラー型)
 - [ログ](#ログ)
@@ -98,6 +100,7 @@ const result = await handle.result(); // { sent: boolean; rows: number } 型
 - [`examples/basic.ts`](examples/basic.ts) — ステップ + durable sleep の基本形
 - [`examples/backup.ts`](examples/backup.ts) — `node:child_process` で `tar` を実行するバックアップ。リトライ、ステップタイムアウト、cron スケジュール
 - [`examples/approval.ts`](examples/approval.ts) — シグナルを使った承認フロー
+- [`examples/jobs.json`](examples/jobs.json) — `chibitempo-shell` 用のシェルジョブ定義(バックアップ、一時ファイルの掃除、ヘルスチェック)
 
 ## 実行モデルと決定性のルール
 
@@ -163,8 +166,9 @@ await Promise.all(ids.map(async (id) => {
 ただし、これはステップ間のワークフローコードがタイマーやステップ外の I/O を待たない場合に限ります(ルール 6)。
 `seq` には欠番が無いので、SDK はある結果より前に確定したステップをすべて把握しているかどうかが分かります。
 把握していれば結果をすぐに渡します。把握していない場合(応答がまだ届いていない API 呼び出しがある、
-または実行中にシグナルや子 run の完了が届いた場合)は、先に始まった API 呼び出しの完了を待ち、待機中のシグナル・子 run を
-確認してから、先に確定したものから順に渡します。実行中に届いたシグナルや子 run の結果は、suspend せずに同じ実行の中で受け取ります。
+または実行中にシグナルや子 run の完了が届いた場合)は、先に始まった API 呼び出しの完了を待ち、その後に確定したステップを
+1 回の読み取り(`after_seq` 付きの `listRunSteps`)で確認してから、先に確定したものから順に渡します。
+実行中に届いたシグナルや子 run の結果は、suspend せずに同じ実行の中で受け取ります。
 
 ## WorkflowContext API
 
@@ -379,6 +383,172 @@ await worker.run();
   同じプロセスで同じサーバーに対して同じ id の `Worker` が動いている間は、`run()` が `RangeError` で失敗します。
 - 1 つの run の失敗(例外、シリアライズできない値、同期的な throw、await する前に失敗したステップなど)でプロセスが落ちることはありません。
 
+## シェルジョブ (chibitempo-shell)
+
+シェルスクリプトで書かれたジョブは、TypeScript を書かずにそのまま durable にできます。
+パッケージに含まれる `chibitempo-shell` コマンドが JSON のジョブ定義を読み込んでワーカーとして動き、
+各コマンドを 1 つの durable なステップとして実行します。
+
+- 完了したコマンドは記録され、ワーカーのクラッシュ・再起動・デプロイの後は**中断したステップから**再開します(完了済みのコマンドは再実行しません)
+- 失敗したコマンド(終了コードが 0 以外、シグナルで終了、タイムアウト)は指数バックオフで自動リトライ
+- cron スケジュール、ダッシュボードからのキャンセル・リトライ・履歴の確認、ステップごとのタイムアウト
+- ランタイム依存ゼロ。設定は JSON(YAML パーサーは不要)
+
+### クイックスタート
+
+```json
+{
+  "jobs": [
+    {
+      "name": "nightly-backup",
+      "timeout": "4h",
+      "retry": { "maxAttempts": 4, "initialInterval": "1m" },
+      "env": { "SOURCE": "/srv/app/data", "BACKUP_DIR": "/var/backups/app" },
+      "schedules": [{ "cron": "30 3 * * *", "timezone": "Asia/Tokyo" }],
+      "steps": [
+        { "name": "archive", "timeout": "1h",
+          "run": "tar -czf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
+        { "name": "upload", "retry": { "maxAttempts": 8 },
+          "run": "rclone copy \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" offsite:backups" },
+        { "name": "prune", "continueOnError": true,
+          "run": ["find", "/var/backups/app", "-name", "data-*.tar.gz", "-mtime", "+14", "-delete"] }
+      ]
+    }
+  ]
+}
+```
+
+```sh
+chibitempo-shell validate --config jobs.json        # ファイルを検証するだけ
+chibitempo-shell --config jobs.json                 # ワーカーとして常駐(スケジュールも登録される)
+
+# 別の端末・cron・CI から今すぐ 1 回実行し、終わるまで待つ(終了コードが結果を表す)
+chibitempo-shell start nightly-backup --config jobs.json --wait
+```
+
+より実践的な例(バックアップ・一時ファイルの掃除・ヘルスチェック)は [`examples/jobs.json`](examples/jobs.json)、
+systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo-shell.service` にあります。
+
+### ジョブ定義ファイル
+
+トップレベルは `{ "env"?: {...}, "jobs": [...] }` です。`env` はすべてのジョブの環境変数になります(ジョブ側の `env` が優先)。
+
+| ジョブのフィールド | 説明 |
+|---|---|
+| `name` | ワークフロー名(必須、サーバー全体で一意) |
+| `description` | 説明(任意) |
+| `queue` | キュー(既定 `default`)。キューごとに 1 つのワーカーが動く |
+| `concurrency` | このジョブを同時に実行する run の最大数(ワーカーごと) |
+| `timeout` | run 全体のタイムアウト(`"4h"` など) |
+| `retry` | ステップの既定リトライポリシー `{ maxAttempts, initialInterval, backoffCoefficient, maxInterval, nonRetryableErrors }` |
+| `env` | 全ステップの環境変数 |
+| `inputEnv` | run の入力(`start -e` や `--input`)で上書きしてよい環境変数名のリスト。既定は空(下記「セキュリティ」) |
+| `cwd` | 作業ディレクトリ。相対パスは定義ファイルのディレクトリ基準(既定はワーカーのカレントディレクトリ) |
+| `killGracePeriod` | 停止時に SIGTERM を送ってから SIGKILL するまでの猶予(既定 `"10s"`) |
+| `schedules` | cron スケジュールの配列 `{ id?, cron, timezone?, overlapPolicy?, catchupWindow?, timeout?, paused?, env? }`。`id` の既定はジョブ名(複数あるときは `<name>:1`, `<name>:2`, ...)。`env` はそのスケジュールが起動する run の入力になる |
+| `steps` | ステップの配列(必須、1 つ以上) |
+
+| ステップのフィールド | 説明 |
+|---|---|
+| `name` | ステップ名 = durable なステップキー(ジョブ内で一意) |
+| `run` | 文字列なら `/bin/sh -c` で実行。配列なら `["prog", "arg1", ...]` をシェルを通さずに実行 |
+| `cwd` / `env` | このステップだけの作業ディレクトリ・環境変数 |
+| `timeout` | 1 回の試行の上限。超えるとプロセスグループに SIGTERM(猶予後 SIGKILL)を送り、リトライ対象の失敗になる |
+| `retry` | このステップのリトライポリシー(ジョブの `retry` と既定値にフィールド単位で上書き) |
+| `continueOnError` | `true` なら、リトライを使い切って失敗しても run を失敗させずに次のステップへ進む |
+
+未知のフィールドはエラーになります(`//` で始まるキーはコメントとして無視)。エラーメッセージには
+`jobs.json: jobs[1].steps[0].run: expected a command string ...` のようにフィールドのパスが含まれます。
+
+**ジョブ定義の変更について。** 実行中の run は再開時に新しい定義で続きを実行します。完了済みのステップは
+名前で判定されるので、名前を変えずにコマンドだけ変えても完了済みの run では再実行されません。
+
+### コマンドの実行のされ方
+
+- コマンドは独立したプロセスグループ(新しいセッション)で起動され、stdin は `/dev/null` です。
+- stdout / stderr は 1 行ずつワーカーのログに出力されます(`step` と `stream` フィールド付き)。
+- ステップの結果として `{ exitCode, durationMs, stdoutTail, stderrTail }` が記録されます(各出力の末尾 4 KiB、UTF-8 の文字境界で切り詰め)。
+  ダッシュボードや `client.runs.steps(runId)` で確認できます。
+- 終了コードが 0 以外・シグナルでの終了・タイムアウトは `ShellCommandFailed` エラーになり、リトライポリシーに従って再試行されます。
+  エラーの `data` に `exitCode`、`signal`、`timedOut`、`stdoutTail`、`stderrTail` が入ります。
+- コマンドが終了した時点で、そのプロセスグループに残っているプロセス(`&` でバックグラウンドに回したものなど)は SIGKILL されます。
+  ステップより長生きするプロセスを残したい場合は `setsid` などで別セッションにしてください。
+- run のキャンセル、リースの喪失、ワーカーの停止ではプロセスグループ全体に SIGTERM を送り、`killGracePeriod` 後に SIGKILL します。
+  この中断は失敗した試行としては数えられず、run は別のワーカー(再起動後のワーカー)で中断したステップから再開します。
+
+コマンドには次の環境変数が渡されます(優先度の低い順: ワーカーの環境 → ジョブの `env` → ステップの `env` → run の入力の `env`)。
+
+| 変数 | 内容 |
+|---|---|
+| `CHIBITEMPO_RUN_ID` | run の ID |
+| `CHIBITEMPO_WORKFLOW` | ジョブ(ワークフロー)名 |
+| `CHIBITEMPO_STEP_KEY` | ステップキー(ステップ名) |
+| `CHIBITEMPO_ATTEMPT` | このステップの試行回数(1 から) |
+| `CHIBITEMPO_IDEMPOTENCY_KEY` | `<run ID>:<ステップキー>`。リトライや再開をまたいで同じ値 |
+
+ステップは **at-least-once** です(コマンドが終わってから結果が記録されるまでの間にワーカーが落ちると、もう一度実行されます)。
+`CHIBITEMPO_RUN_ID` / `CHIBITEMPO_IDEMPOTENCY_KEY` を出力ファイル名や外部 API の冪等キーに使い、
+2 回実行されても問題ないスクリプトにしてください(例: `[ -s "$out" ] && exit 0` で完成済みの成果物を再利用する)。
+ワーカー自身の `CHIBITEMPO_AUTH_TOKEN` はコマンドには渡されません(`CHIBITEMPO_URL` と `CHIBITEMPO_AUTH_TOKEN_FILE` は渡されるので、
+ステップから `chibitempo-shell start other-job` を呼べます)。
+
+### コマンドラインリファレンス
+
+```text
+chibitempo-shell [run] --config <file> [options]   ジョブを実行するワーカー(SIGINT / SIGTERM で graceful shutdown)
+chibitempo-shell start <job> [options]             run を 1 つ開始する
+chibitempo-shell validate --config <file>          定義ファイルを検証して終了
+```
+
+| オプション | 説明 |
+|---|---|
+| `--url` / `--token` / `--token-file` | 接続先とトークン(既定は `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN` / `CHIBITEMPO_AUTH_TOKEN_FILE`)。`--token` は `ps` から見えるので `--token-file` を推奨 |
+| `--concurrency <n>` | 同時に実行する run の数(キューごと、既定 4) |
+| `--prune-schedules` | このファイルのジョブのスケジュールのうち、ファイルに無くなったものを起動時に削除する |
+| `--shutdown-grace <time>` | 停止時に実行中のステップの完了を待つ時間(既定 30s)。過ぎたらコマンドを止めて run をサーバーに返却する |
+| `--lease <time>` / `--worker-id <id>` | リース期間(既定 30s)/ ワーカー ID |
+| `--log-level` / `--log-format` | `debug` / `info` / `warn` / `error`、`text` / `json`(journald なら `json` が便利) |
+| `start`: `--config <file>` | ジョブのキューとタイムアウトをファイルから取り、入力を事前に検証する |
+| `start`: `--input <json>` / `-e KEY=VALUE` | run の入力(`{"env":{...}}`)。`-e` は繰り返し指定可 |
+| `start`: `--idempotency-key <key>` | 同じキーで 2 回目以降は既存の run を返す(cron からの二重起動防止) |
+| `start`: `--wait [--timeout <time>]` | 完了まで待ち、出力(JSON)を stdout に書く |
+
+終了コード: `0` 成功、`1` run が失敗・キャンセルされた(`--wait`)またはワーカーのエラー、`2` 引数や定義ファイルの誤り、
+`3` サーバーのエラーまたは接続できない、`124` `--wait --timeout` の時間切れ、`130` `--wait` 中に中断(後の 2 つは run 自体は続きます)。
+
+### セキュリティ
+
+- run を開始できる人(API トークンを持つ人)は、ジョブの入力を自由に決められます。`PATH`、`LD_PRELOAD`、`BASH_ENV`、
+  `GIT_SSH_COMMAND` のような環境変数は固定のコマンドにも任意の処理を実行させられるため、入力からの環境変数は
+  **ジョブの `inputEnv` に列挙した名前だけ**受け付けます(既定はなし。`true` で無制限)。許可されていない変数を含む run は失敗します。
+- サーバーは `--auth-token` 付きで起動し、ワーカーにはトークンを `--token-file` / `CHIBITEMPO_AUTH_TOKEN_FILE`(systemd の `LoadCredential`)で渡してください。
+- ワーカーを `kill -9` した場合、実行中のコマンドは孤児プロセスとして残ります。systemd で動かせばユニットの停止・再起動時に
+  cgroup ごと止まります(同梱のユニットは `KillMode=mixed`)。
+
+### TypeScript から使う(`chibitempo/shell`)
+
+```ts
+import { Client, Worker } from 'chibitempo';
+import { defineShellWorkflow } from 'chibitempo/shell';
+
+const backup = defineShellWorkflow({
+  name: 'backup',
+  retry: { maxAttempts: 5 },
+  schedules: [{ id: 'backup-nightly', cron: '0 3 * * *', timezone: 'Asia/Tokyo' }],
+  steps: [
+    { name: 'dump', run: 'pg_dump mydb > "/srv/backup/mydb-$CHIBITEMPO_RUN_ID.sql"', timeout: '30m' },
+    { name: 'upload', run: ['rclone', 'copy', '/srv/backup', 'remote:backup'] },
+  ],
+});
+
+await new Worker({ client: new Client(), workflows: [backup] }).run();
+```
+
+`steps` を省略すると、run ごとに入力でステップを渡すワークフローになります(`client.start(wf, { steps: [...] })`)。
+この場合は run を開始できる人がワーカー上で任意のコマンドを実行できるので、信頼できるクライアントだけで使ってください。
+自前のワークフローの中でコマンドを実行したい場合は `runShellCommand({ run, cwd, env, timeoutMs, signal, onOutput })` を
+`ctx.step` の中で呼べます(プロセスグループの停止、出力の末尾の記録、`ShellCommandFailed` は同じです)。
+
 ## Client API
 
 ```ts
@@ -398,13 +568,15 @@ await handle.signal(name, payload, { idempotencyKey });
 client.getHandle<Out>(runId);
 
 await client.runs.get(runId);
+await client.runs.summary(runId);              // input / output を含まない軽い取得(状態のポーリング向け)
 await client.runs.list({ status, workflow, queue, scheduleId, parentRunId, limit, cursor });
 for await (const run of client.runs.iterate({ status: 'failed' })) { /* 全ページを遅延取得 */ }
 await client.runs.cancel(runId, reason);
 await client.runs.retry(runId);
 await client.runs.signal(runId, name, payload);
 await client.runs.wait(runId, { timeout: '30s' }); // 1 回だけロングポーリング
-await client.runs.steps(runId);
+await client.runs.steps(runId);                // 作成順のすべてのステップ
+await client.runs.steps(runId, { afterSeq: 5 }); // seq が 5 より大きい(後で確定した)ステップだけを seq 順に
 await client.runs.events(runId, { after, limit });
 await client.runs.delete(runId);
 
@@ -522,5 +694,6 @@ npm run format      # Biome でフォーマット
 - E2E テスト(`test/e2e/`)は `CHIBITEMPO_BIN`(既定 `../../target/debug/chibitempo`)のバイナリを空きポートと
   一時 DB で起動し、ワーカーの `kill -9`、サーバーの再起動(SIGTERM / SIGKILL)、durable sleep、
   `Promise.all` による並列ステップ、シグナル、リトライ、キャンセル、子ワークフロー、cron スケジュール、
-  同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズとステップ履歴の上限などを検証します。
+  同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズとステップ履歴の上限、
+  `chibitempo-shell`(リトライ、`kill -9` からの再開、cron、`start --wait` の終了コード)などを検証します。
   バイナリが無い場合はスキップされます。先に `cargo build` してください。

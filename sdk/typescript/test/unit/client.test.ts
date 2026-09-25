@@ -448,6 +448,27 @@ describe('runs API', () => {
     expect(h.server.runs.has(run.id)).toBe(false);
   });
 
+  it('fetches a run summary without the payloads', async () => {
+    const run = h.server.startRun('x', { big: 'input' });
+    const summary = await h.client.runs.summary(run.id);
+    expect(summary.id).toBe(run.id);
+    expect(summary.status).toBe('pending');
+    expect(summary).not.toHaveProperty('input');
+    expect(summary).not.toHaveProperty('output');
+    expect(h.server.callsOf('getRunSummary')).toHaveLength(1);
+  });
+
+  it('lists the steps resolved after a seq in seq order', async () => {
+    const run = h.server.startRun('x');
+    h.server.addStep(run.id, { key: 'wait', kind: 'signal', status: 'waiting', signal: 'go' });
+    h.server.addStep(run.id, { key: 'a', kind: 'run', status: 'completed', attempts: 1, output: 1 });
+    h.server.addStep(run.id, { key: 'b', kind: 'run', status: 'completed', attempts: 1, output: 2 });
+    expect((await h.client.runs.steps(run.id)).map((s) => s.key)).toEqual(['wait', 'a', 'b']);
+    expect((await h.client.runs.steps(run.id, { afterSeq: 1 })).map((s) => [s.key, s.seq])).toEqual([['b', 2]]);
+    const calls = h.server.callsOf('listRunSteps');
+    expect(calls).toHaveLength(2);
+  });
+
   it('surfaces problems as ApiError with status and code', async () => {
     const err = await h.client.runs.get('missing').catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);

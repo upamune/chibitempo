@@ -658,7 +658,8 @@ export type Step = {
 export type StepKind = 'run' | 'sleep' | 'signal' | 'invoke';
 
 /**
- * All steps of a run in creation order.
+ * Steps of a run: all of them in creation order, or (with `after_seq`)
+ * those resolved later, in resolution order.
  */
 export type StepList = {
     items: Array<Step>;
@@ -1056,7 +1057,7 @@ export type GetRunResponses = {
 
 export type GetRunResult = GetRunResponses[keyof GetRunResponses];
 
-export type ListRunStepsData = {
+export type GetRunSummaryData = {
     body?: never;
     path: {
         /**
@@ -1065,6 +1066,64 @@ export type ListRunStepsData = {
         run_id: string;
     };
     query?: never;
+    url: '/v1/runs/{run_id}/summary';
+};
+
+export type GetRunSummaryErrors = {
+    /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
+     * Unauthorized
+     */
+    401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Not found
+     */
+    404: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
+};
+
+export type GetRunSummaryError = GetRunSummaryErrors[keyof GetRunSummaryErrors];
+
+export type GetRunSummaryResponses = {
+    /**
+     * The run without input and output
+     */
+    200: RunSummary;
+};
+
+export type GetRunSummaryResult = GetRunSummaryResponses[keyof GetRunSummaryResponses];
+
+export type ListRunStepsData = {
+    body?: never;
+    path: {
+        /**
+         * Run id
+         */
+        run_id: string;
+    };
+    query?: {
+        /**
+         * Only steps resolved after the one with this `seq` (`seq` greater than
+         * this value), ordered by `seq` instead of creation order. Open steps
+         * (`waiting`, `retrying`) have no `seq` and are left out. Pass the
+         * highest `seq` seen so far to fetch only what resolved since.
+         */
+        after_seq?: number;
+    };
     url: '/v1/runs/{run_id}/steps';
 };
 
@@ -1099,7 +1158,7 @@ export type ListRunStepsError = ListRunStepsErrors[keyof ListRunStepsErrors];
 
 export type ListRunStepsResponses = {
     /**
-     * Steps in creation order
+     * Steps in creation order, or with `after_seq` in `seq` order
      */
     200: StepList;
 };

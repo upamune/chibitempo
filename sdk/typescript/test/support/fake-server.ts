@@ -401,7 +401,29 @@ export class FakeServer {
         return {
           op: 'listRunSteps',
           runId,
-          handler: () => ok({ items: this.stepsOf(this.mustRun(runId).id).map(toStep) }),
+          handler: (_, q) => {
+            const steps = this.stepsOf(this.mustRun(runId).id);
+            const after = q.get('after_seq');
+            if (after === null) {
+              return ok({ items: steps.map(toStep) });
+            }
+            const afterSeq = Number(after);
+            if (!Number.isInteger(afterSeq) || afterSeq < 0) {
+              throw new HttpError(400, 'invalid_request', 'after_seq must be a non-negative integer');
+            }
+            const later = steps.filter((s): s is FakeStep & { seq: number } => s.seq !== null && s.seq > afterSeq);
+            return ok({ items: later.sort((x, y) => x.seq - y.seq).map(toStep) });
+          },
+        };
+      }
+      if (b === 'summary' && method === 'GET') {
+        return {
+          op: 'getRunSummary',
+          runId,
+          handler: () => {
+            const { input: _input, output: _output, ...summary } = this.toRun(this.mustRun(runId));
+            return ok(summary);
+          },
         };
       }
       if (b === 'events') return { op: 'listRunEvents', runId, handler: () => ok({ items: [], next_after: null }) };

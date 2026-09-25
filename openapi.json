@@ -274,13 +274,14 @@
         }
       }
     },
-    "/v1/runs/{run_id}/steps": {
+    "/v1/runs/{run_id}/summary": {
       "get": {
         "tags": [
           "runs"
         ],
-        "summary": "List the steps of a run.",
-        "operationId": "listRunSteps",
+        "summary": "Get a run without its payloads.",
+        "description": "The run's state as in `getRun`, but without `input` and `output` (which\ncan be large): cheap to poll for progress.",
+        "operationId": "getRunSummary",
         "parameters": [
           {
             "name": "run_id",
@@ -294,7 +295,69 @@
         ],
         "responses": {
           "200": {
-            "description": "Steps in creation order",
+            "description": "The run without input and output",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/steps": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "List the steps of a run.",
+        "description": "Returns every step in creation order. With `after_seq`, returns only the\nsteps resolved after the step with that `seq` (their `seq` is greater),\nin `seq` order: poll with the highest `seq` seen so far to read just what\ncompleted, failed or timed out since.",
+        "operationId": "listRunSteps",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "description": "Run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after_seq",
+            "in": "query",
+            "description": "Only steps resolved after the one with this `seq` (`seq` greater than\nthis value), ordered by `seq` instead of creation order. Open steps\n(`waiting`, `retrying`) have no `seq` and are left out. Pass the\nhighest `seq` seen so far to fetch only what resolved since.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Steps in creation order, or with `after_seq` in `seq` order",
             "content": {
               "application/json": {
                 "schema": {
@@ -3224,7 +3287,7 @@
       },
       "StepList": {
         "type": "object",
-        "description": "All steps of a run in creation order.",
+        "description": "Steps of a run: all of them in creation order, or (with `after_seq`)\nthose resolved later, in resolution order.",
         "required": [
           "items"
         ],

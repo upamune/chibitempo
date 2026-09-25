@@ -152,6 +152,7 @@ CREATE TABLE steps (
   seq           INTEGER,                   -- resolution order within the run; NULL while open
   UNIQUE (run_id, key)
 );
+CREATE INDEX steps_seq ON steps(run_id, seq) WHERE seq IS NOT NULL;  -- list_steps after_seq
 -- runs.history_bytes = SUM(256 + len(key) + len(output) + len(error)) over the
 -- run's steps, maintained by triggers on insert and on updates of output /
 -- error; retry_run recomputes it after deleting steps.
@@ -309,27 +310,30 @@ order — on the first execution and on replays alike:
   not arrived yet, or the server resolved it on its own (a signal was
   delivered, a child run finished) while the run was leased. Then the result
   is held back until every API call that was in flight when it arrived has
-  finished, after which the blocked `signal` / `invoke` waits are re-read
-  (by repeating the idempotent call that created them); waits that resolved
-  earlier are released first, exactly as a replay will order them. Calls
-  started after a result arrived always resolve later than it. As every
-  re-read is a write job, they are kept few: an `invoke` step resolves in the
-  transaction that makes its child terminal, so one read-only `waitRuns`
-  (`timeout_ms: 0`) over the children picks the child waits worth re-reading
-  (all of them if it fails); the others are re-read 16 at a time in
-  registration order, stopping once every `seq` before the result is known;
-  and an unknown `seq` that a re-read of the waits registered at the time did
-  not explain is not a reason to re-read them again for later results.
+  finished, after which the SDK reads the steps resolved since the known
+  prefix of `seq`s with one read-only `list_steps` (`after_seq` = the
+  highest `seq` up to which every step is known). Blocked `signal` /
+  `invoke` waits among them (a signal delivered, a child run finished — an
+  `invoke` step resolves in the transaction that makes its child terminal)
+  get their results, and waits that resolved earlier are released first,
+  exactly as a replay will order them. Calls started after a result arrived
+  always resolve later than it. The read is needed only when a wait is
+  blocked or a recorded wait has not been reached yet (see below), and an
+  unknown `seq` that a read at the time did not explain is not a reason to
+  read again for later results until another wait is registered. Steps
+  that a call of this execution resolved but whose response has not
+  arrived are left alone: only that response releases their results.
+* A recorded `signal` / `invoke` wait that workflow code has not reached
+  yet but that the server resolved during this lease shows up in the same
+  read: its result is kept for when the code reaches it (which no longer
+  blocks), and its `seq` is known from then on, so later results are not
+  held back behind it.
 
 Guarantee: results reach workflow code in the same relative order on every
-execution, independent of network timing and of the server clock. Limits: it
+execution, independent of network timing and of the server clock. Limit: it
 holds only if workflow code between two operations does not wait for timers
 or I/O outside steps (the SDK releases the next result one macrotask after
-the previous one); and a step the server resolved during the lease that the
-workflow code has not reached yet (a recorded wait it only awaits later)
-cannot be seen early; while such a gap exists, results are released after
-the in-flight calls, as if `seq` had a gap (the first of them after a
-re-read of the waits).
+the previous one).
 
 ---------------------------------------------------------------------------
 
@@ -377,12 +381,18 @@ next `seq` in that transaction (§2).
 4. After commit: notify the queue; notify the timer loop if a deadline was set.
    Metric `runs_created`.
 
-**get_run / list_runs / list_steps / list_events** — reader pool. `list_runs`
+**get_run / get_run_summary / list_runs / list_steps / list_events** —
+reader pool. `get_run_summary` (`GET /v1/runs/{id}/summary`) returns the
+`RunSummary` (the run without `input` / `output`, which can be large) for
+cheap polling; 404 if missing. `list_runs`
 is newest first (`ORDER BY id DESC`), `limit` default 50 (1–500), cursor = the
 last returned id (opaque to clients; reject malformed cursors with 400),
 `next_cursor` only when more rows exist (fetch `limit + 1`). `list_steps`
 returns all steps ordered by `steps.id` (creation order; `seq` gives the
-resolution order); 404 if the run does not exist.
+resolution order); with `after_seq` (≥ 0, else 400) only the steps with
+`seq > after_seq`, ordered by `seq` (a range scan of `steps_seq`; open steps
+have no `seq` and are left out), so a client that has seen the steps up to
+some `seq` reads only what resolved since. 404 if the run does not exist.
 `list_events` ascending by id, `after` exclusive, `limit` default 100 (1–1000),
 `next_after` = last id when more rows exist; 404 if the run does not exist.
 
@@ -441,7 +451,12 @@ costs server memory and counts against `--max-connections`).
   immediately when either list is non-empty; otherwise waits until at least
   one listed run becomes terminal or is deleted, the timeout elapses,
   shutdown begins or the HTTP server asks it to yield, and returns the lists
-  as they are then (possibly both empty).
+  as they are then (possibly both empty). After the first listed run
+  finished (unless that was the only one), it keeps collecting further
+  finished runs for 25 ms (at most until the timeout; shutdown and a yield
+  request end it at once), so runs finishing in quick succession share one
+  answer and the client's next request instead of costing a round trip
+  each.
 * Wake-ups: after every commit, the ids in the job's `finished_runs` effect
   (runs that became terminal or were deleted — the same effect that wakes
   `wait_run`) are sent as one message on a `tokio::sync::broadcast` channel
@@ -451,11 +466,23 @@ costs server memory and counts against `--max-connections`).
   re-reads only the ids that finished. A receiver that falls behind
   (`Lagged`) re-reads all of its ids. Per finished run an idle waiter does
   one lookup, never a database read.
-* Reads go through the reader pool in jobs of at most 128 ids (a status point
-  lookup per id, the full row only for terminal ones). A response carries at
-  most ~16 MiB of run payloads (input, output, error, metadata; at least one
-  run); terminal runs beyond that are left for the next call, which returns
-  at once.
+* Reads go through the reader pool in jobs of at most 128 ids: one
+  statement finds the missing and the terminal ones among them (`json_each`
+  over the ids joined to `runs` by primary key), then the full row is read
+  for each terminal one. A response carries at most ~16 MiB of run payloads
+  (input, output, error, metadata; at least one run); terminal runs beyond
+  that are left for the next call, which returns at once.
+* **Budget**: the payloads (plus a fixed allowance per run) are reserved in
+  the server-wide task budget (see `poll`) until the response has been
+  serialized. A run that does not fit is left out; a response that could
+  take none because of that (and has no missing ids) is not sent: the
+  call waits for the budget to release memory and reads those runs again
+  (or answers empty at its timeout). So polls and `wait_runs` together hold
+  about `task_budget_bytes` of payloads at once.
+* Poll and `wait_runs` responses are serialized into a buffer sized from
+  their reservation (+1/16) instead of one that starts small and doubles,
+  which briefly holds both the old and the new buffer and can end up with
+  twice the needed capacity until the response is sent.
 
 ### 4.2 Worker operations
 
@@ -495,8 +522,8 @@ costs server memory and counts against `--max-connections`).
         rest stays claimable for the next poll.
       * **Task budget**: before leasing a run, reserve its input and history
         bytes in a server-wide budget (`EngineConfig::task_budget_bytes`,
-        32 MiB), released when the poll response has been serialized (or
-        the claim is dropped). A run that does not fit is not leased and
+        32 MiB, shared with `wait_runs` responses), released when the poll
+        response has been serialized (or the claim is dropped). A run that does not fit is not leased and
         ends the claim; a run larger than the whole budget is leased only
         while nothing else is reserved. So after a restart, when every
         lease expires at once and every worker slot polls together, the
@@ -863,7 +890,8 @@ handlers.
     Other runtimes use `globalThis.fetch`.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
-    `client.getHandle(runId)`, `client.runs.{get,list,iterate,cancel,retry,signal,wait,steps,events,delete}`,
+    `client.getHandle(runId)`, `client.runs.{get,summary,list,iterate,cancel,retry,signal,wait,steps,events,delete}`
+    (`summary`: the run without payloads; `steps(runId, { afterSeq? })`),
     `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`,
     `client.workers()`, `client.stats()`, and `client.api` (the raw generated SDK).
     `start` with an `idempotencyKey` that belongs to a run of another workflow
@@ -965,6 +993,94 @@ handlers.
     Duplicate keys within one execution get `#2`, `#3`, … suffixes
     (deterministic, call order based). Results reach workflow code in `seq`
     order (§3 "Result order").
+  * **Shell jobs** (entry point `chibitempo/shell`, command
+    `chibitempo-shell`): workflows whose steps are shell commands, so that
+    scripts get durability, retries, cron, cancellation and the dashboard
+    without TypeScript.
+    * `defineShellWorkflow({ name, queue?, concurrency?, retry?, timeout?,
+      schedules?, steps?, env?, inputEnv?, cwd?, killGracePeriod?,
+      outputTailBytes?, logOutput? })` returns a workflow definition. Its
+      input is `{ steps?, env? }`: with fixed `steps` the input may not
+      bring steps, and its `env` may set only the variables named in
+      `inputEnv` (default none; `true`: any), since variables like `PATH`,
+      `LD_PRELOAD`, `BASH_ENV` or `GIT_SSH_COMMAND` make a fixed command run
+      anything; without fixed steps every run brings its own (whoever can
+      start runs can then run any command on the worker). A step is
+      `{ name, run, cwd?, env?, timeout?, retry?, continueOnError? }`:
+      `run` is a string for `/bin/sh -c` or an argument vector executed
+      directly; `name` is the step key (1-512 characters, unique). Options,
+      steps and schedule inputs are validated when the workflow is defined,
+      run inputs when a run starts (the run fails with `ShellConfigError`,
+      whose message names the field, e.g. `input.steps[0].run`).
+    * Each step is one `ctx.step(name, { retry }, fn)`. `fn` spawns the
+      command in a new session and process group (`setsid`), with stdin
+      `/dev/null` and stdout / stderr piped; their lines are logged at
+      `info` with `step` and `stream` fields (lines longer than 8192
+      characters are split), and the last `outputTailBytes` (4096) bytes of
+      each, cut at a UTF-8 character boundary, are kept. Exit code 0: the
+      step output is `{ exitCode, durationMs, stdoutTail, stderrTail }`.
+      Otherwise the attempt fails with `ShellCommandFailed` (name
+      `ShellCommandFailed`, message with the exit code or signal and the
+      last stderr line, `data: { exitCode, signal, timedOut, durationMs,
+      stdoutTail, stderrTail, code? }`), which the retry policy retries.
+      When the command exits, whatever it left running in its process group
+      is killed with SIGKILL (processes that start their own session, such
+      as daemons, are not in it); the output pipes are then read to the end
+      (or closed after 2 s if a process outside the group holds them).
+    * The step `timeout` is enforced inside the step function, not by
+      `ctx.step`: SIGTERM to the process group, SIGKILL after
+      `killGracePeriod` (default 10 s), and the attempt fails
+      (`data.timedOut`) only once the command has exited, so a retry never
+      overlaps the attempt it replaces. The step's `AbortSignal`
+      (cancellation, lost lease, worker shutdown) stops the command the same
+      way; the step function then rejects with the signal's reason, which
+      the executor does not record as a failed attempt. When the process
+      exits, the process groups of commands still running are killed
+      (`SIGKILL`, from an `exit` handler).
+    * Environment: the worker's own without `CHIBITEMPO_AUTH_TOKEN`
+      (`CHIBITEMPO_URL` and `CHIBITEMPO_AUTH_TOKEN_FILE` stay, so a step can
+      start other jobs), then `env` of the definition, of the step and of
+      the run input (later ones win), then `CHIBITEMPO_RUN_ID`,
+      `CHIBITEMPO_WORKFLOW`, `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` and
+      `CHIBITEMPO_IDEMPOTENCY_KEY` (`<run id>:<step key>`), which cannot be
+      configured. Steps are at-least-once: scripts use these to make their
+      effects idempotent.
+    * A step that failed for good ends the run with `StepFailedError`,
+      unless it has `continueOnError`, then the next step runs. The run
+      output is `{ steps: [{ name, ok, exitCode, durationMs, error? }] }`.
+      `runShellCommand(options)` (the step body) and
+      `waitForShellCommands(ms)` are exported for use in own workflows.
+    * `chibitempo-shell [run] --config <file>` runs a worker for the jobs of
+      a JSON file `{ env?, jobs: [...] }`; a job is `{ name, description?,
+      queue?, concurrency?, timeout?, retry?, env?, inputEnv?, cwd?,
+      killGracePeriod?, schedules?: [{ id?, cron, timezone?,
+      overlapPolicy?, catchupWindow?, timeout?, paused?, env? }], steps }`
+      (fixed steps; the file's `env` is under each job's; a schedule's
+      `env` becomes the input of its runs and must be allowed by
+      `inputEnv`; a schedule's id defaults to the job name, or
+      `<name>:<n>` for several; relative `cwd`s are resolved against the
+      file's directory). Unknown fields are errors (keys starting with
+      `//` are comments), as are duplicate job names, step names within a
+      job and schedule ids; every error names its field
+      (`jobs.json: jobs[1].steps[0].run: ...`). One `Worker` per queue
+      (`--concurrency`, default 4, applies to each); `--prune-schedules`,
+      `--shutdown-grace`, `--lease`, `--worker-id`, `--log-level`,
+      `--log-format` map onto the worker options; `--url`, `--token`,
+      `--token-file` default to `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`,
+      `CHIBITEMPO_AUTH_TOKEN_FILE`. SIGINT / SIGTERM shut down like the
+      Worker; afterwards the command waits for stopped commands to exit (up
+      to the longest `killGracePeriod` + 1 s). Schedules of jobs removed
+      from the file are not pruned (they start runs of a workflow nobody
+      polls): delete them with `client.schedules.delete()`.
+    * `chibitempo-shell start <job> [--config file] [--queue q] [--input
+      json] [-e KEY=VALUE]... [--idempotency-key k] [--wait [--timeout t]]`
+      starts a run (queue and timeout from the job file when given, which
+      also checks the input); it prints the run id, or with `--wait` the
+      run output as JSON. Exit codes: 0 success, 1 run failed or cancelled
+      (or the worker failed), 2 invalid usage or job file, 3 server error
+      or unreachable, 124 `--wait` timed out, 130 `--wait` interrupted (the
+      run keeps going in both cases). `chibitempo-shell validate --config
+      <file>` only checks the file.
   * Step retry policy: `{ maxAttempts = 3, initialInterval = "1s", backoffCoefficient = 2,
     maxInterval = "5m", nonRetryableErrors?: string[] }`, jittered ±10 %; throwing
     `NonRetryableError` fails immediately. Retries are durable (the step becomes
@@ -985,7 +1101,8 @@ handlers.
     request timeouts and a body cut off mid-read), 408, 429 and 5xx — are
     retried with exponential back-off and jitter by the worker (polls, heartbeats, schedule upserts and pruning)
     and by the executor (every lease-authenticated call of a run: recording
-    steps, sleeps, signal waits, child starts, suspend, complete / fail run),
+    steps, sleeps, signal waits, child starts, suspend, complete / fail run;
+    and its `list_steps` reads of steps resolved during the lease),
     and by `RunHandle.result()`. All other `Client` methods (`start`,
     `runs.*`, `schedules.*`, `workers`, `stats`) make one request and throw
     `ConnectionError` / `ApiError`; callers retry `start` only with an
