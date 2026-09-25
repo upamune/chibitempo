@@ -43,7 +43,7 @@ export type CompleteStepRequest = {
 /**
  * Machine readable error code of a [`Problem`].
  */
-export type ErrorCode = 'invalid_request' | 'unauthorized' | 'not_found' | 'lease_lost' | 'invalid_state' | 'step_conflict' | 'payload_too_large' | 'internal' | 'unavailable';
+export type ErrorCode = 'invalid_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'method_not_allowed' | 'lease_lost' | 'invalid_state' | 'step_conflict' | 'payload_too_large' | 'internal' | 'unavailable';
 
 /**
  * A serialized error, modelled after JavaScript `Error` objects.
@@ -113,7 +113,7 @@ export type FailStepRequest = {
 export type HeartbeatRequest = {
     worker_id: string;
     /**
-     * Leases to extend. May be empty (liveness only).
+     * Leases to extend (at most 10000). May be empty (liveness only).
      */
     leases?: Array<LeaseRef>;
 };
@@ -201,7 +201,7 @@ export type PollRequest = {
      */
     queue?: string | null;
     /**
-     * Workflows this worker can execute (at least one).
+     * Workflows this worker can execute (1-1000, unique names).
      */
     workflows: Array<PollWorkflow>;
     /**
@@ -804,6 +804,18 @@ export type ListRunsErrors = {
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type ListRunsError = ListRunsErrors[keyof ListRunsErrors];
@@ -833,6 +845,26 @@ export type StartRunErrors = {
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Conflict
+     */
+    409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type StartRunError = StartRunErrors[keyof StartRunErrors];
@@ -864,9 +896,17 @@ export type DeleteRunData = {
 
 export type DeleteRunErrors = {
     /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
     /**
      * Not found
      */
@@ -875,6 +915,14 @@ export type DeleteRunErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type DeleteRunError = DeleteRunErrors[keyof DeleteRunErrors];
@@ -902,13 +950,29 @@ export type GetRunData = {
 
 export type GetRunErrors = {
     /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
      * Unauthorized
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type GetRunError = GetRunErrors[keyof GetRunErrors];
@@ -936,13 +1000,29 @@ export type ListRunStepsData = {
 
 export type ListRunStepsErrors = {
     /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
      * Unauthorized
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type ListRunStepsError = ListRunStepsErrors[keyof ListRunStepsErrors];
@@ -987,9 +1067,21 @@ export type ListRunEventsErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type ListRunEventsError = ListRunEventsErrors[keyof ListRunEventsErrors];
@@ -1020,9 +1112,17 @@ export type CancelRunData = {
 
 export type CancelRunErrors = {
     /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
     /**
      * Not found
      */
@@ -1031,6 +1131,18 @@ export type CancelRunErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type CancelRunError = CancelRunErrors[keyof CancelRunErrors];
@@ -1058,9 +1170,17 @@ export type RetryRunData = {
 
 export type RetryRunErrors = {
     /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
     /**
      * Not found
      */
@@ -1069,6 +1189,14 @@ export type RetryRunErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type RetryRunError = RetryRunErrors[keyof RetryRunErrors];
@@ -1104,6 +1232,10 @@ export type SendSignalErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
@@ -1111,6 +1243,18 @@ export type SendSignalErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type SendSignalError = SendSignalErrors[keyof SendSignalErrors];
@@ -1151,9 +1295,21 @@ export type WaitRunErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type WaitRunError = WaitRunErrors[keyof WaitRunErrors];
@@ -1179,6 +1335,18 @@ export type ListSchedulesErrors = {
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type ListSchedulesError = ListSchedulesErrors[keyof ListSchedulesErrors];
@@ -1196,7 +1364,7 @@ export type DeleteScheduleData = {
     body?: never;
     path: {
         /**
-         * Schedule id
+         * Schedule id (1-128 chars of `A-Za-z0-9._:-`)
          */
         schedule_id: string;
     };
@@ -1206,13 +1374,29 @@ export type DeleteScheduleData = {
 
 export type DeleteScheduleErrors = {
     /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
      * Unauthorized
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type DeleteScheduleError = DeleteScheduleErrors[keyof DeleteScheduleErrors];
@@ -1230,7 +1414,7 @@ export type GetScheduleData = {
     body?: never;
     path: {
         /**
-         * Schedule id
+         * Schedule id (1-128 chars of `A-Za-z0-9._:-`)
          */
         schedule_id: string;
     };
@@ -1240,13 +1424,29 @@ export type GetScheduleData = {
 
 export type GetScheduleErrors = {
     /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
      * Unauthorized
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type GetScheduleError = GetScheduleErrors[keyof GetScheduleErrors];
@@ -1281,6 +1481,22 @@ export type UpsertScheduleErrors = {
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type UpsertScheduleError = UpsertScheduleErrors[keyof UpsertScheduleErrors];
@@ -1302,7 +1518,7 @@ export type PauseScheduleData = {
     body?: never;
     path: {
         /**
-         * Schedule id
+         * Schedule id (1-128 chars of `A-Za-z0-9._:-`)
          */
         schedule_id: string;
     };
@@ -1312,13 +1528,29 @@ export type PauseScheduleData = {
 
 export type PauseScheduleErrors = {
     /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
      * Unauthorized
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type PauseScheduleError = PauseScheduleErrors[keyof PauseScheduleErrors];
@@ -1336,7 +1568,7 @@ export type ResumeScheduleData = {
     body?: never;
     path: {
         /**
-         * Schedule id
+         * Schedule id (1-128 chars of `A-Za-z0-9._:-`)
          */
         schedule_id: string;
     };
@@ -1346,13 +1578,29 @@ export type ResumeScheduleData = {
 
 export type ResumeScheduleErrors = {
     /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
      * Unauthorized
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type ResumeScheduleError = ResumeScheduleErrors[keyof ResumeScheduleErrors];
@@ -1370,7 +1618,7 @@ export type TriggerScheduleData = {
     body?: never;
     path: {
         /**
-         * Schedule id
+         * Schedule id (1-128 chars of `A-Za-z0-9._:-`)
          */
         schedule_id: string;
     };
@@ -1380,13 +1628,29 @@ export type TriggerScheduleData = {
 
 export type TriggerScheduleErrors = {
     /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
      * Unauthorized
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type TriggerScheduleError = TriggerScheduleErrors[keyof TriggerScheduleErrors];
@@ -1416,6 +1680,22 @@ export type PollTasksErrors = {
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type PollTasksError = PollTasksErrors[keyof PollTasksErrors];
@@ -1445,6 +1725,22 @@ export type HeartbeatErrors = {
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type HeartbeatError = HeartbeatErrors[keyof HeartbeatErrors];
@@ -1480,6 +1776,10 @@ export type CompleteStepErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
@@ -1487,6 +1787,18 @@ export type CompleteStepErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type CompleteStepError = CompleteStepErrors[keyof CompleteStepErrors];
@@ -1522,6 +1834,10 @@ export type FailStepErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
@@ -1529,6 +1845,18 @@ export type FailStepErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type FailStepError = FailStepErrors[keyof FailStepErrors];
@@ -1564,6 +1892,10 @@ export type SleepStepErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
@@ -1571,6 +1903,18 @@ export type SleepStepErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type SleepStepError = SleepStepErrors[keyof SleepStepErrors];
@@ -1606,6 +1950,10 @@ export type WaitSignalStepErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
@@ -1613,6 +1961,18 @@ export type WaitSignalStepErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type WaitSignalStepError = WaitSignalStepErrors[keyof WaitSignalStepErrors];
@@ -1648,6 +2008,10 @@ export type InvokeStepErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
@@ -1655,6 +2019,18 @@ export type InvokeStepErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type InvokeStepError = InvokeStepErrors[keyof InvokeStepErrors];
@@ -1690,6 +2066,10 @@ export type SuspendRunErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
@@ -1697,6 +2077,18 @@ export type SuspendRunErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type SuspendRunError = SuspendRunErrors[keyof SuspendRunErrors];
@@ -1732,6 +2124,10 @@ export type CompleteRunErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
@@ -1739,6 +2135,18 @@ export type CompleteRunErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type CompleteRunError = CompleteRunErrors[keyof CompleteRunErrors];
@@ -1774,6 +2182,10 @@ export type FailRunErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
@@ -1781,6 +2193,18 @@ export type FailRunErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type FailRunError = FailRunErrors[keyof FailRunErrors];
@@ -1816,6 +2240,10 @@ export type ReleaseRunErrors = {
      */
     401: Problem;
     /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
      * Not found
      */
     404: Problem;
@@ -1823,6 +2251,18 @@ export type ReleaseRunErrors = {
      * Conflict
      */
     409: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type ReleaseRunError = ReleaseRunErrors[keyof ReleaseRunErrors];
@@ -1848,6 +2288,18 @@ export type ListWorkersErrors = {
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type ListWorkersError = ListWorkersErrors[keyof ListWorkersErrors];
@@ -1873,6 +2325,18 @@ export type GetStatsErrors = {
      * Unauthorized
      */
     401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
 };
 
 export type GetStatsError = GetStatsErrors[keyof GetStatsErrors];

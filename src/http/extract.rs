@@ -24,7 +24,7 @@ where
     }
 }
 
-/// Optional JSON request body: an empty body yields `T::default()`.
+/// Optional JSON request body: an empty body or `null` yields `T::default()`.
 pub struct OptionalJson<T>(pub T);
 
 impl<T, S> FromRequest<S> for OptionalJson<T>
@@ -46,7 +46,9 @@ where
                 ApiError::invalid(e.body_text())
             }
         })?;
-        if bytes.iter().all(u8::is_ascii_whitespace) {
+        // An empty body and a JSON `null` (what generated clients send for an
+        // omitted optional body) both mean "no body".
+        if bytes.iter().all(u8::is_ascii_whitespace) || bytes.trim_ascii() == b"null" {
             return Ok(OptionalJson(T::default()));
         }
         serde_json::from_slice(&bytes)

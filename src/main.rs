@@ -9,19 +9,16 @@ use chibitempo::server;
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Serve(args) => {
-            server::init_logging(args.log_format, &args.log);
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(args.threads as usize)
-                .max_blocking_threads(32)
-                .thread_name("chibitempo")
-                .enable_all()
-                .build();
-            match runtime {
-                Ok(rt) => rt.block_on(server::serve(*args)),
-                Err(e) => Err(e.into()),
-            }
-        }
+        Command::Serve(args) => server::init_logging(args.log_format, args.log.as_deref())
+            .and_then(|()| {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(args.threads as usize)
+                    .max_blocking_threads(32)
+                    .thread_name("chibitempo")
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(server::serve(*args))
+            }),
         Command::Openapi { output } => print_openapi(output),
         Command::Healthcheck { addr, timeout } => server::healthcheck(addr, timeout),
         Command::Backup { db, dest } => server::backup(&db, &dest).map(|()| {

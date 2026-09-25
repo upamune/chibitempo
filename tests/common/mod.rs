@@ -45,6 +45,7 @@ pub struct AppOptions {
     pub default_lease: Duration,
     pub retention: Option<Duration>,
     pub synchronous: SyncMode,
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for AppOptions {
@@ -56,6 +57,7 @@ impl Default for AppOptions {
             default_lease: Duration::from_secs(30),
             retention: None,
             synchronous: SyncMode::Full,
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -93,6 +95,7 @@ impl TestApp {
                 auth_token: opts.auth_token.clone(),
                 max_body_bytes: opts.max_body_bytes,
                 enable_ui: opts.enable_ui,
+                allowed_hosts: opts.allowed_hosts.clone(),
             },
         );
         TestApp {

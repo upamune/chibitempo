@@ -728,6 +728,14 @@ async fn cancel_without_reason_and_body_forms() {
         .post(&format!("/v1/runs/{id}/cancel"), json!({ "reason": null }))
         .await;
     assert_eq!(r.json()["error"]["message"], "cancelled");
+    // A `null` body: the schema allows it and generated clients send it for
+    // `body: null`.
+    let id = app.start_simple("w").await;
+    let r = app
+        .post(&format!("/v1/runs/{id}/cancel"), Value::Null)
+        .await;
+    r.assert_status(StatusCode::OK);
+    assert_eq!(r.json()["error"]["message"], "cancelled");
     // Unknown fields and garbage are rejected.
     let id = app.start_simple("w").await;
     app.post(&format!("/v1/runs/{id}/cancel"), json!({ "why": "x" }))

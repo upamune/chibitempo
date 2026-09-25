@@ -20,7 +20,7 @@ use crate::model::*;
     path = "/v1/schedules/{schedule_id}",
     tag = "schedules",
     operation_id = "upsertSchedule",
-    params(("schedule_id" = String, Path, description = "Schedule id (1-128 chars of `A-Za-z0-9._:-`)")),
+    params(("schedule_id" = String, Path, description = "Schedule id (1-128 chars of `A-Za-z0-9._:-`)", pattern = "^[A-Za-z0-9._:-]{1,128}$")),
     request_body = UpsertScheduleRequest,
     responses(
         (status = 201, description = "Schedule created", body = Schedule),
@@ -64,7 +64,7 @@ pub async fn list_schedules(State(s): State<AppState>) -> ApiResult<Json<Schedul
     path = "/v1/schedules/{schedule_id}",
     tag = "schedules",
     operation_id = "getSchedule",
-    params(("schedule_id" = String, Path, description = "Schedule id")),
+    params(("schedule_id" = String, Path, description = "Schedule id (1-128 chars of `A-Za-z0-9._:-`)", pattern = "^[A-Za-z0-9._:-]{1,128}$")),
     responses(
         (status = 200, description = "The schedule", body = Schedule),
         (status = 401, response = Unauthorized),
@@ -84,7 +84,7 @@ pub async fn get_schedule(
     path = "/v1/schedules/{schedule_id}",
     tag = "schedules",
     operation_id = "deleteSchedule",
-    params(("schedule_id" = String, Path, description = "Schedule id")),
+    params(("schedule_id" = String, Path, description = "Schedule id (1-128 chars of `A-Za-z0-9._:-`)", pattern = "^[A-Za-z0-9._:-]{1,128}$")),
     responses(
         (status = 204, description = "Deleted"),
         (status = 401, response = Unauthorized),
@@ -105,7 +105,7 @@ pub async fn delete_schedule(
     path = "/v1/schedules/{schedule_id}/pause",
     tag = "schedules",
     operation_id = "pauseSchedule",
-    params(("schedule_id" = String, Path, description = "Schedule id")),
+    params(("schedule_id" = String, Path, description = "Schedule id (1-128 chars of `A-Za-z0-9._:-`)", pattern = "^[A-Za-z0-9._:-]{1,128}$")),
     responses(
         (status = 200, description = "The paused schedule", body = Schedule),
         (status = 401, response = Unauthorized),
@@ -125,7 +125,7 @@ pub async fn pause_schedule(
     path = "/v1/schedules/{schedule_id}/resume",
     tag = "schedules",
     operation_id = "resumeSchedule",
-    params(("schedule_id" = String, Path, description = "Schedule id")),
+    params(("schedule_id" = String, Path, description = "Schedule id (1-128 chars of `A-Za-z0-9._:-`)", pattern = "^[A-Za-z0-9._:-]{1,128}$")),
     responses(
         (status = 200, description = "The resumed schedule", body = Schedule),
         (status = 401, response = Unauthorized),
@@ -148,7 +148,7 @@ pub async fn resume_schedule(
     path = "/v1/schedules/{schedule_id}/trigger",
     tag = "schedules",
     operation_id = "triggerSchedule",
-    params(("schedule_id" = String, Path, description = "Schedule id")),
+    params(("schedule_id" = String, Path, description = "Schedule id (1-128 chars of `A-Za-z0-9._:-`)", pattern = "^[A-Za-z0-9._:-]{1,128}$")),
     responses(
         (status = 201, description = "Run started", body = StartRunResponse),
         (status = 401, response = Unauthorized),

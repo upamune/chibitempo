@@ -80,6 +80,24 @@ pub struct ServeArgs {
     )]
     pub auth_token_file: Option<PathBuf>,
 
+    /// Allow listening on a non-loopback address without an auth token.
+    /// Anyone who can reach the port then controls the server (reads every
+    /// payload, starts, cancels and deletes runs, creates schedules).
+    #[arg(long, env = "CHIBITEMPO_INSECURE_NO_AUTH")]
+    pub insecure_no_auth: bool,
+
+    /// Without an auth token, requests must name the server by IP address or
+    /// `localhost` in their `Host` header (protection against DNS rebinding).
+    /// Additional host names to accept, comma separated.
+    #[arg(long, env = "CHIBITEMPO_ALLOWED_HOSTS", value_delimiter = ',')]
+    pub allowed_hosts: Vec<String>,
+
+    /// Maximum number of simultaneously open HTTP connections; further
+    /// connections wait until one closes.
+    #[arg(long, env = "CHIBITEMPO_MAX_CONNECTIONS", default_value_t = 512,
+          value_parser = clap::value_parser!(u32).range(1..=65_536))]
+    pub max_connections: u32,
+
     /// SQLite `synchronous` mode: `full` survives power loss, `normal` is faster.
     #[arg(long, env = "CHIBITEMPO_SYNCHRONOUS", value_enum, default_value_t = SyncMode::Full)]
     pub synchronous: SyncMode,
@@ -129,8 +147,9 @@ pub struct ServeArgs {
     pub log_format: LogFormat,
 
     /// Log filter (tracing `EnvFilter` syntax, e.g. `info` or `chibitempo=debug`).
-    #[arg(long, env = "CHIBITEMPO_LOG", default_value = "info")]
-    pub log: String,
+    /// Takes precedence over `RUST_LOG`; defaults to `RUST_LOG`, then `info`.
+    #[arg(long, env = "CHIBITEMPO_LOG")]
+    pub log: Option<String>,
 }
 
 fn parse_duration(s: &str) -> Result<Duration, String> {
@@ -171,6 +190,7 @@ impl ServeArgs {
             auth_token,
             max_body_bytes: self.max_body_bytes,
             enable_ui: !self.no_ui,
+            allowed_hosts: self.allowed_hosts.clone(),
         })
     }
 }

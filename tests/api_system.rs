@@ -50,13 +50,29 @@ async fn auth_token_is_enforced_on_the_api_and_metrics() {
             "{uri}: {}",
             r.status
         );
-        let r = app.send(raw(Method::GET, uri, Some("bearer s3cret"))).await;
-        assert!(
-            r.status == StatusCode::OK || r.status == StatusCode::NOT_FOUND,
-            "{uri}: {}",
-            r.status
-        );
+        // The scheme is case-insensitive (RFC 9110 §11.1).
+        for auth in [
+            "bearer s3cret",
+            "BEARER s3cret",
+            "Bearer  s3cret",
+            " Bearer s3cret ",
+        ] {
+            let r = app.send(raw(Method::GET, uri, Some(auth))).await;
+            assert!(
+                r.status == StatusCode::OK || r.status == StatusCode::NOT_FOUND,
+                "{uri} with {auth:?}: {}",
+                r.status
+            );
+        }
     }
+    // Every 401 carries the challenge (RFC 9110 §15.5.2).
+    let r = app.send(raw(Method::GET, "/v1/runs", None)).await;
+    assert_eq!(
+        r.headers
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer realm=\"chibitempo\"")
+    );
     // Mutations too, before the body is even looked at.
     let req = Request::post("/v1/runs")
         .header(header::CONTENT_TYPE, "application/json")
@@ -133,6 +149,31 @@ async fn openapi_document_is_served_and_matches_the_checked_in_file() {
         }
     }
     assert_eq!(ids.len(), 30);
+    // Errors every operation can produce are documented on every operation,
+    // so generated clients have types for them.
+    for (path, item) in served["paths"].as_object().expect("paths") {
+        for (method, op) in item.as_object().expect("path item") {
+            let responses = op["responses"].as_object().expect("responses");
+            let id = op["operationId"].as_str().expect("id");
+            for status in ["401", "403", "500", "503"] {
+                assert!(responses.contains_key(status), "{method} {path}: {status}");
+            }
+            if op.get("requestBody").is_some() {
+                for status in ["400", "413"] {
+                    assert!(responses.contains_key(status), "{id}: {status}");
+                }
+            }
+            if op.get("parameters").is_some() {
+                assert!(responses.contains_key("400"), "{id}: 400");
+            }
+        }
+    }
+    assert!(
+        served["paths"]["/v1/runs"]["post"]["responses"]
+            .get("409")
+            .is_some(),
+        "startRun documents the idempotency conflict"
+    );
 
     let docs = app.get("/docs").await;
     docs.assert_status(StatusCode::OK);
@@ -176,9 +217,175 @@ async fn unknown_routes_are_problem_json() {
             .await
             .assert_problem(StatusCode::NOT_FOUND, "not_found");
     }
-    // Unknown routes are not revealed to unauthenticated callers either way.
+    // A known path with the wrong method: a problem, with the allowed methods.
     let r = app.call(Method::PATCH, "/v1/runs", None).await;
-    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+    r.assert_problem(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    let allow = r
+        .headers
+        .get(header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .expect("Allow header");
+    assert!(allow.contains("GET") && allow.contains("POST"), "{allow}");
+    app.call(Method::PUT, "/v1/runs/x/cancel", None)
+        .await
+        .assert_problem(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+}
+
+/// A request as a browser would send it.
+fn browser(method: Method, uri: &str, headers: &[(&str, &str)], body: &str) -> Request<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    b.body(Body::from(body.to_owned())).expect("request")
+}
+
+#[tokio::test]
+async fn servers_without_a_token_refuse_cross_site_and_rebinding_requests() {
+    let app = TestApp::build(AppOptions {
+        allowed_hosts: vec!["jobs.lan".to_owned()],
+        ..AppOptions::default()
+    })
+    .await;
+    app.put(
+        "/v1/schedules/nightly-backup",
+        json!({ "cron": "@daily", "workflow": "backup" }),
+    )
+    .await
+    .assert_status(StatusCode::CREATED);
+    let id = app.start_simple("w").await;
+    let host = ("host", "127.0.0.1:7777");
+
+    // A page on another site: simple requests need no CORS preflight, so
+    // without this check their side effects would happen.
+    let evil = [
+        host,
+        ("origin", "https://evil.example"),
+        ("sec-fetch-site", "cross-site"),
+    ];
+    for (method, uri, body) in [
+        (Method::POST, "/v1/schedules/nightly-backup/trigger", ""),
+        (Method::POST, "/v1/schedules/nightly-backup/pause", ""),
+        (
+            Method::POST,
+            &*format!("/v1/runs/{id}/cancel"),
+            r#"{"reason":"x"}"#,
+        ),
+    ] {
+        let mut headers = evil.to_vec();
+        headers.push(("content-type", "text/plain"));
+        app.send(browser(method, uri, &headers, body))
+            .await
+            .assert_problem(StatusCode::FORBIDDEN, "forbidden");
+    }
+    // Browsers without Sec-Fetch-Site: the Origin decides.
+    app.send(browser(
+        Method::POST,
+        "/v1/schedules/nightly-backup/trigger",
+        &[host, ("origin", "http://localhost:3000")],
+        "",
+    ))
+    .await
+    .assert_problem(StatusCode::FORBIDDEN, "forbidden");
+    assert_eq!(app.run(&id).await["status"], "pending");
+    let s = app.get("/v1/schedules/nightly-backup").await.json();
+    assert_eq!(s["paused"], false);
+    assert_eq!(s["last_run_id"], Value::Null);
+
+    // DNS rebinding: the attacker's name resolves to us, even reads are refused.
+    app.send(browser(
+        Method::GET,
+        "/v1/runs",
+        &[("host", "evil.example:7777")],
+        "",
+    ))
+    .await
+    .assert_problem(StatusCode::FORBIDDEN, "forbidden");
+
+    // The dashboard itself, CLI clients and the SDK are unaffected.
+    let same_origin = [
+        host,
+        ("origin", "http://127.0.0.1:7777"),
+        ("sec-fetch-site", "same-origin"),
+    ];
+    app.send(browser(
+        Method::POST,
+        &format!("/v1/runs/{id}/cancel"),
+        &same_origin,
+        "",
+    ))
+    .await
+    .assert_status(StatusCode::OK);
+    for h in [
+        "localhost:7777",
+        "[::1]:7777",
+        "10.1.2.3:7777",
+        "jobs.lan:7777",
+    ] {
+        app.send(browser(Method::GET, "/v1/runs", &[("host", h)], ""))
+            .await
+            .assert_status(StatusCode::OK);
+    }
+    // Following a link to the dashboard from another site is a read.
+    app.send(browser(Method::GET, "/", &evil, ""))
+        .await
+        .assert_status(StatusCode::OK);
+}
+
+#[tokio::test]
+async fn servers_with_a_token_rely_on_it_instead() {
+    let app = TestApp::build(AppOptions {
+        auth_token: Some("s3cret".to_owned()),
+        ..AppOptions::default()
+    })
+    .await;
+    // Any host name works (reverse proxies), and a cross-site request fails
+    // for lack of the token, not because of where it comes from.
+    let r = app
+        .send(browser(
+            Method::GET,
+            "/v1/runs",
+            &[
+                ("host", "jobs.example.com"),
+                ("authorization", "Bearer s3cret"),
+            ],
+            "",
+        ))
+        .await;
+    r.assert_status(StatusCode::OK);
+    app.send(browser(
+        Method::POST,
+        "/v1/runs",
+        &[
+            ("host", "jobs.example.com"),
+            ("origin", "https://evil.example"),
+        ],
+        r#"{"workflow":"w"}"#,
+    ))
+    .await
+    .assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+#[tokio::test]
+async fn docs_pin_their_script_and_restrict_the_page() {
+    let app = TestApp::new().await;
+    let r = app.get("/docs").await;
+    r.assert_status(StatusCode::OK);
+    let html = r.text();
+    assert!(
+        html.contains("@scalar/api-reference@1.72.0/dist/browser/standalone.js"),
+        "{html}"
+    );
+    assert!(html.contains(r#"integrity="sha384-"#), "{html}");
+    assert!(html.contains(r#"crossorigin="anonymous""#), "{html}");
+    let csp = r
+        .headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .expect("CSP");
+    assert!(csp.contains("connect-src 'self'"), "{csp}");
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(!csp.contains("unsafe-eval"), "{csp}");
 }
 
 #[tokio::test]

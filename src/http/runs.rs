@@ -28,6 +28,7 @@ use crate::model::*;
         (status = 200, description = "Existing run returned for `idempotency_key`", body = StartRunResponse),
         (status = 400, response = BadRequest),
         (status = 401, response = Unauthorized),
+        (status = 409, response = Conflict),
     )
 )]
 pub async fn start_run(

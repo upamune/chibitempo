@@ -15,13 +15,15 @@ chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 croner = "4"
 humantime = "2"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server", "http1", "server-graceful", "service"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
 tower = { version = "0.5", default-features = false }
-tower-http = { version = "0.7", features = ["trace", "catch-panic"] }
+tower-http = { version = "0.7", features = ["trace", "catch-panic", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 utoipa = { version = "5.4", features = ["axum_extras", "chrono", "preserve_order", "preserve_path_order"] }
@@ -30,6 +32,7 @@ uuid = { version = "1", features = ["v7", "v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

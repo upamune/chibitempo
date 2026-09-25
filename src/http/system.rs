@@ -79,9 +79,33 @@ pub async fn openapi_json(State(s): State<AppState>) -> Response {
         .into_response()
 }
 
+/// Scalar API reference bundle, pinned to an exact version and checked with
+/// Subresource Integrity. The page shares its origin with the dashboard,
+/// which keeps the API token in `localStorage`: an unpinned CDN script would
+/// run whatever the CDN serves next with access to that token.
+///
+/// To upgrade: change the version, download the file and set the hash to
+/// `sha384-` + base64(SHA-384 of the file); verify it against the file in
+/// the package's npm tarball.
+const SCALAR_SCRIPT: &str =
+    "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.72.0/dist/browser/standalone.js";
+const SCALAR_INTEGRITY: &str =
+    "sha384-OPr81V05YKGVtMFR7bgn6teWINJ+Qb5LIgvuAi2xv2C/5Y1/PcjZ0DrvpMdP39ix";
+
+/// Restricts the docs page to the pinned script, its fonts and same-origin
+/// requests, so that even a compromised bundle cannot send data elsewhere
+/// with `fetch`.
+fn docs_csp() -> String {
+    format!(
+        "default-src 'none'; script-src {SCALAR_SCRIPT}; style-src 'unsafe-inline'; \
+         font-src https://fonts.scalar.com data:; img-src 'self' data: blob: https:; \
+         connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    )
+}
+
 /// Interactive API reference (Scalar, loaded from a CDN).
-pub async fn docs() -> Html<&'static str> {
-    Html(
+pub async fn docs() -> Response {
+    let html = format!(
         r#"<!doctype html>
 <html>
   <head>
@@ -91,8 +115,17 @@ pub async fn docs() -> Html<&'static str> {
   </head>
   <body>
     <script id="api-reference" data-url="/openapi.json"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+    <script src="{SCALAR_SCRIPT}" integrity="{SCALAR_INTEGRITY}" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   </body>
-</html>"#,
+</html>"#
+    );
+    (
+        [
+            (header::CONTENT_SECURITY_POLICY, docs_csp()),
+            (header::REFERRER_POLICY, "no-referrer".to_owned()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        Html(html),
     )
+        .into_response()
 }

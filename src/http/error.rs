@@ -39,6 +39,10 @@ impl ApiError {
         )
     }
 
+    pub fn forbidden(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, ErrorCode::Forbidden, detail)
+    }
+
     pub fn problem(&self) -> Problem {
         let code = serde_json::to_value(self.code)
             .ok()
@@ -60,7 +64,9 @@ impl From<EngineError> for ApiError {
         let status = match code {
             ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
             ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+            ErrorCode::Forbidden => StatusCode::FORBIDDEN,
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             ErrorCode::LeaseLost | ErrorCode::InvalidState | ErrorCode::StepConflict => {
                 StatusCode::CONFLICT
             }
@@ -107,14 +113,24 @@ impl From<PathRejection> for ApiError {
     }
 }
 
+/// Challenge sent with every 401 (RFC 9110 §11.6.1).
+pub const WWW_AUTHENTICATE_BEARER: &str = "Bearer realm=\"chibitempo\"";
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = serde_json::to_vec(&self.problem()).unwrap_or_default();
         let mut res = (self.status, body).into_response();
-        res.headers_mut().insert(
+        let headers = res.headers_mut();
+        headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static(PROBLEM_CONTENT_TYPE),
         );
+        if self.status == StatusCode::UNAUTHORIZED {
+            headers.insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(WWW_AUTHENTICATE_BEARER),
+            );
+        }
         res
     }
 }
@@ -136,10 +152,37 @@ pub struct BadRequest(Problem);
 #[derive(ToResponse)]
 #[response(
     description = "Unauthorized",
-    content_type = "application/problem+json"
+    content_type = "application/problem+json",
+    headers(("WWW-Authenticate" = String, description = "`Bearer realm=\"chibitempo\"`"))
 )]
 #[allow(dead_code)]
 pub struct Unauthorized(Problem);
+
+/// Cross-site browser request, or unexpected `Host` header on a server
+/// without an auth token.
+#[derive(ToResponse)]
+#[response(description = "Forbidden", content_type = "application/problem+json")]
+#[allow(dead_code)]
+pub struct Forbidden(Problem);
+
+/// The request body exceeds the server's body limit, or storing it would
+/// exceed a run's history limit (`payload_too_large`).
+#[derive(ToResponse)]
+#[response(
+    description = "Payload too large",
+    content_type = "application/problem+json"
+)]
+#[allow(dead_code)]
+pub struct PayloadTooLarge(Problem);
+
+/// The server is shutting down (`unavailable`); retry later.
+#[derive(ToResponse)]
+#[response(
+    description = "Service unavailable",
+    content_type = "application/problem+json"
+)]
+#[allow(dead_code)]
+pub struct ServiceUnavailable(Problem);
 
 /// The resource does not exist.
 #[derive(ToResponse)]

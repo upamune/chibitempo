@@ -2,8 +2,10 @@
 
 pub mod error;
 pub mod extract;
+pub mod guard;
 pub mod runs;
 pub mod schedules;
+pub mod serve;
 pub mod system;
 pub mod ui;
 pub mod worker;
@@ -19,8 +21,11 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::timeout::RequestBodyTimeoutLayer;
 use tower_http::trace::TraceLayer;
+use utoipa::openapi::path::{Operation, ParameterIn};
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
+use utoipa::openapi::{Ref, RefOr};
 use utoipa::{Modify, OpenApi};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -42,12 +47,19 @@ pub struct AppState {
 }
 
 /// HTTP options.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HttpConfig {
     pub auth_token: Option<String>,
     pub max_body_bytes: usize,
     pub enable_ui: bool,
+    /// Host names accepted without an auth token besides IP addresses and
+    /// `localhost` (see [`guard`]).
+    pub allowed_hosts: Vec<String>,
 }
+
+/// A request body must keep arriving: a pause longer than this between two
+/// chunks ends the request (408).
+const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(OpenApi)]
 #[openapi(
@@ -69,7 +81,16 @@ with an auth token. Errors are returned as RFC 9457 `application/problem+json`."
     ),
     components(
         schemas(Problem, ErrorCode),
-        responses(error::BadRequest, error::Unauthorized, error::NotFound, error::Conflict, error::InternalError),
+        responses(
+            error::BadRequest,
+            error::Unauthorized,
+            error::Forbidden,
+            error::NotFound,
+            error::Conflict,
+            error::PayloadTooLarge,
+            error::InternalError,
+            error::ServiceUnavailable,
+        ),
     ),
     modifiers(&SecurityAddon),
     security(("bearerAuth" = [])),
@@ -125,12 +146,61 @@ fn api_router() -> OpenApiRouter<AppState> {
 
 /// The OpenAPI document of the versioned API.
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    api_router().split_for_parts().1
+    let mut doc = api_router().split_for_parts().1;
+    add_common_responses(&mut doc);
+    doc
+}
+
+/// Documents the error responses every operation can produce, so that they
+/// cannot drift from the handlers: `401` (auth), `403` (browser guard),
+/// `500`, `503` (shutdown), plus `400` (malformed parameters or body) and
+/// `413` (body too large) where a body or parameters are parsed.
+fn add_common_responses(doc: &mut utoipa::openapi::OpenApi) {
+    fn add(op: &mut Operation) {
+        let has_body = op.request_body.is_some();
+        let has_params = op.parameters.as_ref().is_some_and(|p| {
+            p.iter()
+                .any(|p| matches!(p.parameter_in, ParameterIn::Query | ParameterIn::Path))
+        });
+        let mut common = vec![
+            ("401", "Unauthorized"),
+            ("403", "Forbidden"),
+            ("500", "InternalError"),
+            ("503", "ServiceUnavailable"),
+        ];
+        if has_body || has_params {
+            common.push(("400", "BadRequest"));
+        }
+        if has_body {
+            common.push(("413", "PayloadTooLarge"));
+        }
+        for (status, name) in common {
+            op.responses
+                .responses
+                .entry(status.to_owned())
+                .or_insert_with(|| RefOr::Ref(Ref::from_response_name(name)));
+        }
+    }
+    for item in doc.paths.paths.values_mut() {
+        for op in [
+            &mut item.get,
+            &mut item.put,
+            &mut item.post,
+            &mut item.delete,
+            &mut item.patch,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            add(op);
+        }
+    }
 }
 
 /// Builds the complete application router.
 pub fn router(engine: Arc<Engine>, metrics: Arc<Metrics>, cfg: &HttpConfig) -> Router {
-    let (api, doc) = api_router().split_for_parts();
+    let (api, mut doc) = api_router().split_for_parts();
+    add_common_responses(&mut doc);
     let openapi_json = Bytes::from(doc.to_pretty_json().expect("serialize OpenAPI document"));
     let state = AppState {
         engine,
@@ -152,25 +222,34 @@ pub fn router(engine: Arc<Engine>, metrics: Arc<Metrics>, cfg: &HttpConfig) -> R
     if cfg.enable_ui {
         app = app.route("/", get(ui::index)).route("/ui", get(ui::index));
     }
+    app = app
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed);
+    if cfg.auth_token.is_none() {
+        app = app.layer(middleware::from_fn_with_state(
+            guard::AllowedHosts::new(&cfg.allowed_hosts),
+            guard::guard,
+        ));
+    }
 
-    app.fallback(not_found)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            count_requests,
-        ))
-        // Enforced by the body extractors (not by a middleware that answers on
-        // its own) so that oversized bodies get a `payload_too_large` problem.
-        .layer(DefaultBodyLimit::max(cfg.max_body_bytes))
-        .layer(TraceLayer::new_for_http())
-        .layer(CatchPanicLayer::custom(|_| {
-            let err = ApiError::new(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                ErrorCode::Internal,
-                "internal server error",
-            );
-            axum::response::IntoResponse::into_response(err)
-        }))
-        .with_state(state)
+    app.layer(middleware::from_fn_with_state(
+        state.clone(),
+        count_requests,
+    ))
+    // Enforced by the body extractors (not by a middleware that answers on
+    // its own) so that oversized bodies get a `payload_too_large` problem.
+    .layer(DefaultBodyLimit::max(cfg.max_body_bytes))
+    .layer(RequestBodyTimeoutLayer::new(REQUEST_BODY_TIMEOUT))
+    .layer(TraceLayer::new_for_http())
+    .layer(CatchPanicLayer::custom(|_| {
+        let err = ApiError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "internal server error",
+        );
+        axum::response::IntoResponse::into_response(err)
+    }))
+    .with_state(state)
 }
 
 async fn not_found() -> ApiError {
@@ -179,6 +258,24 @@ async fn not_found() -> ApiError {
         ErrorCode::NotFound,
         "no such endpoint",
     )
+}
+
+/// axum keeps the `Allow` header on the response.
+async fn method_not_allowed(method: axum::http::Method) -> ApiError {
+    ApiError::new(
+        axum::http::StatusCode::METHOD_NOT_ALLOWED,
+        ErrorCode::MethodNotAllowed,
+        format!("method {method} is not allowed on this endpoint"),
+    )
+}
+
+/// The credentials of an `Authorization: Bearer <token>` header. The scheme
+/// is case-insensitive (RFC 9110 §11.1); surrounding whitespace is ignored.
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.trim().split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim_start())
 }
 
 /// Constant-time bearer token check.
@@ -192,10 +289,7 @@ async fn require_auth(
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                v.strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-            })
+            .and_then(bearer_token)
             .unwrap_or("");
         if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
             return Err(ApiError::unauthorized());

@@ -585,15 +585,45 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
 |------------------|------|-------------------|
 | InvalidRequest   | 400  | `invalid_request` |
 | (auth)           | 401  | `unauthorized`    |
+| (browser guard)  | 403  | `forbidden`       |
 | NotFound         | 404  | `not_found`       |
+| (wrong method)   | 405  | `method_not_allowed` |
 | LeaseLost        | 409  | `lease_lost`      |
 | InvalidState     | 409  | `invalid_state`   |
 | StepConflict     | 409  | `step_conflict`   |
-| (body too large) | 413  | `payload_too_large` |
+| PayloadTooLarge / (body too large) | 413 | `payload_too_large` |
 | Internal         | 500  | `internal`        |
 | Unavailable      | 503  | `unavailable`     |
 
-Bodies are RFC 9457 problems: `{type, title, status, detail, code}`.
+Bodies are RFC 9457 problems: `{type, title, status, detail, code}`. A 401
+carries `WWW-Authenticate: Bearer realm="chibitempo"` (the `Bearer` scheme is
+matched case-insensitively); a 405 carries `Allow`. The OpenAPI document lists
+401, 403, 500 and 503 on every operation, plus 400 and 413 wherever
+parameters or a body are parsed; a post-processing pass adds them so they
+cannot drift from the handlers.
+
+### HTTP server
+
+* Connections are served by hyper directly (not `axum::serve`, which sets no
+  timer and thereby disables hyper's header timeout): a request head must
+  arrive within 15 s of the connection becoming ready for one (this also
+  closes idle keep-alive connections; handler time, e.g. long-polls, does not
+  count), a request body may not stall for more than 30 s between chunks, and
+  at most `--max-connections` (default 512) connections are served at once.
+  Shutdown stops accepting, drains in-flight requests for up to 10 s, then
+  closes the engine.
+* Without an auth token the server refuses to listen on a non-loopback
+  address unless `--insecure-no-auth` is given, and a guard middleware
+  rejects (403 `forbidden`) requests whose `Host` is a DNS name other than
+  `localhost` / `*.localhost` / `--allowed-hosts` (DNS rebinding; IP literals
+  are accepted) and state-changing requests a browser marks as cross-site
+  (`Sec-Fetch-Site: cross-site|same-site`, or an `Origin` differing from
+  `Host`). With a token neither is needed: browsers do not attach it to
+  cross-site requests and a rebinding page does not know it.
+* `/docs` loads the Scalar bundle pinned to an exact version with a
+  Subresource Integrity hash and a restrictive CSP (`connect-src 'self'`),
+  because it shares its origin with the dashboard, which keeps the token in
+  `localStorage`.
 
 ---------------------------------------------------------------------------
 

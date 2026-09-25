@@ -225,9 +225,19 @@ pub struct Run {
 pub struct StartRunRequest {
     /// Workflow (job type) name. Workers register handlers by this name.
     #[schema(example = "send-report")]
+    #[schema(
+        min_length = 1,
+        max_length = 256,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub workflow: String,
     /// Task queue. Defaults to `default`.
     #[serde(default)]
+    #[schema(
+        min_length = 1,
+        max_length = 256,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub queue: Option<String>,
     /// Workflow input (any JSON value).
     #[serde(default)]
@@ -238,6 +248,7 @@ pub struct StartRunRequest {
     /// new one. Keys are unique across all workflows: a key already used by a run
     /// of another workflow is rejected with `409 invalid_state`.
     #[serde(default)]
+    #[schema(min_length = 1, max_length = 512)]
     pub idempotency_key: Option<String>,
     /// Do not start before this time. Mutually exclusive with `delay_ms`.
     #[serde(default)]
@@ -578,6 +589,11 @@ pub struct EventList {
 pub struct SendSignalRequest {
     /// Signal name, matched against `waitForSignal` calls in the workflow.
     #[schema(example = "approval")]
+    #[schema(
+        min_length = 1,
+        max_length = 256,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub name: String,
     /// Signal payload (any JSON value).
     #[serde(default)]
@@ -585,6 +601,7 @@ pub struct SendSignalRequest {
     pub payload: Option<JsonValue>,
     /// De-duplication key, unique per run.
     #[serde(default)]
+    #[schema(min_length = 1, max_length = 512)]
     pub idempotency_key: Option<String>,
 }
 
@@ -609,6 +626,11 @@ pub struct SendSignalResponse {
 #[serde(deny_unknown_fields)]
 pub struct PollWorkflow {
     /// Workflow name.
+    #[schema(
+        min_length = 1,
+        max_length = 256,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub name: String,
     /// Maximum number of runs of this workflow to hand out in this poll.
     /// Used by workers to enforce per-workflow concurrency limits.
@@ -622,12 +644,18 @@ pub struct PollWorkflow {
 #[serde(deny_unknown_fields)]
 pub struct PollRequest {
     /// Stable identifier of the polling worker process.
-    #[schema(example = "host-a:4242:7f3a")]
+    #[schema(example = "host-a:4242:7f3a", min_length = 1, max_length = 256)]
     pub worker_id: String,
     /// Queue to poll. Defaults to `default`.
     #[serde(default)]
+    #[schema(
+        min_length = 1,
+        max_length = 256,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub queue: Option<String>,
-    /// Workflows this worker can execute (at least one).
+    /// Workflows this worker can execute (1-1000, unique names).
+    #[schema(min_items = 1, max_items = 1000)]
     pub workflows: Vec<PollWorkflow>,
     /// Maximum number of tasks to return (1-100, default 1).
     #[serde(default)]
@@ -676,9 +704,11 @@ pub struct LeaseRef {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatRequest {
+    #[schema(min_length = 1, max_length = 256)]
     pub worker_id: String,
-    /// Leases to extend. May be empty (liveness only).
+    /// Leases to extend (at most 10000). May be empty (liveness only).
     #[serde(default)]
+    #[schema(max_items = 10000)]
     pub leases: Vec<LeaseRef>,
 }
 
@@ -710,6 +740,11 @@ pub struct HeartbeatResponse {
 pub struct CompleteStepRequest {
     pub lease_id: String,
     /// Step key.
+    #[schema(
+        min_length = 1,
+        max_length = 512,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub key: String,
     /// Step result (any JSON value).
     #[serde(default)]
@@ -723,6 +758,11 @@ pub struct CompleteStepRequest {
 pub struct FailStepRequest {
     pub lease_id: String,
     /// Step key.
+    #[schema(
+        min_length = 1,
+        max_length = 512,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub key: String,
     /// 1-based attempt number being reported. Used to make the call idempotent:
     /// reports for an attempt that was already recorded are ignored.
@@ -741,6 +781,11 @@ pub struct FailStepRequest {
 pub struct SleepStepRequest {
     pub lease_id: String,
     /// Step key.
+    #[schema(
+        min_length = 1,
+        max_length = 512,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub key: String,
     #[serde(default)]
     #[schema(minimum = 0)]
@@ -755,8 +800,18 @@ pub struct SleepStepRequest {
 pub struct WaitSignalStepRequest {
     pub lease_id: String,
     /// Step key.
+    #[schema(
+        min_length = 1,
+        max_length = 512,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub key: String,
     /// Signal name to wait for.
+    #[schema(
+        min_length = 1,
+        max_length = 256,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub signal: String,
     /// Give up after this many milliseconds (step becomes `timed_out`). Omit to wait forever.
     #[serde(default)]
@@ -770,11 +825,26 @@ pub struct WaitSignalStepRequest {
 pub struct InvokeStepRequest {
     pub lease_id: String,
     /// Step key.
+    #[schema(
+        min_length = 1,
+        max_length = 512,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub key: String,
     /// Child workflow name.
+    #[schema(
+        min_length = 1,
+        max_length = 256,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub workflow: String,
     /// Child queue. Defaults to `default`.
     #[serde(default)]
+    #[schema(
+        min_length = 1,
+        max_length = 256,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub queue: Option<String>,
     /// Child input (any JSON value).
     #[serde(default)]
@@ -872,9 +942,19 @@ pub struct UpsertScheduleRequest {
     #[schema(example = "Asia/Tokyo")]
     pub timezone: Option<String>,
     /// Workflow to start.
+    #[schema(
+        min_length = 1,
+        max_length = 256,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub workflow: String,
     /// Queue of started runs. Defaults to `default`.
     #[serde(default)]
+    #[schema(
+        min_length = 1,
+        max_length = 256,
+        pattern = r"^[^\u0000-\u001F\u007F]+$"
+    )]
     pub queue: Option<String>,
     /// Input of started runs (any JSON value).
     #[serde(default)]
@@ -1009,8 +1089,14 @@ pub enum ErrorCode {
     InvalidRequest,
     /// Missing or wrong bearer token (401).
     Unauthorized,
+    /// Request refused before authentication: a cross-site browser request or
+    /// an unexpected `Host` on a server without an auth token (403).
+    Forbidden,
     /// Resource does not exist (404).
     NotFound,
+    /// The endpoint exists but not with this HTTP method; see the `Allow`
+    /// header (405).
+    MethodNotAllowed,
     /// The caller's lease is no longer valid; stop executing the run (409).
     LeaseLost,
     /// Operation not allowed in the resource's current state (409).
