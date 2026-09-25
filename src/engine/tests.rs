@@ -2227,3 +2227,70 @@ async fn background_timer_loop_expires_leases() {
     assert!(expired, "lease was not expired by the timer loop");
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn maintenance_pass_runs_optimize() {
+    let h = manual().await;
+    // A state whose retention sweep and optimize are both due.
+    let mut state = TimerState::new(h.now() - 6 * 3_600_000);
+    let next = h
+        .engine
+        .inner
+        .run_timers(&mut state)
+        .await
+        .expect("timer pass");
+    assert!(next > h.now());
+    assert!(next <= h.now() + 30_000);
+}
+
+#[tokio::test]
+async fn hot_queries_use_their_indexes() {
+    let h = manual().await;
+    let cases: [(&str, &[&str]); 9] = [
+        (worker::READY_SQL, &["COVERING INDEX runs_ready"]),
+        (
+            reads::NEXT_DUE_SQL,
+            &["runs_lease", "runs_deadline", "schedules_due"],
+        ),
+        (reads::RUN_COUNTS_SQL, &["COVERING INDEX runs_status"]),
+        (
+            reads::WORKFLOW_COUNTS_SQL,
+            &["COVERING INDEX runs_workflow"],
+        ),
+        (timers::EXPIRE_LEASES_SQL, &["runs_lease"]),
+        (timers::DUE_DEADLINES_SQL, &["runs_deadline"]),
+        (timers::DUE_SCHEDULES_SQL, &["schedules_due"]),
+        (timers::PURGE_SQL, &["runs_finished"]),
+        (runs::ACTIVE_DESCENDANTS_SQL, &["runs_parent"]),
+    ];
+    for (sql, expected) in cases {
+        let plan = h
+            .engine
+            .inner
+            // The writer: EXPLAIN of an UPDATE / DELETE needs a writable connection.
+            .write(move |tx| {
+                let mut stmt = tx.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
+                let details = stmt
+                    .query_map(rusqlite::params_from_iter(nulls), |row| {
+                        row.get::<_, String>(3)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(details.join("\n"))
+            })
+            .await
+            .expect("explain");
+        for index in expected {
+            assert!(plan.contains(index), "{sql}\n{plan}");
+        }
+        // Only the per-status statistics may walk the status index.
+        assert!(
+            sql == reads::RUN_COUNTS_SQL || !plan.contains("runs_status"),
+            "{sql}\n{plan}"
+        );
+        assert!(
+            !plan.lines().any(|l| l.trim() == "SCAN runs"),
+            "full table scan: {sql}\n{plan}"
+        );
+    }
+}

@@ -38,6 +38,12 @@ fn internal(msg: &str) -> EngineError {
     EngineError::Internal(anyhow::anyhow!("{msg}"))
 }
 
+/// The runs of one workflow on one queue with a `wake_at`, soonest first: a
+/// range scan of the covering `runs_ready` index, already in claim order.
+pub(crate) const READY_SQL: &str = "SELECT wake_at, id FROM runs INDEXED BY runs_ready \
+     WHERE queue = ?1 AND workflow = ?2 AND wake_at IS NOT NULL \
+     ORDER BY wake_at, id LIMIT ?3";
+
 /// Claims up to `max_tasks` claimable runs in `(wake_at, id)` order while
 /// honouring per-workflow limits.
 ///
@@ -49,11 +55,7 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
     let mut ready: Vec<(i64, String)> = Vec::new();
     let mut next_wake_at: Option<i64> = None;
     {
-        let mut stmt = tx.conn.prepare_cached(
-            "SELECT wake_at, id FROM runs INDEXED BY runs_ready \
-             WHERE queue = ?1 AND workflow = ?2 AND wake_at IS NOT NULL \
-             ORDER BY wake_at, id LIMIT ?3",
-        )?;
+        let mut stmt = tx.conn.prepare_cached(READY_SQL)?;
         for (workflow, limit) in &spec.workflows {
             let mut rows = stmt.query(params![spec.queue, workflow, limit])?;
             while let Some(row) = rows.next()? {

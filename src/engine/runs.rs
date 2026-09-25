@@ -119,12 +119,21 @@ pub(crate) fn insert_run(tx: &mut Tx<'_>, new: &NewRun<'_>) -> Result<Run> {
     Ok(run)
 }
 
+/// An [`ErrorInfo`] without stack or data, as JSON text.
+pub(crate) fn error_json(name: &str, message: &str) -> String {
+    JsonObject::new()
+        .str("name", name)
+        .str("message", message)
+        .finish()
+}
+
 /// How a run ends.
 pub(crate) struct Finish<'a> {
     /// `completed`, `failed` or `cancelled`.
     pub(crate) status: RunStatus,
     pub(crate) output: Option<&'a str>,
-    pub(crate) error: Option<&'a ErrorInfo>,
+    /// [`ErrorInfo`] as JSON text.
+    pub(crate) error: Option<&'a str>,
     pub(crate) event: RunEventType,
     pub(crate) event_data: Option<&'a str>,
 }
@@ -139,7 +148,6 @@ pub(crate) fn finish_run(
     finish: &Finish<'_>,
     cascade_reason: Option<&str>,
 ) -> Result<Option<RunSummary>> {
-    let error_json = finish.error.map(serde_json::to_string).transpose()?;
     let summary = tx
         .conn
         .prepare_cached(concat!(
@@ -155,7 +163,7 @@ pub(crate) fn finish_run(
                 run_id,
                 finish.status.as_str(),
                 finish.output,
-                error_json,
+                finish.error,
                 tx.now
             ],
             rows::run_summary,
@@ -171,33 +179,32 @@ pub(crate) fn finish_run(
         _ => Stat::RunsFailed,
     });
     tx.run_finished(run_id);
-    propagate_to_parent(tx, &summary, finish.output, error_json.as_deref())?;
+    propagate_to_parent(tx, &summary, finish.output, finish.error)?;
     if let Some(reason) = cascade_reason {
         cancel_descendants(tx, run_id, reason)?;
     }
     Ok(Some(summary))
 }
 
+/// Non-terminal descendants of a run, parents first (uses `runs_parent`).
+pub(crate) const ACTIVE_DESCENDANTS_SQL: &str = "WITH RECURSIVE tree(id, status, depth) AS ( \
+       SELECT id, status, 1 FROM runs WHERE parent_run_id = ?1 \
+       UNION ALL \
+       SELECT r.id, r.status, t.depth + 1 FROM tree t JOIN runs r ON r.parent_run_id = t.id) \
+     SELECT id FROM tree WHERE status IN ('pending', 'running', 'suspended') ORDER BY depth";
+
 /// Cancels every non-terminal descendant of `root` (children of children …),
 /// parents before children.
 fn cancel_descendants(tx: &mut Tx<'_>, root: &str, reason: &str) -> Result<()> {
     let ids = tx
         .conn
-        .prepare_cached(
-            "WITH RECURSIVE tree(id, depth) AS ( \
-               SELECT id, 1 FROM runs WHERE parent_run_id = ?1 \
-               UNION ALL \
-               SELECT r.id, t.depth + 1 FROM runs r JOIN tree t ON r.parent_run_id = t.id) \
-             SELECT tree.id FROM tree JOIN runs ON runs.id = tree.id \
-             WHERE runs.status IN ('pending', 'running', 'suspended') \
-             ORDER BY tree.depth",
-        )?
+        .prepare_cached(ACTIVE_DESCENDANTS_SQL)?
         .query_map([root], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if ids.is_empty() {
         return Ok(());
     }
-    let error = ErrorInfo::new("RunCancelled", reason);
+    let error = error_json("RunCancelled", reason);
     let data = JsonObject::new().str("reason", reason).finish();
     let finish = Finish {
         status: RunStatus::Cancelled,
@@ -331,7 +338,7 @@ pub(crate) fn cancel_run(tx: &mut Tx<'_>, run_id: &str, reason: Option<&str>) ->
             )));
         }
         RunStatus::Pending | RunStatus::Running | RunStatus::Suspended => {
-            let error = ErrorInfo::new("RunCancelled", reason.unwrap_or("cancelled"));
+            let error = error_json("RunCancelled", reason.unwrap_or("cancelled"));
             let data = JsonObject::new().opt_str("reason", reason).finish();
             let finish = Finish {
                 status: RunStatus::Cancelled,

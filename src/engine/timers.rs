@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use super::Inner;
 use super::json::JsonObject;
 use super::reads;
-use super::runs::{Finish, finish_run};
+use super::runs::{Finish, error_json, finish_run};
 use super::schedules::{self, FireOutcome};
 use super::tx::{Stat, Tx};
 use crate::db;
@@ -40,6 +40,10 @@ const RETENTION_INTERVAL_MS: i64 = 3_600_000;
 const OPTIMIZE_INTERVAL_MS: i64 = 6 * 3_600_000;
 /// Pages released per retention sweep.
 const INCREMENTAL_VACUUM: &str = "PRAGMA incremental_vacuum(1000)";
+
+/// A batch of due schedules (uses `schedules_due`).
+pub(crate) const DUE_SCHEDULES_SQL: &str =
+    "SELECT id FROM schedules WHERE next_fire_at <= ?1 ORDER BY next_fire_at LIMIT ?2";
 
 /// Periodic-work bookkeeping of the timer loop.
 pub(crate) struct TimerState {
@@ -162,10 +166,7 @@ impl Inner {
             let ids = self
                 .read(move |conn| {
                     Ok(conn
-                        .prepare_cached(
-                            "SELECT id FROM schedules WHERE next_fire_at <= ?1 \
-                             ORDER BY next_fire_at LIMIT ?2",
-                        )?
+                        .prepare_cached(DUE_SCHEDULES_SQL)?
                         .query_map(params![now, SCHEDULE_BATCH as i64], |row| {
                             row.get::<_, String>(0)
                         })?
@@ -208,17 +209,28 @@ impl Inner {
     }
 }
 
+/// Re-queues a batch of runs whose lease expired (uses `runs_lease`).
+pub(crate) const EXPIRE_LEASES_SQL: &str = "UPDATE runs SET status = 'pending', wake_at = ?1, \
+     wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, \
+     updated_at = ?1 \
+     WHERE id IN (SELECT id FROM runs INDEXED BY runs_lease \
+                  WHERE status = 'running' AND lease_expires_at <= ?1 \
+                  ORDER BY lease_expires_at LIMIT ?2) \
+     RETURNING id, queue, worker_id";
+
+/// A batch of runs past their deadline (uses `runs_deadline`).
+pub(crate) const DUE_DEADLINES_SQL: &str =
+    "SELECT id, timeout_ms FROM runs WHERE deadline_at <= ?1 ORDER BY deadline_at LIMIT ?2";
+
+/// Deletes a batch of runs finished before a cutoff (uses `runs_finished`).
+pub(crate) const PURGE_SQL: &str = "DELETE FROM runs WHERE id IN \
+     (SELECT id FROM runs WHERE completed_at < ?1 ORDER BY completed_at LIMIT ?2)";
+
 /// Re-queues running runs whose lease expired. Returns the number of runs.
 pub(crate) fn expire_leases(tx: &mut Tx<'_>, limit: usize) -> Result<usize> {
     let expired = tx
         .conn
-        .prepare_cached(
-            "UPDATE runs SET status = 'pending', wake_at = ?1, wake_pending = 0, \
-             lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, updated_at = ?1 \
-             WHERE id IN (SELECT id FROM runs WHERE status = 'running' \
-                          AND lease_expires_at <= ?1 ORDER BY lease_expires_at LIMIT ?2) \
-             RETURNING id, queue, worker_id",
-        )?
+        .prepare_cached(EXPIRE_LEASES_SQL)?
         .query_map(params![tx.now, limit as i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -243,19 +255,16 @@ pub(crate) fn expire_leases(tx: &mut Tx<'_>, limit: usize) -> Result<usize> {
 pub(crate) fn expire_deadlines(tx: &mut Tx<'_>, limit: usize) -> Result<usize> {
     let due = tx
         .conn
-        .prepare_cached(
-            "SELECT id, timeout_ms FROM runs WHERE deadline_at <= ?1 \
-             ORDER BY deadline_at LIMIT ?2",
-        )?
+        .prepare_cached(DUE_DEADLINES_SQL)?
         .query_map(params![tx.now, limit as i64], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (run_id, timeout_ms) in &due {
         let timeout_ms = timeout_ms.unwrap_or_default();
-        let error = ErrorInfo::new(
+        let error = error_json(
             "RunTimedOut",
-            format!("run exceeded its timeout of {timeout_ms} ms"),
+            &format!("run exceeded its timeout of {timeout_ms} ms"),
         );
         let data = JsonObject::new().int("timeout_ms", timeout_ms).finish();
         let finish = Finish {
@@ -277,10 +286,7 @@ pub(crate) fn expire_deadlines(tx: &mut Tx<'_>, limit: usize) -> Result<usize> {
 pub(crate) fn purge_runs(tx: &mut Tx<'_>, cutoff: i64, limit: usize) -> Result<usize> {
     let deleted = tx
         .conn
-        .prepare_cached(
-            "DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE completed_at < ?1 \
-             ORDER BY completed_at LIMIT ?2)",
-        )?
+        .prepare_cached(PURGE_SQL)?
         .execute(params![cutoff, limit as i64])?;
     tx.add(Stat::RunsPurged, deleted);
     Ok(deleted)

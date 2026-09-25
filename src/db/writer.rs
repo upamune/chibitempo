@@ -191,10 +191,9 @@ fn writer_main(conn: Connection, mut rx: mpsc::Receiver<Message>, metrics: &Metr
 /// Executes `batch` in one transaction and delivers the results.
 fn run_batch(conn: &Connection, batch: &mut Vec<Box<dyn Job>>, metrics: &Metrics) {
     let started = Instant::now();
-    let outcome = execute_batch(conn, batch);
-    let commit_error = match outcome {
-        Ok(()) => exec(conn, "COMMIT").err().map(|e| e.to_string()),
-        Err(e) => Some(e.to_string()),
+    let (succeeded, commit_error) = match execute_batch(conn, batch) {
+        Ok(succeeded) => (succeeded, exec(conn, "COMMIT").err().map(|e| e.to_string())),
+        Err(e) => (0, Some(e.to_string())),
     };
     if commit_error.is_some() && !conn.is_autocommit() {
         if let Err(e) = exec(conn, "ROLLBACK") {
@@ -206,7 +205,7 @@ fn run_batch(conn: &Connection, batch: &mut Vec<Box<dyn Job>>, metrics: &Metrics
         .db_write_micros
         .add(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
     match &commit_error {
-        None => metrics.db_write_jobs.add(batch.len() as u64),
+        None => metrics.db_write_jobs.add(succeeded as u64),
         Some(msg) => tracing::error!(error = %msg, jobs = batch.len(), "write transaction failed"),
     }
     for job in batch.drain(..) {
@@ -214,10 +213,12 @@ fn run_batch(conn: &Connection, batch: &mut Vec<Box<dyn Job>>, metrics: &Metrics
     }
 }
 
-/// Runs every job inside its own savepoint. An error returned here means the
-/// transaction itself is broken and must be rolled back as a whole.
-fn execute_batch(conn: &Connection, batch: &mut [Box<dyn Job>]) -> rusqlite::Result<()> {
+/// Runs every job inside its own savepoint and returns how many succeeded.
+/// An error means the transaction itself is broken and must be rolled back
+/// as a whole.
+fn execute_batch(conn: &Connection, batch: &mut [Box<dyn Job>]) -> rusqlite::Result<usize> {
     exec(conn, "BEGIN IMMEDIATE")?;
+    let mut succeeded = 0;
     for job in batch.iter_mut() {
         if let Err(e) = exec(conn, "SAVEPOINT job") {
             job.fail(EngineError::from(e));
@@ -225,12 +226,13 @@ fn execute_batch(conn: &Connection, batch: &mut [Box<dyn Job>]) -> rusqlite::Res
         }
         if job.execute(conn) {
             exec(conn, "RELEASE job")?;
+            succeeded += 1;
         } else {
             exec(conn, "ROLLBACK TO job")?;
             exec(conn, "RELEASE job")?;
         }
     }
-    Ok(())
+    Ok(succeeded)
 }
 
 fn exec(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
@@ -287,7 +289,7 @@ mod tests {
     async fn failing_job_does_not_poison_its_batch() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (conn, metrics) = open(&dir);
-        let writer = Arc::new(Writer::spawn(conn, metrics).expect("spawn"));
+        let writer = Arc::new(Writer::spawn(conn, metrics.clone()).expect("spawn"));
         let mut tasks = Vec::new();
         for i in 0..300i64 {
             let writer = writer.clone();
@@ -316,6 +318,7 @@ mod tests {
         }
         assert_eq!(failed, 101);
         assert_eq!(count(&dir), 199);
+        assert_eq!(metrics.db_write_jobs.get(), 199);
         writer.shutdown().await;
     }
 

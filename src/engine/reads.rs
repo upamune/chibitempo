@@ -186,10 +186,17 @@ fn add_count(counts: &mut RunCounts, status: &str, n: i64) {
     *slot += n;
 }
 
-/// Number of runs per status (an index-only scan of `runs_status`).
+/// Runs per status; an index-only scan of `runs_status`.
+pub(crate) const RUN_COUNTS_SQL: &str = "SELECT status, COUNT(*) FROM runs GROUP BY status";
+
+/// Runs per workflow and status; an index-only scan of `runs_workflow`.
+pub(crate) const WORKFLOW_COUNTS_SQL: &str =
+    "SELECT workflow, status, COUNT(*) FROM runs GROUP BY workflow, status ORDER BY workflow";
+
+/// Number of runs per status.
 pub(crate) fn run_counts(conn: &Connection) -> Result<RunCounts> {
     let mut counts = RunCounts::default();
-    let mut stmt = conn.prepare_cached("SELECT status, COUNT(*) FROM runs GROUP BY status")?;
+    let mut stmt = conn.prepare_cached(RUN_COUNTS_SQL)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         add_count(&mut counts, &row.get::<_, String>(0)?, row.get(1)?);
@@ -202,9 +209,7 @@ pub(crate) fn stats(conn: &Connection) -> Result<(RunCounts, Vec<WorkflowStats>,
     let mut total = RunCounts::default();
     let mut workflows: Vec<WorkflowStats> = Vec::new();
     {
-        let mut stmt = conn.prepare_cached(
-            "SELECT workflow, status, COUNT(*) FROM runs GROUP BY workflow, status ORDER BY workflow",
-        )?;
+        let mut stmt = conn.prepare_cached(WORKFLOW_COUNTS_SQL)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let workflow: String = row.get(0)?;
@@ -246,19 +251,19 @@ impl Due {
     }
 }
 
-/// Reads the next due times; each is a single partial-index lookup.
+/// The next due times; each subquery is a single partial-index lookup.
+pub(crate) const NEXT_DUE_SQL: &str = "SELECT \
+     (SELECT MIN(lease_expires_at) FROM runs INDEXED BY runs_lease WHERE status = 'running'), \
+     (SELECT MIN(deadline_at) FROM runs WHERE deadline_at IS NOT NULL), \
+     (SELECT MIN(next_fire_at) FROM schedules WHERE next_fire_at IS NOT NULL)";
+
+/// Reads the next due times.
 pub(crate) fn next_due(conn: &Connection) -> Result<Due> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT (SELECT MIN(lease_expires_at) FROM runs WHERE status = 'running'), \
-                    (SELECT MIN(deadline_at) FROM runs WHERE deadline_at IS NOT NULL), \
-                    (SELECT MIN(next_fire_at) FROM schedules WHERE next_fire_at IS NOT NULL)",
-        )?
-        .query_row([], |row| {
-            Ok(Due {
-                lease_expiry: row.get(0)?,
-                deadline: row.get(1)?,
-                schedule: row.get(2)?,
-            })
-        })?)
+    Ok(conn.prepare_cached(NEXT_DUE_SQL)?.query_row([], |row| {
+        Ok(Due {
+            lease_expiry: row.get(0)?,
+            deadline: row.get(1)?,
+            schedule: row.get(2)?,
+        })
+    })?)
 }

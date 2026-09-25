@@ -232,15 +232,18 @@ impl Inner {
             )));
         }
         let mut seen = HashSet::with_capacity(req.workflows.len());
-        let mut workflows = Vec::with_capacity(req.workflows.len());
-        for wf in req.workflows {
+        for wf in &req.workflows {
             validate::name("workflow", &wf.name)?;
-            if !seen.insert(wf.name.clone()) {
+            if !seen.insert(wf.name.as_str()) {
                 return Err(EngineError::invalid(format!(
                     "workflow {:?} is listed more than once",
                     wf.name
                 )));
             }
+        }
+        drop(seen);
+        let mut workflows = Vec::with_capacity(req.workflows.len());
+        for wf in req.workflows {
             let limit = match wf.max_tasks {
                 None => max_tasks,
                 Some(0) => {
@@ -847,7 +850,7 @@ impl Engine {
                 let finish = Finish {
                     status: RunStatus::Failed,
                     output: None,
-                    error: Some(&req.error),
+                    error: Some(&error),
                     event: RunEventType::RunFailed,
                     event_data: Some(&data),
                 };

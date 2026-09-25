@@ -42,14 +42,18 @@ pub(crate) struct Registry {
 impl Registry {
     fn with_entry(&self, worker_id: &str, queue: &str, now: i64, update: impl FnOnce(&mut Entry)) {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
-        if !workers.contains_key(worker_id) && workers.len() >= PRUNE_THRESHOLD {
+        // Known workers (the common case) are updated without allocating.
+        if let Some(entry) = workers.get_mut(worker_id) {
+            entry.last_seen = now;
+            update(entry);
+            return;
+        }
+        if workers.len() >= PRUNE_THRESHOLD {
             workers.retain(|_, e| now - e.last_seen <= WORKER_TTL_MS);
         }
-        let entry = workers
-            .entry(worker_id.to_owned())
-            .or_insert_with(|| Entry::new(queue, now));
-        entry.last_seen = now;
-        update(entry);
+        let mut entry = Entry::new(queue, now);
+        update(&mut entry);
+        workers.insert(worker_id.to_owned(), entry);
     }
 
     /// Records a poll: the worker's queue and workflow names.
