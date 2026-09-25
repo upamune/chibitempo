@@ -31,6 +31,7 @@ import { StepFailedError } from './errors.js';
 import {
   checkInputEnv,
   expectObject,
+  type InputEnv,
   parseDuration,
   parseEnv,
   parseInputEnv,
@@ -49,7 +50,7 @@ import {
 import type { RetryPolicy } from './retry.js';
 import { defineWorkflow, type ScheduleDefinition, type WorkflowContext, type WorkflowDefinition } from './workflow.js';
 
-export { ShellConfigError } from './internal/shell-config.js';
+export { type InputEnv, ShellConfigError } from './internal/shell-config.js';
 export {
   runningShellCommands,
   runShellCommand,
@@ -146,14 +147,20 @@ export interface ShellWorkflowOptions {
   /** Environment variables of every step (over the worker's environment). */
   readonly env?: Readonly<Record<string, string>>;
   /**
-   * With fixed `steps`: the variables a run's input (`env`) may set, or
-   * `true` for any. Default: none. Whoever can start runs chooses the input,
-   * and variables such as `PATH`, `LD_PRELOAD`, `BASH_ENV` or
-   * `GIT_SSH_COMMAND` can make a fixed command run anything, so list only
-   * plain parameters. A run whose input sets another variable fails.
+   * With fixed `steps`: the variables a run's input (`env`) may set, as a
+   * list of names, or as an object mapping each name to a regular expression
+   * (JavaScript syntax) that its whole value must match (`""`: any value);
+   * or `true` for any variable. Default: none. Whoever can start runs
+   * chooses the input, and variables such as `PATH`, `LD_PRELOAD`,
+   * `BASH_ENV` or `GIT_SSH_COMMAND` can make a fixed command run anything, so
+   * list only plain parameters. Their values reach the commands verbatim:
+   * give them a pattern (e.g. `{ KEEP: "[0-9]{1,3}" }`), quote them in the
+   * command, and never use them in `$((...))` (bash evaluates the value as an
+   * expression, which can run commands), `eval` or unquoted. A run whose
+   * input sets another variable, or a value that does not match, fails.
    * (Without fixed steps, the input chooses the commands anyway.)
    */
-  readonly inputEnv?: readonly string[] | true;
+  readonly inputEnv?: InputEnv;
   /** Working directory of every step. Default: the worker's current directory. */
   readonly cwd?: string;
   /** Time between SIGTERM and SIGKILL when a command is stopped. Default `"10s"`. */
@@ -282,7 +289,7 @@ export function defineShellWorkflow(
 function parseInput(
   input: unknown,
   fixedSteps: readonly ShellStep[] | undefined,
-  allowedEnv: readonly string[] | true | undefined,
+  allowedEnv: InputEnv | undefined,
   path = 'input',
 ): { steps: readonly ShellStep[]; env: Record<string, string> | undefined } {
   const stepsPath = `${path}.steps`;

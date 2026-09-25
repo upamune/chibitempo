@@ -442,7 +442,7 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `timeout` | run 全体のタイムアウト(`"4h"` など) |
 | `retry` | ステップの既定リトライポリシー `{ maxAttempts, initialInterval, backoffCoefficient, maxInterval, nonRetryableErrors }` |
 | `env` | 全ステップの環境変数 |
-| `inputEnv` | run の入力(`start -e` や `--input`)で上書きしてよい環境変数名のリスト。既定は空(下記「セキュリティ」) |
+| `inputEnv` | run の入力(`start -e` や `--input`)で上書きしてよい環境変数。名前のリスト、または名前と値の正規表現のオブジェクト(`{ "KEEP": "[0-9]{1,3}" }`。値全体が一致する必要があり、`""` は任意の値)。既定は空(下記「セキュリティ」) |
 | `cwd` | 作業ディレクトリ。相対パスは定義ファイルのディレクトリ基準(既定はワーカーのカレントディレクトリ) |
 | `killGracePeriod` | 停止時に SIGTERM を送ってから SIGKILL するまでの猶予(既定 `"10s"`) |
 | `schedules` | cron スケジュールの配列 `{ id?, cron, timezone?, overlapPolicy?, catchupWindow?, timeout?, paused?, env? }`。`id` の既定はジョブ名(複数あるときは `<name>:1`, `<name>:2`, ...)。`env` はそのスケジュールが起動する run の入力になる |
@@ -521,6 +521,10 @@ chibitempo-shell validate --config <file>          定義ファイルを検証�
 - run を開始できる人(API トークンを持つ人)は、ジョブの入力を自由に決められます。`PATH`、`LD_PRELOAD`、`BASH_ENV`、
   `GIT_SSH_COMMAND` のような環境変数は固定のコマンドにも任意の処理を実行させられるため、入力からの環境変数は
   **ジョブの `inputEnv` に列挙した名前だけ**受け付けます(既定はなし。`true` で無制限)。許可されていない変数を含む run は失敗します。
+- 許可した変数の**値**はそのままコマンドに渡ります。`inputEnv` をオブジェクトにして値の正規表現を指定し(例:
+  `{ "KEEP": "[1-9][0-9]{0,2}", "SOURCE": "/srv/app/[A-Za-z0-9_-]+" }`。一致しない値の run は失敗します)、
+  コマンドの中では必ず `"$KEEP"` のように引用符で囲んでください。`$((KEEP + 1))` のような算術展開には使わないでください
+  (`/bin/sh` が bash の環境では値が式として評価され、`KEEP='a[$(コマンド)]'` でコマンドが実行されます)。`eval` や引用符なしの展開も同様です。
 - サーバーは `--auth-token` 付きで起動し、ワーカーにはトークンを `--token-file` / `CHIBITEMPO_AUTH_TOKEN_FILE`(systemd の `LoadCredential`)で渡してください。
 - ワーカーを `kill -9` した場合、実行中のコマンドは孤児プロセスとして残ります。systemd で動かせばユニットの停止・再起動時に
   cgroup ごと止まります(同梱のユニットは `KillMode=mixed`)。

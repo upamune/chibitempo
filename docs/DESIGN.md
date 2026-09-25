@@ -1008,8 +1008,12 @@ handlers.
       bring steps, and its `env` may set only the variables named in
       `inputEnv` (default none; `true`: any), since variables like `PATH`,
       `LD_PRELOAD`, `BASH_ENV` or `GIT_SSH_COMMAND` make a fixed command run
-      anything; without fixed steps every run brings its own (whoever can
-      start runs can then run any command on the worker). A step is
+      anything. `inputEnv` is a list of names or an object mapping names to
+      regular expressions (JavaScript syntax, `u` flag) that the whole value
+      must match (`""`: any value): values reach the commands verbatim, and
+      e.g. bash evaluates a variable inside `$((...))` as an expression that
+      can run commands. Without fixed steps every run brings its own
+      (whoever can start runs can then run any command on the worker). A step is
       `{ name, run, cwd?, env?, timeout?, retry?, continueOnError? }`:
       `run` is a string for `/bin/sh -c` or an argument vector executed
       directly; `name` is the step key (1-512 characters, unique). Options,
