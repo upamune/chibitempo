@@ -266,7 +266,8 @@ export function defineShellWorkflow(
           summaries.push({
             name: step.name,
             ok: false,
-            exitCode: typeof data.exitCode === 'number' ? data.exitCode : null,
+            // A timed-out command's own exit code (e.g. 0 from a SIGTERM trap) is no result.
+            exitCode: typeof data.exitCode === 'number' && data.timedOut !== true ? data.exitCode : null,
             durationMs: typeof data.durationMs === 'number' ? data.durationMs : null,
             error: `${err.info.name}: ${err.info.message}`,
           });

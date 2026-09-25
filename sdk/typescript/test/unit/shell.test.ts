@@ -634,6 +634,24 @@ describe('defineShellWorkflow', () => {
     expect(h.server.stepsOf(failing.id).map((s) => s.key)).toEqual(['required']);
   });
 
+  it('reports no exit code for a timed-out step, even if the command exited cleanly when stopped', async () => {
+    const wf = defineShellWorkflow({
+      name: 'shell-timeout-summary',
+      retry: { maxAttempts: 1 },
+      steps: [
+        { name: 'slow', timeout: '200ms', continueOnError: true, run: "trap 'exit 0' TERM; sleep 5 & wait" },
+        { name: 'after', run: 'true' },
+      ],
+    });
+    h.startWorker([wf]);
+    const output = (await (await h.client.start(wf)).result()) as ShellWorkflowOutput;
+    expect(output.steps[0]).toMatchObject({ name: 'slow', ok: false, exitCode: null });
+    expect(output.steps[0]?.error).toMatch(/timed out after 200 ms/);
+    // The failure details keep what the command did.
+    const failed = h.server.callsOf('failStep')[0]?.body as { error: { data: Record<string, unknown> } };
+    expect(failed.error.data).toMatchObject({ timedOut: true, exitCode: 0 });
+  });
+
   it('takes the steps from the input when it has no fixed ones', async () => {
     const adhoc = defineShellWorkflow({ name: 'shell-adhoc' });
     const fixed = defineShellWorkflow({ name: 'shell-fixed', steps: [{ name: 'a', run: 'true' }] });
