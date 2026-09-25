@@ -3,7 +3,9 @@
 //! JSON arguments (`--input`, `--metadata`, `--data`, ...) are inline JSON,
 //! `@path` (a file) or `-` (standard input). They are validated here and sent
 //! to the server as the exact text given, so numbers and key order reach the
-//! server unchanged.
+//! server unchanged. Validation applies the limits of the client's response
+//! parser, so that whatever is sent can be read back: numbers within the
+//! range of a 64-bit float and at most [`MAX_JSON_DEPTH`] levels of nesting.
 
 use std::cell::Cell;
 use std::io::Read as _;
@@ -17,6 +19,11 @@ use super::error::{CliError, CliResult};
 
 /// A validated JSON document, as the user wrote it.
 pub type RawJson = Box<RawValue>;
+
+/// Deepest nesting of a JSON argument. Responses embed arguments up to four
+/// levels down (`{"items": [{"data": {...}}]}`) and serde_json reads at most
+/// 127 levels, so anything deeper could be sent but not read back.
+pub const MAX_JSON_DEPTH: usize = 120;
 
 /// Standard input can be read by only one argument per command.
 #[derive(Debug, Default)]
@@ -83,7 +90,7 @@ fn parse_json(flag: &str, source: &str, text: &str) -> CliResult<RawJson> {
             "{flag}: {source} is empty; expected a JSON value (use null for none)"
         )));
     }
-    RawValue::from_string(trimmed.to_owned()).map_err(|e| {
+    let raw = RawValue::from_string(trimmed.to_owned()).map_err(|e| {
         let mut msg = format!("{flag}: invalid JSON in {source}: {e}");
         let looks_like_text = trimmed
             .chars()
@@ -97,21 +104,107 @@ fn parse_json(flag: &str, source: &str, text: &str) -> CliResult<RawJson> {
             ));
         }
         CliError::usage(msg)
-    })
+    })?;
+    let depth = json_depth(raw.get());
+    if depth > MAX_JSON_DEPTH {
+        return Err(CliError::usage(format!(
+            "{flag}: the JSON in {source} is nested {depth} levels deep; at most \
+             {MAX_JSON_DEPTH} are allowed (the client could not read it back)"
+        )));
+    }
+    // What the response parser accepts: numbers must fit a 64-bit float.
+    if let Err(e) = serde_json::from_str::<serde_json::Value>(raw.get()) {
+        return Err(CliError::usage(format!(
+            "{flag}: the JSON in {source} could not be read back by this client ({e}); \
+             send numbers beyond the range of a 64-bit float as strings"
+        )));
+    }
+    Ok(raw)
 }
 
-/// Parses a duration such as `500ms`, `30s`, `5m`, `1h30m`, `2d`; `0` is
-/// zero. A bare number is refused (its unit would be a guess).
+/// Deepest nesting of arrays and objects in valid JSON text.
+fn json_depth(text: &str) -> usize {
+    let (mut depth, mut max) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for b in text.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
+
+/// Units of durations and their length in milliseconds.
+const UNITS: [(&str, u64); 5] = [
+    ("ms", 1),
+    ("s", 1000),
+    ("m", 60_000),
+    ("h", 3_600_000),
+    ("d", 86_400_000),
+];
+
+/// Parses a duration: whole numbers with the units `ms`, `s`, `m`, `h` and
+/// `d` (lower case), compound allowed, e.g. `500ms`, `30s`, `5m`, `1h30m`,
+/// `2d`; `0` is zero. Anything else is refused rather than guessed: a bare
+/// number (its unit would be a guess), `5M` (months? minutes?), `1.5h`,
+/// `1 hour`.
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let t = s.trim();
     if t == "0" {
         return Ok(Duration::ZERO);
     }
     if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("{t:?} has no unit; write e.g. {t}s, {t}ms or {t}m"));
+        return Err(format!(
+            "{t:?} has no unit; write e.g. {t}s, {t}ms or {t}m (units: ms, s, m, h, d)"
+        ));
     }
-    humantime::parse_duration(t)
-        .map_err(|e| format!("invalid duration {t:?} ({e}); examples: 500ms, 30s, 5m, 1h30m, 2d"))
+    let invalid = || {
+        format!(
+            "invalid duration {t:?}: use whole numbers with the units ms, s, m, h or d \
+             (lower case), e.g. 500ms, 30s, 5m, 1h30m, 2d"
+        )
+    };
+    let too_large = || format!("duration {t:?} is too large");
+    if t.is_empty() {
+        return Err(invalid());
+    }
+    let mut total: u64 = 0;
+    let mut rest = t;
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let (number, tail) = rest.split_at(digits);
+        let letters = tail.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let (unit, tail) = tail.split_at(letters);
+        let Some((_, ms)) = UNITS.iter().find(|(u, _)| *u == unit) else {
+            return Err(invalid());
+        };
+        if number.is_empty() {
+            return Err(invalid());
+        }
+        let n: u64 = number.parse().map_err(|_| too_large())?;
+        total = n
+            .checked_mul(*ms)
+            .and_then(|v| total.checked_add(v))
+            .ok_or_else(too_large)?;
+        rest = tail;
+    }
+    Ok(Duration::from_millis(total))
 }
 
 /// Parses an RFC 3339 timestamp (any offset; converted to UTC).
@@ -162,11 +255,51 @@ mod tests {
         assert_eq!(parse_duration(" 5m "), Ok(Duration::from_secs(300)));
         assert_eq!(parse_duration("1h30m"), Ok(Duration::from_secs(5400)));
         assert_eq!(parse_duration("2d"), Ok(Duration::from_secs(172_800)));
+        assert_eq!(parse_duration("0s"), Ok(Duration::ZERO));
+        assert_eq!(
+            parse_duration("1d2h3m4s5ms"),
+            Ok(Duration::from_millis(93_784_005))
+        );
         let err = parse_duration("10").expect_err("no unit");
-        assert!(err.contains("10s"), "{err}");
+        assert!(
+            err.contains("10s") && err.contains("ms, s, m, h, d"),
+            "{err}"
+        );
         let err = parse_duration("soon").expect_err("junk");
-        assert!(err.contains("examples"), "{err}");
+        assert!(err.contains("ms, s, m, h or d"), "{err}");
         assert!(parse_duration("").is_err());
+    }
+
+    /// Only the documented units, in lower case: `5M` is neither five months
+    /// nor five minutes, and humantime's other spellings are refused.
+    #[test]
+    fn durations_are_strict() {
+        for bad in [
+            "5M",
+            "1y",
+            "5mo",
+            "1w",
+            "2S",
+            "1H",
+            "1.5h",
+            "1 hour",
+            "5 minutes",
+            "1h 30m",
+            "1h30",
+            "h",
+            "-5s",
+            "+5s",
+            "5sec",
+            "1e3ms",
+            "5µs",
+            "30s!",
+        ] {
+            assert!(parse_duration(bad).is_err(), "{bad} was accepted");
+        }
+        for huge in ["99999999999999999999d", "500000000000000d"] {
+            let err = parse_duration(huge).expect_err("overflow");
+            assert!(err.contains("too large"), "{err}");
+        }
     }
 
     #[test]
@@ -202,6 +335,29 @@ mod tests {
             json_arg("--input", "null", &stdin).expect("null").get(),
             "null"
         );
+    }
+
+    /// Arguments the client could not read back in a response are refused
+    /// before anything is sent.
+    #[test]
+    fn json_beyond_the_response_parser_is_refused() {
+        let stdin = Stdin::default();
+        let err = json_arg("--input", r#"{"x": 1e400}"#, &stdin).expect_err("range");
+        assert_eq!(err.exit, super::super::error::Exit::Usage);
+        assert!(err.message.contains("64-bit float"), "{}", err.message);
+        assert!(json_arg("--input", "-1e400", &stdin).is_err());
+        // Big integers and precise decimals are fine, and sent verbatim.
+        let text = "[12345678901234567890123, 0.1000000000000000055511]";
+        assert_eq!(json_arg("--input", text, &stdin).expect("big").get(), text);
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        json_arg("--input", &deep(MAX_JSON_DEPTH), &stdin).expect("at the limit");
+        let err = json_arg("--input", &deep(MAX_JSON_DEPTH + 1), &stdin).expect_err("deep");
+        assert!(err.message.contains("nested 121 levels"), "{}", err.message);
+        let err = json_arg("--metadata", &deep(200), &stdin).expect_err("deeper");
+        assert!(err.message.starts_with("--metadata:"), "{}", err.message);
+        // Brackets and escaped quotes inside strings do not count.
+        let text = format!(r#"{{"s": "\"{}"}}"#, "[".repeat(300));
+        json_arg("--input", &text, &stdin).expect("brackets in a string");
     }
 
     #[test]

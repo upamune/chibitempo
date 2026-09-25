@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::client::{Client, Request, Retry, encode, with_query};
@@ -82,8 +82,17 @@ pub fn list_runs(
     c.get(filter.path(limit.clamp(1, RUN_PAGE), cursor))
 }
 
+/// The `items` array of a list answer, moved out of it.
+fn take_items(page: &mut Value) -> Vec<Value> {
+    match page.get_mut("items").map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    }
+}
+
 /// Up to `max` runs, following cursors: the runs and the cursor to continue
-/// with (`None` when there are no more).
+/// with (`None` when there are no more; `max` 0 fetches nothing and keeps
+/// `cursor`).
 pub fn list_runs_upto(
     c: &Client,
     filter: &RunFilter,
@@ -92,12 +101,13 @@ pub fn list_runs_upto(
 ) -> CliResult<(Vec<Value>, Option<String>)> {
     let mut items = Vec::new();
     let mut cursor = cursor.map(str::to_owned);
+    if max == 0 {
+        return Ok((items, cursor));
+    }
     loop {
         let want = (max - items.len()).min(RUN_PAGE);
-        let page = list_runs(c, filter, want, cursor.as_deref())?;
-        if let Some(a) = page.get("items").and_then(Value::as_array) {
-            items.extend(a.iter().cloned());
-        }
+        let mut page = list_runs(c, filter, want, cursor.as_deref())?;
+        items.extend(take_items(&mut page));
         cursor = page
             .get("next_cursor")
             .and_then(Value::as_str)
@@ -180,8 +190,8 @@ impl WaitOutcome {
     }
 
     /// The error that describes an incomplete or unsuccessful wait, if any:
-    /// missing runs (exit 3), then unfinished ones (exit 124), then failed
-    /// or cancelled ones (exit 1).
+    /// missing runs (exit 3), then unfinished ones (exit 124, `wait_timeout`),
+    /// then failed or cancelled ones (exit 1).
     pub fn error(&self) -> Option<CliError> {
         if !self.missing.is_empty() {
             return Some(
@@ -199,7 +209,8 @@ impl WaitOutcome {
                     Exit::Timeout,
                     "wait_timeout",
                     format!(
-                        "{} run(s) not finished yet (they keep running): {}",
+                        "{} run(s) still unfinished when the wait ended (they are not \
+                         affected; wait again to keep waiting): {}",
                         self.pending.len(),
                         self.pending.join(", ")
                     ),
@@ -256,10 +267,25 @@ pub fn run_failure(run: &Value) -> CliError {
         .with("run_error", err)
 }
 
+/// One `POST /v1/runs/wait` long-poll for `run_ids` (the API's `{runs,
+/// missing}`), held at most until `until` and 60 s. Every attempt, retries
+/// included, asks the server for the time left then; `None` when `until` (or
+/// `--command-timeout`) passed while retrying a transient failure.
+pub fn poll_runs(
+    c: &Client,
+    run_ids: &[String],
+    until: Option<Instant>,
+) -> CliResult<Option<Value>> {
+    c.long_poll("/v1/runs/wait", until, MAX_POLL, &|hold| {
+        json!({ "run_ids": run_ids, "timeout_ms": hold.as_millis() as u64 }).to_string()
+    })
+}
+
 /// Waits until every run in `run_ids` is terminal or missing, or `timeout`
 /// (`None`: no limit but `--command-timeout`) elapses. Loops over
 /// `POST /v1/runs/wait` long-polls of at most 60 s, which the server may
-/// answer early.
+/// answer early. When `--command-timeout` ends the wait first, the error is
+/// `command_timeout` with the unfinished `run_ids`.
 pub fn wait_runs(
     c: &Client,
     run_ids: &[String],
@@ -268,7 +294,9 @@ pub fn wait_runs(
     if run_ids.is_empty() || run_ids.len() > 1000 {
         return Err(CliError::usage("wait for 1 to 1000 runs at a time"));
     }
-    let start = Instant::now();
+    let until = timeout.and_then(|t| Instant::now().checked_add(t));
+    let wait_over = || until.is_some_and(|u| Instant::now() >= u);
+    let command_over = || c.remaining().is_some_and(|l| l.is_zero());
     let mut pending: Vec<String> = Vec::new();
     for id in run_ids {
         if !pending.contains(id) {
@@ -280,29 +308,33 @@ pub fn wait_runs(
     let mut idle = Duration::from_millis(100);
     let mut first = true;
     while !pending.is_empty() {
-        let mut left = MAX_POLL;
-        if let Some(t) = timeout {
-            left = left.min(t.saturating_sub(start.elapsed()));
-        }
-        if let Some(r) = c.remaining() {
-            left = left.min(r);
-        }
-        if left.is_zero() && !first {
-            break;
+        if !first {
+            if wait_over() {
+                break;
+            }
+            if command_over() {
+                return Err(c.deadline_error().with("run_ids", pending));
+            }
         }
         first = false;
-        let body = json!({ "run_ids": pending, "timeout_ms": left.as_millis() as u64 });
         let asked = Instant::now();
-        let resp = c.call(
-            &Request::post("/v1/runs/wait", Some(body.to_string()))
-                .retry(Retry::Safe)
-                .hold(left),
-        )?;
-        let runs = resp
-            .get("runs")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let left = c.poll_hold(until, MAX_POLL);
+        let mut resp = match poll_runs(c, &pending, until) {
+            Ok(Some(resp)) => resp,
+            // Out of time while retrying: the checks above end the loop.
+            Ok(None) => continue,
+            Err(e) if e.code == "command_timeout" => {
+                if wait_over() {
+                    break;
+                }
+                return Err(e.with("run_ids", pending));
+            }
+            Err(e) => return Err(e),
+        };
+        let runs = match resp.get_mut("runs").map(Value::take) {
+            Some(Value::Array(runs)) => runs,
+            _ => Vec::new(),
+        };
         let gone: Vec<String> = resp
             .get("missing")
             .and_then(Value::as_array)
@@ -328,7 +360,7 @@ pub fn wait_runs(
         // An empty answer well before the timeout: the server is shutting
         // down or needs the connection; do not hammer it.
         if !progressed && asked.elapsed() < left / 2 && !pending.is_empty() {
-            std::thread::sleep(idle.min(left));
+            c.sleep(idle.min(c.poll_hold(until, MAX_POLL)))?;
             idle = (idle * 2).min(Duration::from_secs(2));
         } else if progressed {
             idle = Duration::from_millis(100);
@@ -428,7 +460,8 @@ pub fn list_events(
 }
 
 /// Up to `max` events after `after`, following `next_after`: the events and
-/// where to continue (`None` when there are no more).
+/// where to continue (`None` when there are no more; `max` 0 fetches
+/// nothing and keeps `after`).
 pub fn list_events_upto(
     c: &Client,
     run_id: &str,
@@ -437,14 +470,13 @@ pub fn list_events_upto(
 ) -> CliResult<(Vec<Value>, Option<i64>)> {
     let mut items = Vec::new();
     let mut after = after;
+    if max == 0 {
+        return Ok((items, after));
+    }
     loop {
         let want = (max - items.len()).min(EVENT_PAGE);
-        let page = list_events(c, run_id, after, Some(want))?;
-        let got = page
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let mut page = list_events(c, run_id, after, Some(want))?;
+        let got = take_items(&mut page);
         if let Some(last) = got.last().and_then(|e| e.get("id")).and_then(Value::as_i64) {
             after = Some(last);
         }
@@ -510,16 +542,28 @@ pub fn batch_targets(
     filter: &RunFilter,
     action: &BatchAction,
 ) -> CliResult<(Vec<Value>, bool)> {
+    batch_targets_upto(c, filter, action, LIST_CAP)
+}
+
+/// [`batch_targets`] with a cap: listing goes on until one run more than
+/// `cap` is found or the runs run out, so exactly `cap` is not "truncated".
+fn batch_targets_upto(
+    c: &Client,
+    filter: &RunFilter,
+    action: &BatchAction,
+    cap: usize,
+) -> CliResult<(Vec<Value>, bool)> {
     let mut targets = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
+        c.check_cancel()?;
         let (page, next) = list_runs_upto(c, filter, RUN_PAGE, cursor.as_deref())?;
         targets.extend(
             page.into_iter()
                 .filter(|r| action.applies_to(str_field(r, "status"))),
         );
-        if targets.len() >= LIST_CAP {
-            targets.truncate(LIST_CAP);
+        if targets.len() > cap {
+            targets.truncate(cap);
             return Ok((targets, true));
         }
         match next {
@@ -532,7 +576,9 @@ pub fn batch_targets(
 /// Applies `action` to each run and reports:
 /// `{action, dry_run, matched, succeeded, failed, truncated, results: [...]}`
 /// where each result is `{run_id, workflow, ok, status}` or
-/// `{run_id, workflow, ok: false, error}`. Also returns the first error.
+/// `{run_id, workflow, ok: false, error}`; in a dry run `status` is the
+/// current one and `ok` whether the action applies to it. Also returns the
+/// first error.
 pub fn batch_apply(
     c: &Client,
     action: &BatchAction,
@@ -542,15 +588,22 @@ pub fn batch_apply(
 ) -> (Value, Option<CliError>) {
     let mut results = Vec::new();
     let mut first_error = None;
+    let mut cancelled = None;
     let (mut ok, mut failed) = (0, 0);
     for t in targets {
         let id = str_field(t, "id");
         let workflow = t.get("workflow").cloned().unwrap_or(Value::Null);
         if dry_run {
+            let status = t.get("status").cloned().unwrap_or(Value::Null);
+            let applies = action.applies_to(status.as_str().unwrap_or_default());
             results.push(json!({
-                "run_id": id, "workflow": workflow, "status": t.get("status").cloned().unwrap_or(Value::Null),
+                "run_id": id, "workflow": workflow, "ok": applies, "status": status,
             }));
             continue;
+        }
+        if let Err(e) = c.check_cancel() {
+            cancelled = Some(e);
+            break;
         }
         match action.apply(c, id) {
             Ok(v) => {
@@ -558,6 +611,11 @@ pub fn batch_apply(
                 let status = match action {
                     BatchAction::Delete => Value::from("deleted"),
                     _ => v.get("status").cloned().unwrap_or(Value::Null),
+                };
+                // Runs given by id: the workflow comes with the answer.
+                let workflow = match workflow {
+                    Value::Null => v.get("workflow").cloned().unwrap_or(Value::Null),
+                    w => w,
                 };
                 results.push(
                     json!({ "run_id": id, "workflow": workflow, "ok": true, "status": status }),
@@ -583,6 +641,9 @@ pub fn batch_apply(
         "truncated": truncated,
         "results": results,
     });
+    if cancelled.is_some() {
+        return (report, cancelled);
+    }
     let error = first_error.map(|e| {
         let mut batch = CliError::new(
             e.exit,
@@ -690,29 +751,52 @@ pub struct ScheduleSpec {
     pub paused: Option<bool>,
 }
 
+/// The definition part of a schedule as the API returns it, with `input`
+/// and `metadata` kept as the server's exact text (read as a `Value`, big
+/// integers and precise decimals would be rounded).
+#[derive(Deserialize)]
+struct StoredSchedule {
+    cron: String,
+    #[serde(default)]
+    timezone: Option<String>,
+    workflow: String,
+    #[serde(default)]
+    queue: Option<String>,
+    #[serde(default)]
+    input: Option<RawJson>,
+    #[serde(default)]
+    timeout_ms: Option<i64>,
+    #[serde(default)]
+    metadata: Option<RawJson>,
+    #[serde(default)]
+    overlap_policy: Option<String>,
+    #[serde(default)]
+    catchup_window_ms: Option<i64>,
+}
+
 impl ScheduleSpec {
-    /// The definition of an existing schedule (its paused state is kept by
-    /// omitting `paused`).
-    pub fn from_schedule(s: &Value) -> ScheduleSpec {
-        let raw = |key: &str| -> Option<RawJson> {
-            match s.get(key) {
-                None | Some(Value::Null) => None,
-                Some(v) => serde_json::value::to_raw_value(v).ok(),
-            }
-        };
-        let text = |key: &str| s.get(key).and_then(Value::as_str).map(str::to_owned);
-        ScheduleSpec {
-            cron: text("cron").unwrap_or_default(),
-            timezone: text("timezone"),
-            workflow: text("workflow").unwrap_or_default(),
-            queue: text("queue"),
-            input: raw("input"),
-            timeout_ms: s.get("timeout_ms").and_then(Value::as_i64),
-            metadata: raw("metadata"),
-            overlap_policy: text("overlap_policy"),
-            catchup_window_ms: s.get("catchup_window_ms").and_then(Value::as_i64),
+    /// The definition of an existing schedule from the body of
+    /// `GET /v1/schedules/{id}`, with `input` and `metadata` byte for byte as
+    /// stored (its paused state is kept by omitting `paused`).
+    pub fn from_body(body: &[u8]) -> CliResult<ScheduleSpec> {
+        let s: StoredSchedule = serde_json::from_slice(body).map_err(|e| {
+            CliError::transport(
+                "invalid_response",
+                format!("the server answered with a schedule this client cannot read: {e}"),
+            )
+        })?;
+        Ok(ScheduleSpec {
+            cron: s.cron,
+            timezone: s.timezone,
+            workflow: s.workflow,
+            queue: s.queue,
+            input: s.input,
+            timeout_ms: s.timeout_ms,
+            metadata: s.metadata,
+            overlap_policy: s.overlap_policy,
+            catchup_window_ms: s.catchup_window_ms,
             paused: None,
-        }
+        })
     }
 }
 
@@ -720,14 +804,23 @@ fn schedule_path(id: &str) -> String {
     format!("/v1/schedules/{}", encode(id))
 }
 
+/// `GET /v1/schedules/{id}` as a definition to change and send back
+/// ([`ScheduleSpec::from_body`]).
+pub fn get_schedule_spec(c: &Client, id: &str) -> CliResult<ScheduleSpec> {
+    let req = Request::get(schedule_path(id));
+    let resp = c.send(&req)?;
+    if let Some(e) = c.status_error(&req, &resp) {
+        return Err(e);
+    }
+    ScheduleSpec::from_body(&resp.body)
+}
+
 /// `PUT /v1/schedules/{id}`: the schedule and whether it was created.
 pub fn upsert_schedule(c: &Client, id: &str, spec: &ScheduleSpec) -> CliResult<(Value, bool)> {
     let body = serde_json::to_string(spec).expect("serialize a schedule");
-    let resp = c.send(&Request::put(schedule_path(id), body))?;
-    if resp.status >= 400 {
-        return Err(CliError::from_response(resp.status, &resp.body));
-    }
-    Ok((resp.json()?, resp.status == 201))
+    let req = Request::put(schedule_path(id), body);
+    let resp = c.send(&req)?;
+    Ok((c.body(&req, &resp)?, resp.status == 201))
 }
 
 /// `GET /v1/schedules` (`{items}`, ordered by id).
@@ -841,14 +934,19 @@ pub fn server_status(c: &Client) -> (Value, Option<CliError>) {
         "workers": Value::Null,
         "dashboard_url": c.dashboard_url(),
     });
-    match c.send(&Request::get("/readyz").retry(Retry::Never)) {
+    let readyz = Request::get("/readyz").retry(Retry::Never);
+    match c.send(&readyz) {
         Ok(resp) => {
             status["reachable"] = Value::Bool(true);
             status["ready"] = Value::Bool(resp.status == 200);
+            if (300..400).contains(&resp.status) {
+                return (status, c.status_error(&readyz, &resp));
+            }
         }
         Err(e) => return (status, Some(e)),
     }
-    match c.send(&Request::get("/v1/stats").retry(Retry::Never)) {
+    let stats = Request::get("/v1/stats").retry(Retry::Never);
+    match c.send(&stats) {
         Ok(resp) if resp.status == 200 => {
             status["auth"] = Value::from("ok");
             if let Ok(stats) = resp.json() {
@@ -862,7 +960,12 @@ pub fn server_status(c: &Client) -> (Value, Option<CliError>) {
             (status, error)
         }
         Ok(resp) => {
-            let e = CliError::from_response(resp.status, &resp.body);
+            let e = c.status_error(&stats, &resp).unwrap_or_else(|| {
+                CliError::transport(
+                    "http_error",
+                    format!("the server answered HTTP {} to GET /v1/stats", resp.status),
+                )
+            });
             status["auth"] = Value::from(match resp.status {
                 401 => "unauthorized",
                 403 => "forbidden",
@@ -872,6 +975,35 @@ pub fn server_status(c: &Client) -> (Value, Option<CliError>) {
         }
         Err(e) => (status, Some(e)),
     }
+}
+
+/// None when a worker seen recently serves `workflow` on `queue` (or when
+/// the worker list cannot be fetched); otherwise a one-sentence hint, e.g.
+/// "no worker has polled queue \"gpu\" for workflow \"transcode\" recently;
+/// the run stays pending until one does".
+pub fn no_worker_hint(c: &Client, workflow: &str, queue: &str) -> Option<String> {
+    let workers = list_workers(c).ok()?;
+    no_worker_hint_in(&workers, workflow, queue)
+}
+
+/// [`no_worker_hint`] for a `GET /v1/workers` answer already at hand.
+pub fn no_worker_hint_in(workers: &Value, workflow: &str, queue: &str) -> Option<String> {
+    let serves = |w: &Value| {
+        str_field(w, "queue") == queue
+            && w.get("workflows")
+                .and_then(Value::as_array)
+                .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(workflow)))
+    };
+    let served = workers
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(serves));
+    (!served).then(|| {
+        format!(
+            "no worker has polled queue {queue:?} for workflow {workflow:?} recently; the run \
+             stays pending until one does"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -989,7 +1121,7 @@ mod tests {
             "input": {"x": 1}, "timeout_ms": null, "metadata": null, "overlap_policy": "skip",
             "catchup_window_ms": 86400000, "paused": true
         });
-        let spec = ScheduleSpec::from_schedule(&s);
+        let spec = ScheduleSpec::from_body(s.to_string().as_bytes()).expect("spec");
         assert_eq!(
             serde_json::to_value(&spec).expect("json"),
             json!({
@@ -997,6 +1129,167 @@ mod tests {
                 "input": {"x": 1}, "overlap_policy": "skip", "catchup_window_ms": 86400000
             })
         );
+    }
+
+    /// Numbers a `Value` would round (and ones it could not read at all)
+    /// go back to the server exactly as stored.
+    #[test]
+    fn schedule_payloads_round_trip_byte_for_byte() {
+        let body = r#"{"id":"n","cron":"0 3 * * *","timezone":"UTC","workflow":"w","queue":"default","input":{"account":12345678901234567890123,"ratio":0.1000000000000000055511151231257827,"n":18446744073709551616},"timeout_ms":null,"metadata":{"trace":99999999999999999999,"big":1e400,"deep":[[[[]]]]},"overlap_policy":"skip","catchup_window_ms":86400000,"paused":false}"#;
+        let spec = ScheduleSpec::from_body(body.as_bytes()).expect("spec");
+        let sent = serde_json::to_string(&spec).expect("json");
+        assert!(
+            sent.contains(r#""input":{"account":12345678901234567890123,"ratio":0.1000000000000000055511151231257827,"n":18446744073709551616}"#),
+            "{sent}"
+        );
+        assert!(
+            sent.contains(
+                r#""metadata":{"trace":99999999999999999999,"big":1e400,"deep":[[[[]]]]}"#
+            ),
+            "{sent}"
+        );
+        assert!(!sent.contains("paused"), "{sent}");
+        assert_eq!(
+            ScheduleSpec::from_body(b"<html>")
+                .expect_err("not json")
+                .code,
+            "invalid_response"
+        );
+    }
+
+    #[test]
+    fn workers_that_serve_a_workflow_on_a_queue() {
+        let workers = json!({"items": [
+            {"worker_id": "w1", "queue": "default", "workflows": ["greet", "import"]},
+            {"worker_id": "w2", "queue": "gpu", "workflows": ["resize"]},
+        ]});
+        assert_eq!(no_worker_hint_in(&workers, "greet", "default"), None);
+        assert_eq!(no_worker_hint_in(&workers, "resize", "gpu"), None);
+        assert_eq!(
+            no_worker_hint_in(&workers, "transcode", "gpu").as_deref(),
+            Some(
+                "no worker has polled queue \"gpu\" for workflow \"transcode\" recently; the run \
+                 stays pending until one does"
+            )
+        );
+        // A worker for the workflow on another queue does not count.
+        assert!(no_worker_hint_in(&workers, "greet", "gpu").is_some());
+        assert!(no_worker_hint_in(&json!({"items": []}), "greet", "default").is_some());
+        // Unreachable server: no hint rather than a wrong one.
+        let c = Client::new("http://127.0.0.1:1", None, None).expect("client");
+        assert_eq!(no_worker_hint(&c, "greet", "default"), None);
+    }
+
+    /// Exactly `cap` matching runs are all of them; one more is truncation.
+    #[test]
+    fn batch_selection_detects_truncation_exactly() {
+        use crate::cli::client::testing::{answer, fake_server};
+        let run = |id: &str, status: &str| json!({"id": id, "workflow": "w", "status": status});
+        let page = |items: Vec<Value>, next: Option<&str>| {
+            answer(
+                "200 OK",
+                "",
+                &json!({"items": items, "next_cursor": next}).to_string(),
+            )
+        };
+        let filter = RunFilter {
+            workflow: Some("w".into()),
+            ..RunFilter::default()
+        };
+        let cancel = BatchAction::Cancel { reason: None };
+        // Three pending runs, then an empty last page: not truncated.
+        let (url, seen) = fake_server(vec![
+            page(
+                vec![
+                    run("a", "pending"),
+                    run("b", "pending"),
+                    run("c", "pending"),
+                ],
+                Some("k1"),
+            ),
+            page(vec![], None),
+        ]);
+        let c = Client::new(&url, None, None).expect("client");
+        let (targets, truncated) = batch_targets_upto(&c, &filter, &cancel, 3).expect("targets");
+        assert_eq!((targets.len(), truncated), (3, false));
+        assert_eq!(seen.lock().unwrap().len(), 2, "looked for one more");
+        // One more (after a run the action does not apply to): truncated.
+        let (url, _) = fake_server(vec![
+            page(
+                vec![
+                    run("a", "pending"),
+                    run("b", "pending"),
+                    run("c", "pending"),
+                ],
+                Some("k1"),
+            ),
+            page(vec![run("x", "completed"), run("d", "running")], None),
+        ]);
+        let c = Client::new(&url, None, None).expect("client");
+        let (targets, truncated) = batch_targets_upto(&c, &filter, &cancel, 3).expect("targets");
+        assert_eq!((targets.len(), truncated), (3, true));
+    }
+
+    /// With only `--command-timeout`, a wait that runs out reports
+    /// `command_timeout` (and the unfinished runs), not `wait_timeout`.
+    #[test]
+    fn waits_cut_by_the_command_timeout_say_so() {
+        use crate::cli::client::testing::{answer, fake_server_with};
+        let (url, _) = fake_server_with(|_, req| {
+            let v: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+            let ms = v["timeout_ms"].as_u64().unwrap_or(0);
+            std::thread::sleep(Duration::from_millis(ms));
+            answer("200 OK", "", r#"{"runs":[],"missing":[]}"#)
+        });
+        let ids = vec!["r1".to_owned()];
+        let c = Client::new(&url, None, Some(Duration::from_millis(400))).expect("client");
+        let err = wait_runs(&c, &ids, None).expect_err("cut");
+        assert_eq!(
+            (err.exit, err.code.as_str()),
+            (Exit::Timeout, "command_timeout")
+        );
+        assert_eq!(err.details["run_ids"], json!(["r1"]));
+        // The wait's own timeout, shorter: the unfinished runs.
+        let c = Client::new(&url, None, Some(Duration::from_secs(30))).expect("client");
+        let started = Instant::now();
+        let w = wait_runs(&c, &ids, Some(Duration::from_millis(300))).expect("outcome");
+        assert_eq!(w.pending, ids);
+        assert_eq!(w.error().expect("pending").code, "wait_timeout");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A long-poll cut by a proxy (503 after a while) is asked again for the
+    /// time that is left, so the wait ends on time with the runs pending.
+    #[test]
+    fn retried_waits_keep_their_deadline() {
+        use crate::cli::client::testing::{answer, fake_server_with};
+        let (url, seen) = fake_server_with(|i, req| {
+            if i == 0 {
+                std::thread::sleep(Duration::from_millis(600));
+                return answer("503 Service Unavailable", "", "");
+            }
+            let v: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+            std::thread::sleep(Duration::from_millis(v["timeout_ms"].as_u64().unwrap_or(0)));
+            answer("200 OK", "", r#"{"runs":[],"missing":[]}"#)
+        });
+        let c = Client::new(&url, None, None).expect("client");
+        let started = Instant::now();
+        let w = wait_runs(&c, &["r1".to_owned()], Some(Duration::from_millis(1500))).expect("w");
+        let took = started.elapsed();
+        assert_eq!(w.pending, ["r1"]);
+        assert!(took < Duration::from_millis(2300), "{took:?}");
+        let asked: Vec<u64> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                serde_json::from_str::<Value>(&s.body).unwrap()["timeout_ms"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert!(asked.len() >= 2, "{asked:?}");
+        assert!(asked[0] <= 1500 && asked[1] <= 1500 - 600, "{asked:?}");
     }
 
     #[test]

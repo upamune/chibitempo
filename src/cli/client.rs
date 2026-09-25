@@ -7,6 +7,11 @@
 //!   writes) on connection errors, timeouts, 408, 429, 502, 503 and 504; for
 //!   [`Retry::Unsafe`] requests (writes that must not happen twice) only when
 //!   the request cannot have reached the server (the connection was refused).
+//!   A long-poll ([`Client::long_poll`]) asks the server on every attempt for
+//!   the time left then, and never backs off past its own deadline.
+//! * Only 2xx answers are successes. Redirects are not followed (the token
+//!   must not follow them) but reported with their target.
+//! * Responses larger than [`MAX_RESPONSE_BYTES`] are refused.
 //! * The bearer token is sent only to the configured base URL and never
 //!   appears in output, errors or `Debug`.
 //! * Proxy environment variables are ignored (like the SDK): the client
@@ -14,8 +19,13 @@
 //! * `localhost` and `*.localhost` resolve to the loopback addresses without
 //!   a lookup (RFC 6761), so they work in the static build where there are no
 //!   NSS modules to look names up with (the container image).
+//! * Copies of a client share its connections but can have their own
+//!   deadline ([`Client::with_deadline`]) and cancel flag
+//!   ([`Client::with_cancel`]); the MCP server makes one per tool call.
 
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -32,9 +42,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u32 = 5;
 const FIRST_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
-/// Responses larger than this are refused (the server's largest are a few
-/// tens of MiB of step history).
-const MAX_RESPONSE_BYTES: u64 = 1 << 30;
+/// Responses larger than this are refused. The server's largest legitimate
+/// answers are a run's steps, bounded by its step history (32 MiB by
+/// default); parsing a response takes many times its size in memory.
+pub const MAX_RESPONSE_BYTES: u64 = 64 << 20;
+/// Longest long-poll while a cancel flag is attached, so that cancelling
+/// takes effect within about this long.
+const CANCEL_SLICE: Duration = Duration::from_secs(5);
 
 /// HTTP methods the client sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +155,13 @@ impl Request {
         self.hold = hold;
         self
     }
+
+    /// Whether the request changes something on the server
+    /// (`POST /v1/runs/wait` only waits).
+    pub fn is_write(&self) -> bool {
+        !matches!(self.method, Method::Get | Method::Head)
+            && !self.path.starts_with("/v1/runs/wait")
+    }
 }
 
 /// A response with its complete body.
@@ -148,34 +169,44 @@ impl Request {
 pub struct Response {
     pub status: u16,
     pub content_type: Option<String>,
+    /// The `Location` header (redirects).
+    pub location: Option<String>,
     pub body: Vec<u8>,
 }
 
 impl Response {
     /// The body as JSON; an empty body is `null`.
     pub fn json(&self) -> CliResult<Value> {
-        if self.body.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&self.body).map_err(|e| {
+        self.parse().map_err(|e| {
             CliError::transport(
                 "invalid_response",
                 format!(
-                    "the server answered HTTP {} with a body that is not JSON: {e}",
+                    "the server answered HTTP {} with a body this client cannot read as JSON: {e}",
                     self.status
                 ),
             )
         })
     }
+
+    fn parse(&self) -> Result<Value, serde_json::Error> {
+        if self.body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&self.body)
+    }
 }
 
 /// Where and how to connect.
+#[derive(Clone)]
 pub struct Client {
     base: String,
     token: Option<String>,
+    /// Why no token is sent although one is configured; the hint of a 401.
+    token_note: Option<String>,
     agent: ureq::Agent,
     deadline: Option<Instant>,
     command_timeout: Option<Duration>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -184,8 +215,24 @@ impl std::fmt::Debug for Client {
             .field("base", &self.base)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("deadline", &self.deadline)
+            .field("cancel", &self.cancel.is_some())
             .finish()
     }
+}
+
+/// Where the requests of one retry loop come from.
+enum Source<'a> {
+    /// The same request on every attempt.
+    Fixed(&'a Request),
+    /// A long-poll, rebuilt for the time left before each attempt.
+    Poll(&'a Poll<'a>),
+}
+
+struct Poll<'a> {
+    path: &'a str,
+    until: Option<Instant>,
+    max_hold: Duration,
+    body: &'a dyn Fn(Duration) -> String,
 }
 
 impl Client {
@@ -200,6 +247,16 @@ impl Client {
         if let Some(t) = &token {
             check_token(t)?;
         }
+        let command_timeout = command_timeout.filter(|d| !d.is_zero());
+        let deadline = match command_timeout {
+            Some(d) => Some(Instant::now().checked_add(d).ok_or_else(|| {
+                CliError::usage(format!(
+                    "--command-timeout {}: too large",
+                    humantime::format_duration(d)
+                ))
+            })?),
+            None => None,
+        };
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .proxy(None)
@@ -216,12 +273,43 @@ impl Client {
         Ok(Client {
             base,
             token,
+            token_note: None,
             agent,
-            deadline: command_timeout
-                .filter(|d| !d.is_zero())
-                .map(|d| Instant::now() + d),
-            command_timeout: command_timeout.filter(|d| !d.is_zero()),
+            deadline,
+            command_timeout,
+            cancel: None,
         })
+    }
+
+    /// A copy of this client (same URL, token, HTTP agent) with a fresh
+    /// overall deadline `timeout` from now (None: no deadline). The MCP
+    /// server uses it per tool call. A zero timeout, or one too large to
+    /// represent, means no deadline, as for `--command-timeout`.
+    pub fn with_deadline(&self, timeout: Option<Duration>) -> Client {
+        let timeout = timeout.filter(|d| !d.is_zero());
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        Client {
+            deadline,
+            command_timeout: timeout.filter(|_| deadline.is_some()),
+            ..self.clone()
+        }
+    }
+
+    /// A copy that gives up promptly once `flag` is true: requests, retries
+    /// and waits check it and fail with a CliError whose code is
+    /// "cancelled". While a flag is attached, long-polls are issued in
+    /// slices of at most 5 s so cancellation takes effect within about 5 s.
+    pub fn with_cancel(&self, flag: Arc<AtomicBool>) -> Client {
+        Client {
+            cancel: Some(flag),
+            ..self.clone()
+        }
+    }
+
+    /// Explains, on a 401, why the configured token was not sent.
+    pub fn with_token_note(mut self, note: impl Into<String>) -> Client {
+        self.token_note = Some(note.into());
+        self
     }
 
     /// The base URL without a trailing slash.
@@ -243,6 +331,20 @@ impl Client {
         format!("{}/#/runs/{}", self.base, encode(run_id))
     }
 
+    /// A warning when the token would cross the network in clear text: it
+    /// is sent over `http://` to a host that is not a loopback address.
+    pub fn plain_http_warning(&self) -> Option<String> {
+        self.token.as_ref()?;
+        let host = host_of(self.base.strip_prefix("http://")?);
+        if is_loopback_host(host) {
+            return None;
+        }
+        Some(format!(
+            "the auth token is sent unencrypted (http://) to {host}; use https:// (a build \
+             with --features tls) or reach the server over loopback, e.g. an SSH tunnel"
+        ))
+    }
+
     /// Time left before `--command-timeout`, if one is set.
     pub fn remaining(&self) -> Option<Duration> {
         self.deadline
@@ -262,11 +364,111 @@ impl Client {
         )
     }
 
+    /// Fails with the code `cancelled` once the cancel flag is set.
+    pub fn check_cancel(&self) -> CliResult<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            return Err(CliError::new(
+                Exit::Timeout,
+                "cancelled",
+                "cancelled before the operation finished",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sleeps for `d`, waking early to fail when the cancel flag is set.
+    pub fn sleep(&self, d: Duration) -> CliResult<()> {
+        let Some(_) = &self.cancel else {
+            std::thread::sleep(d);
+            return Ok(());
+        };
+        let end = Instant::now() + d;
+        loop {
+            self.check_cancel()?;
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+
+    /// How long a long-poll sent now may be held by the server: until
+    /// `until` if given, at most `max`, at most 5 s while a cancel flag is
+    /// attached, and within `--command-timeout`.
+    pub fn poll_hold(&self, until: Option<Instant>, max: Duration) -> Duration {
+        let mut hold = max;
+        if let Some(u) = until {
+            hold = hold.min(u.saturating_duration_since(Instant::now()));
+        }
+        if self.cancel.is_some() {
+            hold = hold.min(CANCEL_SLICE);
+        }
+        if let Some(left) = self.remaining() {
+            hold = hold.min(left);
+        }
+        hold
+    }
+
     /// Sends a request and returns the response, whatever its status.
     pub fn send(&self, req: &Request) -> CliResult<Response> {
+        self.attempts(Source::Fixed(req))
+            .map(|r| r.expect("a fixed request has no deadline of its own"))
+    }
+
+    /// Sends a long-poll: `POST path` with the body `body(hold)`, where
+    /// `hold` is how long the server may hold it ([`Client::poll_hold`]),
+    /// recomputed for every attempt. Transient failures are retried, but
+    /// never past `until` or `--command-timeout`: the answer is then `None`
+    /// (nothing arrived in time).
+    pub fn long_poll(
+        &self,
+        path: &str,
+        until: Option<Instant>,
+        max_hold: Duration,
+        body: &dyn Fn(Duration) -> String,
+    ) -> CliResult<Option<Value>> {
+        let poll = Poll {
+            path,
+            until,
+            max_hold,
+            body,
+        };
+        let Some(resp) = self.attempts(Source::Poll(&poll))? else {
+            return Ok(None);
+        };
+        self.body(&Request::post(path, None), &resp).map(Some)
+    }
+
+    /// The retry loop of [`Client::send`] and [`Client::long_poll`]; `None`
+    /// when a long-poll ran out of time.
+    fn attempts(&self, source: Source<'_>) -> CliResult<Option<Response>> {
         let mut attempt = 0;
         loop {
             attempt += 1;
+            self.check_cancel()?;
+            let polled;
+            let (req, limit) = match &source {
+                Source::Fixed(req) => (*req, self.deadline),
+                Source::Poll(p) => {
+                    if attempt > 1 && p.until.is_some_and(|u| Instant::now() >= u) {
+                        return Ok(None);
+                    }
+                    let hold = self.poll_hold(p.until, p.max_hold);
+                    polled = Request::post(p.path, Some((p.body)(hold)))
+                        .retry(Retry::Safe)
+                        .hold(hold);
+                    let limit = match (p.until, self.deadline) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    (&polled, limit)
+                }
+            };
             let timeout = REQUEST_TIMEOUT + req.hold;
             let timeout = match self.remaining() {
                 Some(left) if left.is_zero() => return Err(self.deadline_error()),
@@ -274,16 +476,21 @@ impl Client {
                 None => timeout,
             };
             let may_retry = attempt < MAX_ATTEMPTS;
+            let poll = matches!(source, Source::Poll(_));
             match self.attempt(req, timeout) {
                 Ok(resp) => {
                     if may_retry
                         && req.retry == Retry::Safe
                         && matches!(resp.status, 408 | 429 | 502 | 503 | 504)
-                        && self.back_off(attempt)
                     {
-                        continue;
+                        if self.back_off(attempt, limit, poll)? {
+                            continue;
+                        }
+                        if poll {
+                            return Ok(None);
+                        }
                     }
-                    return Ok(resp);
+                    return Ok(Some(resp));
                 }
                 Err(failure) => {
                     let retry = failure.transient
@@ -292,8 +499,13 @@ impl Client {
                             Retry::Unsafe => !failure.maybe_sent,
                             Retry::Never => false,
                         };
-                    if retry && may_retry && self.back_off(attempt) {
-                        continue;
+                    if retry && may_retry {
+                        if self.back_off(attempt, limit, poll)? {
+                            continue;
+                        }
+                        if poll {
+                            return Ok(None);
+                        }
                     }
                     return Err(self.describe(req, failure));
                 }
@@ -305,28 +517,96 @@ impl Client {
     /// statuses become errors (the server's problem passed through).
     pub fn call(&self, req: &Request) -> CliResult<Value> {
         let resp = self.send(req)?;
-        if resp.status >= 400 {
-            return Err(CliError::from_response(resp.status, &resp.body));
-        }
-        resp.json()
+        self.body(req, &resp)
     }
 
     pub fn get(&self, path: impl Into<String>) -> CliResult<Value> {
         self.call(&Request::get(path))
     }
 
-    /// Sleeps before the next attempt; `false` if that would pass the
-    /// deadline.
-    fn back_off(&self, attempt: u32) -> bool {
+    /// The JSON body of a successful (2xx) response to `req`; any other
+    /// status is an error. A write whose answer cannot be parsed did happen:
+    /// that is reported as `response_unreadable`, not as a failure to retry.
+    pub fn body(&self, req: &Request, resp: &Response) -> CliResult<Value> {
+        if let Some(e) = self.status_error(req, resp) {
+            return Err(e);
+        }
+        match resp.parse() {
+            Ok(v) => Ok(v),
+            Err(e) if req.is_write() => Err(unreadable_success(req, resp, &e)),
+            Err(_) => resp.json(),
+        }
+    }
+
+    /// The error for a response that is not a success (2xx), if any.
+    pub fn status_error(&self, req: &Request, resp: &Response) -> Option<CliError> {
+        match resp.status {
+            200..=299 => None,
+            300..=399 => Some(self.redirect_error(req, resp)),
+            status => {
+                let e = CliError::from_response(status, &resp.body);
+                Some(match &self.token_note {
+                    Some(note) if status == 401 => e.with("hint", note.as_str()),
+                    _ => e,
+                })
+            }
+        }
+    }
+
+    fn redirect_error(&self, req: &Request, resp: &Response) -> CliError {
+        let what = format!("{} {}{}", req.method.as_str(), self.base, req.path);
+        let message = match resp.location.as_deref() {
+            Some(location) => {
+                let target = if location.starts_with('/') {
+                    format!("{}{location}", origin(&self.base))
+                } else {
+                    location.to_owned()
+                };
+                let base = target
+                    .strip_suffix(req.path.as_str())
+                    .filter(|b| b.starts_with("http://") || b.starts_with("https://"));
+                match base {
+                    Some(base) => {
+                        format!("the server redirected {what} to {target}; use {base} as --address")
+                    }
+                    None => format!(
+                        "the server redirected {what} to {target}; use that server's base URL \
+                         as --address"
+                    ),
+                }
+            }
+            None => format!(
+                "the server answered {what} with a redirect (HTTP {}) without a Location",
+                resp.status
+            ),
+        };
+        let mut e = CliError::transport("redirect", message);
+        e.status = Some(resp.status);
+        match &resp.location {
+            Some(location) => e.with("location", location.as_str()),
+            None => e,
+        }
+    }
+
+    /// Waits before the next attempt: `Ok(true)` to try again, `Ok(false)`
+    /// when that would pass `limit`. A long-poll (`poll`) then waits out the
+    /// time left instead, so that its caller finds its wait over.
+    fn back_off(&self, attempt: u32, limit: Option<Instant>, poll: bool) -> CliResult<bool> {
         let base = FIRST_BACKOFF
             .saturating_mul(1 << (attempt - 1).min(8))
             .min(MAX_BACKOFF);
         let delay = jitter(base);
-        if self.remaining().is_some_and(|left| left <= delay) {
-            return false;
+        if let Some(limit) = limit {
+            let left = limit.saturating_duration_since(Instant::now());
+            if left <= delay {
+                if poll {
+                    self.sleep(left)?;
+                }
+                return Ok(false);
+            }
         }
-        std::thread::sleep(delay);
-        true
+        self.sleep(delay)?;
+        Ok(true)
     }
 
     fn attempt(&self, req: &Request, timeout: Duration) -> Result<Response, Failure> {
@@ -365,11 +645,14 @@ impl Client {
         };
         let mut resp = result.map_err(Failure::from)?;
         let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let header = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let content_type = header("content-type");
+        let location = header("location");
         let body = if req.method == Method::Head {
             Vec::new()
         } else {
@@ -377,15 +660,29 @@ impl Client {
                 .with_config()
                 .limit(MAX_RESPONSE_BYTES)
                 .read_to_vec()
-                .map_err(|e| {
-                    let mut f = Failure::from(e);
-                    f.maybe_sent = true;
-                    f
+                .map_err(|e| match e {
+                    ureq::Error::BodyExceedsLimit(_) => Failure {
+                        message: format!(
+                            "the answer (HTTP {status}) is larger than {} MiB, the most this \
+                             client reads",
+                            MAX_RESPONSE_BYTES >> 20
+                        ),
+                        maybe_sent: true,
+                        transient: false,
+                        timeout: false,
+                        too_large: true,
+                    },
+                    e => {
+                        let mut f = Failure::from(e);
+                        f.maybe_sent = true;
+                        f
+                    }
                 })?
         };
         Ok(Response {
             status,
             content_type,
+            location,
             body,
         })
     }
@@ -395,6 +692,15 @@ impl Client {
             return self.deadline_error();
         }
         let what = format!("{} {}{}", req.method.as_str(), self.base, req.path);
+        if failure.too_large {
+            return CliError::transport(
+                "response_too_large",
+                format!(
+                    "{what}: {}; ask for less (e.g. `run describe --summary`, a smaller --limit)",
+                    failure.message
+                ),
+            );
+        }
         if failure.timeout {
             return CliError::transport("timeout", format!("{what}: {}", failure.message));
         }
@@ -420,6 +726,69 @@ impl Client {
         }
         CliError::transport("transport_error", format!("{what}: {}", failure.message))
     }
+}
+
+/// The error for a write that succeeded but whose answer cannot be parsed
+/// (a number beyond a 64-bit float, nesting deeper than serde_json reads):
+/// what happened must not look like a failure worth repeating.
+fn unreadable_success(req: &Request, resp: &Response, e: &serde_json::Error) -> CliError {
+    let id = first_id(&resp.body);
+    let what = match (&resp.location, &id) {
+        (Some(location), _) => format!(" (created {location})"),
+        (None, Some(id)) => format!(" (id {id})"),
+        (None, None) => String::new(),
+    };
+    let mut err = CliError::transport(
+        "response_unreadable",
+        format!(
+            "{} {} succeeded{what}, but this client cannot read the answer ({e}); do not send \
+             it again",
+            req.method.as_str(),
+            req.path
+        ),
+    );
+    err.status = Some(resp.status);
+    if let Some(id) = id {
+        err = err.with("id", id);
+    }
+    err
+}
+
+/// The value of the first `"id"` member of a JSON body (the API puts it
+/// first in its objects), if it is a plain identifier.
+fn first_id(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let start = text.find(r#""id":""#)? + r#""id":""#.len();
+    let id = &text[start..start + text[start..].find('"')?];
+    let plain = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':'));
+    plain.then(|| id.to_owned())
+}
+
+/// `scheme://authority` of a base URL.
+fn origin(base: &str) -> &str {
+    let after_scheme = base.find("://").map_or(0, |i| i + 3);
+    match base[after_scheme..].find('/') {
+        Some(i) => &base[..after_scheme + i],
+        None => base,
+    }
+}
+
+/// The host of `authority[/path]` (brackets of an IPv6 address removed).
+fn host_of(rest: &str) -> &str {
+    let authority = rest.split('/').next().unwrap_or_default();
+    match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    }
+}
+
+/// Whether `host` is a loopback address or name.
+fn is_loopback_host(host: &str) -> bool {
+    is_localhost(host) || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Resolves `localhost` and `*.localhost` to 127.0.0.1 (the server's default
@@ -475,6 +844,8 @@ struct Failure {
     /// Worth another attempt.
     transient: bool,
     timeout: bool,
+    /// The answer exceeded [`MAX_RESPONSE_BYTES`].
+    too_large: bool,
 }
 
 impl From<ureq::Error> for Failure {
@@ -513,6 +884,7 @@ impl From<ureq::Error> for Failure {
             maybe_sent,
             transient,
             timeout,
+            too_large: false,
         }
     }
 }
@@ -535,7 +907,8 @@ pub fn normalize_base_url(raw: &str) -> CliResult<String> {
     } else if let Some(rest) = url.strip_prefix("https://") {
         if !cfg!(feature = "tls") {
             return Err(CliError::usage(format!(
-                "{url}: this build has no TLS support (rebuild with `--features tls`)"
+                "{url}: this build has no TLS support (rebuild with `--features tls`, or use \
+                 http:// through a loopback address or SSH tunnel)"
             )));
         }
         rest
@@ -557,12 +930,28 @@ pub fn normalize_base_url(raw: &str) -> CliResult<String> {
              or CHIBITEMPO_AUTH_TOKEN_FILE",
         ));
     }
-    if rest.contains(['?', '#', ' ']) {
+    if rest.contains(['?', '#', ' ']) || rest.chars().any(char::is_control) {
         return Err(CliError::usage(format!(
-            "invalid server URL {raw:?}: no query, fragment or spaces allowed"
+            "invalid server URL {raw:?}: no query, fragment, spaces or control characters \
+             allowed"
         )));
     }
     Ok(url.to_owned())
+}
+
+/// Whether two server URLs name the same server: equal after
+/// normalization, with the scheme and host compared case-insensitively.
+pub fn same_server(a: &str, b: &str) -> bool {
+    fn key(url: &str) -> Option<String> {
+        let url = normalize_base_url(url).ok()?;
+        let origin = origin(&url);
+        Some(format!(
+            "{}{}",
+            origin.to_ascii_lowercase(),
+            &url[origin.len()..]
+        ))
+    }
+    matches!((key(a), key(b)), (Some(a), Some(b)) if a == b)
 }
 
 fn check_token(token: &str) -> CliResult<()> {
@@ -604,9 +993,91 @@ pub fn with_query(path: &str, pairs: &[(&str, Option<String>)]) -> String {
     }
 }
 
+/// A scripted HTTP server for unit tests of the client and the operations.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// A request the fake server received: request line, headers (lower
+    /// case names), body.
+    #[derive(Debug, Clone)]
+    pub struct Seen {
+        pub line: String,
+        pub headers: Vec<(String, String)>,
+        pub body: String,
+    }
+
+    /// A one-thread HTTP server on 127.0.0.1 that answers each connection
+    /// with the next of `answers` (raw HTTP responses; the last is repeated)
+    /// and records what it received.
+    pub fn fake_server(answers: Vec<String>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        fake_server_with(move |i, _| answers[i.min(answers.len() - 1)].clone())
+    }
+
+    /// Like [`fake_server`], answering the `i`-th request with `answer(i,
+    /// request)`.
+    pub fn fake_server_with(
+        answer: impl Fn(usize, &Seen) -> String + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for (i, conn) in listener.incoming().enumerate() {
+                let Ok(mut conn) = conn else { return };
+                let mut reader = BufReader::new(conn.try_clone().expect("clone"));
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let mut headers = Vec::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+                    }
+                }
+                let len = headers
+                    .iter()
+                    .find(|(k, _)| k == "content-length")
+                    .and_then(|(_, v)| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; len];
+                let _ = reader.read_exact(&mut body);
+                let request = Seen {
+                    line: line.trim().to_owned(),
+                    headers,
+                    body: String::from_utf8_lossy(&body).into_owned(),
+                };
+                log.lock().expect("lock").push(request.clone());
+                let _ = conn.write_all(answer(i, &request).as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
+    /// A raw HTTP response; `extra` are further header lines.
+    pub fn answer(status: &str, extra: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testing::{answer, fake_server, fake_server_with};
     use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
 
     #[test]
     fn base_urls() {
@@ -622,10 +1093,22 @@ mod tests {
         assert!(normalize_base_url("http://").is_err());
         assert!(normalize_base_url("http://user:pw@host").is_err());
         assert!(normalize_base_url("http://host/?x=1").is_err());
+        assert!(normalize_base_url("http://host/\x1b[2J").is_err());
         assert_eq!(
             normalize_base_url("https://host").is_ok(),
             cfg!(feature = "tls")
         );
+        assert!(same_server(
+            "http://127.0.0.1:7777/",
+            "http://127.0.0.1:7777"
+        ));
+        assert!(same_server("http://Host:1/p", "http://host:1/p/"));
+        assert!(!same_server("http://host:1/P", "http://host:1/p"));
+        assert!(!same_server(
+            "http://localhost:7777",
+            "http://127.0.0.1:7777"
+        ));
+        assert!(!same_server("http://a:1", "not a url"));
     }
 
     #[test]
@@ -659,6 +1142,28 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_tokens_to_other_hosts_are_warned_about() {
+        let warn = |url: &str, token: bool| {
+            Client::new(url, token.then(|| "t".to_owned()), None)
+                .expect("client")
+                .plain_http_warning()
+        };
+        let w = warn("http://10.0.0.5:7777", true).expect("warning");
+        assert!(w.contains("10.0.0.5") && w.contains("unencrypted"), "{w}");
+        assert!(warn("http://jobs.example.com/prefix", true).is_some());
+        assert!(warn("http://10.0.0.5:7777", false).is_none());
+        for local in [
+            "http://127.0.0.1:7777",
+            "http://127.1.2.3",
+            "http://[::1]:7777",
+            "http://localhost:7777",
+            "http://api.localhost",
+        ] {
+            assert!(warn(local, true).is_none(), "{local}");
+        }
+    }
+
+    #[test]
     fn dashboard_links() {
         let c = Client::new("http://127.0.0.1:7777/", None, None).expect("ok");
         assert_eq!(c.dashboard_url(), "http://127.0.0.1:7777/");
@@ -682,6 +1187,9 @@ mod tests {
         assert_eq!(Request::put("/x", "{}".into()).retry, Retry::Safe);
         assert_eq!(Request::post("/x", None).retry, Retry::Unsafe);
         assert_eq!(Request::delete("/x").retry, Retry::Unsafe);
+        assert!(Request::post("/v1/runs", None).is_write());
+        assert!(!Request::post("/v1/runs/wait", None).is_write());
+        assert!(!Request::get("/v1/runs").is_write());
     }
 
     #[test]
@@ -709,5 +1217,241 @@ mod tests {
         assert_eq!(err.exit, Exit::Server);
         assert_eq!(err.code, "connection_failed");
         assert!(err.message.contains("server start-dev"), "{}", err.message);
+    }
+
+    #[test]
+    fn huge_command_timeouts_are_usage_errors_not_panics() {
+        let err = Client::new("http://127.0.0.1:1", None, Some(Duration::MAX)).expect_err("huge");
+        assert_eq!(err.exit, Exit::Usage);
+        assert!(err.message.contains("too large"), "{}", err.message);
+    }
+
+    #[test]
+    fn copies_get_their_own_deadline() {
+        let c = Client::new("http://127.0.0.1:1", Some("t".into()), None).expect("ok");
+        assert!(c.remaining().is_none());
+        let d = c.with_deadline(Some(Duration::from_secs(10)));
+        let left = d.remaining().expect("deadline");
+        assert!(
+            left <= Duration::from_secs(10) && left > Duration::from_secs(9),
+            "{left:?}"
+        );
+        assert!(d.has_token() && d.base_url() == c.base_url());
+        assert!(d.deadline_error().message.contains("10s"));
+        assert!(d.with_deadline(None).remaining().is_none());
+        assert!(c.with_deadline(Some(Duration::ZERO)).remaining().is_none());
+        assert!(c.with_deadline(Some(Duration::MAX)).remaining().is_none());
+    }
+
+    #[test]
+    fn cancelled_clients_stop_promptly() {
+        // Like the real server: an empty answer once the poll's time is up.
+        let (url, seen) = fake_server_with(|_, req| {
+            let v: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+            let ms = v["timeout_ms"].as_u64().unwrap_or(0);
+            std::thread::sleep(Duration::from_millis(ms));
+            answer("200 OK", "", r#"{"runs":[],"missing":[]}"#)
+        });
+        let flag = Arc::new(AtomicBool::new(false));
+        let c = Client::new(&url, None, None)
+            .expect("ok")
+            .with_cancel(Arc::clone(&flag));
+        assert_eq!(
+            c.poll_hold(None, Duration::from_secs(60)),
+            CANCEL_SLICE,
+            "long-polls are sliced"
+        );
+        let started = Instant::now();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let body = |hold: Duration| format!(r#"{{"timeout_ms":{}}}"#, hold.as_millis());
+        let err = loop {
+            match c.long_poll("/v1/runs/wait", None, Duration::from_secs(60), &body) {
+                Ok(_) => assert!(started.elapsed() < Duration::from_secs(20)),
+                Err(e) => break e,
+            }
+        };
+        setter.join().expect("setter");
+        assert_eq!(err.code, "cancelled", "{err}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        let asked = seen.lock().unwrap()[0].body.clone();
+        assert_eq!(asked, r#"{"timeout_ms":5000}"#);
+        // Nothing more is sent once the flag is set.
+        let err = c.call(&Request::get("/v1/stats")).expect_err("cancelled");
+        assert_eq!(err.code, "cancelled");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(c.sleep(Duration::from_secs(5)).is_err());
+        // Other copies of the client are not affected.
+        let other = Client::new(&url, None, None).expect("ok");
+        assert!(other.check_cancel().is_ok());
+    }
+
+    #[test]
+    fn redirects_are_errors_that_name_the_target() {
+        let (url, seen) = fake_server(vec![answer(
+            "308 Permanent Redirect",
+            "location: https://jobs.example.com/api/v1/runs/r1\r\n",
+            "",
+        )]);
+        let c = Client::new(&url, Some("t0ken".into()), None).expect("ok");
+        let err = c
+            .call(&Request::delete("/v1/runs/r1"))
+            .expect_err("redirect");
+        assert_eq!((err.exit, err.code.as_str()), (Exit::Server, "redirect"));
+        assert_eq!(err.status, Some(308));
+        assert!(
+            err.message
+                .contains("use https://jobs.example.com/api as --address"),
+            "{}",
+            err.message
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "not followed");
+        assert!(
+            seen[0]
+                .headers
+                .contains(&("authorization".to_owned(), "Bearer t0ken".to_owned()))
+        );
+        // A relative Location and a 302 without one.
+        let (url, _) = fake_server(vec![
+            answer("302 Found", "location: /prefix/v1/stats\r\n", ""),
+            answer("301 Moved Permanently", "", ""),
+        ]);
+        let c = Client::new(&url, None, None).expect("ok");
+        let err = c.get("/v1/stats").expect_err("redirect");
+        assert!(
+            err.message
+                .contains(&format!("use {url}/prefix as --address")),
+            "{}",
+            err.message
+        );
+        let err = c.get("/v1/stats").expect_err("redirect");
+        assert!(
+            err.message.contains("without a Location"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn unreadable_answers_to_writes_say_that_the_write_happened() {
+        let body = r#"{"run":{"id":"0199-abc","input":{"x":1e400}},"created":true}"#;
+        let (url, _) = fake_server(vec![answer("201 Created", "", body)]);
+        let c = Client::new(&url, None, None).expect("ok");
+        let err = c
+            .call(&Request::post("/v1/runs", Some("{}".into())))
+            .expect_err("unreadable");
+        assert_eq!(err.code, "response_unreadable");
+        assert_eq!(err.status, Some(201));
+        assert!(
+            err.message.contains("succeeded (id 0199-abc)") && err.message.contains("do not send"),
+            "{}",
+            err.message
+        );
+        assert_eq!(err.to_json()["error"]["id"], "0199-abc");
+        // A read is simply an invalid response.
+        let err = c.get("/v1/runs/0199-abc").expect_err("unreadable");
+        assert_eq!(err.code, "invalid_response");
+        assert_eq!(first_id(br#"{"id":"a b"}"#), None);
+        assert_eq!(first_id(br#"{"x":1}"#), None);
+    }
+
+    #[test]
+    fn an_unauthorized_answer_explains_a_withheld_token() {
+        let problem = r#"{"code":"unauthorized","detail":"missing bearer token"}"#;
+        let (url, _) = fake_server(vec![answer("401 Unauthorized", "", problem)]);
+        let c = Client::new(&url, None, None)
+            .expect("ok")
+            .with_token_note("the token of environment prod is only sent to its URL");
+        let err = c.get("/v1/stats").expect_err("401");
+        assert_eq!(err.exit, Exit::Auth);
+        assert_eq!(
+            err.to_json()["error"]["hint"],
+            "the token of environment prod is only sent to its URL"
+        );
+    }
+
+    #[test]
+    fn oversized_answers_are_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            if let Some(Ok(mut conn)) = listener.incoming().next() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let len = MAX_RESPONSE_BYTES + 1;
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n");
+                let _ = conn.write_all(head.as_bytes());
+                let chunk = vec![b' '; 1 << 20];
+                let mut sent = 0;
+                while sent < len {
+                    let n = chunk.len().min((len - sent) as usize);
+                    if conn.write_all(&chunk[..n]).is_err() {
+                        return;
+                    }
+                    sent += n as u64;
+                }
+            }
+        });
+        let c = Client::new(&url, None, None).expect("ok");
+        let err = c.get("/v1/runs/x/steps").expect_err("too large");
+        assert_eq!(
+            (err.exit, err.code.as_str()),
+            (Exit::Server, "response_too_large")
+        );
+        assert!(err.message.contains("64 MiB"), "{}", err.message);
+    }
+
+    /// Every attempt of a long-poll asks for the time left then, and retries
+    /// stop at the poll's own deadline.
+    #[test]
+    fn long_polls_recompute_their_timeout_when_retried() {
+        let unavailable = answer("503 Service Unavailable", "", "");
+        let empty = answer("200 OK", "", r#"{"runs":[],"missing":[]}"#);
+        let (url, seen) = fake_server(vec![unavailable.clone(), unavailable, empty]);
+        let c = Client::new(&url, None, None).expect("ok");
+        let until = Instant::now() + Duration::from_secs(20);
+        let body = |hold: Duration| format!(r#"{{"timeout_ms":{}}}"#, hold.as_millis());
+        let v = c
+            .long_poll("/v1/runs/wait", Some(until), Duration::from_secs(60), &body)
+            .expect("answer")
+            .expect("in time");
+        assert_eq!(v["runs"], serde_json::json!([]));
+        let asked: Vec<u64> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let v: Value = serde_json::from_str(&s.body).expect("json");
+                v["timeout_ms"].as_u64().expect("timeout")
+            })
+            .collect();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        assert!(asked[0] <= 20_000 && asked[0] > 19_000, "{asked:?}");
+        assert!(asked[1] < asked[0] && asked[2] < asked[1], "{asked:?}");
+
+        // A server that keeps failing: the poll gives up at its deadline
+        // with no answer instead of retrying past it.
+        let (url, seen) = fake_server(vec![answer("503 Service Unavailable", "", "")]);
+        let c = Client::new(&url, None, None).expect("ok");
+        let started = Instant::now();
+        let until = started + Duration::from_millis(600);
+        let got = c
+            .long_poll("/v1/runs/wait", Some(until), Duration::from_secs(60), &body)
+            .expect("no error");
+        assert!(got.is_none());
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(550) && took < Duration::from_secs(2),
+            "{took:?}"
+        );
+        assert!(
+            seen.lock().unwrap()[0]
+                .line
+                .starts_with("POST /v1/runs/wait")
+        );
     }
 }

@@ -27,8 +27,9 @@ pub enum Exit {
     Conflict = 4,
     /// Missing or wrong token (401), or the request was refused (403).
     Auth = 5,
-    /// Server or transport error: 5xx, 408, 429, connection refused, a
-    /// request timed out, an unexpected response.
+    /// Server or transport error: 5xx, 408, 429, a redirect, connection
+    /// refused, a request timed out, an unexpected response (for a write
+    /// that succeeded nonetheless, the code is `response_unreadable`).
     Server = 6,
     /// A wait (or `--command-timeout`) ended before the awaited runs finished.
     Timeout = 124,
@@ -58,7 +59,7 @@ impl Exit {
         (Exit::Auth, "unauthorized or forbidden (401 / 403)"),
         (
             Exit::Server,
-            "server or transport error (5xx, 408, 429, connection refused, request timeout, bad response)",
+            "server or transport error (5xx, 408, 429, a redirect, connection refused, request timeout, bad response; code response_unreadable: the write succeeded, do not repeat it)",
         ),
         (
             Exit::Timeout,

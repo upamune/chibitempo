@@ -1,21 +1,25 @@
 use std::io::Write as _;
 use std::process::ExitCode;
 
-use clap::{CommandFactory as _, FromArgMatches as _};
+use clap::FromArgMatches as _;
 
 use chibitempo::cli::ServerSub;
-use chibitempo::config::{Cli, Command};
+use chibitempo::config::{self, Cli, Command};
 use chibitempo::{cli, server};
 
 fn main() -> ExitCode {
-    let matches = match Cli::command().try_get_matches() {
+    // Client options before the command noun (`chibitempo -o json run
+    // list`) are moved after it.
+    let args = cli::normalize_args(std::env::args_os().collect());
+    let matches = match config::command().try_get_matches_from(&args) {
         Ok(m) => m,
         Err(e) => {
-            let args: Vec<String> = std::env::args_os()
+            let args: Vec<String> = args
+                .iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
-            if let Some(json) = cli::usage_error_json(&args, &e) {
-                eprintln!("{json}");
+            if let Some(report) = cli::usage_error(&args, &e) {
+                cli::output::write_stderr(&report);
                 return ExitCode::from(2);
             }
             e.exit();

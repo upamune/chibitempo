@@ -2,10 +2,11 @@
 //! in [`super::ops`]; this module picks them, handles waiting and following,
 //! and renders the results for each output format.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use serde_json::{Value, json};
+use serde_json::value::RawValue;
+use serde_json::{Map, Value, json};
 
 use super::client::{Client, Method, Request, Retry};
 use super::envconfig;
@@ -13,13 +14,16 @@ use super::error::{CliError, CliResult, Exit, truncate};
 use super::input::{self, Stdin, format_timestamp, json_arg, json_arg_or_file, millis};
 use super::ops::{self, BatchAction, ScheduleSpec, StartRun};
 use super::output::{
-    self, Format, Out, compact, error_text, human_duration, payload, span_ms, text,
+    self, Format, Out, compact, error_text, human_duration, json_text, payload, pretty, reindent,
+    sanitize, span_ms, text,
 };
 use super::{
     ApiArgs, BatchArgs, CountArgs, DescribeArgs, EnvKey, EnvSub, ListArgs, ResultArgs, RunSub,
     ScheduleOpts, ScheduleSub, ShowArgs, SignalArgs, StartArgs, StepsArgs, TraceArgs, WaitArgs,
 };
 
+/// The `id` of an API object, as sent back in requests (for display, use
+/// `text(v, "id")`).
 fn id_of(v: &Value) -> &str {
     v.get("id").and_then(Value::as_str).unwrap_or_default()
 }
@@ -30,6 +34,19 @@ fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
+/// `{items, <cursor key>: cursor}` without copying the items.
+fn list_doc(items: Vec<Value>, cursor_key: &str, cursor: Value) -> Value {
+    let mut doc = Map::new();
+    doc.insert("items".to_owned(), Value::Array(items));
+    doc.insert(cursor_key.to_owned(), cursor);
+    Value::Object(doc)
+}
+
+/// The items of a list answer, borrowed.
+fn items_of(v: &Value) -> &[Value] {
+    v["items"].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------
 // run
 // ---------------------------------------------------------------------------
@@ -38,8 +55,10 @@ pub(super) fn run(c: &Client, out: &Out, cmd: RunSub) -> CliResult<()> {
     let stdin = Stdin::default();
     match cmd {
         RunSub::Start(a) => {
-            let v = ops::start_run(c, &start_request(&a, &stdin)?)?;
+            let req = start_request(&a, &stdin)?;
+            let v = ops::start_run(c, &req)?;
             print_started(out, &v);
+            start_notes(c, out, &v, &req);
             Ok(())
         }
         RunSub::Execute(a) => run_execute(c, out, &a, &stdin),
@@ -102,13 +121,13 @@ fn print_started(out: &Out, v: &Value) {
     out.line(out.bold(if created {
         "Started run"
     } else {
-        "Returned the existing run for this idempotency key"
+        "Existing run"
     }));
     let mut rows = vec![
-        ("Run ID", id_of(run).to_owned()),
-        ("Workflow", text(run, "workflow").to_owned()),
-        ("Queue", text(run, "queue").to_owned()),
-        ("Status", out.status(text(run, "status"))),
+        ("Run ID", text(run, "id").into_owned()),
+        ("Workflow", text(run, "workflow").into_owned()),
+        ("Queue", text(run, "queue").into_owned()),
+        ("Status", out.status(&text(run, "status"))),
     ];
     if let Some(wake) = run.get("wake_at").filter(|w| !w.is_null())
         && text(run, "status") == "pending"
@@ -116,8 +135,122 @@ fn print_started(out: &Out, v: &Value) {
     {
         rows.push(("Starts", out.time(wake)));
     }
-    rows.push(("Dashboard", text(v, "dashboard_url").to_owned()));
+    rows.push(("Dashboard", text(v, "dashboard_url").into_owned()));
     out.card(&rows);
+}
+
+/// Notes on stderr after `run start` / `run execute`: an existing run was
+/// returned for the idempotency key (saying so if it was started with other
+/// settings than these), or no worker serves the run's workflow and queue.
+fn start_notes(c: &Client, out: &Out, started: &Value, req: &StartRun) {
+    if out.format == Format::None {
+        return;
+    }
+    let run = &started["run"];
+    if started["created"] == false {
+        out.note(
+            "note: an existing run was returned for this idempotency key; nothing new was started",
+        );
+        let parsed = |raw: &Option<input::RawJson>| {
+            raw.as_ref()
+                .and_then(|r| serde_json::from_str::<Value>(r.get()).ok())
+                .unwrap_or(Value::Null)
+        };
+        let mut differs = Vec::new();
+        if run
+            .get("input")
+            .is_some_and(|stored| *stored != parsed(&req.input))
+        {
+            differs.push("input");
+        }
+        if req.queue.as_deref().is_some_and(|q| run["queue"] != q) {
+            differs.push("queue");
+        }
+        if req.metadata.is_some() && run.get("metadata") != Some(&parsed(&req.metadata)) {
+            differs.push("metadata");
+        }
+        if !differs.is_empty() {
+            out.note(format!(
+                "note: run {} was started with another {} than given here and keeps its own; \
+                 use a new --idempotency-key to start a run with these",
+                text(run, "id"),
+                differs.join(" and ")
+            ));
+        }
+    }
+    if str_of(run, "status") == "pending"
+        && let Some(hint) = ops::no_worker_hint(c, str_of(run, "workflow"), str_of(run, "queue"))
+    {
+        out.note(format!("note: {hint}"));
+    }
+}
+
+/// A string field as the API sent it (for requests, not display).
+fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Notes on stderr for runs that are still pending because no worker
+/// serves their workflow on their queue (after a wait ended without them).
+fn note_idle_runs(c: &Client, out: &Out, run_ids: &[String]) {
+    if out.format == Format::None || run_ids.is_empty() {
+        return;
+    }
+    // The wait may have ended with --command-timeout: a few seconds more.
+    let c = c.with_deadline(Some(Duration::from_secs(3)));
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for id in run_ids.iter().take(20) {
+        let Ok(run) = ops::get_run_summary(&c, id) else {
+            return;
+        };
+        let pair = (
+            str_of(&run, "workflow").to_owned(),
+            str_of(&run, "queue").to_owned(),
+        );
+        if str_of(&run, "status") == "pending" && !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    let Ok(workers) = ops::list_workers(&c) else {
+        return;
+    };
+    for (workflow, queue) in &pairs {
+        if let Some(hint) = ops::no_worker_hint_in(&workers, workflow, queue) {
+            out.note(format!("note: {hint}"));
+        }
+    }
+}
+
+/// What a suspended run is waiting for, one line per waiting step (from
+/// `GET /v1/runs/{id}/steps`).
+fn waits(out: &Out, steps: &Value) -> Vec<String> {
+    items_of(steps)
+        .iter()
+        .filter_map(|s| {
+            let key = text(s, "key");
+            let until = |what: &str| {
+                if s["wake_at"].is_null() {
+                    String::new()
+                } else {
+                    format!(" ({what} {})", out.time(&s["wake_at"]))
+                }
+            };
+            Some(match (str_of(s, "kind"), str_of(s, "status")) {
+                ("signal", "waiting") => {
+                    format!("signal \"{}\"{}", text(s, "signal"), until("times out"))
+                }
+                ("sleep", "waiting") => format!("sleep {key}{}", until("until")),
+                ("invoke", "waiting") => {
+                    format!("child run {} (step {key})", text(s, "child_run_id"))
+                }
+                (_, "retrying") => format!("retry of step {key}{}", until("at")),
+                _ => return None,
+            })
+        })
+        .collect()
 }
 
 fn run_describe(c: &Client, out: &Out, a: &DescribeArgs) -> CliResult<()> {
@@ -126,23 +259,31 @@ fn run_describe(c: &Client, out: &Out, a: &DescribeArgs) -> CliResult<()> {
     } else {
         ops::get_run(c, &a.run_id)?
     };
+    let status = str_of(&run, "status");
+    let idle_hint = || {
+        (status == "pending")
+            .then(|| ops::no_worker_hint(c, str_of(&run, "workflow"), str_of(&run, "queue")))
+            .flatten()
+    };
     if a.raw && out.is_text() {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&run).expect("serialize JSON")
-        );
+        out.println(pretty(&run));
         return Ok(());
     }
     if !out.is_text() {
         out.doc(&run);
+        if out.format != Format::None
+            && let Some(hint) = idle_hint()
+        {
+            out.note(format!("note: {hint}"));
+        }
         return Ok(());
     }
     let mut rows = vec![
-        ("Run ID", id_of(&run).to_owned()),
-        ("Workflow", text(&run, "workflow").to_owned()),
-        ("Queue", text(&run, "queue").to_owned()),
-        ("Status", out.status(text(&run, "status"))),
-        ("Attempt", run["attempt"].to_string()),
+        ("Run ID", text(&run, "id").into_owned()),
+        ("Workflow", text(&run, "workflow").into_owned()),
+        ("Queue", text(&run, "queue").into_owned()),
+        ("Status", out.status(&text(&run, "status"))),
+        ("Attempt", compact(&run["attempt"], 20)),
         ("Created", out.time(&run["created_at"])),
         ("Started", out.time(&run["started_at"])),
     ];
@@ -155,10 +296,39 @@ fn run_describe(c: &Client, out: &Out, a: &DescribeArgs) -> CliResult<()> {
             format!("{}{took}", out.time(&run["completed_at"])),
         ));
     }
-    if !run["wake_at"].is_null() {
-        rows.push(("Wakes", out.time(&run["wake_at"])));
-    } else if text(&run, "status") == "suspended" {
-        rows.push(("Wakes", "on a signal or child run".to_owned()));
+    let wake_later = parse_time(&run["wake_at"]).is_some_and(|t| t > out.now);
+    match status {
+        "pending" if wake_later => rows.push(("Starts", out.time(&run["wake_at"]))),
+        "pending" => {
+            let ready = if run["wake_at"].is_null() {
+                &run["created_at"]
+            } else {
+                &run["wake_at"]
+            };
+            rows.push((
+                "Waiting",
+                format!("for a worker (ready {})", out.time(ready)),
+            ));
+            if let Some(hint) = idle_hint() {
+                rows.push(("Note", out.yellow(&hint)));
+            }
+        }
+        "suspended" => {
+            let waiting = ops::list_steps(c, id_of(&run), None)
+                .map(|steps| waits(out, &steps))
+                .unwrap_or_default();
+            if !waiting.is_empty() {
+                rows.push(("Waiting for", waiting.join("\n")));
+            } else if !run["wake_at"].is_null() {
+                rows.push(("Wakes", out.time(&run["wake_at"])));
+            } else {
+                rows.push(("Wakes", "on a signal or child run".to_owned()));
+            }
+        }
+        _ if !run["wake_at"].is_null() && !ops::is_terminal(status) => {
+            rows.push(("Wakes", out.time(&run["wake_at"])));
+        }
+        _ => {}
     }
     if let Some(ms) = run["timeout_ms"].as_i64() {
         rows.push(("Timeout", human_duration(ms)));
@@ -167,13 +337,13 @@ fn run_describe(c: &Client, out: &Out, a: &DescribeArgs) -> CliResult<()> {
         rows.push(("Deadline", out.time(&run["deadline_at"])));
     }
     if !run["worker_id"].is_null() {
-        rows.push(("Worker", text(&run, "worker_id").to_owned()));
+        rows.push(("Worker", text(&run, "worker_id").into_owned()));
     }
     if !run["lease_expires_at"].is_null() {
         rows.push(("Lease until", out.time(&run["lease_expires_at"])));
     }
     if !run["idempotency_key"].is_null() {
-        rows.push(("Idem. key", text(&run, "idempotency_key").to_owned()));
+        rows.push(("Idem. key", text(&run, "idempotency_key").into_owned()));
     }
     if !run["parent_run_id"].is_null() {
         rows.push((
@@ -186,14 +356,14 @@ fn run_describe(c: &Client, out: &Out, a: &DescribeArgs) -> CliResult<()> {
         ));
     }
     if !run["schedule_id"].is_null() {
-        rows.push(("Schedule", text(&run, "schedule_id").to_owned()));
+        rows.push(("Schedule", text(&run, "schedule_id").into_owned()));
     }
     if !run["metadata"].is_null() {
         rows.push(("Metadata", payload(&run["metadata"])));
     }
     if !a.summary {
         rows.push(("Input", payload(&run["input"])));
-        if text(&run, "status") == "completed" {
+        if status == "completed" {
             rows.push(("Output", payload(&run["output"])));
         }
     }
@@ -212,20 +382,31 @@ fn run_list(c: &Client, out: &Out, a: &ListArgs) -> CliResult<()> {
         a.limit as usize
     };
     let (items, next) = ops::list_runs_upto(c, &a.filter.filter(), max, a.cursor.as_deref())?;
-    let doc = json!({ "items": items, "next_cursor": next });
-    out.list(&doc, &items);
+    let doc = list_doc(items, "next_cursor", json!(next));
+    let items = items_of(&doc);
+    out.list(&doc, items);
     if out.is_text() {
+        // Pending runs nobody works on are flagged: one look at the workers.
+        let idle = |r: &Value| {
+            str_of(r, "status") == "pending"
+                && parse_time(&r["wake_at"]).is_none_or(|t| t <= out.now)
+        };
+        let workers = if items.iter().any(idle) {
+            ops::list_workers(c).ok()
+        } else {
+            None
+        };
         let rows: Vec<Vec<String>> = items
             .iter()
             .map(|r| {
                 vec![
-                    id_of(r).to_owned(),
-                    text(r, "workflow").to_owned(),
-                    text(r, "queue").to_owned(),
-                    out.status(text(r, "status")),
-                    r["attempt"].to_string(),
+                    text(r, "id").into_owned(),
+                    text(r, "workflow").into_owned(),
+                    text(r, "queue").into_owned(),
+                    out.status(&text(r, "status")),
+                    compact(&r["attempt"], 20),
                     out.time(&r["created_at"]),
-                    run_info(out, r),
+                    run_info(out, r, workers.as_ref()),
                 ]
             })
             .collect();
@@ -241,7 +422,9 @@ fn run_list(c: &Client, out: &Out, a: &ListArgs) -> CliResult<()> {
         }
     }
     if let Some(cursor) = &next {
-        if a.all {
+        if out.format == Format::Jsonl {
+            out.note_json(&json!({ "next_cursor": cursor }));
+        } else if a.all {
             out.note(format!(
                 "stopped after {} runs (the --all limit); continue with --cursor {cursor}",
                 items.len()
@@ -253,22 +436,23 @@ fn run_list(c: &Client, out: &Out, a: &ListArgs) -> CliResult<()> {
     Ok(())
 }
 
-/// A short note about a run for tables: its error, when it wakes, or how
-/// long it took.
-fn run_info(out: &Out, r: &Value) -> String {
-    match text(r, "status") {
+/// A short note about a run for tables: its error, when it wakes, how long
+/// it took, or that no worker serves it (`workers`: `GET /v1/workers`).
+fn run_info(out: &Out, r: &Value, workers: Option<&Value>) -> String {
+    match str_of(r, "status") {
         "failed" | "cancelled" => truncate(&error_text(&r["error"]), 60),
         "completed" => span_ms(&r["created_at"], &r["completed_at"])
             .map(|ms| format!("took {}", human_duration(ms)))
             .unwrap_or_default(),
-        "pending" | "suspended" if !r["wake_at"].is_null() => {
-            let at = parse_time(&r["wake_at"]);
-            if at.is_some_and(|t| t > out.now) {
-                format!("wakes {}", out.time(&r["wake_at"]))
-            } else {
-                String::new()
-            }
+        "pending" | "suspended" if parse_time(&r["wake_at"]).is_some_and(|t| t > out.now) => {
+            format!("wakes {}", out.time(&r["wake_at"]))
         }
+        "pending" => match workers
+            .and_then(|w| ops::no_worker_hint_in(w, str_of(r, "workflow"), str_of(r, "queue")))
+        {
+            Some(_) => out.yellow("no worker for its workflow and queue"),
+            None => String::new(),
+        },
         "suspended" => "waiting for a signal or child run".to_owned(),
         _ => String::new(),
     }
@@ -290,12 +474,21 @@ fn run_count(c: &Client, out: &Out, a: &CountArgs) -> CliResult<()> {
         "cancelled",
     ];
     if let Some(w) = &a.workflow {
-        out.line(format!("{} {}", out.bold("Workflow"), w));
+        out.line(format!("{} {}", out.bold("Workflow"), sanitize(w, false)));
     }
-    out.line(format!("{} {}", out.bold("Total"), v["total"]));
+    out.line(format!(
+        "{} {}",
+        out.bold("Total"),
+        compact(&v["total"], 20)
+    ));
     let rows: Vec<Vec<String>> = STATUSES
         .iter()
-        .map(|s| vec![format!("  {}", out.status(s)), v["counts"][*s].to_string()])
+        .map(|s| {
+            vec![
+                format!("  {}", out.status(s)),
+                compact(&v["counts"][*s], 20),
+            ]
+        })
         .collect();
     for row in &rows {
         out.line(format!(
@@ -310,8 +503,8 @@ fn run_count(c: &Client, out: &Out, a: &CountArgs) -> CliResult<()> {
         let rows: Vec<Vec<String>> = ws
             .iter()
             .map(|w| {
-                let mut row = vec![text(w, "workflow").to_owned(), w["total"].to_string()];
-                row.extend(STATUSES.iter().map(|s| w["counts"][*s].to_string()));
+                let mut row = vec![text(w, "workflow").into_owned(), compact(&w["total"], 20)];
+                row.extend(STATUSES.iter().map(|s| compact(&w["counts"][*s], 20)));
                 row
             })
             .collect();
@@ -338,16 +531,16 @@ fn run_count(c: &Client, out: &Out, a: &CountArgs) -> CliResult<()> {
 fn event_line(out: &Out, e: &Value, origin: Option<DateTime<Utc>>) -> String {
     let ty = text(e, "type");
     let colored = if ty.ends_with("failed") || ty.ends_with("timed_out") {
-        out.red(ty)
+        out.red(&ty)
     } else if ty.ends_with("completed") {
-        out.green(ty)
+        out.green(&ty)
     } else if ty == "run.cancelled" || ty == "step.retry_scheduled" {
-        out.yellow(ty)
+        out.yellow(&ty)
     } else {
-        ty.to_owned()
+        ty.clone().into_owned()
     };
     let pad = " ".repeat(21usize.saturating_sub(ty.chars().count()));
-    let step = e["step_key"].as_str().unwrap_or_default();
+    let step = sanitize(e["step_key"].as_str().unwrap_or_default(), false);
     let details = event_details(&e["data"]);
     let line = format!(
         "{:>10}  {colored}{pad} {}{}{}",
@@ -377,14 +570,17 @@ fn event_details(data: &Value) -> String {
         .filter(|(_, v)| !v.is_null())
         .map(|(k, v)| {
             let value = match v {
-                Value::String(s) if !s.contains(char::is_whitespace) && !s.is_empty() => s.clone(),
+                Value::String(s) if !s.contains(char::is_whitespace) && !s.is_empty() => {
+                    sanitize(s, false).into_owned()
+                }
+                // Debug quoting escapes control characters too.
                 Value::String(s) => format!("{s:?}"),
                 Value::Object(o) if o.contains_key("name") && o.contains_key("message") => {
                     format!("{:?}", error_text(v))
                 }
                 other => compact(other, 60),
             };
-            format!("{k}={value}")
+            format!("{}={value}", sanitize(k, false))
         })
         .collect();
     truncate(&parts.join(" "), 160)
@@ -392,8 +588,26 @@ fn event_details(data: &Value) -> String {
 
 /// Follows a run's history until the run is terminal, printing events as
 /// they arrive (text: lines, jsonl: one event per line). Returns the final
-/// run and, with `collect`, all events seen.
+/// run and, with `collect`, all events seen. A `command_timeout` error
+/// names the run (`run_id`).
 fn follow(
+    c: &Client,
+    out: &Out,
+    run_id: &str,
+    after: Option<i64>,
+    origin: Option<DateTime<Utc>>,
+    collect: bool,
+) -> CliResult<(Value, Vec<Value>)> {
+    follow_events(c, out, run_id, after, origin, collect).map_err(|e| {
+        if e.code == "command_timeout" {
+            e.with("run_id", run_id)
+        } else {
+            e
+        }
+    })
+}
+
+fn follow_events(
     c: &Client,
     out: &Out,
     run_id: &str,
@@ -404,6 +618,7 @@ fn follow(
     let mut interval = Duration::from_millis(250);
     let mut collected = Vec::new();
     let mut finished: Option<Value> = None;
+    let ids = [run_id.to_owned()];
     loop {
         let (events, _) = ops::list_events_upto(c, run_id, after, ops::LIST_CAP)?;
         for e in &events {
@@ -424,14 +639,10 @@ fn follow(
         }
         let wait = interval.min(c.remaining().unwrap_or(interval));
         if wait.is_zero() {
-            return Err(c.deadline_error().with("run_id", run_id));
+            return Err(c.deadline_error());
         }
-        let body = json!({ "run_ids": [run_id], "timeout_ms": wait.as_millis() as u64 });
-        let w = c.call(
-            &Request::post("/v1/runs/wait", Some(body.to_string()))
-                .retry(Retry::Safe)
-                .hold(wait),
-        )?;
+        // Nothing in time (retries of a transient failure): as if empty.
+        let w = ops::poll_runs(c, &ids, Some(Instant::now() + wait))?.unwrap_or(Value::Null);
         if w["missing"].as_array().is_some_and(|m| !m.is_empty()) {
             return Err(CliError::new(
                 Exit::NotFound,
@@ -452,28 +663,31 @@ fn follow(
 }
 
 fn run_execute(c: &Client, out: &Out, a: &StartArgs, stdin: &Stdin) -> CliResult<()> {
-    let started = ops::start_run(c, &start_request(a, stdin)?)?;
+    let req = start_request(a, stdin)?;
+    let started = ops::start_run(c, &req)?;
     let run = &started["run"];
     let run_id = id_of(run).to_owned();
     if out.is_text() {
         let created = started["created"].as_bool().unwrap_or(true);
         out.line(format!(
-            "{} {run_id}  ({} on {})",
+            "{} {}  ({} on {})",
             out.bold(if created {
                 "Running"
             } else {
                 "Following existing run"
             }),
+            text(run, "id"),
             text(run, "workflow"),
             text(run, "queue")
         ));
         out.line(format!("{} {}", out.dim("Dashboard"), c.run_url(&run_id)));
         out.line("");
     }
+    start_notes(c, out, &started, &req);
     let origin = parse_time(&run["created_at"]);
     let (fin, _) = follow(c, out, &run_id, None, origin, false).map_err(|e| {
         if e.exit == Exit::Timeout {
-            e.with(
+            e.with("run_id", run_id.as_str()).with(
                 "hint",
                 format!("the run keeps going; check it with `chibitempo run describe {run_id}`"),
             )
@@ -494,11 +708,11 @@ fn print_result(out: &Out, run: &Value) {
     }
     out.line("");
     out.line(out.bold("Result"));
-    let mut rows = vec![("Status", out.status(text(run, "status")))];
+    let mut rows = vec![("Status", out.status(&text(run, "status")))];
     if let Some(ms) = span_ms(&run["created_at"], &run["completed_at"]) {
         rows.push(("Duration", human_duration(ms)));
     }
-    if text(run, "status") == "completed" {
+    if str_of(run, "status") == "completed" {
         rows.push(("Output", payload(&run["output"])));
     } else {
         rows.push(("Error", out.red(&error_text(&run["error"]))));
@@ -508,7 +722,7 @@ fn print_result(out: &Out, run: &Value) {
 
 /// `Ok` for a completed run, the run's failure otherwise.
 fn finish(run: &Value) -> CliResult<()> {
-    if text(run, "status") == "completed" {
+    if str_of(run, "status") == "completed" {
         Ok(())
     } else {
         Err(ops::run_failure(run))
@@ -528,80 +742,105 @@ fn run_show(c: &Client, out: &Out, a: &ShowArgs) -> CliResult<()> {
             out.format == Format::Json,
         )?;
         if out.format == Format::Json {
-            out.doc(&json!({ "items": events, "next_after": null }));
+            out.doc(&list_doc(events, "next_after", Value::Null));
         }
         return Ok(());
     }
-    let max = a.limit.unwrap_or(ops::LIST_CAP);
+    let max = a.limit.map_or(ops::LIST_CAP, |n| n as usize);
     let (events, next) = ops::list_events_upto(c, &a.run_id, a.after, max)?;
-    let doc = json!({ "items": events, "next_after": next });
-    out.list(&doc, &events);
-    for e in &events {
+    let doc = list_doc(events, "next_after", json!(next));
+    let events = items_of(&doc);
+    out.list(&doc, events);
+    for e in events {
         out.line(event_line(out, e, origin));
     }
     if out.is_text() && events.is_empty() {
         out.line("No events.");
     }
     if let Some(n) = next {
-        out.note(format!("more events: --after {n}"));
+        if out.format == Format::Jsonl {
+            out.note_json(&json!({ "next_after": n }));
+        } else {
+            out.note(format!("more events: --after {n}"));
+        }
     }
     Ok(())
 }
 
 fn run_result(c: &Client, out: &Out, a: &ResultArgs) -> CliResult<()> {
-    let w = ops::wait_runs(c, std::slice::from_ref(&a.run_id), a.timeout)?;
+    let w = match ops::wait_runs(c, std::slice::from_ref(&a.run_id), a.timeout) {
+        Ok(w) => w,
+        Err(e) => {
+            if e.code == "command_timeout" {
+                note_idle_runs(c, out, std::slice::from_ref(&a.run_id));
+            }
+            return Err(e);
+        }
+    };
     if let Some(e) = w.error() {
+        note_idle_runs(c, out, &w.pending);
         return Err(e);
     }
     let run = &w.runs[0];
     match out.format {
-        Format::Text => println!(
-            "{}",
-            serde_json::to_string_pretty(&run["output"]).expect("serialize JSON")
-        ),
+        Format::Text => out.println(pretty(&run["output"])),
         _ => out.doc(&run["output"]),
     }
     Ok(())
 }
 
 fn run_wait(c: &Client, out: &Out, a: &WaitArgs) -> CliResult<()> {
-    let w = ops::wait_runs(c, &a.run_ids, a.timeout)?;
+    let w = match ops::wait_runs(c, &a.run_ids, a.timeout) {
+        Ok(w) => w,
+        Err(e) => {
+            if e.code == "command_timeout" {
+                note_idle_runs(c, out, &a.run_ids);
+            }
+            return Err(e);
+        }
+    };
     out.doc(&w.to_json());
     if out.is_text() {
         let mut rows: Vec<Vec<String>> = w
             .runs
             .iter()
             .map(|r| {
-                let result = if text(r, "status") == "completed" {
+                let result = if str_of(r, "status") == "completed" {
                     compact(&r["output"], 60)
                 } else {
                     truncate(&error_text(&r["error"]), 60)
                 };
                 vec![
-                    id_of(r).to_owned(),
-                    text(r, "workflow").to_owned(),
-                    out.status(text(r, "status")),
+                    text(r, "id").into_owned(),
+                    text(r, "workflow").into_owned(),
+                    out.status(&text(r, "status")),
                     result,
                 ]
             })
             .collect();
-        rows.extend(
-            w.missing
-                .iter()
-                .map(|id| vec![id.clone(), "-".into(), out.red("not found"), String::new()]),
-        );
+        rows.extend(w.missing.iter().map(|id| {
+            vec![
+                sanitize(id, false).into_owned(),
+                "-".into(),
+                out.red("not found"),
+                String::new(),
+            ]
+        }));
         rows.extend(w.pending.iter().map(|id| {
             vec![
-                id.clone(),
+                sanitize(id, false).into_owned(),
                 "-".into(),
                 "unfinished".into(),
-                "still running when the wait ended".into(),
+                "not finished when the wait ended".into(),
             ]
         }));
         out.table(&["RUN ID", "WORKFLOW", "STATUS", "RESULT"], &rows);
     }
     match w.error() {
-        Some(e) => Err(e),
+        Some(e) => {
+            note_idle_runs(c, out, &w.pending);
+            Err(e)
+        }
         None => Ok(()),
     }
 }
@@ -627,7 +866,7 @@ fn run_batch(c: &Client, out: &Out, a: &BatchArgs, action: BatchAction) -> CliRe
         if !out.is_text() {
             out.doc(&v);
         } else if matches!(action, BatchAction::Delete) {
-            out.line(format!("Deleted run {}", a.run_ids[0]));
+            out.line(format!("Deleted run {}", sanitize(&a.run_ids[0], false)));
         } else {
             out.line(format!(
                 "{} run {}: now {}",
@@ -635,8 +874,8 @@ fn run_batch(c: &Client, out: &Out, a: &BatchArgs, action: BatchAction) -> CliRe
                     BatchAction::Cancel { .. } => "Cancelled",
                     _ => "Retrying",
                 },
-                id_of(&v),
-                out.status(text(&v, "status"))
+                text(&v, "id"),
+                out.status(&text(&v, "status"))
             ));
         }
         return Ok(());
@@ -667,29 +906,25 @@ fn run_batch(c: &Client, out: &Out, a: &BatchArgs, action: BatchAction) -> CliRe
     };
     let (report, error) = ops::batch_apply(c, &action, &targets, a.dry_run, truncated);
     if out.is_text() {
-        let rows: Vec<Vec<String>> = report["results"]
-            .as_array()
-            .map(|rs| {
-                rs.iter()
-                    .map(|r| {
-                        let result = if a.dry_run || r["ok"] == true {
-                            out.status(text(r, "status"))
-                        } else {
-                            out.red(&format!(
-                                "{} ({})",
-                                text(&r["error"], "message"),
-                                text(&r["error"], "code")
-                            ))
-                        };
-                        vec![
-                            text(r, "run_id").to_owned(),
-                            text(r, "workflow").to_owned(),
-                            result,
-                        ]
-                    })
-                    .collect()
+        let rows: Vec<Vec<String>> = items_of(&json!({ "items": report["results"] }))
+            .iter()
+            .map(|r| {
+                let result = if a.dry_run || r["ok"] == true {
+                    out.status(&text(r, "status"))
+                } else {
+                    out.red(&format!(
+                        "{} ({})",
+                        text(&r["error"], "message"),
+                        text(&r["error"], "code")
+                    ))
+                };
+                vec![
+                    text(r, "run_id").into_owned(),
+                    text(r, "workflow").into_owned(),
+                    result,
+                ]
             })
-            .unwrap_or_default();
+            .collect();
         if a.dry_run {
             out.line(format!("Would {verb} {} run(s):", targets.len()));
         }
@@ -732,30 +967,53 @@ fn run_signal(c: &Client, out: &Out, a: &SignalArgs, stdin: &Stdin) -> CliResult
         stdin,
     )?;
     let v = ops::send_signal(c, &a.run_id, &a.name, payload, a.idempotency_key.clone())?;
-    if !out.is_text() {
-        out.doc(&v);
-        return Ok(());
-    }
-    let what = match v["delivered_to_step"].as_str() {
-        Some(step) => format!("delivered to step {step}"),
-        None => "buffered until the run waits for it".to_owned(),
-    };
-    let dup = if v["duplicate"] == true {
-        " (duplicate: already sent with this key)"
+    if out.is_text() {
+        let what = match v["delivered_to_step"].as_str() {
+            Some(step) => format!("delivered to step {}", sanitize(step, false)),
+            None => "buffered until the run waits for it".to_owned(),
+        };
+        let dup = if v["duplicate"] == true {
+            " (duplicate: already sent with this key)"
+        } else {
+            ""
+        };
+        out.line(format!(
+            "Signal {:?} sent to run {}: {what}{dup}",
+            a.name,
+            sanitize(&a.run_id, false)
+        ));
     } else {
-        ""
-    };
-    out.line(format!(
-        "Signal {:?} sent to run {}: {what}{dup}",
-        a.name, a.run_id
-    ));
+        out.doc(&v);
+    }
+    // Buffered while the run waits for another name: most likely a typo.
+    if out.format != Format::None && v["delivered_to_step"].is_null() && v["duplicate"] != true {
+        let awaited: Vec<String> = ops::list_steps(c, &a.run_id, None)
+            .map(|steps| {
+                items_of(&steps)
+                    .iter()
+                    .filter(|s| str_of(s, "kind") == "signal" && str_of(s, "status") == "waiting")
+                    .map(|s| format!("\"{}\"", text(s, "signal")))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !awaited.is_empty() {
+            out.note(format!(
+                "note: run {} is waiting for signal {}, not {:?}; {:?} was buffered until the run \
+                 waits for it (a signal cannot be taken back)",
+                sanitize(&a.run_id, false),
+                awaited.join(" or "),
+                a.name,
+                a.name
+            ));
+        }
+    }
     Ok(())
 }
 
 fn run_steps(c: &Client, out: &Out, a: &StepsArgs) -> CliResult<()> {
     let v = ops::list_steps(c, &a.run_id, a.after_seq)?;
-    let items = v["items"].as_array().cloned().unwrap_or_default();
-    out.list(&v, &items);
+    let items = items_of(&v);
+    out.list(&v, items);
     if !out.is_text() {
         return Ok(());
     }
@@ -763,48 +1021,31 @@ fn run_steps(c: &Client, out: &Out, a: &StepsArgs) -> CliResult<()> {
         out.line("No steps.");
         return Ok(());
     }
+    // Steps still open when the run ended were abandoned with it.
+    let ended = ops::get_run_summary(c, &a.run_id)
+        .ok()
+        .map(|r| str_of(&r, "status").to_owned())
+        .filter(|s| ops::is_terminal(s));
     let rows: Vec<Vec<String>> = items
         .iter()
         .map(|s| {
-            let detail = match (text(s, "kind"), text(s, "status")) {
-                (_, "completed") if s["kind"] == "invoke" => {
-                    format!(
-                        "child {} → {}",
-                        text(s, "child_run_id"),
-                        compact(&s["output"], 40)
-                    )
-                }
-                (_, "completed") => compact(&s["output"], 60),
-                (_, "failed" | "timed_out") if !s["error"].is_null() => {
-                    truncate(&error_text(&s["error"]), 60)
-                }
-                ("signal", "timed_out") => format!("no signal {}", text(s, "signal")),
-                (_, "retrying") => format!(
-                    "{} — retry {}",
-                    truncate(&error_text(&s["error"]), 40),
-                    out.time(&s["wake_at"])
+            let open = matches!(str_of(s, "status"), "waiting" | "retrying");
+            let (status, detail) = match &ended {
+                Some(run_status) if open => (
+                    out.dim("abandoned"),
+                    format!("run {run_status} while {}", text(s, "status")),
                 ),
-                ("sleep", "waiting") => format!("until {}", out.time(&s["wake_at"])),
-                ("signal", "waiting") => {
-                    let timeout = if s["wake_at"].is_null() {
-                        String::new()
-                    } else {
-                        format!(" (times out {})", out.time(&s["wake_at"]))
-                    };
-                    format!("signal {}{timeout}", text(s, "signal"))
-                }
-                ("invoke", "waiting") => format!("child {}", text(s, "child_run_id")),
-                _ => String::new(),
+                _ => (out.status(&text(s, "status")), step_detail(out, s)),
             };
             vec![
                 s["seq"]
                     .as_i64()
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "-".into()),
-                text(s, "key").to_owned(),
-                text(s, "kind").to_owned(),
-                out.status(text(s, "status")),
-                s["attempts"].to_string(),
+                text(s, "key").into_owned(),
+                text(s, "kind").into_owned(),
+                status,
+                compact(&s["attempts"], 20),
                 out.time(&s["updated_at"]),
                 detail,
             ]
@@ -819,6 +1060,40 @@ fn run_steps(c: &Client, out: &Out, a: &StepsArgs) -> CliResult<()> {
     Ok(())
 }
 
+/// The DETAIL column of `run steps`.
+fn step_detail(out: &Out, s: &Value) -> String {
+    match (str_of(s, "kind"), str_of(s, "status")) {
+        ("invoke", "completed") => {
+            format!(
+                "child {} → {}",
+                text(s, "child_run_id"),
+                compact(&s["output"], 40)
+            )
+        }
+        (_, "completed") => compact(&s["output"], 60),
+        (_, "failed" | "timed_out") if !s["error"].is_null() => {
+            truncate(&error_text(&s["error"]), 60)
+        }
+        ("signal", "timed_out") => format!("no signal {}", text(s, "signal")),
+        (_, "retrying") => format!(
+            "{} — retry {}",
+            truncate(&error_text(&s["error"]), 40),
+            out.time(&s["wake_at"])
+        ),
+        ("sleep", "waiting") => format!("until {}", out.time(&s["wake_at"])),
+        ("signal", "waiting") => {
+            let timeout = if s["wake_at"].is_null() {
+                String::new()
+            } else {
+                format!(" (times out {})", out.time(&s["wake_at"]))
+            };
+            format!("signal {}{timeout}", text(s, "signal"))
+        }
+        ("invoke", "waiting") => format!("child {}", text(s, "child_run_id")),
+        _ => String::new(),
+    }
+}
+
 // ----- trace ----------------------------------------------------------------
 
 fn tree_lines(
@@ -831,7 +1106,7 @@ fn tree_lines(
 ) {
     let run = &node["run"];
     let status = text(run, "status");
-    let extra = match status {
+    let extra = match str_of(run, "status") {
         "failed" | "cancelled" => out.red(&truncate(&error_text(&run["error"]), 60)),
         "completed" => span_ms(&run["created_at"], &run["completed_at"])
             .map(|ms| format!("took {}", human_duration(ms)))
@@ -841,7 +1116,7 @@ fn tree_lines(
     let step = run["parent_step_key"]
         .as_str()
         .filter(|_| !root)
-        .map(|k| format!("  [{k}]"))
+        .map(|k| format!("  [{}]", sanitize(k, false)))
         .unwrap_or_default();
     let branch = if root {
         String::new()
@@ -853,14 +1128,17 @@ fn tree_lines(
     lines.push(
         format!(
             "{branch}{}{step}  {}  {}  {extra}",
-            out.bold(text(run, "workflow")),
-            id_of(run),
-            out.status(status)
+            out.bold(&text(run, "workflow")),
+            text(run, "id"),
+            out.status(&status)
         )
         .trim_end()
         .to_owned(),
     );
-    let kids = node["children"].as_array().cloned().unwrap_or_default();
+    let kids = node["children"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let child_prefix = if root {
         String::new()
     } else if last {
@@ -877,7 +1155,7 @@ fn tree_lines(
 fn tree_signature(node: &Value, sig: &mut Vec<(String, String)>) {
     sig.push((
         id_of(&node["run"]).to_owned(),
-        text(&node["run"], "status").to_owned(),
+        str_of(&node["run"], "status").to_owned(),
     ));
     if let Some(kids) = node["children"].as_array() {
         for kid in kids {
@@ -889,6 +1167,7 @@ fn tree_signature(node: &Value, sig: &mut Vec<(String, String)>) {
 fn run_trace(c: &Client, out: &Out, a: &TraceArgs) -> CliResult<()> {
     let mut drawn_lines = 0;
     let mut last_sig = Vec::new();
+    let ids = [a.run_id.clone()];
     loop {
         let tree = ops::trace(c, &a.run_id, a.depth)?;
         let done = !a.follow || ops::trace_finished(&tree);
@@ -905,12 +1184,12 @@ fn run_trace(c: &Client, out: &Out, a: &TraceArgs) -> CliResult<()> {
                         lines.push(out.dim("… (more runs not shown)"));
                     }
                     if redraw && drawn_lines > 0 {
-                        print!("\x1b[{drawn_lines}A\x1b[J");
+                        out.print(&format!("\x1b[{drawn_lines}A\x1b[J"));
                     } else if drawn_lines > 0 {
-                        println!();
+                        out.println("");
                     }
                     for l in &lines {
-                        println!("{l}");
+                        out.println(l);
                     }
                     drawn_lines = lines.len();
                     out.flush();
@@ -930,17 +1209,12 @@ fn run_trace(c: &Client, out: &Out, a: &TraceArgs) -> CliResult<()> {
         }
         let wait = pause.min(c.remaining().unwrap_or(pause));
         if wait.is_zero() {
-            return Err(c.deadline_error());
+            return Err(c.deadline_error().with("run_id", a.run_id.as_str()));
         }
-        let body = json!({ "run_ids": [a.run_id], "timeout_ms": wait.as_millis() as u64 });
-        let w = c.call(
-            &Request::post("/v1/runs/wait", Some(body.to_string()))
-                .retry(Retry::Safe)
-                .hold(wait),
-        )?;
+        let w = ops::poll_runs(c, &ids, Some(Instant::now() + wait))?.unwrap_or(Value::Null);
         // The root finished: give the tree a moment, it is re-read next.
         if w["runs"].as_array().is_some_and(|r| !r.is_empty()) {
-            std::thread::sleep(Duration::from_millis(200).min(wait));
+            c.sleep(Duration::from_millis(200).min(wait))?;
         }
     }
 }
@@ -979,15 +1253,17 @@ pub(super) fn schedule(c: &Client, out: &Out, cmd: ScheduleSub) -> CliResult<()>
             print_schedule(c, out, &s, Some("Created schedule"));
         }
         ScheduleSub::Update(a) => {
-            let existing = ops::get_schedule(c, &a.schedule_id)?;
-            let mut spec = ScheduleSpec::from_schedule(&existing);
+            // The stored input and metadata go back byte for byte.
+            let mut spec = ops::get_schedule_spec(c, &a.schedule_id)?;
             if let Some(cron) = &a.cron {
                 spec.cron = cron.clone();
             }
             if let Some(w) = &a.workflow {
                 spec.workflow = w.clone();
             }
-            apply_schedule_opts(&mut spec, &a.opts, &stdin)?;
+            let (opts, paused) = a.opts.split();
+            apply_schedule_opts(&mut spec, &opts, &stdin)?;
+            spec.paused = paused;
             let (s, _) = ops::upsert_schedule(c, &a.schedule_id, &spec)?;
             print_schedule(c, out, &s, Some("Updated schedule"));
         }
@@ -1016,8 +1292,8 @@ pub(super) fn schedule(c: &Client, out: &Out, cmd: ScheduleSub) -> CliResult<()>
         }
         ScheduleSub::List => {
             let v = ops::list_schedules(c)?;
-            let items = v["items"].as_array().cloned().unwrap_or_default();
-            out.list(&v, &items);
+            let items = items_of(&v);
+            out.list(&v, items);
             if out.is_text() {
                 if items.is_empty() {
                     out.line("No schedules.");
@@ -1026,17 +1302,17 @@ pub(super) fn schedule(c: &Client, out: &Out, cmd: ScheduleSub) -> CliResult<()>
                     .iter()
                     .map(|s| {
                         vec![
-                            id_of(s).to_owned(),
-                            text(s, "cron").to_owned(),
-                            text(s, "timezone").to_owned(),
-                            text(s, "workflow").to_owned(),
+                            text(s, "id").into_owned(),
+                            text(s, "cron").into_owned(),
+                            text(s, "timezone").into_owned(),
+                            text(s, "workflow").into_owned(),
                             out.status(if s["paused"] == true {
                                 "paused"
                             } else {
                                 "active"
                             }),
                             out.time(&s["next_fire_at"]),
-                            text(s, "last_run_id").to_owned(),
+                            text(s, "last_run_id").into_owned(),
                         ]
                     })
                     .collect();
@@ -1059,30 +1335,39 @@ pub(super) fn schedule(c: &Client, out: &Out, cmd: ScheduleSub) -> CliResult<()>
         ScheduleSub::Delete(a) => {
             let v = ops::delete_schedule(c, &a.schedule_id)?;
             out.doc(&v);
-            out.line(format!("Deleted schedule {}", a.schedule_id));
+            out.line(format!(
+                "Deleted schedule {}",
+                sanitize(&a.schedule_id, false)
+            ));
         }
         ScheduleSub::Toggle(a) => {
-            let s = if a.pause {
-                ops::pause_schedule(c, &a.schedule_id)?
-            } else {
-                ops::resume_schedule(c, &a.schedule_id)?
-            };
-            let reason = a
-                .reason
-                .as_deref()
-                .map(|r| format!(" (reason: {r})"))
-                .unwrap_or_default();
-            let title = format!(
-                "{} schedule{reason}",
-                if a.pause { "Paused" } else { "Unpaused" }
-            );
-            print_schedule(c, out, &s, Some(&title));
+            set_paused(c, out, &a.schedule_id, a.pause, a.reason.as_deref())?;
         }
+        ScheduleSub::Pause(a) => set_paused(c, out, &a.schedule_id, true, a.reason.as_deref())?,
+        ScheduleSub::Unpause(a) => set_paused(c, out, &a.schedule_id, false, None)?,
         ScheduleSub::Trigger(a) => {
             let v = ops::trigger_schedule(c, &a.schedule_id)?;
             print_started(out, &v);
         }
     }
+    Ok(())
+}
+
+/// `schedule pause` / `unpause` / `toggle`.
+fn set_paused(c: &Client, out: &Out, id: &str, pause: bool, reason: Option<&str>) -> CliResult<()> {
+    let s = if pause {
+        ops::pause_schedule(c, id)?
+    } else {
+        ops::resume_schedule(c, id)?
+    };
+    let reason = reason
+        .map(|r| format!(" (reason: {})", sanitize(r, false)))
+        .unwrap_or_default();
+    let title = format!(
+        "{} schedule{reason}",
+        if pause { "Paused" } else { "Unpaused" }
+    );
+    print_schedule(c, out, &s, Some(&title));
     Ok(())
 }
 
@@ -1138,13 +1423,13 @@ fn print_schedule(c: &Client, out: &Out, s: &Value, title: Option<&str>) {
         out.line(out.bold(t));
     }
     let mut rows = vec![
-        ("Schedule", id_of(s).to_owned()),
+        ("Schedule", text(s, "id").into_owned()),
         (
             "Cron",
             format!("{}  ({})", text(s, "cron"), text(s, "timezone")),
         ),
-        ("Workflow", text(s, "workflow").to_owned()),
-        ("Queue", text(s, "queue").to_owned()),
+        ("Workflow", text(s, "workflow").into_owned()),
+        ("Queue", text(s, "queue").into_owned()),
         (
             "State",
             out.status(if s["paused"] == true {
@@ -1155,8 +1440,8 @@ fn print_schedule(c: &Client, out: &Out, s: &Value, title: Option<&str>) {
         ),
         ("Next fire", out.time(&s["next_fire_at"])),
         ("Last fire", out.time(&s["last_fire_at"])),
-        ("Last run", text(s, "last_run_id").to_owned()),
-        ("Overlap", text(s, "overlap_policy").to_owned()),
+        ("Last run", text(s, "last_run_id").into_owned()),
+        ("Overlap", text(s, "overlap_policy").into_owned()),
         (
             "Catch-up",
             s["catchup_window_ms"]
@@ -1191,8 +1476,8 @@ fn print_schedule(c: &Client, out: &Out, s: &Value, title: Option<&str>) {
 
 pub(super) fn worker_list(c: &Client, out: &Out) -> CliResult<()> {
     let v = ops::list_workers(c)?;
-    let items = v["items"].as_array().cloned().unwrap_or_default();
-    out.list(&v, &items);
+    let items = items_of(&v);
+    out.list(&v, items);
     if out.is_text() {
         if items.is_empty() {
             out.line("No workers seen in the last few minutes.");
@@ -1202,18 +1487,19 @@ pub(super) fn worker_list(c: &Client, out: &Out) -> CliResult<()> {
             .iter()
             .map(|w| {
                 vec![
-                    text(w, "worker_id").to_owned(),
-                    text(w, "queue").to_owned(),
+                    text(w, "worker_id").into_owned(),
+                    text(w, "queue").into_owned(),
                     w["workflows"]
                         .as_array()
                         .map(|a| {
                             a.iter()
                                 .filter_map(Value::as_str)
+                                .map(|n| sanitize(n, false))
                                 .collect::<Vec<_>>()
                                 .join(",")
                         })
                         .unwrap_or_default(),
-                    w["active_leases"].to_string(),
+                    compact(&w["active_leases"], 20),
                     out.time(&w["last_seen_at"]),
                     out.time(&w["first_seen_at"]),
                 ]
@@ -1273,7 +1559,7 @@ pub(super) fn server_status(c: &Client, out: &Out) -> CliResult<()> {
             ("Auth", auth),
         ];
         if !v["version"].is_null() {
-            rows.push(("Version", text(&v, "version").to_owned()));
+            rows.push(("Version", text(&v, "version").into_owned()));
             rows.push((
                 "Uptime",
                 v["uptime_ms"]
@@ -1290,12 +1576,12 @@ pub(super) fn server_status(c: &Client, out: &Out) -> CliResult<()> {
                 "cancelled",
             ]
             .iter()
-            .map(|s| format!("{} {}", out.status(s), v["runs"][*s]))
+            .map(|s| format!("{} {}", out.status(s), compact(&v["runs"][*s], 20)))
             .collect::<Vec<_>>()
             .join("  ");
             rows.push(("Runs", counts));
-            rows.push(("Schedules", v["schedules"].to_string()));
-            rows.push(("Workers", v["workers"].to_string()));
+            rows.push(("Schedules", compact(&v["schedules"], 20)));
+            rows.push(("Workers", compact(&v["workers"], 20)));
             rows.push(("Dashboard", c.dashboard_url()));
         }
         out.card(&rows);
@@ -1303,6 +1589,17 @@ pub(super) fn server_status(c: &Client, out: &Out) -> CliResult<()> {
     match error {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Prints JSON text as the server wrote it, re-indented for the format
+/// (numbers untouched).
+fn print_raw(out: &Out, raw: &str) {
+    match out.format {
+        Format::Text => out.println(json_text(reindent(raw, true))),
+        Format::Json => out.println(reindent(raw, true)),
+        Format::Jsonl => out.println(reindent(raw, false)),
+        Format::None => {}
     }
 }
 
@@ -1338,43 +1635,41 @@ pub(super) fn api(c: &Client, out: &Out, a: &ApiArgs) -> CliResult<()> {
         req.retry = Retry::Safe;
     }
     let resp = c.send(&req)?;
-    let parsed: Option<Value> = if resp.body.is_empty() {
+    // JSON is kept as the server's text (never parsed into numbers).
+    let raw: Option<Box<RawValue>> = if resp.body.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
         serde_json::from_slice(&resp.body).ok()
     };
     let body_text = || String::from_utf8_lossy(&resp.body).into_owned();
+    let error = c.status_error(&req, &resp);
     if a.include {
-        let doc = json!({
-            "status": resp.status,
-            "content_type": resp.content_type,
-            "body": parsed.clone().unwrap_or_else(|| if resp.body.is_empty() { Value::Null } else { Value::from(body_text()) }),
-        });
-        match out.format {
-            Format::Text => println!(
-                "{}",
-                serde_json::to_string_pretty(&doc).expect("serialize JSON")
-            ),
-            _ => out.doc(&doc),
-        }
-    } else if resp.status < 400 {
-        match (&parsed, out.format) {
+        let body = match &raw {
+            Some(r) => r.get().to_owned(),
+            None if resp.body.is_empty() => "null".to_owned(),
+            None => serde_json::to_string(&body_text()).expect("serialize JSON"),
+        };
+        let doc = format!(
+            r#"{{"status":{},"content_type":{},"body":{body}}}"#,
+            resp.status,
+            serde_json::to_string(&resp.content_type).expect("serialize JSON"),
+        );
+        print_raw(out, &doc);
+    } else if error.is_none() {
+        match (&raw, out.format) {
             (_, Format::None) => {}
-            (Some(v), Format::Text) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(v).expect("serialize JSON")
-                )
+            (Some(r), _) => print_raw(out, r.get()),
+            (None, Format::Text) if !resp.body.is_empty() => {
+                out.print(&sanitize(&body_text(), true))
             }
-            (Some(v), _) => out.doc(v),
-            (None, _) if !resp.body.is_empty() => print!("{}", body_text()),
+            (None, _) if !resp.body.is_empty() => out.print(&body_text()),
             (None, _) => {}
         }
     }
-    if resp.status >= 400 {
-        return Err(CliError::from_response(resp.status, &resp.body));
+    match error {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(super) fn env(out: &Out, cmd: EnvSub) -> CliResult<()> {
@@ -1399,7 +1694,10 @@ pub(super) fn env(out: &Out, cmd: EnvSub) -> CliResult<()> {
                         .map(|(name, e)| {
                             vec![
                                 name.clone(),
-                                e.url.clone().unwrap_or_else(|| "-".into()),
+                                e.url.as_deref().map_or_else(
+                                    || "-".into(),
+                                    |u| sanitize(u, false).into_owned(),
+                                ),
                                 token_description(e),
                             ]
                         })
@@ -1421,7 +1719,12 @@ pub(super) fn env(out: &Out, cmd: EnvSub) -> CliResult<()> {
             out.doc(&e.to_json(&a.name));
             out.card(&[
                 ("Name", a.name.clone()),
-                ("URL", e.url.clone().unwrap_or_else(|| "-".into())),
+                (
+                    "URL",
+                    e.url
+                        .as_deref()
+                        .map_or_else(|| "-".into(), |u| sanitize(u, false).into_owned()),
+                ),
                 ("Token", token_description(e)),
                 ("File", file),
             ]);
@@ -1447,10 +1750,10 @@ pub(super) fn env(out: &Out, cmd: EnvSub) -> CliResult<()> {
             if let Some(t) = &a.token {
                 entry.token = Some(t.trim().to_owned());
                 entry.token_file = None;
-                eprintln!(
+                output::write_stderr(&format!(
                     "warning: the token is stored in plain text in {file} (mode 0600); \
                      --token-file keeps it out of the config file"
-                );
+                ));
             }
             let shown = entry.to_json(&a.name);
             envconfig::save(&path, &config)?;
@@ -1499,7 +1802,7 @@ pub(super) fn env(out: &Out, cmd: EnvSub) -> CliResult<()> {
 fn token_description(e: &envconfig::EnvEntry) -> String {
     match (&e.token, &e.token_file) {
         (Some(_), _) => "stored in the config file".to_owned(),
-        (None, Some(p)) => format!("from {}", p.display()),
+        (None, Some(p)) => format!("from {}", sanitize(&p.display().to_string(), false)),
         (None, None) => "-".to_owned(),
     }
 }
@@ -1517,6 +1820,9 @@ mod tests {
         assert_eq!(event_details(&Value::Null), "");
         let data = json!({"reason": "two words"});
         assert_eq!(event_details(&data), "reason=\"two words\"");
+        let data = json!({"worker": "evil\x1b[2J", "why": "a \x1b]0;x\x07 b"});
+        let shown = event_details(&data);
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
     }
 
     #[test]
@@ -1557,5 +1863,39 @@ mod tests {
         let mut sig = Vec::new();
         tree_signature(&tree, &mut sig);
         assert_eq!(sig.len(), 3);
+    }
+
+    #[test]
+    fn what_suspended_runs_wait_for() {
+        let mut out = Out::plain(Format::Text);
+        out.now = parse_time(&json!("2026-09-25T12:00:00.000Z")).unwrap();
+        let steps = json!({"items": [
+            {"key": "fetch", "kind": "run", "status": "completed"},
+            {"key": "approval", "kind": "signal", "status": "waiting", "signal": "decision",
+             "wake_at": "2026-09-25T12:59:00.000Z"},
+            {"key": "nap", "kind": "sleep", "status": "waiting", "wake_at": "2026-09-25T12:05:00.000Z"},
+            {"key": "sub", "kind": "invoke", "status": "waiting", "child_run_id": "c1"},
+            {"key": "call", "kind": "run", "status": "retrying", "wake_at": "2026-09-25T12:00:30.000Z"},
+        ]});
+        assert_eq!(
+            waits(&out, &steps),
+            [
+                "signal \"decision\" (times out in 59m)",
+                "sleep nap (until in 5m)",
+                "child run c1 (step sub)",
+                "retry of step call (at in 30s)",
+            ]
+        );
+    }
+
+    #[test]
+    fn list_info_flags_pending_runs_without_a_worker() {
+        let out = Out::plain(Format::Text);
+        let workers = json!({"items": [{"queue": "default", "workflows": ["greet"]}]});
+        let run =
+            |workflow: &str| json!({"status": "pending", "workflow": workflow, "queue": "default"});
+        assert_eq!(run_info(&out, &run("greet"), Some(&workers)), "");
+        assert!(run_info(&out, &run("transcode"), Some(&workers)).contains("no worker"));
+        assert_eq!(run_info(&out, &run("transcode"), None), "");
     }
 }
