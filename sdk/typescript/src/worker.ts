@@ -25,7 +25,7 @@ export interface WorkerOptions {
   concurrency?: number;
   /** Lease duration requested from the server (1000-3600000). Default `30000`. */
   leaseMs?: number;
-  /** Long-poll duration when no work is available (0-60000). Default `30000`. */
+  /** Long-poll duration when no work is available (100-60000). Default `30000`. */
   pollWaitMs?: number;
   /** On shutdown, how long to wait for executing runs before releasing them. Default `30000`. */
   shutdownGraceMs?: number;
@@ -105,7 +105,7 @@ export class Worker {
       Number.MAX_SAFE_INTEGER,
     );
     this.leaseMs = positiveInteger('leaseMs', options.leaseMs ?? DEFAULT_LEASE_MS, 1_000, 3_600_000);
-    this.pollWaitMs = positiveInteger('pollWaitMs', options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS, 0, 60_000);
+    this.pollWaitMs = positiveInteger('pollWaitMs', options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS, 100, 60_000);
     this.shutdownGraceMs = positiveInteger(
       'shutdownGraceMs',
       options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS,
@@ -214,6 +214,7 @@ export class Worker {
   private async pollLoop(): Promise<void> {
     const stop = this.stopController.signal;
     let failures = 0;
+    let earlyEmpty = 0;
     while (!stop.aborted) {
       const request = this.pollRequest();
       if (!request) {
@@ -225,6 +226,7 @@ export class Worker {
       const onStop = (): void => controller.abort(stop.reason);
       stop.addEventListener('abort', onStop, { once: true });
       try {
+        const startedAt = Date.now();
         const response = await this.transport.call((signal) => this.client.api.pollTasks({ body: request, signal }), {
           signal: controller.signal,
           timeoutMs: this.pollWaitMs + POLL_TIMEOUT_MARGIN_MS,
@@ -232,6 +234,14 @@ export class Worker {
         failures = 0;
         for (const task of response.tasks) {
           this.startExecution(task);
+        }
+        // A shutting-down server answers long-polls immediately with no
+        // tasks; back off instead of spinning.
+        if (response.tasks.length === 0 && Date.now() - startedAt < this.pollWaitMs / 2) {
+          earlyEmpty++;
+          await sleep(backoffMs(TRANSIENT_BACKOFF, earlyEmpty), stop).catch(() => {});
+        } else {
+          earlyEmpty = 0;
         }
       } catch (err) {
         if (controller.signal.aborted) {

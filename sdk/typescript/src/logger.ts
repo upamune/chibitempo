@@ -94,7 +94,9 @@ function textLine(level: LogLevel, message: string, fields: LogFields | undefine
     }
     if (value instanceof Error) {
       line += ` ${key}=${formatValue(`${value.name}: ${value.message}`)}`;
-      if (level === 'error' || level === 'warn' || level === 'debug') {
+      // Stack traces only where they help: errors and debugging. Warnings are
+      // mostly expected, retried failures and stay on one line.
+      if (level === 'error' || level === 'debug') {
         stack = value.stack;
       }
       continue;

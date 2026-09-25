@@ -167,6 +167,17 @@ describe('resilience', () => {
     expect(h.logs.some((l) => l.level === 'warn' && l.message === 'poll failed, retrying')).toBe(true);
   });
 
+  it('backs off when a shutting-down server answers polls immediately', async () => {
+    const wf = defineWorkflow({ name: 'idle', run: () => 1 });
+    h.startWorker([wf], { pollWaitMs: 1_000 });
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 0);
+    h.server.close();
+    const before = h.server.callsOf('pollTasks').length;
+    await delay(1_000);
+    // Without back-off this would be hundreds of requests.
+    expect(h.server.callsOf('pollTasks').length - before).toBeLessThan(15);
+  });
+
   it('does not crash when a workflow throws synchronously', async () => {
     const wf = defineWorkflow({
       name: 'sync-throw',
