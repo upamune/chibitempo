@@ -1,7 +1,8 @@
-import type { Duration } from './duration.js';
+import { type Duration, toMillis } from './duration.js';
 import type { OverlapPolicy } from './gen/types.gen.js';
+import type { Jsonify } from './json.js';
 import type { Logger } from './logger.js';
-import type { RetryPolicy } from './retry.js';
+import { type RetryPolicy, resolveRetryPolicy } from './retry.js';
 
 /** What a step function receives. */
 export interface StepContext {
@@ -40,7 +41,7 @@ export interface StepOptions {
 export interface WaitForSignalOptions {
   /** Step key. Defaults to `signal:<name>`. */
   key?: string;
-  /** Give up after this long and resolve to `null`. Default: wait forever. */
+  /** Give up after this long and throw `SignalTimeoutError`. Default: wait forever. */
   timeout?: Duration;
 }
 
@@ -61,6 +62,13 @@ export interface InvokeOptions {
  *
  * Workflow code outside steps runs again on every execution and therefore
  * must be deterministic with respect to the step keys it produces.
+ *
+ * Results are handed to workflow code in the order in which they first
+ * became available (by the server's completion time), on the first execution
+ * and on every replay, so code that races operations (`Promise.race`) or
+ * continues per item as results come in (`Promise.all` over items with
+ * follow-up steps) takes the same path each time. Code between operations
+ * must not wait for timers or I/O outside steps for this to hold.
  */
 export interface WorkflowContext<In = unknown> {
   /** Id of the run being executed. */
@@ -90,11 +98,15 @@ export interface WorkflowContext<In = unknown> {
    * Failed attempts are retried durably according to the retry policy; when
    * it is exhausted, a `StepFailedError` is thrown.
    *
+   * The result is the JSON form of what `fn` returned ({@link Jsonify}):
+   * e.g. a `Date` becomes a string and `undefined` becomes `null`, on the
+   * first execution as on replays.
+   *
    * Using the same key twice in one execution is allowed: the second use gets
    * the key `key#2`, the third `key#3` and so on (in call order).
    */
-  step<T>(key: string, fn: (step: StepContext) => Promise<T> | T): Promise<T>;
-  step<T>(key: string, options: StepOptions, fn: (step: StepContext) => Promise<T> | T): Promise<T>;
+  step<T>(key: string, fn: (step: StepContext) => Promise<T> | T): Promise<Jsonify<T>>;
+  step<T>(key: string, options: StepOptions, fn: (step: StepContext) => Promise<T> | T): Promise<Jsonify<T>>;
 
   /** Durable sleep: the run is suspended and resumed after `duration`. */
   sleep(key: string, duration: Duration): Promise<void>;
@@ -104,10 +116,21 @@ export interface WorkflowContext<In = unknown> {
 
   /**
    * Waits for a signal named `name` sent with `client.runs.signal()` /
-   * `handle.signal()` and returns its payload. Signals sent before the
-   * workflow waits are buffered. Resolves to `null` if `timeout` elapses first.
+   * `handle.signal()` and returns its payload (`null` for a signal sent
+   * without one). Signals sent before the workflow waits are buffered.
+   * `T` is not checked: it describes what senders send.
+   *
+   * @throws {SignalTimeoutError} if `timeout` elapses first.
+   *
+   * @example
+   * try {
+   *   const decision = await ctx.waitForSignal<{ approved: boolean }>('decision', { timeout: '1d' });
+   * } catch (err) {
+   *   if (!(err instanceof SignalTimeoutError)) throw err;
+   *   // nobody decided within a day
+   * }
    */
-  waitForSignal<T = unknown>(name: string, options?: WaitForSignalOptions): Promise<T | null>;
+  waitForSignal<T = unknown>(name: string, options?: WaitForSignalOptions): Promise<T>;
 
   /**
    * Starts a child run of `workflow` and waits for its result. Throws
@@ -121,8 +144,27 @@ export interface WorkflowContext<In = unknown> {
   invoke<Out = unknown>(key: string, workflow: string, input?: unknown, options?: InvokeOptions): Promise<Out>;
 }
 
-/** A cron schedule declared on a workflow. Upserted by workers on start. */
-export interface ScheduleDefinition<In = unknown> {
+/**
+ * A cron schedule declared on a workflow. Upserted by workers on start.
+ * `input` is required when the workflow requires an input.
+ *
+ * Removing a schedule from the code (or renaming its id) does not delete it
+ * on the server: delete it with `client.schedules.delete(id)`, or start the
+ * worker with `pruneSchedules: true`.
+ */
+export type ScheduleDefinition<In = unknown> = ScheduleFields<In> &
+  (undefined extends In
+    ? {
+        /** Input of started runs. */
+        input?: In;
+      }
+    : {
+        /** Input of started runs. */
+        input: In;
+      });
+
+/** The fields of a {@link ScheduleDefinition} other than `input`. */
+export interface ScheduleFields<_In = unknown> {
   /** Schedule id (1-128 characters of `A-Za-z0-9._:-`), unique per server. */
   id: string;
   /**
@@ -132,8 +174,6 @@ export interface ScheduleDefinition<In = unknown> {
   cron: string;
   /** IANA time zone the expression is evaluated in. Default `UTC`. */
   timezone?: string;
-  /** Input of started runs. */
-  input?: In;
   /** Run timeout. Defaults to the workflow's `timeout`. */
   timeout?: Duration;
   /** Metadata of started runs. */
@@ -158,20 +198,30 @@ export interface WorkflowOptions<In, Out> {
   retry?: RetryPolicy;
   /** Default run timeout (from the scheduled start until it must be finished). */
   timeout?: Duration;
-  /** Cron schedules that start this workflow. */
+  /**
+   * Cron schedules that start this workflow. Their `input` must match the
+   * input type of `run` (and is required if `run` requires an input).
+   */
   schedules?: ReadonlyArray<ScheduleDefinition<In>>;
-  /** The workflow function. */
+  /** The workflow function. Annotate `input` to declare the workflow's input type. */
   run: (ctx: WorkflowContext<In>, input: In) => Promise<Out> | Out;
 }
 
 /** A workflow definition returned by {@link defineWorkflow}. */
 export interface WorkflowDefinition<In = unknown, Out = unknown> {
+  /** Unique workflow name; runs are routed to workers by it. */
   readonly name: string;
+  /** Queue that runs are started on by default; `undefined` means `default` (or the worker's queue). */
   readonly queue: string | undefined;
+  /** Maximum number of runs of this workflow executing at once on one worker; `undefined`: no limit. */
   readonly concurrency: number | undefined;
+  /** Default retry policy of the workflow's steps; `undefined`: the SDK defaults (`DEFAULT_RETRY_POLICY`). */
   readonly retry: RetryPolicy | undefined;
+  /** Default run timeout; `undefined`: runs never time out. */
   readonly timeout: Duration | undefined;
+  /** Cron schedules that start this workflow (upserted by workers on start). */
   readonly schedules: ReadonlyArray<ScheduleDefinition<In>>;
+  /** The workflow function. */
   readonly run: (ctx: WorkflowContext<In>, input: In) => Promise<Out> | Out;
 }
 
@@ -182,8 +232,11 @@ export type AnyWorkflow = WorkflowDefinition<any, any>;
 /** Input type of a workflow definition. */
 export type WorkflowInput<W> = W extends WorkflowDefinition<infer In, unknown> ? In : never;
 
-/** Output type of a workflow definition. */
-export type WorkflowOutput<W> = W extends WorkflowDefinition<infer _In, infer Out> ? Out : never;
+/**
+ * Output type of a workflow definition, as callers receive it: the JSON form
+ * ({@link Jsonify}) of what `run` returns.
+ */
+export type WorkflowOutput<W> = W extends WorkflowDefinition<infer _In, infer Out> ? Jsonify<Out> : never;
 
 /**
  * Argument tuple `[input, options?]` that makes `input` optional when the
@@ -192,9 +245,12 @@ export type WorkflowOutput<W> = W extends WorkflowDefinition<infer _In, infer Ou
 export type InputArgs<In, Opts> = undefined extends In ? [input?: In, options?: Opts] : [input: In, options?: Opts];
 
 const NAME_MAX = 256;
+const SCHEDULE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /**
  * Defines a workflow. The input and output types are inferred from `run`.
+ * The options are validated here, so that a mistake (e.g. an invalid
+ * duration) fails at start-up rather than in every run.
  *
  * @example
  * export const sendReport = defineWorkflow({
@@ -206,23 +262,42 @@ const NAME_MAX = 256;
  *     return { sent: true };
  *   },
  * });
+ *
+ * @throws {RangeError} / {TypeError} for invalid options.
  */
 export function defineWorkflow<In = void, Out = unknown>(
   options: WorkflowOptions<In, Out>,
 ): WorkflowDefinition<In, Awaited<Out>> {
   validateName('workflow name', options.name);
+  const where = `workflow "${options.name}"`;
   if (options.queue !== undefined) {
     validateName('queue', options.queue);
   }
   if (options.concurrency !== undefined && !(Number.isInteger(options.concurrency) && options.concurrency >= 1)) {
-    throw new RangeError(`workflow "${options.name}": concurrency must be a positive integer`);
+    throw new RangeError(`${where}: concurrency must be a positive integer`);
   }
+  if (typeof options.run !== 'function') {
+    throw new TypeError(`${where}: run must be a function`);
+  }
+  check(where, () => resolveRetryPolicy(options.retry));
+  checkDuration(where, 'timeout', options.timeout);
   const ids = new Set<string>();
   for (const schedule of options.schedules ?? []) {
+    if (typeof schedule.id !== 'string' || !SCHEDULE_ID.test(schedule.id)) {
+      throw new RangeError(
+        `${where}: schedule id must be 1-128 characters of A-Za-z0-9._:-, got ${JSON.stringify(schedule.id)}`,
+      );
+    }
     if (ids.has(schedule.id)) {
-      throw new RangeError(`workflow "${options.name}": duplicate schedule id "${schedule.id}"`);
+      throw new RangeError(`${where}: duplicate schedule id "${schedule.id}"`);
     }
     ids.add(schedule.id);
+    const at = `${where}, schedule "${schedule.id}"`;
+    if (typeof schedule.cron !== 'string' || schedule.cron.trim() === '') {
+      throw new RangeError(`${at}: cron must be a non-empty string`);
+    }
+    checkDuration(at, 'timeout', schedule.timeout);
+    checkDuration(at, 'catchupWindow', schedule.catchupWindow);
   }
   return Object.freeze({
     name: options.name,
@@ -233,6 +308,27 @@ export function defineWorkflow<In = void, Out = unknown>(
     schedules: Object.freeze([...(options.schedules ?? [])]),
     run: options.run as WorkflowDefinition<In, Awaited<Out>>['run'],
   });
+}
+
+/** Runs `validate`, prefixing the message of an error it throws with `where`. */
+function check(where: string, validate: () => unknown): void {
+  try {
+    validate();
+  } catch (err) {
+    if (err instanceof RangeError) {
+      throw new RangeError(`${where}: ${err.message}`, { cause: err });
+    }
+    if (err instanceof TypeError) {
+      throw new TypeError(`${where}: ${err.message}`, { cause: err });
+    }
+    throw err;
+  }
+}
+
+function checkDuration(where: string, what: string, value: Duration | undefined): void {
+  if (value !== undefined) {
+    check(`${where}: ${what}`, () => toMillis(value));
+  }
 }
 
 /**

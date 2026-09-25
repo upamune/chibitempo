@@ -2,6 +2,7 @@ import { describe, expectTypeOf, it } from 'vitest';
 import {
   type Client,
   defineWorkflow,
+  type Jsonify,
   type RunHandle,
   type WorkflowContext,
   type WorkflowInput,
@@ -20,7 +21,7 @@ const withInput = defineWorkflow({
     const s = await ctx.step('s', { retry: { maxAttempts: 2 } }, async () => 'x');
     expectTypeOf(s).toEqualTypeOf<string>();
     const signal = await ctx.waitForSignal<{ ok: boolean }>('approve');
-    expectTypeOf(signal).toEqualTypeOf<{ ok: boolean } | null>();
+    expectTypeOf(signal).toEqualTypeOf<{ ok: boolean }>();
     return { user: input.userId, n };
   },
 });
@@ -33,6 +34,29 @@ const noInput = defineWorkflow({
     const untyped = await ctx.invoke<number>('by-name', 'other', { any: 'thing' });
     expectTypeOf(untyped).toEqualTypeOf<number>();
     return 1;
+  },
+});
+
+interface User {
+  name: string;
+  born: Date;
+  nickname?: string;
+  email: string | undefined;
+  greet(): string;
+}
+
+const jsonOutputs = defineWorkflow({
+  name: 'json-outputs',
+  async run(ctx) {
+    const at = await ctx.step('now', () => new Date());
+    expectTypeOf(at).toEqualTypeOf<string>();
+    const nothing = await ctx.step('void', () => {});
+    expectTypeOf(nothing).toEqualTypeOf<null>();
+    const found = await ctx.step('find', async () => [] as User[]).then((users) => users[0]);
+    expectTypeOf(found).toEqualTypeOf<{ name: string; born: string; nickname?: string; email?: string } | undefined>();
+    const maybe = await ctx.step('maybe', (): User | undefined => undefined);
+    expectTypeOf(maybe).toEqualTypeOf<{ name: string; born: string; nickname?: string; email?: string } | null>();
+    return { at: new Date(), list: [new Date(), undefined] as const, tuple: [1, 'a'] as [number, string] };
   },
 });
 
@@ -53,5 +77,46 @@ describe('type inference', () => {
     void client.start(withInput);
     // @ts-expect-error wrong input type
     void client.start(withInput, { userId: 1 });
+  });
+
+  it('types results as the JSON values they are delivered as', () => {
+    expectTypeOf<WorkflowOutput<typeof jsonOutputs>>().toEqualTypeOf<{
+      at: string;
+      list: [string, null];
+      tuple: [number, string];
+    }>();
+    expectTypeOf<Jsonify<unknown>>().toEqualTypeOf<unknown>();
+    // biome-ignore lint/suspicious/noExplicitAny: checks that `any` is preserved.
+    expectTypeOf<Jsonify<any>>().toBeAny();
+    expectTypeOf<Jsonify<Record<string, number>>>().toEqualTypeOf<{ [x: string]: number }>();
+    expectTypeOf<Jsonify<Map<string, number>>>().toBeNever();
+    expectTypeOf<Jsonify<readonly string[]>>().toEqualTypeOf<string[]>();
+    expectTypeOf<Jsonify<{ a: number | undefined; b: undefined }>>().toEqualTypeOf<{ a?: number }>();
+  });
+
+  it('requires schedule inputs when the workflow requires an input', () => {
+    defineWorkflow({
+      name: 'scheduled',
+      schedules: [{ id: 'with-input', cron: '@daily', input: { full: true } }],
+      run: (_ctx, input: { full: boolean }) => input.full,
+    });
+    defineWorkflow({
+      name: 'scheduled-without-input',
+      schedules: [{ id: 'no-input', cron: '@daily' }],
+      run: () => 1,
+    });
+    defineWorkflow({
+      name: 'scheduled-missing-input',
+      // @ts-expect-error input is required
+      schedules: [{ id: 'missing', cron: '@daily' }],
+      run: (_ctx, input: { full: boolean }) => input.full,
+    });
+    void client.schedules.upsert('a', { workflow: withInput, cron: '@daily', input: { userId: 'u' } });
+    void client.schedules.upsert('b', { workflow: noInput, cron: '@daily' });
+    void client.schedules.upsert('c', { workflow: 'by-name', cron: '@daily', input: { anything: 1 } });
+    // @ts-expect-error input is required
+    void client.schedules.upsert('d', { workflow: withInput, cron: '@daily' });
+    // @ts-expect-error wrong input type
+    void client.schedules.upsert('e', { workflow: withInput, cron: '@daily', input: { wrong: true } });
   });
 });

@@ -4,6 +4,7 @@ import {
   Client,
   ConnectionError,
   defineWorkflow,
+  IdempotencyConflictError,
   isApiError,
   RunCancelledError,
   RunFailedError,
@@ -60,6 +61,19 @@ describe('Client.start', () => {
     expect(second.created).toBe(false);
   });
 
+  it('refuses to return a run of another workflow for a reused idempotency key', async () => {
+    const first = await h.client.start(report, { day: 'mon' }, { idempotencyKey: 'order-42' });
+    const err = await h.client.start('invoice', undefined, { idempotencyKey: 'order-42' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(IdempotencyConflictError);
+    expect(err).toMatchObject({
+      idempotencyKey: 'order-42',
+      workflow: 'invoice',
+      existingRunId: first.id,
+      existingWorkflow: 'report',
+    });
+    expect(h.server.runs.size).toBe(1);
+  });
+
   it('sends startAt as an RFC 3339 timestamp and omits undefined input', async () => {
     await h.client.start('job', undefined, { startAt: new Date('2030-01-01T00:00:00Z') });
     expect(h.server.callsOf('startRun')[0]?.body).toEqual({ workflow: 'job', start_at: '2030-01-01T00:00:00.000Z' });
@@ -107,6 +121,12 @@ describe('RunHandle.result', () => {
     const started = Date.now();
     await expect(handle.result({ timeout: 100 })).rejects.toBeInstanceOf(WaitTimeoutError);
     expect(Date.now() - started).toBeGreaterThanOrEqual(90);
+  });
+
+  it('supports timeouts longer than the maximum timer delay', async () => {
+    const run = h.server.startRun('x');
+    setTimeout(() => Object.assign(run, { status: 'completed', output: 'late' }), 100);
+    await expect(h.client.getHandle(run.id).result({ timeout: '30d' })).resolves.toBe('late');
   });
 
   it('honours the timeout while the server is unreachable', async () => {

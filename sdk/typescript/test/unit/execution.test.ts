@@ -4,6 +4,7 @@ import {
   defineWorkflow,
   NonRetryableError,
   RunFailedError,
+  SignalTimeoutError,
   type StepContext,
   StepFailedError,
 } from '../../src/index.js';
@@ -430,6 +431,49 @@ describe('retries', () => {
     await expect((await h.client.start(wf)).result()).resolves.toBe('SerializationError');
     expect(calls).toBe(1);
   });
+
+  it('still retries when the error details are too large for the server', async () => {
+    h.server.maxBodyBytes = 64 * 1024;
+    let calls = 0;
+    const wf = defineWorkflow({
+      name: 'huge-error',
+      async run(ctx) {
+        return ctx.step('call', { retry: { ...FAST_RETRY, maxAttempts: 5 } }, ({ attempt }) => {
+          calls++;
+          if (attempt === 1) {
+            throw Object.assign(new Error(`upstream 503: ${'x'.repeat(60_000)}`), {
+              data: { body: 'y'.repeat(60_000) },
+            });
+          }
+          return 'ok';
+        });
+      },
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await expect(handle.result()).resolves.toBe('ok');
+    expect(calls).toBe(2);
+    const fails = h.server.callsOf('failStep').map((c) => c.body);
+    expect(fails).toHaveLength(2);
+    // The shortened report kept the retry delay, so the step was retried.
+    const shortened = fails[1] as { error: { name: string; message: string }; retry_delay_ms: number };
+    expect(shortened.error).toEqual({ name: 'Error', message: expect.stringMatching(/^upstream 503: x+$/) });
+    expect(shortened.error.message).toHaveLength(1_000);
+    expect(shortened.retry_delay_ms).toEqual(expect.any(Number));
+  });
+
+  it('supports step timeouts longer than the maximum timer delay', async () => {
+    const wf = defineWorkflow({
+      name: 'long-timeout',
+      run: (ctx) =>
+        ctx.step('slowish', { timeout: '30d', retry: { maxAttempts: 1 } }, async () => {
+          await delay(30);
+          return 'done';
+        }),
+    });
+    h.startWorker([wf]);
+    await expect((await h.client.start(wf)).result()).resolves.toBe('done');
+  });
 });
 
 describe('parallelism and suspension', () => {
@@ -549,11 +593,58 @@ describe('signals', () => {
     await expect(handle.result()).resolves.toEqual({ ok: false });
   });
 
-  it('resolves to null when the wait times out', async () => {
+  it('throws SignalTimeoutError when the wait times out, also on replay', async () => {
+    const seen: unknown[] = [];
+    const wf = defineWorkflow({
+      name: 'approval-timeout',
+      async run(ctx) {
+        try {
+          await ctx.waitForSignal('approve', { timeout: 50 });
+          return 'approved';
+        } catch (err) {
+          seen.push(err);
+          if (!(err instanceof SignalTimeoutError)) throw err;
+          await ctx.sleep('after', 10);
+          return { signal: err.signalName, key: err.stepKey, timeoutMs: err.timeoutMs };
+        }
+      },
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await expect(handle.result()).resolves.toEqual({ signal: 'approve', key: 'signal:approve', timeoutMs: 50 });
+    expect(h.server.stepsOf(handle.id)[0]?.status).toBe('timed_out');
+    expect(seen).toHaveLength(2);
+  });
+
+  it('tells a signal without payload apart from a timeout', async () => {
+    const wf = defineWorkflow({
+      name: 'payloadless',
+      async run(ctx) {
+        try {
+          const payload = await ctx.waitForSignal('go', { timeout: '1h' });
+          return { received: true, payload };
+        } catch (err) {
+          if (err instanceof SignalTimeoutError) return { received: false };
+          throw err;
+        }
+      },
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await h.server.until(() => h.server.run(handle.id).status === 'suspended');
+    await handle.signal('go');
+    await expect(handle.result()).resolves.toEqual({ received: true, payload: null });
+  });
+
+  it('fails the run with SignalTimeoutError if the timeout is not caught', async () => {
     h.startWorker([approval]);
     const handle = await h.client.start(approval, { timeout: 50 });
-    await expect(handle.result()).resolves.toBeNull();
-    expect(h.server.stepsOf(handle.id)[0]?.status).toBe('timed_out');
+    const err = (await handle.result().catch((e: unknown) => e)) as RunFailedError;
+    expect(err).toBeInstanceOf(RunFailedError);
+    expect(err.info).toMatchObject({
+      name: 'SignalTimeoutError',
+      data: { signal: 'approve', step_key: 'signal:approve', timeout_ms: 50 },
+    });
   });
 
   it('uses the custom key and de-duplicates repeated waits', async () => {

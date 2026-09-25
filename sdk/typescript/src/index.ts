@@ -14,6 +14,7 @@ export {
   type ResultOptions,
   RunHandle,
   RunsApi,
+  type ScheduleOptionFields,
   type ScheduleOptions,
   SchedulesApi,
   type SignalOptions,
@@ -25,6 +26,7 @@ export {
   ChibitempoError,
   ChildRunFailedError,
   ConnectionError,
+  IdempotencyConflictError,
   isApiError,
   isErrorInfo,
   LeaseLostError,
@@ -33,6 +35,7 @@ export {
   RunCancelledError,
   RunFailedError,
   SerializationError,
+  SignalTimeoutError,
   StepFailedError,
   StepTimeoutError,
   serializeError,
@@ -59,6 +62,7 @@ export type {
   StepStatus,
   WorkerInfo,
 } from './gen/types.gen.js';
+export type { Jsonify } from './json.js';
 export {
   type ConsoleLoggerOptions,
   createConsoleLogger,
@@ -75,6 +79,7 @@ export {
   type InputArgs,
   type InvokeOptions,
   type ScheduleDefinition,
+  type ScheduleFields,
   type StepContext,
   type StepOptions,
   type WaitForSignalOptions,

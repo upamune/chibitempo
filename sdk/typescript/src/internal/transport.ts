@@ -4,7 +4,7 @@ import { ChibitempoApi } from '../gen/sdk.gen.js';
 import type { Problem } from '../gen/types.gen.js';
 import type { Logger } from '../logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from '../retry.js';
-import { linkSignals, sleep } from './async.js';
+import { linkSignals, setLongTimeout, sleep } from './async.js';
 
 /** Options of {@link Transport}. */
 export interface TransportOptions {
@@ -68,7 +68,7 @@ export class Transport {
     options.signal?.throwIfAborted();
     const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
     const timeout = new AbortController();
-    const timer = setTimeout(
+    const cancelTimer = setLongTimeout(
       () => timeout.abort(new ConnectionError(`request timed out after ${timeoutMs} ms`)),
       timeoutMs,
     );
@@ -94,7 +94,7 @@ export class Transport {
       }
       throw new ConnectionError(`request failed: ${describe(result.error)}`, { cause: result.error });
     } finally {
-      clearTimeout(timer);
+      cancelTimer();
       linked.dispose();
     }
   }

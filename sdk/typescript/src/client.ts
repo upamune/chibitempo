@@ -1,5 +1,5 @@
 import { type Duration, toMillis } from './duration.js';
-import { RunCancelledError, RunFailedError, WaitTimeoutError } from './errors.js';
+import { IdempotencyConflictError, RunCancelledError, RunFailedError, WaitTimeoutError } from './errors.js';
 import type { ChibitempoApi } from './gen/sdk.gen.js';
 import type {
   EventList,
@@ -16,7 +16,7 @@ import type {
   UpsertScheduleRequest,
   WorkerInfo,
 } from './gen/types.gen.js';
-import { linkSignals, sleep } from './internal/async.js';
+import { linkSignals, setLongTimeout, sleep } from './internal/async.js';
 import { retryTransient, Transport } from './internal/transport.js';
 import { toJsonValue } from './json.js';
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
@@ -45,7 +45,11 @@ export interface StartOptions {
   queue?: string;
   /**
    * De-duplication key: starting again with the same key returns the existing
-   * run instead of creating a new one.
+   * run instead of creating a new one (`handle.created` is then `false`, and
+   * `input` and the other options of the repeated call are ignored). Keys are
+   * unique per server across all workflows: reusing a key of another
+   * workflow's run throws `IdempotencyConflictError`, so include the workflow
+   * in the key (e.g. `"send-report:u-123"`). Makes `start()` safe to retry.
    */
   idempotencyKey?: string;
   /** Do not start before this time. Mutually exclusive with `delay`. */
@@ -58,12 +62,17 @@ export interface StartOptions {
   metadata?: unknown;
 }
 
-/** Filters of {@link RunsApi.list} / {@link RunsApi.iterate}. */
+/** Filters of {@link RunsApi.list} / {@link RunsApi.iterate}. All given filters must match. */
 export interface ListRunsFilter {
+  /** Only runs in this status. */
   status?: RunStatus;
+  /** Only runs of this workflow. */
   workflow?: string;
+  /** Only runs on this queue. */
   queue?: string;
+  /** Only runs started by this schedule. */
   scheduleId?: string;
+  /** Only child runs of this run (started with `ctx.invoke`). */
   parentRunId?: string;
 }
 
@@ -89,18 +98,39 @@ export interface SignalOptions {
   idempotencyKey?: string;
 }
 
-/** Definition passed to {@link SchedulesApi.upsert}. */
-export interface ScheduleOptions {
+/**
+ * Definition passed to {@link SchedulesApi.upsert}. With a workflow
+ * definition, `input` is typed (and required) like the workflow's input.
+ */
+export type ScheduleOptions<W extends AnyWorkflow | string = AnyWorkflow | string> = ScheduleOptionFields & {
   /** Workflow (definition or name) to start. */
-  workflow: AnyWorkflow | string;
+  workflow: W;
+} & ScheduleInput<W>;
+
+/** The `input` of a schedule of workflow `W`. */
+type ScheduleInput<W> = W extends AnyWorkflow
+  ? undefined extends WorkflowInput<W>
+    ? {
+        /** Input of started runs. */
+        input?: WorkflowInput<W>;
+      }
+    : {
+        /** Input of started runs. */
+        input: WorkflowInput<W>;
+      }
+  : {
+      /** Input of started runs. */
+      input?: unknown;
+    };
+
+/** The fields of {@link ScheduleOptions} other than `workflow` and `input`. */
+export interface ScheduleOptionFields {
   /** Cron expression (5 or 6 fields, or a macro such as `@daily`). */
   cron: string;
   /** IANA time zone. Default `UTC`. */
   timezone?: string;
   /** Queue of started runs. Defaults to the workflow's `queue`, then `default`. */
   queue?: string;
-  /** Input of started runs. */
-  input?: unknown;
   /** Timeout of started runs. Defaults to the workflow's `timeout`. */
   timeout?: Duration;
   /** Metadata of started runs. */
@@ -120,6 +150,12 @@ const LONG_POLL_MARGIN_MS = 15_000;
 
 /**
  * Client for starting and managing runs.
+ *
+ * Each method makes one request and throws `ConnectionError` (no response,
+ * e.g. while the server restarts) or `ApiError` (error status) on failure;
+ * only `RunHandle.result()` retries by itself. Retry `start()` only with an
+ * `idempotencyKey`, so that a request whose response was lost does not start
+ * a second run.
  *
  * @example
  * const client = new Client({ baseUrl: 'http://127.0.0.1:7777' });
@@ -160,6 +196,7 @@ export class Client {
    * Starts a run and returns a handle to it.
    *
    * @param workflow A definition from `defineWorkflow` (typed input / output) or a workflow name.
+   * @throws {IdempotencyConflictError} if `idempotencyKey` belongs to a run of another workflow.
    */
   start<W extends AnyWorkflow>(
     workflow: W,
@@ -194,6 +231,9 @@ export class Client {
         signal,
       }),
     );
+    if (!response.created && options.idempotencyKey !== undefined && response.run.workflow !== name) {
+      throw new IdempotencyConflictError(options.idempotencyKey, name, response.run.id, response.run.workflow);
+    }
     return new RunHandle(this, response.run.id, response.created);
   }
 
@@ -250,10 +290,10 @@ export class RunHandle<Out = unknown> {
     const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
     // Also bounds retries while the server is unreachable.
     const expired = new AbortController();
-    const timer =
+    const cancelTimer =
       timeoutMs === undefined
         ? undefined
-        : setTimeout(() => expired.abort(new WaitTimeoutError(this.id, timeoutMs)), timeoutMs);
+        : setLongTimeout(() => expired.abort(new WaitTimeoutError(this.id, timeoutMs)), timeoutMs);
     const stop = linkSignals(options.signal, expired.signal);
     const signal = stop.signal;
     try {
@@ -292,7 +332,7 @@ export class RunHandle<Out = unknown> {
         }
       }
     } finally {
-      clearTimeout(timer);
+      cancelTimer?.();
       stop.dispose();
     }
   }
@@ -431,13 +471,14 @@ export class SchedulesApi {
    * Creates or updates a schedule. Re-submitting an unchanged definition keeps
    * its next fire time, so this is safe to call on every start-up.
    */
-  upsert(id: string, options: ScheduleOptions): Promise<Schedule> {
+  upsert<W extends AnyWorkflow | string>(id: string, options: ScheduleOptions<W>): Promise<Schedule> {
     const body = scheduleRequest(options);
     return this.transport.call((signal) =>
       this.transport.api.upsertSchedule({ path: { schedule_id: id }, body, signal }),
     );
   }
 
+  /** Fetches a schedule, including its next fire time. */
   get(id: string): Promise<Schedule> {
     return this.transport.call((signal) => this.transport.api.getSchedule({ path: { schedule_id: id }, signal }));
   }
@@ -473,7 +514,9 @@ export class SchedulesApi {
 }
 
 /** Builds the `upsertSchedule` request body. */
-export function scheduleRequest(options: ScheduleOptions): UpsertScheduleRequest {
+export function scheduleRequest(
+  options: ScheduleOptionFields & { workflow: AnyWorkflow | string; input?: unknown },
+): UpsertScheduleRequest {
   const definition = typeof options.workflow === 'string' ? undefined : options.workflow;
   const workflow = typeof options.workflow === 'string' ? options.workflow : options.workflow.name;
   const queue = options.queue ?? definition?.queue;

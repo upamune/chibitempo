@@ -88,9 +88,11 @@ export class ChildRunFailedError extends StepFailedError {
 
 /** Thrown by `RunHandle.result()` when the run failed (including `RunTimedOut`). */
 export class RunFailedError extends ChibitempoError {
+  /** Id of the failed run. */
   readonly runId: string;
   /** The run's error as stored by the server. */
   readonly info: ErrorInfo;
+  /** Structured details (the run id and its error), stored if a workflow fails with this error. */
   readonly data: { run_id: string; error: ErrorInfo };
 
   constructor(runId: string, info: ErrorInfo) {
@@ -103,9 +105,11 @@ export class RunFailedError extends ChibitempoError {
 
 /** Thrown by `RunHandle.result()` when the run was cancelled. */
 export class RunCancelledError extends ChibitempoError {
+  /** Id of the cancelled run. */
   readonly runId: string;
   /** The cancellation details (`name: "RunCancelled"`, `message`: the reason). */
   readonly info: ErrorInfo;
+  /** Structured details (the run id and the cancellation), stored if a workflow fails with this error. */
   readonly data: { run_id: string; error: ErrorInfo };
 
   constructor(runId: string, info: ErrorInfo) {
@@ -118,7 +122,9 @@ export class RunCancelledError extends ChibitempoError {
 
 /** Thrown by `RunHandle.result({ timeout })` when the run did not finish in time. */
 export class WaitTimeoutError extends ChibitempoError {
+  /** Id of the run that was waited for (it keeps going). */
   readonly runId: string;
+  /** The timeout that elapsed, in milliseconds. */
   readonly timeoutMs: number;
 
   constructor(runId: string, timeoutMs: number) {
@@ -150,6 +156,7 @@ export class NonRetryableError extends ChibitempoError {
  * over. Used as the `AbortSignal` reason; the execution stops silently.
  */
 export class LeaseLostError extends ChibitempoError {
+  /** Id of the run whose lease was lost. */
   readonly runId: string;
   /** The run's status as reported by the server, if known (`null` if deleted). */
   readonly runStatus: RunStatus | null | undefined;
@@ -173,7 +180,9 @@ export class WorkerShutdownError extends ChibitempoError {
  * kind of step (server `409 step_conflict`). The run fails with this error.
  */
 export class NonDeterminismError extends ChibitempoError {
+  /** The step key that was reused with another kind of step. */
   readonly stepKey: string;
+  /** Structured details stored with the run's error. */
   readonly data: { step_key: string };
 
   constructor(stepKey: string, detail: string) {
@@ -185,8 +194,11 @@ export class NonDeterminismError extends ChibitempoError {
 
 /** A step attempt exceeded its `timeout`. Retried according to the step's retry policy. */
 export class StepTimeoutError extends ChibitempoError {
+  /** Key of the step whose attempt timed out. */
   readonly stepKey: string;
+  /** The step's `timeout` in milliseconds. */
   readonly timeoutMs: number;
+  /** Structured details stored with the step error. */
   readonly data: { step_key: string; timeout_ms: number };
 
   constructor(stepKey: string, timeoutMs: number) {
@@ -197,6 +209,57 @@ export class StepTimeoutError extends ChibitempoError {
   }
 }
 
+/**
+ * Thrown into workflow code by `ctx.waitForSignal(name, { timeout })` when no
+ * signal arrived in time. The timeout is recorded, so replays throw it again.
+ */
+export class SignalTimeoutError extends ChibitempoError {
+  /** Name of the signal that was waited for. */
+  readonly signalName: string;
+  /** Key of the signal step (including any `#n` suffix). */
+  readonly stepKey: string;
+  /** The wait's `timeout` in milliseconds, if known. */
+  readonly timeoutMs: number | undefined;
+  /** Structured details, stored with the run if the workflow fails with this error. */
+  readonly data: { signal: string; step_key: string; timeout_ms: number | null };
+
+  constructor(signalName: string, stepKey: string, timeoutMs: number | undefined) {
+    super(
+      `signal "${signalName}" was not received ${timeoutMs === undefined ? 'in time' : `within ${timeoutMs} ms`} (step "${stepKey}")`,
+    );
+    this.signalName = signalName;
+    this.stepKey = stepKey;
+    this.timeoutMs = timeoutMs;
+    this.data = { signal: signalName, step_key: stepKey, timeout_ms: timeoutMs ?? null };
+  }
+}
+
+/**
+ * Thrown by `client.start()` when its `idempotencyKey` already belongs to a
+ * run of another workflow. Idempotency keys are unique per server, across all
+ * workflows; include the workflow name in the key to keep them apart.
+ */
+export class IdempotencyConflictError extends ChibitempoError {
+  /** The key that is already taken. */
+  readonly idempotencyKey: string;
+  /** The workflow `start()` was asked to start. */
+  readonly workflow: string;
+  /** Id of the existing run that owns the key. */
+  readonly existingRunId: string;
+  /** Workflow of the existing run. */
+  readonly existingWorkflow: string;
+
+  constructor(idempotencyKey: string, workflow: string, existingRunId: string, existingWorkflow: string) {
+    super(
+      `idempotency key ${JSON.stringify(idempotencyKey)} already belongs to run ${existingRunId} of workflow "${existingWorkflow}", not "${workflow}"`,
+    );
+    this.idempotencyKey = idempotencyKey;
+    this.workflow = workflow;
+    this.existingRunId = existingRunId;
+    this.existingWorkflow = existingWorkflow;
+  }
+}
+
 /** A value that must be stored (input, step output, run output, payload) is not JSON-serializable. */
 export class SerializationError extends ChibitempoError {}
 
@@ -204,12 +267,16 @@ export class SerializationError extends ChibitempoError {}
 const MAX_STACK_CHARS = 16 * 1024;
 /** Maximum stored length of error messages. */
 const MAX_MESSAGE_CHARS = 64 * 1024;
+/** Maximum size of an error's `data` as JSON; larger data is replaced by a note. */
+const MAX_DATA_CHARS = 64 * 1024;
 
 /**
  * Converts anything that was thrown into the wire representation of an error.
  *
  * `data` is taken from an own `data` property (as on {@link NonRetryableError})
  * if it is JSON-serializable, otherwise from a Node.js style `code` property.
+ * Data larger than 64 KiB as JSON is replaced by `{ truncated: true, json_length }`,
+ * so that an error carrying e.g. a whole HTTP response body can still be recorded.
  */
 export function serializeError(err: unknown): ErrorInfo {
   if (err instanceof Error) {
@@ -270,14 +337,23 @@ function describe(value: unknown): string {
   return String(value);
 }
 
-/** Returns a JSON round-tripped copy of `value`, or `undefined` if it cannot be serialized. */
+/**
+ * Returns a JSON round-tripped copy of `value` (or a size note if it is larger
+ * than {@link MAX_DATA_CHARS}), or `undefined` if it cannot be serialized.
+ */
 function jsonSafe(value: unknown): unknown {
   if (value === undefined) {
     return undefined;
   }
   try {
     const json = JSON.stringify(value);
-    return json === undefined ? undefined : (JSON.parse(json) as unknown);
+    if (json === undefined) {
+      return undefined;
+    }
+    if (json.length > MAX_DATA_CHARS) {
+      return { truncated: true, json_length: json.length };
+    }
+    return JSON.parse(json) as unknown;
   } catch {
     return undefined;
   }

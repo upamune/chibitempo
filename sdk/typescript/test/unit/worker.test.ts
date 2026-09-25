@@ -241,9 +241,16 @@ describe('schedules', () => {
       timeout: '1h',
       schedules: [
         { id: 'nightly-backup', cron: '0 3 * * *', timezone: 'Asia/Tokyo', input: { full: true } },
-        { id: 'hourly', cron: '@hourly', overlapPolicy: 'allow', catchupWindow: '10m', paused: true },
+        {
+          id: 'hourly',
+          cron: '@hourly',
+          input: { full: false },
+          overlapPolicy: 'allow',
+          catchupWindow: '10m',
+          paused: true,
+        },
       ],
-      run: () => 'ok',
+      run: (_ctx, _input: { full: boolean }) => 'ok',
     });
     h.startWorker([wf]);
     await h.server.until(() => h.server.schedules.size === 2);
@@ -259,6 +266,7 @@ describe('schedules', () => {
       workflow: 'nightly',
       cron: '@hourly',
       queue: 'maintenance',
+      input: { full: false },
       timeout_ms: 3_600_000,
       overlap_policy: 'allow',
       catchup_window_ms: 600_000,

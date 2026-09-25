@@ -76,3 +76,94 @@ function notSerializable(label: string, path: string, what: string): Serializati
     `${label} is not JSON-serializable: found a ${what} at ${path}; convert it to plain JSON (objects, arrays, strings, numbers, booleans, null) first`,
   );
 }
+
+/** Values that JSON represents natively. */
+type JsonPrimitive = string | number | boolean | null;
+
+/** `true` if `T` is `any`. */
+type IsAny<T> = 0 extends 1 & T ? true : false;
+
+/** Keys of `T` that may be missing or `undefined` (dropped from JSON when `undefined`). */
+type OptionalKeys<T> = {
+  [K in keyof T]-?: string extends K
+    ? never
+    : number extends K
+      ? never
+      : // biome-ignore lint/complexity/noBannedTypes: `{}` detects optional properties.
+        {} extends Pick<T, K>
+        ? K
+        : undefined extends T[K]
+          ? K
+          : never;
+}[keyof T];
+
+/** `true` for property types that never appear in JSON: `undefined` and methods. */
+// biome-ignore lint/suspicious/noConfusingVoidType: methods typed `() => void` return `undefined`.
+type Omitted<V> = [V] extends [undefined | void]
+  ? true
+  : [Exclude<V, undefined>] extends [(...args: never[]) => unknown]
+    ? true
+    : false;
+
+/** Keys that appear in the JSON form of `T`; `Optional` selects the optional or the required ones. */
+type JsonKeys<T, Optional extends boolean> = {
+  [K in keyof T]-?: K extends symbol
+    ? never
+    : Omitted<T[K]> extends true
+      ? never
+      : (K extends OptionalKeys<T> ? true : false) extends Optional
+        ? K
+        : never;
+}[keyof T];
+
+type JsonifyObject<T> = Flatten<
+  { [K in JsonKeys<T, false>]: Jsonify<T[K]> } & { [K in JsonKeys<T, true>]?: Jsonify<Exclude<T[K], undefined>> }
+>;
+
+type Flatten<T> = { [K in keyof T]: T[K] };
+
+/**
+ * The type of a `T` value after it was stored as JSON: what workflow code
+ * receives from `ctx.step()` / `ctx.invoke()` and what `handle.result()`
+ * returns, on the first execution and on replays alike (see
+ * {@link toJsonValue}):
+ *
+ * * `undefined` becomes `null`; object properties that may be `undefined`
+ *   become optional (they are dropped when `undefined`); methods disappear;
+ * * objects with `toJSON()` are replaced by its result (`Date` → `string`);
+ * * `Map`, `Set`, `bigint`, symbols and functions cannot be stored (`never`).
+ *
+ * `any` and `unknown` are left as they are.
+ *
+ * @example
+ * type T = Jsonify<{ at: Date; note?: string; n: number | undefined }>;
+ * // { at: string; note?: string; n?: number }
+ */
+export type Jsonify<T> =
+  IsAny<T> extends true
+    ? // biome-ignore lint/suspicious/noExplicitAny: `any` stays `any`.
+      any
+    : unknown extends T
+      ? unknown
+      : T extends JsonPrimitive
+        ? T
+        : // biome-ignore lint/suspicious/noConfusingVoidType: steps returning `void` store `null`.
+          T extends undefined | void
+          ? null
+          : T extends bigint | symbol | ((...args: never[]) => unknown)
+            ? never
+            : T extends { toJSON(...args: never[]): infer J }
+              ? Jsonify<J>
+              : T extends
+                    | ReadonlyMap<unknown, unknown>
+                    | ReadonlySet<unknown>
+                    | WeakMap<object, unknown>
+                    | WeakSet<object>
+                ? never
+                : T extends ArrayBufferView
+                  ? Record<string, number>
+                  : T extends readonly unknown[]
+                    ? { -readonly [K in keyof T]: Jsonify<T[K]> }
+                    : T extends object
+                      ? JsonifyObject<T>
+                      : never;
