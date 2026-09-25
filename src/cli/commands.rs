@@ -920,11 +920,15 @@ fn run_trace(c: &Client, out: &Out, a: &TraceArgs) -> CliResult<()> {
             Format::Json if done => out.doc(&tree),
             _ => {}
         }
+        // Reading the tree costs a request per run in it: pause longer for
+        // big trees (1 s + 10 ms per run, at most 10 s).
+        let pause =
+            Duration::from_millis(1000 + 10 * sig.len() as u64).min(Duration::from_secs(10));
         last_sig = sig;
         if done {
             return Ok(());
         }
-        let wait = Duration::from_secs(1).min(c.remaining().unwrap_or(Duration::from_secs(1)));
+        let wait = pause.min(c.remaining().unwrap_or(pause));
         if wait.is_zero() {
             return Err(c.deadline_error());
         }

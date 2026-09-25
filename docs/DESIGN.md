@@ -1296,8 +1296,10 @@ key, and filter flags replace the query language.
   timeout (250 ms, doubling to 2 s while nothing happens), which returns at
   once when the run finishes; the remaining events are printed before the
   result. `run trace --follow` re-reads the tree of child runs
-  (`parent_run_id` filter, at most 1000 runs) every second the same way,
-  redrawing it in place on a terminal.
+  (`parent_run_id` filter, one request per run, at most 1000 runs) after
+  waiting for the root the same way for 1 s plus 10 ms per run (at most
+  10 s), until every run in it is finished, redrawing it in place on a
+  terminal.
 * **Batches.** `run cancel | retry | delete` take run ids, or filters
   (`--status`, `--workflow`, `--queue`, `--schedule`, `--parent`) that select
   the runs the action applies to (unfinished for cancel, failed / cancelled
