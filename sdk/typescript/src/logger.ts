@@ -1,0 +1,138 @@
+import { serializeError } from './errors.js';
+
+/** Log severity, from most to least verbose. */
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+/** Structured context attached to a log entry. `error` may hold an `Error`. */
+export type LogFields = Record<string, unknown>;
+
+/**
+ * A minimal structured logger. Any object with these four methods can be
+ * plugged in (pino, winston and bunyan loggers can be adapted in one line).
+ */
+export interface Logger {
+  debug(message: string, fields?: LogFields): void;
+  info(message: string, fields?: LogFields): void;
+  warn(message: string, fields?: LogFields): void;
+  error(message: string, fields?: LogFields): void;
+}
+
+/** Options of {@link createConsoleLogger}. */
+export interface ConsoleLoggerOptions {
+  /**
+   * Minimum level to print. Defaults to the `CHIBITEMPO_LOG_LEVEL` environment
+   * variable, or `info`.
+   */
+  level?: LogLevel;
+  /** `text` (default): human readable lines; `json`: one JSON object per line. */
+  format?: 'text' | 'json';
+}
+
+const LEVELS: Readonly<Record<LogLevel, number>> = { debug: 10, info: 20, warn: 30, error: 40 };
+
+function isLogLevel(value: unknown): value is LogLevel {
+  return typeof value === 'string' && Object.hasOwn(LEVELS, value);
+}
+
+/**
+ * Creates the default logger, which writes to the console (`debug`/`info` to
+ * stdout, `warn`/`error` to stderr).
+ */
+export function createConsoleLogger(options: ConsoleLoggerOptions = {}): Logger {
+  const envLevel = globalThis.process?.env['CHIBITEMPO_LOG_LEVEL']?.toLowerCase();
+  const level = options.level ?? (isLogLevel(envLevel) ? envLevel : 'info');
+  const threshold = LEVELS[level];
+  const format = options.format ?? 'text';
+
+  const write = (lvl: LogLevel, message: string, fields: LogFields | undefined): void => {
+    if (LEVELS[lvl] < threshold) {
+      return;
+    }
+    const line = format === 'json' ? jsonLine(lvl, message, fields) : textLine(lvl, message, fields);
+    if (lvl === 'error') {
+      console.error(line);
+    } else if (lvl === 'warn') {
+      console.warn(line);
+    } else {
+      console.log(line);
+    }
+  };
+
+  return {
+    debug: (message, fields) => write('debug', message, fields),
+    info: (message, fields) => write('info', message, fields),
+    warn: (message, fields) => write('warn', message, fields),
+    error: (message, fields) => write('error', message, fields),
+  };
+}
+
+/** A logger that discards everything. */
+export const silentLogger: Logger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+/** Returns a logger that adds `bound` to the fields of every entry. */
+export function withFields(logger: Logger, bound: LogFields): Logger {
+  const merge = (fields: LogFields | undefined): LogFields => (fields ? { ...bound, ...fields } : bound);
+  return {
+    debug: (message, fields) => logger.debug(message, merge(fields)),
+    info: (message, fields) => logger.info(message, merge(fields)),
+    warn: (message, fields) => logger.warn(message, merge(fields)),
+    error: (message, fields) => logger.error(message, merge(fields)),
+  };
+}
+
+function textLine(level: LogLevel, message: string, fields: LogFields | undefined): string {
+  let line = `${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} ${message}`;
+  let stack: string | undefined;
+  for (const [key, value] of Object.entries(fields ?? {})) {
+    if (value === undefined) {
+      continue;
+    }
+    if (value instanceof Error) {
+      line += ` ${key}=${formatValue(`${value.name}: ${value.message}`)}`;
+      if (level === 'error' || level === 'warn' || level === 'debug') {
+        stack = value.stack;
+      }
+      continue;
+    }
+    line += ` ${key}=${formatValue(value)}`;
+  }
+  return stack ? `${line}\n${indent(stack)}` : line;
+}
+
+function jsonLine(level: LogLevel, message: string, fields: LogFields | undefined): string {
+  const entry: Record<string, unknown> = { time: new Date().toISOString(), level, msg: message };
+  for (const [key, value] of Object.entries(fields ?? {})) {
+    entry[key] = value instanceof Error ? serializeError(value) : value;
+  }
+  try {
+    return JSON.stringify(entry);
+  } catch {
+    return JSON.stringify({ time: entry['time'], level, msg: message, note: 'fields not serializable' });
+  }
+}
+
+function formatValue(value: unknown): string {
+  if (typeof value === 'string') {
+    return /^[\w.:/@#-]+$/.test(value) ? value : JSON.stringify(value);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
+    return String(value);
+  }
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function indent(text: string): string {
+  return text
+    .split('\n')
+    .map((l) => `    ${l}`)
+    .join('\n');
+}
