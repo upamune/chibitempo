@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <meta name="view-transition" content="same-origin">
 <title>chibitempo</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%239a8cff'/%3E%3Cstop offset='1' stop-color='%235b45e0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M26.5 12h11c2.6 0 4.1 1.3 4.8 3.8l10.4 34.7c1 3.4-.9 5.9-4.4 5.9H15.7c-3.5 0-5.4-2.5-4.4-5.9l10.4-34.7c.7-2.5 2.2-3.8 4.8-3.8z' fill='url(%23g)'/%3E%3Cellipse cx='32' cy='44' rx='14' ry='9.5' fill='%23fff7ee'/%3E%3Cellipse cx='26.6' cy='43.4' rx='2.4' ry='3' fill='%231d1738'/%3E%3Cellipse cx='37.4' cy='43.4' rx='2.4' ry='3' fill='%231d1738'/%3E%3Cpath d='M32 33 44 4' stroke='%231d1738' stroke-width='3' stroke-linecap='round'/%3E%3Crect x='37' y='12' width='9' height='7' rx='2' transform='rotate(22 41.5 15.5)' fill='%23ff6f9f'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%239a8cff'/%3E%3Cstop offset='1' stop-color='%235b45e0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M26.5 12h11c2.6 0 4.1 1.3 4.8 3.8l10.4 34.7c1 3.4-.9 5.9-4.4 5.9H15.7c-3.5 0-5.4-2.5-4.4-5.9l10.4-34.7c.7-2.5 2.2-3.8 4.8-3.8z' fill='url(%23g)'/%3E%3Cellipse cx='32' cy='44' rx='14' ry='9.5' fill='%23fff7ee'/%3E%3Cellipse cx='26.6' cy='43.4' rx='2.4' ry='3' fill='%231d1738'/%3E%3Cellipse cx='37.4' cy='43.4' rx='2.4' ry='3' fill='%231d1738'/%3E%3Cpath d='M32 33 44 4' stroke='%231d1738' stroke-width='3' stroke-linecap='round'/%3E%3Crect x='37' y='12' width='9' height='7' rx='2' transform='rotate(22 41.5 15.5)' fill='%23ff6f9f'/%3E%3Ccircle cx='32' cy='33' r='2.6' fill='%23ffc53d'/%3E%3Cpath d='M29.4 48.4q2.6 2.6 5.2 0' fill='none' stroke='%231d1738' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
 <script>
 // Resolve the colour theme before first paint to avoid a flash of the wrong theme.
 (function () {
@@ -86,34 +86,39 @@ code, .mono, pre, textarea.code { font-family: var(--mono); font-size: 12.5px; }
 #g-chibi .s1 { stop-color: var(--chibi-1); } #g-chibi .s2 { stop-color: var(--chibi-2); }
 #g-spark .s1 { stop-color: var(--accent); stop-opacity: .32; } #g-spark .s2 { stop-color: var(--accent); stop-opacity: 0; }
 
-/* Backdrop: a faint dotted grid in light mode, a slow aurora in dark mode. It only drifts when the system does. */
-.sky { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; }
-.sky::before, .sky::after { content: ""; position: absolute; }
+/*
+ * Backdrop: a faint dotted grid and a soft glow (an aurora in dark mode) at the
+ * top of the page. Static and not fixed: a composited layer under the page
+ * would force all of <main> into a layer of its own.
+ */
+.sky { position: absolute; left: 0; right: 0; top: 0; height: max(100vh, 760px); z-index: -1; overflow: hidden; pointer-events: none; }
+.sky::before, .sky::after { content: ""; position: absolute; inset: 0; }
 .sky::before {
-  inset: 0; background-image: radial-gradient(var(--dots) 1px, transparent 1.4px); background-size: 22px 22px;
-  -webkit-mask-image: linear-gradient(180deg, #000 0, transparent 70vh); mask-image: linear-gradient(180deg, #000 0, transparent 70vh);
+  background-image: linear-gradient(180deg, transparent 0, var(--bg) 70%), radial-gradient(var(--dots) 1px, transparent 1.4px);
+  background-size: 100% 100%, 22px 22px;
 }
-.sky::after {
-  inset: -30%; opacity: .9;
-  background: radial-gradient(38% 30% at 22% 22%, var(--glow), transparent 70%), radial-gradient(30% 26% at 80% 8%, rgb(236 72 153 / .08), transparent 70%);
-  transform: translate(var(--sx, 0), var(--sy, 0)) rotate(var(--sr, 0deg)) scale(var(--sz, 1));
-  transition: transform 14s var(--ease-out);
-}
+.sky::after { background: radial-gradient(34% 26% at 18% 14%, var(--glow), transparent 70%), radial-gradient(30% 22% at 82% 6%, rgb(236 72 153 / .07), transparent 70%); }
 [data-theme=dark] .sky::after {
-  opacity: 1;
   background:
-    radial-gradient(34% 28% at 18% 18%, rgb(124 92 255 / .26), transparent 72%),
-    radial-gradient(30% 24% at 82% 12%, rgb(236 72 153 / .14), transparent 72%),
-    radial-gradient(40% 30% at 64% 88%, rgb(20 184 166 / .12), transparent 72%),
-    radial-gradient(26% 22% at 30% 70%, rgb(59 130 246 / .1), transparent 72%);
+    radial-gradient(34% 28% at 18% 16%, rgb(124 92 255 / .24), transparent 72%),
+    radial-gradient(30% 24% at 82% 8%, rgb(236 72 153 / .13), transparent 72%),
+    radial-gradient(40% 30% at 64% 80%, rgb(20 184 166 / .1), transparent 72%);
 }
 
 /* Header */
 .top {
   position: sticky; top: 0; z-index: 10; border-bottom: 1px solid var(--border);
-  /* Nearly opaque rather than a backdrop blur, which would be recomputed on every animated frame. */
-  background: var(--surface); background: color-mix(in srgb, var(--surface) 93%, transparent);
+  /* Opaque: a translucent header would need a backdrop blur, recomputed on every animated frame. */
+  background: var(--surface);
 }
+/* Dark mode: the aurora lives in the (already composited) sticky header and sways while the system is busy. */
+[data-theme=dark] .top { overflow: hidden; }
+[data-theme=dark] .top::before {
+  content: ""; position: absolute; inset: -80% -12%; z-index: -1; pointer-events: none;
+  background: radial-gradient(28% 70% at 18% 50%, rgb(124 92 255 / .2), transparent 70%), radial-gradient(24% 60% at 62% 40%, rgb(236 72 153 / .1), transparent 70%), radial-gradient(26% 70% at 92% 60%, rgb(20 184 166 / .1), transparent 70%);
+  animation: aurora 26s ease-in-out infinite alternate;
+}
+@keyframes aurora { from { transform: translateX(-7%) scaleY(.9); } to { transform: translateX(7%) scaleY(1.15); } }
 .bar { max-width: 1240px; margin: 0 auto; padding: 8px 16px; display: flex; align-items: center; gap: 12px 20px; flex-wrap: wrap; }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 18px; color: var(--text); letter-spacing: -.035em; }
 .brand:hover { text-decoration: none; }
@@ -126,7 +131,7 @@ code, .mono, pre, textarea.code { font-family: var(--mono); font-size: 12.5px; }
 .nav a:hover { color: var(--text); text-decoration: none; }
 .nav a[aria-current=page] { color: var(--accent); }
 .nav .ic { width: 15px; height: 15px; }
-.nav-pill { position: absolute; left: 0; top: 3px; bottom: 3px; width: 0; border-radius: 9px; background: var(--surface); box-shadow: 0 1px 2px rgb(0 0 0 / .08), 0 0 0 1px var(--border); view-transition-name: nav-pill; opacity: 0; }
+.nav-pill { position: absolute; left: 0; top: 3px; bottom: 3px; width: 0; border-radius: 9px; background: var(--surface); box-shadow: 0 1px 2px rgb(0 0 0 / .08), 0 0 0 1px var(--border); opacity: 0; }
 .nav-pill.on { opacity: 1; }
 .tools { margin-left: auto; display: flex; align-items: center; gap: 4px; }
 .stats { max-width: 1240px; margin: 0 auto; padding: 0 16px 9px; display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; }
@@ -173,7 +178,7 @@ input[type=checkbox] { width: 16px; height: 16px; min-height: 0; accent-color: v
 input[readonly] { background: var(--surface-2); }
 
 /* Layout */
-main { max-width: 1240px; margin: 0 auto; padding: 22px 16px 72px; view-transition-name: main; }
+main { max-width: 1240px; margin: 0 auto; padding: 22px 16px 72px; }
 .page-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
 .page-head h1 { font-size: 24px; font-weight: 750; margin: 0; letter-spacing: -.03em; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
 .ph-main { min-width: 0; }
@@ -204,7 +209,6 @@ main { max-width: 1240px; margin: 0 auto; padding: 22px 16px 72px; view-transiti
 .empty > div > .chibi, .empty > .chibi { display: block; margin: 0 auto 14px; }
 .empty.loading { display: flex; align-items: center; justify-content: center; gap: 12px; }
 .empty.loading .chibi { margin: 0; }
-.hint-chibi { font-size: 13px; }
 
 /* Filters */
 .filters { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-end; margin-bottom: 12px; }
@@ -228,9 +232,10 @@ main { max-width: 1240px; margin: 0 auto; padding: 22px 16px 72px; view-transiti
 code.tag { padding: 1px 6px; }
 
 /* Badges: each status has its own glyph (not only a colour), and a motion that means something. */
-.badge { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px 1px 7px; border-radius: 999px; font-size: 12px; font-weight: 650; line-height: 20px; color: var(--sf); background: var(--sb); white-space: nowrap; }
+.badge { display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px 1px 7px; border-radius: 999px; font-size: 12px; font-weight: 650; line-height: 20px; color: var(--sf); background: var(--sb); white-space: nowrap; }
 .badge::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: none; }
 .badge::after { content: none; position: absolute; pointer-events: none; }
+.badge[data-s=running], .badge[data-s=suspended], .badge[data-s=waiting] { position: relative; }
 .badge.lg { font-size: 13px; padding: 3px 12px 3px 10px; }
 .badge .n { display: inline-block; font-variant-numeric: tabular-nums; }
 .badge[data-s=pending]::before, .badge[data-s=queued]::before { background: transparent; box-shadow: inset 0 0 0 1.6px currentColor; }
@@ -270,16 +275,15 @@ th:last-child { border-top-right-radius: calc(var(--radius) - 1px); }
 td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
 tr:last-child > td, tbody:last-child tr:last-child > td { border-bottom: 0; }
 tbody tr.nav-row { cursor: pointer; }
-tbody tr > td { transition: background-color .15s; }
-tbody tr.nav-row:hover > td, tbody.step:hover > tr > td { background: var(--surface-2); }
-tr.hl > td { background: var(--accent-soft) !important; }
+tbody tr.nav-row:hover > td, tbody.step:hover > tr > td { background-color: var(--surface-2); }
+tr.hl > td { background-color: var(--accent-soft) !important; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 1px; }
 td .sub.err { color: var(--failed-f); }
 .idcell { display: inline-flex; align-items: center; gap: 2px; }
 .idcell a { font-family: var(--mono); font-size: 12.5px; }
 .wfs { display: flex; flex-wrap: wrap; gap: 4px; }
-tr.detail > td { background: var(--surface-2); padding: 12px 16px; }
+tr.detail > td { background-color: var(--surface-2); padding: 12px 16px; }
 .acts { display: flex; gap: 6px; flex-wrap: wrap; }
 .winbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 8px 16px; border-bottom: 1px solid var(--border); font-size: 13px; }
 .ellipsis { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
@@ -475,12 +479,15 @@ details.more > div { display: flex; flex-direction: column; gap: 14px; }
 @keyframes glow { 50% { opacity: 1; } }
 .fnode .lbl { display: block; font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: capitalize; letter-spacing: .02em; line-height: 1.2; }
 .fnode .odo { font-size: 20px; font-weight: 800; letter-spacing: -.02em; }
-.stage.compact .fnode { min-width: 0; width: 104px; gap: 7px; padding: 6px 8px 6px 6px; border-radius: 14px; }
-.stage.compact .fnode .ring { width: 28px; height: 28px; }
-.stage.compact .fnode .ring .ic { width: 15px; height: 15px; }
-.stage.compact .fnode .odo { font-size: 17px; }
-.stage.compact .fnode .lbl { font-size: 10.5px; }
-.stage.compact .fnode[data-s=suspended] .lbl { letter-spacing: 0; }
+/* Narrow screens: a small ring beside the label, the count underneath. */
+.stage.compact .fnode { min-width: 92px; display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 3px 5px; padding: 6px 9px 7px 7px; border-radius: 13px; }
+.stage.compact .fnode > span:last-child { display: contents; }
+.stage.compact .fnode .ring { width: 18px; height: 18px; }
+.stage.compact .fnode .ring .ic { width: 11px; height: 11px; stroke-width: 2.6; }
+.stage.compact .fnode .orb { inset: -2px; }
+.stage.compact .fnode .orb::before { width: 4px; height: 4px; margin-left: -2px; top: -1px; }
+.stage.compact .fnode .odo { grid-column: 1 / -1; font-size: 17px; }
+.stage.compact .fnode .lbl { font-size: 10.5px; letter-spacing: 0; }
 
 /* Odometer: every digit is a rolling strip of 0-9, moved with transform only. */
 .odo { display: inline-flex; font-variant-numeric: tabular-nums; line-height: 1; }
@@ -490,23 +497,25 @@ details.more > div { display: flex; flex-direction: column; gap: 14px; }
 .odo-s > span { height: 1em; line-height: 1; }
 
 /* Run detail: the steps table is a metro line; each step is a station. */
-table.steps td.stn-cell { position: relative; width: 76px; padding: 8px 6px 8px 24px; }
-table.steps td.stn-cell::before, table.steps tr.detail > td::before, table.steps tfoot td.stn-cell::before {
-  content: ""; position: absolute; left: 36px; top: 0; bottom: -1px; width: 3px; margin-left: -.5px; border-radius: 2px; background: var(--rail, var(--border-strong));
-}
+/* The rail is a background of the station cells (dashed until the station is resolved), not a positioned element. */
+table.steps { --rx: 34.5px; }
 table.steps tbody.step { --rail: repeating-linear-gradient(180deg, var(--border-strong) 0 5px, transparent 5px 9px); }
-table.steps tbody.step.done { --rail: var(--accent); }
-table.steps tbody.step.first td.stn-cell::before { top: 20px; }
-table.steps tfoot td.stn-cell::before { bottom: auto; height: 20px; }
-table.steps tfoot.done td.stn-cell::before { background: var(--accent); }
-table.steps tr.detail > td { position: relative; padding-left: 76px; }
-.stn-w { display: flex; align-items: center; }
-.stn-seq { position: absolute; left: 0; top: 13px; width: 19px; text-align: right; font-size: 11px; font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; }
+table.steps tbody.step.done, table.steps tfoot.done { --rail: linear-gradient(var(--accent), var(--accent)); }
+table.steps td.stn-cell { width: 76px; padding: 8px 6px 8px 2px; border-bottom-color: transparent; background: var(--rail) var(--rx) 0 / 3px 100% no-repeat; }
+table.steps tbody.step.first td.stn-cell { background-position-y: 20px; }
+table.steps tfoot { --rail: linear-gradient(var(--border-strong), var(--border-strong)); }
+table.steps tfoot td.stn-cell { background: var(--rail) var(--rx) 0 / 3px 20px no-repeat, var(--surface-2); }
+table.steps tr.detail > td { padding-left: 76px; background-image: var(--rail); background-position: var(--rx) 0; background-size: 3px 100%; background-repeat: no-repeat; }
+.stn-w { display: flex; align-items: center; gap: 3px; }
+.stn-seq { width: 19px; flex: none; text-align: right; font-size: 11px; font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; }
+.stn-cell.has-branch { position: relative; }
+.stn[data-st=waiting], .stn[data-st=retrying], .stn[data-st=failed] { position: relative; }
 .stn {
-  position: relative; z-index: 1; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; flex: none;
+  width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; flex: none;
   color: var(--sf); background: var(--surface); box-shadow: inset 0 0 0 2px var(--sf), 0 0 0 3px var(--surface);
 }
 .stn .ic { width: 14px; height: 14px; stroke-width: 2.4; }
+.stn .ck { width: 5px; height: 9px; margin-top: -2px; border: solid currentColor; border-width: 0 2.2px 2.2px 0; transform: rotate(45deg); }
 .stn[data-st=completed] { background: var(--sf); color: var(--surface); }
 .stn[data-st=failed] { background: var(--sf); color: var(--surface); }
 .stn[data-st=failed].fresh { animation: shake .6s var(--ease-out); }
@@ -532,8 +541,7 @@ a.stn:hover { text-decoration: none; box-shadow: inset 0 0 0 2px var(--sf), 0 0 
 .stn-cell[data-vis] .branch .flowing { animation: dash .9s linear infinite; }
 @keyframes dash { to { stroke-dashoffset: -7; } }
 .childst { margin-left: 6px; }
-.train { position: absolute; left: 0; top: 0; z-index: 2; width: 19px; height: 22px; pointer-events: none; transition: transform .9s var(--spring), opacity .4s; }
-.train.still { transition: none; }
+.train { position: absolute; left: 0; top: 0; z-index: 2; width: 19px; height: 22px; pointer-events: none; }
 .has-train tbody.front .stn-seq { visibility: hidden; }
 .train svg { width: 100%; height: 100%; overflow: visible; }
 .train[data-run] svg { animation: chug .5s ease-in-out infinite alternate; }
@@ -581,17 +589,22 @@ table.steps tfoot td:last-child { border-bottom-right-radius: calc(var(--radius)
 .confetti { position: fixed; z-index: 90; width: 0; height: 0; pointer-events: none; }
 .confetti i { position: absolute; left: -4px; top: -4px; width: 8px; height: 8px; border-radius: 2px; }
 
-/* View transitions: the page body slides, the header stays. */
+/*
+ * View transitions: the page body slides, the header stays. The names are set
+ * only during a transition: Chrome keeps a named element in a compositor
+ * layer of its own, which for <main> can be the whole (tall) page.
+ */
+.vt-page main { view-transition-name: main; }
+.vt-page .nav-pill { view-transition-name: nav-pill; }
 ::view-transition-old(main) { animation: vt-out .18s ease-in both; }
 ::view-transition-new(main) { animation: vt-in .32s var(--ease-out) both; }
 ::view-transition-group(nav-pill) { animation-duration: .38s; animation-timing-function: var(--spring); }
 @keyframes vt-out { to { opacity: 0; transform: translateY(-6px); } }
 @keyframes vt-in { from { opacity: 0; transform: translateY(10px); } }
-.vt-theme main, .vt-theme .nav-pill { view-transition-name: none; }
 .vt-theme::view-transition-old(root), .vt-theme::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
 .asleep *, .asleep *::before, .asleep *::after { animation-play-state: paused !important; }
 /* Calm: nothing changed for a while. The loops pause, clocks tick without easing. */
-.calm .badge::before, .calm .badge::after, .calm .chibi-arm, .calm .fnode .orb, .calm .fnode .ring::after, .calm .stn .zz i,
+.calm .top::before, .calm .badge::before, .calm .badge::after, .calm .chibi-arm, .calm .fnode .orb, .calm .fnode .ring::after, .calm .stn .zz i,
 .calm .stn .wave, .calm .stn > .ic, .calm .branch path, .calm .train svg, .calm .ekg-s { animation-play-state: paused !important; }
 .calm .chibi-z i, .calm .chibi-q, .calm .chibi-drop, .calm .chibi-key { animation: none; }
 .calm .clk-fill, .calm .clk-hand { transition: none; }
@@ -599,6 +612,14 @@ table.steps tfoot td:last-child { border-bottom-right-radius: calc(var(--radius)
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
+}
+@media (max-width: 400px) {
+  .bar { padding: 8px 12px; }
+  .brand { font-size: 16px; gap: 6px; }
+  .brand .chibi { --size: 34px; }
+  .tools { gap: 0; }
+  .tools .btn { padding: 0 8px; }
+  .tools .btn.icon { width: 32px; padding: 0; }
 }
 @media (max-width: 720px) {
   .bar { gap: 8px 12px; }
@@ -615,6 +636,7 @@ table.steps tfoot td:last-child { border-bottom-right-radius: calc(var(--radius)
   table.rt tbody:last-child tr:last-child, table.rt tr:last-child { border-bottom: 0; }
   table.rt td { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 3px 0; border: 0; text-align: right; }
   table.rt td > * { min-width: 0; }
+  table.rt td:has(.ekg), table.rt td:has(.clock) { align-items: center; }
   table.rt td::before { content: attr(data-label); color: var(--muted); font-size: 12px; text-align: left; flex: none; }
   table.rt td[data-label=""]::before { display: none; }
   table.rt td.num { text-align: right; }
@@ -623,16 +645,17 @@ table.steps tfoot td:last-child { border-bottom-right-radius: calc(var(--radius)
   table.rt .acts { justify-content: flex-end; }
   .ellipsis { max-width: 180px; }
   dl.kv { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 14px; }
-  table.rt tbody tr.nav-row:hover > td, table.rt tbody.step:hover > tr > td { background: transparent; }
+  table.rt tbody tr.nav-row:hover > td, table.rt tbody.step:hover > tr > td { background-color: transparent; }
   table.rt tbody tr.nav-row:hover, table.rt tbody.step:hover > tr { background: var(--surface-2); }
   .ev-time { margin-left: 0; width: 100%; }
   table.steps tbody.step > tr:first-child, table.steps tfoot tr { position: relative; padding-left: 58px; }
+  table.steps { --rx: 25px; }
   table.steps td.stn-cell, table.rt.steps td.stn-cell { position: absolute; left: 0; top: 0; bottom: 0; width: 52px; display: block; padding: 11px 0 0 14px; }
-  table.steps td.stn-cell::before, table.steps tr.detail > td::before, table.steps tfoot td.stn-cell::before { left: 26px; content: ""; }
-  table.steps tfoot td.stn-cell::before { height: 22px; }
+  table.steps td.stn-cell::before { content: none; }
+  table.steps tfoot td.stn-cell { background-size: 3px 22px; background-color: transparent; }
   table.steps tr.detail > td { padding-left: 58px; }
-  .stn-w { flex-direction: column; gap: 3px; }
-  .stn-seq { position: static; width: auto; text-align: center; }
+  .stn-w { flex-direction: column-reverse; align-items: flex-start; gap: 3px; }
+  .stn-seq { width: 24px; text-align: center; border-radius: 4px; background: var(--surface); }
   .branch, .train { display: none; }
   .has-train tbody.front .stn-seq { visibility: visible; }
   table.steps tfoot td { background: transparent; border: 0; }
@@ -1422,7 +1445,6 @@ let liveMs = REFRESH_MS;
 const $stats = document.getElementById('stats');
 const $conn = document.getElementById('conn');
 const $main = document.getElementById('main');
-const $sky = document.querySelector('.sky');
 const darkQuery = matchMedia('(prefers-color-scheme: dark)');
 
 const themeBtn = h('button', { type: 'button', class: 'btn ghost icon', onclick: () => {
@@ -1637,18 +1659,6 @@ function tempoSeries() {
   return vals;
 }
 
-/** Lets the dark-mode aurora drift a little, at most every few seconds, when the system changed. */
-let lastDrift = 0;
-function drift() {
-  if (reduced || performance.now() - lastDrift < 9000) return;
-  lastDrift = performance.now();
-  const r = (a) => ((Math.random() * 2 - 1) * a).toFixed(2);
-  $sky.style.setProperty('--sx', `${r(5)}%`);
-  $sky.style.setProperty('--sy', `${r(4)}%`);
-  $sky.style.setProperty('--sr', `${r(8)}deg`);
-  $sky.style.setProperty('--sz', `${(1 + Math.random() * .08).toFixed(3)}`);
-}
-
 /**
  * Refreshes the header stats when they are due (always when `force`). The
  * interval is the view's `statsMs` (default STATS_MS), stretched while the
@@ -1679,7 +1689,7 @@ async function refreshStats(force) {
 function onStatsMood(prev, s) {
   const t = performance.now();
   const changed = !prev || STATUSES.some((k) => prev.runs[k] !== s.runs[k]);
-  if (changed) { mood.lastChange = t; if (prev) { drift(); stir(); } }
+  if (changed) { mood.lastChange = t; if (prev) stir(); }
   mood.running = s.runs.running;
   // Dozes off without workers, or after two quiet minutes with nothing in flight.
   const quiet = !s.runs.running && !s.runs.pending && (s.workers === 0 || t - mood.lastChange > 120e3);
@@ -1922,7 +1932,7 @@ function navRow(tr, href) {
 function flag(el, cls) {
   if (!cls || reduced) return el;
   el.classList.add(cls);
-  setTimeout(() => el.classList.remove(cls, 'fresh'), 1800);
+  setTimeout(() => el.classList.remove(cls), 1800);
   return el;
 }
 
@@ -2051,12 +2061,12 @@ const FLOW_LAYOUT = {
     },
   },
   narrow: {
-    w: 360, h: 300,
-    at: { pending: [90, 36], running: [90, 136], suspended: [270, 136], completed: [60, 262], failed: [180, 262], cancelled: [300, 262] },
+    w: 360, h: 258,
+    at: { pending: [90, 32], running: [90, 118], suspended: [270, 118], completed: [60, 224], failed: [180, 224], cancelled: [300, 224] },
     paths: {
-      in: 'M90 -8V36', start: 'M90 36V136',
-      suspend: 'M90 122C150 94 210 94 270 122', resume: 'M270 150C210 178 150 178 90 150',
-      complete: 'M90 136C90 204 60 196 60 262', fail: 'M90 136C90 204 180 196 180 262', cancel: 'M90 136C90 204 300 196 300 262',
+      in: 'M90 -8V32', start: 'M90 32V118',
+      suspend: 'M90 105C150 80 210 80 270 105', resume: 'M270 131C210 156 150 156 90 131',
+      complete: 'M90 118C90 176 60 168 60 224', fail: 'M90 118C90 176 180 168 180 224', cancel: 'M90 118C90 176 300 168 300 224',
     },
   },
 };
@@ -2634,7 +2644,9 @@ function RunView(id) {
     const fresh = stepsLive && stepSeen.get(s.key) !== s.status;
     let glyph;
     if (s.status === 'completed' && fresh && !reduced) glyph = h('svg:svg', { class: 'ckd', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, h('svg:path', { d: 'M5 12.5l4.5 4.5L19 7.5', pathLength: 1 }));
-    else if (s.status === 'completed') glyph = icon(s.kind === 'run' ? 'check' : KIND_ICON[s.kind] || 'check');
+    // Completed `run` steps are most stations of a long run: a CSS check, no SVG.
+    else if (s.status === 'completed' && s.kind === 'run') glyph = h('i', { class: 'ck' });
+    else if (s.status === 'completed') glyph = icon(KIND_ICON[s.kind] || 'check');
     else if (s.status === 'failed') glyph = h('svg:svg', { class: 'crack', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, h('svg:path', { d: 'M13.5 2.5 10.2 9l4.2 3.4-3.6 4.2 1.4 5.4' }));
     else if (s.status === 'timed_out') glyph = icon('hourglass');
     else if (s.status === 'retrying') glyph = icon('retry');
@@ -2649,11 +2661,12 @@ function RunView(id) {
       : h('span', { ...props, 'aria-hidden': 'true' }, glyph, extra);
     if (s.status === 'waiting' || s.status === 'retrying') whenVisible(node);
     const cell = h('td', { class: 'stn-cell', 'data-label': '#' },
-      h('div', { class: 'stn-w' }, node, h('span', { class: 'stn-seq', title: s.seq ? `Resolved as step ${s.seq} of this run` : 'Not resolved yet' }, s.seq ?? '…')));
+      h('div', { class: 'stn-w' }, h('span', { class: 'stn-seq', title: s.seq ? `Resolved as step ${s.seq} of this run` : 'Not resolved yet' }, s.seq ?? '…'), node));
     if (s.kind === 'invoke') {
-      const br = h('svg:svg', { class: 'branch', viewBox: '0 0 46 24', 'aria-hidden': 'true' },
+      const br = h('svg:svg', { class: 'branch', viewBox: '0 0 46 24', 'aria-hidden': 'true', 'data-s': stepTone(s) },
         h('svg:path', { class: s.status === 'waiting' ? 'flowing' : null, d: 'M1 3C14 3 16 16 30 16H40' }), h('svg:path', { d: 'M36.5 12.5 40 16l-3.5 3.5' }));
       cell.append(br);
+      cell.classList.add('has-branch');
       if (s.status === 'waiting') whenVisible(cell);
     }
     return cell;
@@ -2707,9 +2720,10 @@ function RunView(id) {
   // The last stop of the line: where the run as a whole stands.
   const termNode = h('span', { class: 'stn', 'aria-hidden': 'true' });
   const termText = h('div', { class: 'term' });
-  const tfoot = h('tfoot', null, h('tr', null, h('td', { class: 'stn-cell', 'data-label': '' }, h('div', { class: 'stn-w' }, termNode)), h('td', { colspan: 6 }, termText)));
+  const tfoot = h('tfoot', null, h('tr', null, h('td', { class: 'stn-cell', 'data-label': '' }, h('div', { class: 'stn-w' }, h('span', { class: 'stn-seq' }), termNode)), h('td', { colspan: 6 }, termText)));
   const train = trainEl();
-  let trainPlaced = false;
+  /** Where the tram stands (px in its box), or null before it was placed. */
+  let trainAt = null;
 
   function renderTerminus() {
     const r = run, s = r.status;
@@ -2735,25 +2749,29 @@ function RunView(id) {
     const live = run && !TERMINAL.has(run.status) && stepsTable;
     train.hidden = !live;
     train.parentElement?.classList.toggle('has-train', !!live);
-    if (!live) { trainPlaced = false; return; }
+    if (!live) { trainAt = null; return; }
     train.toggleAttribute('data-run', run.status === 'running');
-    let settle = 0;
     onFrame(() => {
       if (!train.isConnected || train.hidden) return false;
-      if (settle) { train.classList.remove('still'); return false; }
       const box = train.parentElement;
       const target = stepsTable.table.querySelector('tbody.step.front > tr') || tfoot.firstElementChild;
       const node = target.querySelector('.stn');
       if (!node) return false;
       const a = box.getBoundingClientRect(), c = node.getBoundingClientRect();
       // Parked just left of the station it is heading for.
-      const x = c.left - a.left + box.scrollLeft - 22;
-      const y = c.top + c.height / 2 - a.top + box.scrollTop - 11;
-      train.classList.toggle('still', !trainPlaced);
-      train.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
-      settle = trainPlaced ? 0 : 1;
-      trainPlaced = true;
-      return !!settle;
+      const x = Math.round(c.left - a.left + box.scrollLeft - 22);
+      const y = Math.round(c.top + c.height / 2 - a.top + box.scrollTop - 11);
+      if (trainAt && trainAt.x === x && trainAt.y === y) return false;
+      train.style.left = `${x}px`;
+      train.style.top = `${y}px`;
+      // FLIP: it jumps to its new place and a one-shot animation brings it
+      // there from the old one, so no transform (and no layer) stays behind.
+      if (trainAt) {
+        fx(train, [{ transform: `translate(${trainAt.x - x}px, ${trainAt.y - y}px)` }, { transform: 'none' }],
+          { duration: 900, easing: 'cubic-bezier(.3,1.45,.5,1)' });
+      }
+      trainAt = { x, y };
+      return false;
     });
   }
 
@@ -2776,8 +2794,9 @@ function RunView(id) {
     if (!stepsTable) {
       stepsTable = table('Steps', ['#', 'Key', 'Kind', 'Status', { label: 'Attempts', num: true }, 'Details', 'Updated'], 'steps');
       stepsTable.table.append(tfoot);
-      trainPlaced = false;
-      stepsBody.replaceChildren(h('div', { class: 'tw' }, train, stepsTable.table));
+      trainAt = null;
+      // The tram comes after the table: painted last, it never forces the stations into layers of their own.
+      stepsBody.replaceChildren(h('div', { class: 'tw' }, stepsTable.table, train));
       if (typeof ResizeObserver === 'function') new ResizeObserver(() => { if (!train.hidden) placeTrain(); }).observe(stepsTable.table);
     }
     const kids = new Map(children.items.map((c) => [c.id, c.status]));
@@ -3326,12 +3345,15 @@ function route() {
     };
     // Page changes cross-fade and slide (View Transitions), or fade in where unsupported.
     if (!first && !reduced && !document.hidden && document.startViewTransition) {
-      document.startViewTransition(swap).ready.catch(() => {});
+      const root = document.documentElement;
+      root.classList.add('vt-page');
+      const vt = document.startViewTransition(swap);
+      vt.ready.catch(() => {});
+      vt.finished.finally(() => root.classList.remove('vt-page'));
     } else {
       swap();
       if (!first) fx(view.el, [{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], 260);
     }
-    if (!first) drift();
     stir();
     refreshNow();
     return;
