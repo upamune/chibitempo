@@ -1,0 +1,319 @@
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { ApiError, type Client } from '../../src/index.js';
+import { readLines, serverAvailable, TestServer, tempDir, waitFor } from './harness.js';
+
+const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+/** The built command (`npm run test:e2e` builds first). */
+const CLI = join(PACKAGE_DIR, 'dist/bin/chibitempo-shell.js');
+
+/** `chibitempo-shell` running as a worker in a child process. */
+class ShellWorker {
+  private readonly child: ChildProcess;
+  private readonly exited: Promise<number | null>;
+  private output = '';
+
+  constructor(serverUrl: string, config: string, args: readonly string[] = []) {
+    this.child = spawn(process.execPath, [CLI, '--config', config, '--lease', '1s', ...args], {
+      env: { ...process.env, CHIBITEMPO_URL: serverUrl, CHIBITEMPO_LOG_LEVEL: 'info' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    this.child.stdout?.on('data', (d: Buffer) => {
+      this.output += d.toString();
+    });
+    this.child.stderr?.on('data', (d: Buffer) => {
+      this.output += d.toString();
+    });
+    this.exited = new Promise((r) => this.child.once('exit', (code) => r(code)));
+  }
+
+  get log(): string {
+    return this.output;
+  }
+
+  /** Sends `signal` and waits for the process to exit; returns the exit code. */
+  async kill(signal: NodeJS.Signals): Promise<number | null> {
+    if (this.child.exitCode === null && this.child.signalCode === null) {
+      this.child.kill(signal);
+    }
+    return this.exited;
+  }
+}
+
+/** Runs `chibitempo-shell <args>` to completion. */
+function cli(
+  serverUrl: string,
+  args: readonly string[],
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [CLI, ...args], {
+      env: { ...process.env, CHIBITEMPO_URL: serverUrl },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (d: Buffer) => {
+      stdout += d.toString();
+    });
+    child.stderr?.on('data', (d: Buffer) => {
+      stderr += d.toString();
+    });
+    child.once('exit', (code) => resolveRun({ code, stdout, stderr }));
+  });
+}
+
+describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
+  let server: TestServer;
+  let client: Client;
+  let side: string;
+  const workers: ShellWorker[] = [];
+
+  function worker(config: string, args: readonly string[] = []): ShellWorker {
+    const w = new ShellWorker(server.url, config, args);
+    workers.push(w);
+    return w;
+  }
+
+  /** Writes a job file into the test's directory; `SIDE` in the jobs' env points there. */
+  function jobFile(jobs: object[], name = 'jobs.json'): string {
+    const file = join(side, name);
+    writeFileSync(file, JSON.stringify({ env: { SIDE: side }, jobs }));
+    return file;
+  }
+
+  function lines(): string[] {
+    return readLines(join(side, 'log'));
+  }
+
+  beforeAll(async () => {
+    server = await TestServer.start();
+    client = server.client();
+  });
+
+  beforeEach(() => {
+    side = tempDir();
+  });
+
+  afterEach(async () => {
+    await Promise.all(workers.splice(0).map((w) => w.kill('SIGTERM')));
+    rmSync(side, { recursive: true, force: true });
+  });
+
+  afterAll(async () => {
+    await server?.dispose();
+  });
+
+  it('runs a three-step job whose second step fails once and succeeds on its retry', async () => {
+    const config = jobFile([
+      {
+        name: 'e2e-three-steps',
+        retry: { initialInterval: '100ms' },
+        steps: [
+          { name: 'one', run: 'echo one >> "$SIDE/log"' },
+          {
+            name: 'two',
+            run: 'if [ ! -f "$SIDE/marker" ]; then touch "$SIDE/marker"; echo two-failed >> "$SIDE/log"; echo "not ready yet" >&2; exit 3; fi; echo two >> "$SIDE/log"',
+          },
+          { name: 'three', run: ['sh', '-c', 'echo three >> "$SIDE/log"; echo finished'] },
+        ],
+      },
+    ]);
+    const w = worker(config);
+    const started = await cli(server.url, [
+      'start',
+      'e2e-three-steps',
+      '--config',
+      config,
+      '--wait',
+      '--timeout',
+      '30s',
+    ]);
+    expect(started.code, started.stderr + w.log).toBe(0);
+    const output = JSON.parse(started.stdout) as { steps: Array<{ name: string; ok: boolean; exitCode: number }> };
+    expect(output.steps.map((s) => [s.name, s.ok, s.exitCode])).toEqual([
+      ['one', true, 0],
+      ['two', true, 0],
+      ['three', true, 0],
+    ]);
+    expect(lines()).toEqual(['one', 'two-failed', 'two', 'three']);
+
+    const runId = /run (\S+)/.exec(started.stderr)?.[1] ?? '';
+    const steps = await client.runs.steps(runId);
+    expect(steps.map((s) => [s.key, s.status, s.attempts])).toEqual([
+      ['one', 'completed', 1],
+      ['two', 'completed', 2],
+      ['three', 'completed', 1],
+    ]);
+    expect(steps[2]?.output).toMatchObject({ exitCode: 0, stdoutTail: 'finished\n', stderrTail: '' });
+    const events = await client.runs.events(runId, { limit: 1000 });
+    const retry = events.items.find((e) => e.type === 'step.retry_scheduled');
+    expect(retry?.data).toMatchObject({
+      error: { name: 'ShellCommandFailed', data: { exitCode: 3, stderrTail: 'not ready yet\n' } },
+    });
+    // Output lines are logged with the step.
+    await waitFor(() => w.log.includes('finished'), 5_000, 'the output to be logged');
+    expect(w.log).toMatch(/INFO {2}finished .*step=three stream=stdout/);
+  });
+
+  it('resumes after the worker is killed with SIGKILL during step two, without re-running step one', async () => {
+    const config = jobFile([
+      {
+        name: 'e2e-crash',
+        steps: [
+          { name: 'one', run: 'echo one >> "$SIDE/log"' },
+          {
+            name: 'two',
+            run: 'echo two-start >> "$SIDE/log"; echo $$ > "$SIDE/pid"; if [ ! -f "$SIDE/release" ]; then sleep 60; fi; echo two-done >> "$SIDE/log"',
+          },
+          { name: 'three', run: 'echo three >> "$SIDE/log"' },
+        ],
+      },
+    ]);
+    const doomed = worker(config);
+    const handle = client.getHandle<unknown>(
+      (await cli(server.url, ['start', 'e2e-crash', '--config', config])).stdout.trim(),
+    );
+    await waitFor(() => lines().includes('two-start') && existsSync(join(side, 'pid')), 20_000, 'step two to start');
+    await doomed.kill('SIGKILL');
+    // The command outlives a worker killed with SIGKILL (under systemd the
+    // unit's cgroup is killed with it); stop it like that here.
+    const group = Number(readLines(join(side, 'pid'))[0]);
+    try {
+      process.kill(-group, 'SIGKILL');
+    } catch {
+      // already gone
+    }
+    writeFileSync(join(side, 'release'), '');
+
+    worker(config);
+    await expect(handle.result({ timeout: '30s' })).resolves.toMatchObject({ steps: [{ name: 'one' }, {}, {}] });
+    const log = lines();
+    expect(log.filter((l) => l === 'one')).toHaveLength(1);
+    expect(log.filter((l) => l === 'two-start')).toHaveLength(2);
+    expect(log.filter((l) => l === 'two-done')).toHaveLength(1);
+    expect(log.filter((l) => l === 'three')).toHaveLength(1);
+    expect((await handle.describe()).attempt).toBeGreaterThanOrEqual(2);
+  });
+
+  it('fires cron schedules and prunes them once the file no longer declares them', async () => {
+    const job = {
+      name: 'e2e-cron',
+      steps: [{ name: 'tick', run: 'echo tick >> "$SIDE/log"' }],
+    };
+    const config = jobFile([{ ...job, schedules: [{ id: 'e2e-cron-every-second', cron: '* * * * * *' }] }]);
+    const first = worker(config);
+    await waitFor(() => lines().length >= 2, 20_000, 'two scheduled runs');
+    const runs = await client.runs.list({ scheduleId: 'e2e-cron-every-second' });
+    expect(runs.items.length).toBeGreaterThanOrEqual(2);
+    expect(runs.items.some((r) => r.status === 'completed')).toBe(true);
+    expect((await client.schedules.get('e2e-cron-every-second')).workflow).toBe('e2e-cron');
+    expect(await first.kill('SIGTERM')).toBe(0);
+
+    const pruned = jobFile([job], 'pruned.json');
+    worker(pruned, ['--prune-schedules']);
+    await waitFor(
+      () =>
+        client.schedules.get('e2e-cron-every-second').then(
+          () => false,
+          (err: unknown) => err instanceof ApiError && err.status === 404,
+        ),
+      20_000,
+      'the schedule to be pruned',
+    );
+  });
+
+  it('start --wait exits with the run result', async () => {
+    const config = jobFile([
+      {
+        name: 'e2e-greet',
+        inputEnv: ['WHO'],
+        steps: [{ name: 'greet', run: 'echo "hello $WHO"' }],
+      },
+      {
+        name: 'e2e-broken',
+        retry: { maxAttempts: 1 },
+        steps: [{ name: 'fail', run: 'echo "cannot connect" >&2; exit 1' }],
+      },
+      {
+        name: 'e2e-slow',
+        killGracePeriod: '1s',
+        steps: [{ name: 'sleep', run: 'echo $$ > "$SIDE/slow-pid"; sleep 60' }],
+      },
+    ]);
+    worker(config);
+    const ok = await cli(server.url, ['start', 'e2e-greet', '-c', config, '-e', 'WHO=world', '--wait']);
+    expect(ok.code, ok.stderr).toBe(0);
+    const okId = /run (\S+)/.exec(ok.stderr)?.[1] ?? '';
+    expect((await client.runs.steps(okId))[0]?.output).toMatchObject({ stdoutTail: 'hello world\n' });
+
+    const failed = await cli(server.url, ['start', 'e2e-broken', '-c', config, '--wait']);
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toMatch(
+      /failed: StepFailedError: .*ShellCommandFailed: command exited with code 1: cannot connect/,
+    );
+
+    const slow = await cli(server.url, ['start', 'e2e-slow', '-c', config, '--wait', '--timeout', '1s']);
+    expect(slow.code).toBe(124);
+    expect(slow.stderr).toContain('keeps going');
+    const slowId = /run (\S+)/.exec(slow.stderr)?.[1] ?? '';
+    await waitFor(() => existsSync(join(side, 'slow-pid')), 10_000, 'the slow command to start');
+    const pid = Number(readLines(join(side, 'slow-pid'))[0]);
+    // Cancelling the run stops its command.
+    await client.runs.cancel(slowId, 'test over');
+    await waitFor(
+      () => {
+        try {
+          process.kill(pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      },
+      10_000,
+      'the cancelled command to be stopped',
+    );
+
+    // Without --wait: the run id; the same idempotency key gives the same run.
+    const a = await cli(server.url, ['start', 'e2e-greet', '--idempotency-key', 'greet-once']);
+    const b = await cli(server.url, ['start', 'e2e-greet', '--idempotency-key', 'greet-once']);
+    expect(a.code).toBe(0);
+    expect(a.stdout.trim()).toMatch(/^[0-9a-f-]{36}$/);
+    expect(b.stdout).toBe(a.stdout);
+    const again = await cli(server.url, ['start', 'e2e-greet', '--idempotency-key', 'greet-once', '--wait']);
+    expect(again.code).toBe(0);
+    expect(again.stderr).toContain('waiting for existing run');
+  });
+
+  it('hands a running step back on SIGTERM and finishes it after a restart', async () => {
+    const config = jobFile([
+      {
+        name: 'e2e-graceful',
+        steps: [
+          {
+            name: 'work',
+            run: 'echo start >> "$SIDE/log"; trap \'echo term >> "$SIDE/log"; exit 143\' TERM; if [ ! -f "$SIDE/release" ]; then sleep 60 & wait; fi; echo done >> "$SIDE/log"',
+          },
+        ],
+      },
+    ]);
+    const first = worker(config, ['--shutdown-grace', '300ms']);
+    const handle = client.getHandle<unknown>((await cli(server.url, ['start', 'e2e-graceful'])).stdout.trim());
+    await waitFor(() => lines().includes('start'), 20_000, 'the step to start');
+    const stoppedAt = Date.now();
+    expect(await first.kill('SIGTERM')).toBe(0);
+    expect(Date.now() - stoppedAt).toBeLessThan(10_000);
+    expect(lines()).toContain('term');
+    // Released at once rather than left to lease expiry, and the attempt
+    // interrupted by the shutdown is not recorded as a failure.
+    expect((await handle.describe()).status).toBe('pending');
+    expect(await client.runs.steps(handle.id)).toEqual([]);
+
+    writeFileSync(join(side, 'release'), '');
+    worker(config);
+    await expect(handle.result({ timeout: '30s' })).resolves.toMatchObject({ steps: [{ name: 'work', ok: true }] });
+    expect(lines().filter((l) => l === 'done')).toHaveLength(1);
+  });
+});

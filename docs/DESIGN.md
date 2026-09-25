@@ -993,6 +993,94 @@ handlers.
     Duplicate keys within one execution get `#2`, `#3`, … suffixes
     (deterministic, call order based). Results reach workflow code in `seq`
     order (§3 "Result order").
+  * **Shell jobs** (entry point `chibitempo/shell`, command
+    `chibitempo-shell`): workflows whose steps are shell commands, so that
+    scripts get durability, retries, cron, cancellation and the dashboard
+    without TypeScript.
+    * `defineShellWorkflow({ name, queue?, concurrency?, retry?, timeout?,
+      schedules?, steps?, env?, inputEnv?, cwd?, killGracePeriod?,
+      outputTailBytes?, logOutput? })` returns a workflow definition. Its
+      input is `{ steps?, env? }`: with fixed `steps` the input may not
+      bring steps, and its `env` may set only the variables named in
+      `inputEnv` (default none; `true`: any), since variables like `PATH`,
+      `LD_PRELOAD`, `BASH_ENV` or `GIT_SSH_COMMAND` make a fixed command run
+      anything; without fixed steps every run brings its own (whoever can
+      start runs can then run any command on the worker). A step is
+      `{ name, run, cwd?, env?, timeout?, retry?, continueOnError? }`:
+      `run` is a string for `/bin/sh -c` or an argument vector executed
+      directly; `name` is the step key (1-512 characters, unique). Options,
+      steps and schedule inputs are validated when the workflow is defined,
+      run inputs when a run starts (the run fails with `ShellConfigError`,
+      whose message names the field, e.g. `input.steps[0].run`).
+    * Each step is one `ctx.step(name, { retry }, fn)`. `fn` spawns the
+      command in a new session and process group (`setsid`), with stdin
+      `/dev/null` and stdout / stderr piped; their lines are logged at
+      `info` with `step` and `stream` fields (lines longer than 8192
+      characters are split), and the last `outputTailBytes` (4096) bytes of
+      each, cut at a UTF-8 character boundary, are kept. Exit code 0: the
+      step output is `{ exitCode, durationMs, stdoutTail, stderrTail }`.
+      Otherwise the attempt fails with `ShellCommandFailed` (name
+      `ShellCommandFailed`, message with the exit code or signal and the
+      last stderr line, `data: { exitCode, signal, timedOut, durationMs,
+      stdoutTail, stderrTail, code? }`), which the retry policy retries.
+      When the command exits, whatever it left running in its process group
+      is killed with SIGKILL (processes that start their own session, such
+      as daemons, are not in it); the output pipes are then read to the end
+      (or closed after 2 s if a process outside the group holds them).
+    * The step `timeout` is enforced inside the step function, not by
+      `ctx.step`: SIGTERM to the process group, SIGKILL after
+      `killGracePeriod` (default 10 s), and the attempt fails
+      (`data.timedOut`) only once the command has exited, so a retry never
+      overlaps the attempt it replaces. The step's `AbortSignal`
+      (cancellation, lost lease, worker shutdown) stops the command the same
+      way; the step function then rejects with the signal's reason, which
+      the executor does not record as a failed attempt. When the process
+      exits, the process groups of commands still running are killed
+      (`SIGKILL`, from an `exit` handler).
+    * Environment: the worker's own without `CHIBITEMPO_AUTH_TOKEN`
+      (`CHIBITEMPO_URL` and `CHIBITEMPO_AUTH_TOKEN_FILE` stay, so a step can
+      start other jobs), then `env` of the definition, of the step and of
+      the run input (later ones win), then `CHIBITEMPO_RUN_ID`,
+      `CHIBITEMPO_WORKFLOW`, `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` and
+      `CHIBITEMPO_IDEMPOTENCY_KEY` (`<run id>:<step key>`), which cannot be
+      configured. Steps are at-least-once: scripts use these to make their
+      effects idempotent.
+    * A step that failed for good ends the run with `StepFailedError`,
+      unless it has `continueOnError`, then the next step runs. The run
+      output is `{ steps: [{ name, ok, exitCode, durationMs, error? }] }`.
+      `runShellCommand(options)` (the step body) and
+      `waitForShellCommands(ms)` are exported for use in own workflows.
+    * `chibitempo-shell [run] --config <file>` runs a worker for the jobs of
+      a JSON file `{ env?, jobs: [...] }`; a job is `{ name, description?,
+      queue?, concurrency?, timeout?, retry?, env?, inputEnv?, cwd?,
+      killGracePeriod?, schedules?: [{ id?, cron, timezone?,
+      overlapPolicy?, catchupWindow?, timeout?, paused?, env? }], steps }`
+      (fixed steps; the file's `env` is under each job's; a schedule's
+      `env` becomes the input of its runs and must be allowed by
+      `inputEnv`; a schedule's id defaults to the job name, or
+      `<name>:<n>` for several; relative `cwd`s are resolved against the
+      file's directory). Unknown fields are errors (keys starting with
+      `//` are comments), as are duplicate job names, step names within a
+      job and schedule ids; every error names its field
+      (`jobs.json: jobs[1].steps[0].run: ...`). One `Worker` per queue
+      (`--concurrency`, default 4, applies to each); `--prune-schedules`,
+      `--shutdown-grace`, `--lease`, `--worker-id`, `--log-level`,
+      `--log-format` map onto the worker options; `--url`, `--token`,
+      `--token-file` default to `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`,
+      `CHIBITEMPO_AUTH_TOKEN_FILE`. SIGINT / SIGTERM shut down like the
+      Worker; afterwards the command waits for stopped commands to exit (up
+      to the longest `killGracePeriod` + 1 s). Schedules of jobs removed
+      from the file are not pruned (they start runs of a workflow nobody
+      polls): delete them with `client.schedules.delete()`.
+    * `chibitempo-shell start <job> [--config file] [--queue q] [--input
+      json] [-e KEY=VALUE]... [--idempotency-key k] [--wait [--timeout t]]`
+      starts a run (queue and timeout from the job file when given, which
+      also checks the input); it prints the run id, or with `--wait` the
+      run output as JSON. Exit codes: 0 success, 1 run failed or cancelled
+      (or the worker failed), 2 invalid usage or job file, 3 server error
+      or unreachable, 124 `--wait` timed out, 130 `--wait` interrupted (the
+      run keeps going in both cases). `chibitempo-shell validate --config
+      <file>` only checks the file.
   * Step retry policy: `{ maxAttempts = 3, initialInterval = "1s", backoffCoefficient = 2,
     maxInterval = "5m", nonRetryableErrors?: string[] }`, jittered ±10 %; throwing
     `NonRetryableError` fails immediately. Retries are durable (the step becomes

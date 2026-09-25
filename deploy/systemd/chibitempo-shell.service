@@ -1,0 +1,109 @@
+# chibitempo-shell: runs the durable shell jobs of /etc/chibitempo/jobs.json
+# (see the SDK README, "Shell jobs"), sandboxed.
+#
+#   sudo npm install --prefix /opt/chibitempo-shell chibitempo
+#   sudo install -m 0644 jobs.json /etc/chibitempo/jobs.json
+#   sudo chibitempo-shell validate --config /etc/chibitempo/jobs.json   # optional check
+#   sudo install -m 0644 deploy/systemd/chibitempo-shell.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo-shell
+#
+# After editing jobs.json: `systemctl restart chibitempo-shell`. Running steps
+# are handed back to the server and resumed by the new process; finished
+# steps are not run again.
+#
+# The job file is read by the service's (dynamic) user, so keep it world
+# readable and free of secrets. Commands get secrets from files, e.g.
+# LoadCredential=db-password:/etc/chibitempo/db-password below and
+# `$CREDENTIALS_DIRECTORY/db-password` in the command.
+#
+# Commands run as an unprivileged dynamic user with a read-only view of the
+# system. Grant exactly what the jobs need with a drop-in
+# (`systemctl edit chibitempo-shell`), for example:
+#
+#   [Service]
+#   ReadWritePaths=/var/backups/app /var/tmp/app-scratch
+#   BindReadOnlyPaths=/srv/app/data
+#   # Files readable by a group only: SupplementaryGroups=app
+#   # Or run as a fixed account instead of a dynamic one:
+#   #   DynamicUser=no
+#   #   User=backup
+#
+# Stopping: SIGTERM reaches only chibitempo-shell (KillMode=mixed). It stops
+# polling, lets running steps finish for --shutdown-grace (default 30s), then
+# sends SIGTERM to the process groups of the remaining commands (SIGKILL after
+# each job's killGracePeriod, default 10s) and hands their runs back to the
+# server, which resumes them from the interrupted step. A step interrupted this
+# way does not count as a failed attempt. TimeoutStopSec covers both periods;
+# whatever is left after it is killed together with the unit's cgroup.
+
+[Unit]
+Description=chibitempo shell jobs
+After=network-online.target chibitempo.service
+Wants=network-online.target chibitempo.service
+
+[Service]
+Type=exec
+ExecStart=/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell --config /etc/chibitempo/jobs.json --log-format json
+Environment=CHIBITEMPO_URL=http://127.0.0.1:7777
+Environment=NODE_ENV=production
+# The auth token (the file the server's --auth-token-file / CHIBITEMPO_AUTH_TOKEN_FILE
+# names, mode 0600, root). systemd hands it to the service as a credential
+# (readable only by the service, under $CREDENTIALS_DIRECTORY = %d), so the
+# token appears neither in the unit, the environment nor `ps`. The commands do
+# not get CHIBITEMPO_AUTH_TOKEN; they do get CHIBITEMPO_AUTH_TOKEN_FILE, so a
+# step can itself run `chibitempo-shell start <job>`. Remove both lines only if
+# the server runs without a token.
+LoadCredential=auth-token:/etc/chibitempo/auth-token
+Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
+Restart=always
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=60s
+
+# The commands' working directory unless a job sets cwd, and scratch space
+# (/var/lib/chibitempo-shell).
+StateDirectory=chibitempo-shell
+StateDirectoryMode=0700
+WorkingDirectory=%S/chibitempo-shell
+
+# Resource guard rails; adjust to the jobs (they share these limits with the
+# runner, which needs about 60 MB).
+MemoryHigh=768M
+MemoryMax=1G
+TasksMax=512
+# Keep the host responsive while backups run.
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+# Hardening, as for chibitempo-worker@.service. V8 needs writable + executable
+# memory (no MemoryDenyWriteExecute). Unlike there, @resources is allowed:
+# shell commands commonly use nice, ionice and ulimit.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+
+[Install]
+WantedBy=multi-user.target

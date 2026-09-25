@@ -1,0 +1,663 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { EXIT, jobWorkflow, loadConfig, main } from '../../src/internal/shell-cli.js';
+import { parseJobsConfig } from '../../src/internal/shell-config.js';
+import { LineSplitter, TailBuffer } from '../../src/internal/shell-process.js';
+import {
+  defineShellWorkflow,
+  runningShellCommands,
+  runShellCommand,
+  ShellCommandFailed,
+  ShellConfigError,
+  type ShellWorkflowOutput,
+  waitForShellCommands,
+} from '../../src/shell.js';
+import { createHarness, delay, type Harness } from '../support/harness.js';
+
+const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+let dir: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'chibitempo-shell-'));
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** `true` while a process with this pid exists and has not terminated (is no zombie). */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    // "<pid> (<comm>) <state> ...": a zombie has terminated but was not reaped yet.
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z';
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntil(predicate: () => boolean, what: string, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${what}`);
+    }
+    await delay(10);
+  }
+}
+
+function pidFrom(file: string): number {
+  return Number(readFileSync(file, 'utf8').trim());
+}
+
+describe('TailBuffer', () => {
+  it('keeps the last bytes written across chunks', () => {
+    const tail = new TailBuffer(5);
+    for (const chunk of ['abc', 'defg', 'h', 'ijklmnop']) {
+      tail.push(Buffer.from(chunk));
+    }
+    expect(tail.toString()).toBe('lmnop');
+    expect(tail.total).toBe(16);
+  });
+
+  it('starts at a UTF-8 character boundary', () => {
+    const tail = new TailBuffer(5);
+    // "xx€€": the last 5 bytes are the end of the first € and the second €.
+    tail.push(Buffer.from('xx€'));
+    tail.push(Buffer.from('€'));
+    expect(tail.toString()).toBe('€');
+    const exact = new TailBuffer(6);
+    exact.push(Buffer.from('xx€€'));
+    expect(exact.toString()).toBe('€€');
+    // A 4-byte character cut after its first byte.
+    const emoji = new TailBuffer(4);
+    emoji.push(Buffer.from('a😀b'));
+    expect(emoji.toString()).toBe('b');
+  });
+
+  it('keeps nothing with a limit of zero', () => {
+    const tail = new TailBuffer(0);
+    tail.push(Buffer.from('abc'));
+    expect(tail.toString()).toBe('');
+    expect(tail.total).toBe(3);
+  });
+});
+
+describe('LineSplitter', () => {
+  it('splits UTF-8 output into lines across chunks', () => {
+    const lines: string[] = [];
+    const splitter = new LineSplitter((line) => lines.push(line));
+    const euro = Buffer.from('€');
+    splitter.push(Buffer.from('one\r\ntw'));
+    splitter.push(Buffer.concat([Buffer.from('o '), euro.subarray(0, 1)]));
+    splitter.push(Buffer.concat([euro.subarray(1), Buffer.from('\n\nlast')]));
+    splitter.end();
+    expect(lines).toEqual(['one', 'two €', '', 'last']);
+  });
+
+  it('splits very long lines', () => {
+    const lines: string[] = [];
+    const splitter = new LineSplitter((line) => lines.push(line));
+    splitter.push(Buffer.from('x'.repeat(20_000)));
+    splitter.end();
+    expect(lines.map((l) => l.length)).toEqual([8192, 8192, 3616]);
+  });
+});
+
+describe('runShellCommand', () => {
+  it('runs a command line with /bin/sh and returns the tails of its output', async () => {
+    const lines: string[] = [];
+    const result = await runShellCommand({
+      run: 'echo "hello $NAME"; echo oops >&2',
+      env: { PATH: process.env['PATH'], NAME: 'world' },
+      onOutput: (stream, line) => lines.push(`${stream}: ${line}`),
+    });
+    expect(result).toMatchObject({ exitCode: 0, stdoutTail: 'hello world\n', stderrTail: 'oops\n' });
+    expect(result.durationMs).toBeGreaterThanOrEqual(0);
+    expect(lines.sort()).toEqual(['stderr: oops', 'stdout: hello world']);
+  });
+
+  it('runs an argument vector without a shell', async () => {
+    const result = await runShellCommand({ run: ['printf', '%s|', 'a b', '$HOME', '*'], cwd: dir });
+    expect(result.stdoutTail).toBe('a b|$HOME|*|');
+  });
+
+  it('bounds the recorded output to the tail size, cut at a character boundary', async () => {
+    const big = await runShellCommand({ run: "head -c 100000 /dev/zero | tr '\\0' x; echo END" });
+    expect(Buffer.byteLength(big.stdoutTail)).toBe(4096);
+    expect(big.stdoutTail.endsWith('xEND\n')).toBe(true);
+    const utf8 = await runShellCommand({ run: ['printf', 'ab€€'], tailBytes: 5 });
+    expect(utf8.stdoutTail).toBe('€');
+  });
+
+  it('fails with the exit code and the output tails', async () => {
+    const err = await runShellCommand({ run: 'echo partial; echo "disk full" >&2; exit 3' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ShellCommandFailed);
+    const failed = err as ShellCommandFailed;
+    expect(failed.name).toBe('ShellCommandFailed');
+    expect(failed.message).toBe('command exited with code 3: disk full');
+    expect(failed.data).toMatchObject({
+      exitCode: 3,
+      signal: null,
+      timedOut: false,
+      stdoutTail: 'partial\n',
+      stderrTail: 'disk full\n',
+    });
+  });
+
+  it('fails with the signal that killed the command', async () => {
+    const err = (await runShellCommand({ run: 'kill -KILL $$' }).catch((e: unknown) => e)) as ShellCommandFailed;
+    expect(err).toBeInstanceOf(ShellCommandFailed);
+    expect(err.data).toMatchObject({ exitCode: null, signal: 'SIGKILL' });
+    expect(err.message).toBe('command was killed by SIGKILL');
+  });
+
+  it('fails clearly when the program or the directory does not exist', async () => {
+    const program = (await runShellCommand({ run: ['/nonexistent/program'] }).catch(
+      (e: unknown) => e,
+    )) as ShellCommandFailed;
+    expect(program).toBeInstanceOf(ShellCommandFailed);
+    expect(program.data.code).toBe('ENOENT');
+    expect(program.message).toMatch(/could not be started/);
+    const cwd = (await runShellCommand({ run: 'true', cwd: join(dir, 'missing') }).catch(
+      (e: unknown) => e,
+    )) as ShellCommandFailed;
+    expect(cwd.message).toBe(`working directory ${join(dir, 'missing')} does not exist`);
+  });
+
+  it('stops the whole process group when aborted', async () => {
+    const pidFile = join(dir, 'pid');
+    const controller = new AbortController();
+    const running = runShellCommand({
+      run: `sleep 30 & echo $! > "${pidFile}"; wait`,
+      signal: controller.signal,
+    });
+    await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').includes('\n'), 'the pid file');
+    const grandchild = pidFrom(pidFile);
+    expect(alive(grandchild)).toBe(true);
+    expect(runningShellCommands()).toBe(1);
+    const reason = new Error('cancelled');
+    controller.abort(reason);
+    await expect(running).rejects.toBe(reason);
+    await waitUntil(() => !alive(grandchild), 'the background process to be killed');
+    expect(runningShellCommands()).toBe(0);
+  });
+
+  it('kills a command that ignores SIGTERM after the grace period', async () => {
+    const pidFile = join(dir, 'pid');
+    const controller = new AbortController();
+    const running = runShellCommand({
+      run: `trap '' TERM; sleep 30 & echo $! > "${pidFile}"; wait; wait`,
+      signal: controller.signal,
+      killGraceMs: 300,
+    });
+    await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').includes('\n'), 'the pid file');
+    const started = Date.now();
+    controller.abort(new Error('stop'));
+    await expect(running).rejects.toThrow('stop');
+    const took = Date.now() - started;
+    expect(took).toBeGreaterThanOrEqual(250);
+    expect(took).toBeLessThan(5_000);
+    await waitUntil(() => !alive(pidFrom(pidFile)), 'the background process to be killed');
+  });
+
+  it('times out: stops the process group and fails with timedOut', async () => {
+    const pidFile = join(dir, 'pid');
+    const err = (await runShellCommand({
+      run: `echo started; sleep 30 & echo $! > "${pidFile}"; wait`,
+      timeoutMs: 300,
+    }).catch((e: unknown) => e)) as ShellCommandFailed;
+    expect(err).toBeInstanceOf(ShellCommandFailed);
+    expect(err.message).toBe('command timed out after 300 ms');
+    expect(err.data).toMatchObject({ timedOut: true, exitCode: null, signal: 'SIGTERM', stdoutTail: 'started\n' });
+    await waitUntil(() => !alive(pidFrom(pidFile)), 'the background process to be killed');
+  });
+
+  it('kills what the command left running in its process group when it exits', async () => {
+    const pidFile = join(dir, 'pid');
+    await runShellCommand({ run: `sleep 30 > /dev/null 2>&1 & echo $! > "${pidFile}"` });
+    await waitUntil(() => !alive(pidFrom(pidFile)), 'the background process to be killed');
+  });
+
+  it('lets callers wait for commands still running', async () => {
+    const controller = new AbortController();
+    const running = runShellCommand({ run: 'sleep 30', signal: controller.signal }).catch(() => 'stopped');
+    await waitUntil(() => runningShellCommands() === 1, 'the command to start');
+    expect(await waitForShellCommands(50)).toBe(1);
+    controller.abort();
+    expect(await waitForShellCommands(5_000)).toBe(0);
+    expect(await running).toBe('stopped');
+  });
+});
+
+describe('job files', () => {
+  it('accepts the example and fills in defaults', () => {
+    const config = loadConfig(join(PACKAGE_DIR, 'examples/jobs.json'));
+    expect(config.jobs.map((j) => j.name)).toEqual(['nightly-backup', 'scratch-cleanup', 'health-check']);
+    const backup = config.jobs[0];
+    expect(backup?.schedules[0]?.id).toBe('nightly-backup');
+    // The file's env is shared by all jobs, under their own.
+    expect(backup?.env).toEqual({ BACKUP_DIR: '/var/backups/app', SOURCE: '/srv/app/data', KEEP: '14' });
+    expect(config.jobs[1]?.env).toEqual({ BACKUP_DIR: '/var/backups/app' });
+    for (const job of config.jobs) {
+      expect(jobWorkflow(job).name).toBe(job.name);
+    }
+  });
+
+  it('resolves relative working directories against the file', () => {
+    const config = parseJobsConfig(
+      JSON.stringify({ jobs: [{ name: 'j', cwd: 'work', steps: [{ name: 's', run: 'true', cwd: '/abs' }] }] }),
+      '/etc/jobs/jobs.json',
+    );
+    expect(config.jobs[0]?.cwd).toBe('/etc/jobs/work');
+    expect(config.jobs[0]?.steps[0]?.cwd).toBe('/abs');
+  });
+
+  it('numbers the default ids of several schedules', () => {
+    const config = parseJobsConfig(
+      JSON.stringify({
+        jobs: [
+          { name: 'j', schedules: [{ cron: '@daily' }, { cron: '@hourly' }], steps: [{ name: 's', run: 'true' }] },
+        ],
+      }),
+      'jobs.json',
+    );
+    expect(config.jobs[0]?.schedules.map((s) => s.id)).toEqual(['j:1', 'j:2']);
+  });
+
+  const step = { name: 's', run: 'true' };
+  const job = (extra: object) => ({ jobs: [{ name: 'j', steps: [step], ...extra }] });
+  const cases: Array<[string, unknown, string]> = [
+    ['not JSON', '{', 'not valid JSON'],
+    ['not an object', [], 'expected an object, got an array'],
+    ['no jobs', {}, 'jobs: required'],
+    ['empty jobs', { jobs: [] }, 'jobs: expected at least one job'],
+    ['unknown top-level field', { jobs: [{ name: 'j', steps: [step] }], job: [] }, 'job: unknown field'],
+    ['missing name', { jobs: [{ steps: [step] }] }, 'jobs[0].name: required'],
+    ['bad name', { jobs: [{ name: '', steps: [step] }] }, 'jobs[0].name: expected a name'],
+    ['missing steps', { jobs: [{ name: 'j' }] }, 'jobs[0].steps: required'],
+    ['empty steps', { jobs: [{ name: 'j', steps: [] }] }, 'jobs[0].steps: expected at least one step'],
+    ['typo in a job', job({ timout: '1h' }), 'jobs[0].timout: unknown field'],
+    ['bad concurrency', job({ concurrency: 0 }), 'jobs[0].concurrency: expected a positive integer'],
+    ['bad timeout', job({ timeout: '1 hour' }), 'jobs[0].timeout: invalid duration'],
+    ['zero timeout', job({ timeout: 0 }), 'jobs[0].timeout: must be longer than zero'],
+    ['bad retry', job({ retry: { maxAttempts: 0 } }), 'jobs[0].retry.maxAttempts: expected a positive integer'],
+    ['typo in retry', job({ retry: { attempts: 2 } }), 'jobs[0].retry.attempts: unknown field'],
+    [
+      'bad backoff',
+      job({ retry: { backoffCoefficient: 0.5 } }),
+      'jobs[0].retry.backoffCoefficient: expected a number >= 1',
+    ],
+    ['bad env name', job({ env: { 'BAD-NAME': 'x' } }), 'jobs[0].env.BAD-NAME: invalid environment variable name'],
+    ['env value', job({ env: { N: 1 } }), 'jobs[0].env.N: expected a string'],
+    ['reserved env', job({ env: { CHIBITEMPO_RUN_ID: 'x' } }), 'jobs[0].env.CHIBITEMPO_RUN_ID: is set by the runner'],
+    ['bad inputEnv', job({ inputEnv: 'TARGET' }), 'jobs[0].inputEnv: expected an array of environment variable names'],
+    ['bad inputEnv name', job({ inputEnv: ['A B'] }), 'jobs[0].inputEnv[0]: expected an environment variable name'],
+    [
+      'schedule env not in inputEnv',
+      job({ inputEnv: ['A'], schedules: [{ cron: '@daily', env: { A: '1', B: '2' } }] }),
+      'jobs[0].schedules[0].env.B: not allowed: this job takes only A from its input',
+    ],
+    ['step without run', { jobs: [{ name: 'j', steps: [{ name: 's' }] }] }, 'jobs[0].steps[0].run: required'],
+    [
+      'step run of a wrong type',
+      { jobs: [{ name: 'j', steps: [{ name: 's', run: 42 }] }] },
+      'jobs[0].steps[0].run: expected a command string',
+    ],
+    [
+      'empty argv',
+      { jobs: [{ name: 'j', steps: [{ name: 's', run: [] }] }] },
+      'jobs[0].steps[0].run: expected a non-empty array',
+    ],
+    [
+      'argv with a number',
+      { jobs: [{ name: 'j', steps: [{ name: 's', run: ['ls', 1] }] }] },
+      'jobs[0].steps[0].run[1]: expected a string',
+    ],
+    [
+      'blank command',
+      { jobs: [{ name: 'j', steps: [{ name: 's', run: '  ' }] }] },
+      'jobs[0].steps[0].run: expected a non-empty command',
+    ],
+    [
+      'duplicate step',
+      { jobs: [{ name: 'j', steps: [step, { name: 's', run: 'false' }] }] },
+      'jobs[0].steps[1].name: duplicate step name "s"',
+    ],
+    [
+      'typo in a step',
+      { jobs: [{ name: 'j', steps: [{ ...step, continue_on_error: true }] }] },
+      'jobs[0].steps[0].continue_on_error: unknown field',
+    ],
+    [
+      'bad continueOnError',
+      { jobs: [{ name: 'j', steps: [{ ...step, continueOnError: 'yes' }] }] },
+      'jobs[0].steps[0].continueOnError: expected true or false',
+    ],
+    ['schedule without cron', job({ schedules: [{}] }), 'jobs[0].schedules[0].cron: required'],
+    ['bad schedule id', job({ schedules: [{ id: 'a b', cron: '@daily' }] }), 'jobs[0].schedules[0].id: expected'],
+    [
+      'schedule id needed',
+      { jobs: [{ name: 'my job', steps: [step], schedules: [{ cron: '@daily' }] }] },
+      'jobs[0].schedules[0].id: required',
+    ],
+    [
+      'bad overlap policy',
+      job({ schedules: [{ cron: '@daily', overlapPolicy: 'queue' }] }),
+      'jobs[0].schedules[0].overlapPolicy: expected "skip" or "allow"',
+    ],
+    [
+      'duplicate job',
+      {
+        jobs: [
+          { name: 'j', steps: [step] },
+          { name: 'j', steps: [step] },
+        ],
+      },
+      'jobs[1].name: duplicate job name "j" (also jobs[0])',
+    ],
+    [
+      'duplicate schedule id',
+      {
+        jobs: [
+          { name: 'a', steps: [step], schedules: [{ id: 'x', cron: '@daily' }] },
+          { name: 'b', steps: [step], schedules: [{ id: 'x', cron: '@daily' }] },
+        ],
+      },
+      'jobs[1].schedules[0].id: duplicate schedule id "x" (also jobs[0].schedules[0].id)',
+    ],
+  ];
+  for (const [what, document, message] of cases) {
+    it(`rejects ${what} with the path of the field`, () => {
+      const text = typeof document === 'string' ? document : JSON.stringify(document);
+      expect(() => parseJobsConfig(text, 'jobs.json')).toThrow(message);
+      try {
+        parseJobsConfig(text, 'jobs.json');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ShellConfigError);
+      }
+    });
+  }
+
+  it('ignores comment fields', () => {
+    const config = parseJobsConfig(
+      JSON.stringify({ '//': 'top', jobs: [{ '//': 'job', name: 'j', steps: [{ '// why': 'x', ...step }] }] }),
+      'jobs.json',
+    );
+    expect(config.jobs).toHaveLength(1);
+  });
+});
+
+describe('chibitempo-shell (no server)', () => {
+  async function cli(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+    let stdout = '';
+    let stderr = '';
+    const code = await main(args, {
+      stdout: (t) => {
+        stdout += t;
+      },
+      stderr: (t) => {
+        stderr += t;
+      },
+    });
+    return { code, stdout, stderr };
+  }
+
+  it('validates a job file', async () => {
+    const ok = await cli('validate', '--config', join(PACKAGE_DIR, 'examples/jobs.json'));
+    expect(ok.code).toBe(EXIT.ok);
+    expect(ok.stdout).toContain('3 job(s)');
+    expect(ok.stdout).toContain('nightly-backup: 4 step(s), 1 schedule(s), queue shell');
+    const file = join(dir, 'bad.json');
+    writeFileSync(file, JSON.stringify({ jobs: [{ name: 'j', steps: [{ name: 's', run: 1 }] }] }));
+    const bad = await cli('validate', '-c', file);
+    expect(bad.code).toBe(EXIT.usage);
+    expect(bad.stderr).toContain(`${file}: jobs[0].steps[0].run: expected a command string`);
+    const missing = await cli('validate', '-c', join(dir, 'nope.json'));
+    expect(missing.code).toBe(EXIT.usage);
+    expect(missing.stderr).toContain('cannot read');
+  });
+
+  it('rejects invalid usage with exit code 2', async () => {
+    const cases: string[][] = [
+      [],
+      ['frobnicate'],
+      ['--bogus'],
+      ['start'],
+      ['start', 'a', 'b'],
+      ['validate', '--config', 'x', '--wait'],
+      ['run', '--config', join(PACKAGE_DIR, 'examples/jobs.json'), '--concurrency', '0'],
+      ['run', '--config', join(PACKAGE_DIR, 'examples/jobs.json'), '--lease', 'soon'],
+      ['start', 'j', '--input', '{nope'],
+      ['start', 'j', '--input', '[1]'],
+      ['start', 'j', '-e', 'NOEQUALS'],
+      ['start', 'j', '-e', '1BAD=x'],
+      ['start', 'j', '--timeout', '5s'],
+      ['start', 'nightly-backup', '--config', join(PACKAGE_DIR, 'examples/jobs.json'), '--input', '{"steps":[]}'],
+      ['start', 'no-such-job', '--config', join(PACKAGE_DIR, 'examples/jobs.json')],
+      ['start', 'health-check', '--config', join(PACKAGE_DIR, 'examples/jobs.json'), '-e', 'PATH=/tmp'],
+    ];
+    for (const args of cases) {
+      const result = await cli(...args);
+      expect(result.code, args.join(' ')).toBe(EXIT.usage);
+      expect(result.stderr, args.join(' ')).toMatch(/^chibitempo-shell: /);
+    }
+  });
+
+  it('prints help and version', async () => {
+    const help = await cli('--help');
+    expect(help.code).toBe(EXIT.ok);
+    expect(help.stdout).toContain('chibitempo-shell start <job>');
+    const version = await cli('--version');
+    expect(version.stdout).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
+  it('reports an unreachable server with exit code 3', async () => {
+    const result = await cli('start', 'j', '--url', 'http://127.0.0.1:9');
+    expect(result.code).toBe(EXIT.server);
+  });
+});
+
+describe('defineShellWorkflow', () => {
+  let h: Harness;
+  const savedToken = process.env['CHIBITEMPO_AUTH_TOKEN'];
+
+  beforeEach(() => {
+    h = createHarness();
+  });
+
+  afterEach(async () => {
+    await h.cleanup();
+    if (savedToken === undefined) {
+      delete process.env['CHIBITEMPO_AUTH_TOKEN'];
+    } else {
+      process.env['CHIBITEMPO_AUTH_TOKEN'] = savedToken;
+    }
+  });
+
+  it('runs the steps in order as durable steps with the run context in their environment', async () => {
+    process.env['CHIBITEMPO_AUTH_TOKEN'] = 'worker-secret';
+    const wf = defineShellWorkflow({
+      name: 'shell-env',
+      env: { LAYER: 'definition', FROM_DEF: 'd' },
+      inputEnv: ['LAYER'],
+      steps: [
+        {
+          name: 'show',
+          env: { LAYER: 'step' },
+          run: 'echo "$CHIBITEMPO_RUN_ID|$CHIBITEMPO_WORKFLOW|$CHIBITEMPO_STEP_KEY|$CHIBITEMPO_ATTEMPT|$CHIBITEMPO_IDEMPOTENCY_KEY"; echo "$LAYER $FROM_DEF token=$CHIBITEMPO_AUTH_TOKEN"',
+        },
+        { name: 'second', run: ['echo', 'two'] },
+      ],
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf, { env: { LAYER: 'input' } });
+    const output = (await handle.result()) as ShellWorkflowOutput;
+    expect(output.steps.map((s) => [s.name, s.ok, s.exitCode])).toEqual([
+      ['show', true, 0],
+      ['second', true, 0],
+    ]);
+    const steps = h.server.stepsOf(handle.id);
+    expect(steps.map((s) => s.key)).toEqual(['show', 'second']);
+    const recorded = steps[0]?.output as { stdoutTail: string; exitCode: number };
+    expect(recorded.exitCode).toBe(0);
+    expect(recorded.stdoutTail).toBe(`${handle.id}|shell-env|show|1|${handle.id}:show\ninput d token=\n`);
+    // Output lines are logged with the step name.
+    expect(h.logs.some((l) => l.message === 'two' && l.fields?.['step'] === 'second')).toBe(true);
+  });
+
+  it('takes only the environment variables listed in inputEnv from the input', async () => {
+    const strict = defineShellWorkflow({ name: 'shell-no-input-env', steps: [{ name: 'a', run: 'true' }] });
+    const listed = defineShellWorkflow({
+      name: 'shell-listed-env',
+      inputEnv: ['TARGET'],
+      steps: [{ name: 'a', run: 'echo "$TARGET"' }],
+    });
+    const any = defineShellWorkflow({
+      name: 'shell-any-env',
+      inputEnv: true,
+      steps: [{ name: 'a', run: 'echo "$X"' }],
+    });
+    h.startWorker([strict, listed, any]);
+    await expect((await h.client.start(strict, { env: { GIT_SSH_COMMAND: 'evil' } })).result()).rejects.toThrow(
+      'input.env.GIT_SSH_COMMAND: not allowed: this job takes no environment variables from its input',
+    );
+    await expect((await h.client.start(listed, { env: { PATH: '/tmp' } })).result()).rejects.toThrow(
+      'input.env.PATH: not allowed: this job takes only TARGET from its input',
+    );
+    const ok = await h.client.start(listed, { env: { TARGET: '/srv' } });
+    await ok.result();
+    expect(h.server.stepsOf(ok.id)[0]?.output).toMatchObject({ stdoutTail: '/srv\n' });
+    const anything = await h.client.start(any, { env: { X: 'y' } });
+    await anything.result();
+    expect(h.server.stepsOf(anything.id)[0]?.output).toMatchObject({ stdoutTail: 'y\n' });
+    // Nothing ran for the rejected inputs.
+    expect(h.server.callsOf('completeStep')).toHaveLength(2);
+    // Schedules are checked when the workflow is defined.
+    expect(() =>
+      defineShellWorkflow({
+        name: 'x',
+        steps: [{ name: 'a', run: 'true' }],
+        schedules: [{ id: 'x', cron: '@daily', input: { env: { EVIL: '1' } } }],
+      }),
+    ).toThrow('workflow "x": schedules[0].input.env.EVIL: not allowed');
+  });
+
+  it('retries a failing command and records the failure details', async () => {
+    const marker = join(dir, 'failed-once');
+    const wf = defineShellWorkflow({
+      name: 'shell-retry',
+      retry: { initialInterval: 50 },
+      steps: [
+        {
+          name: 'flaky',
+          run: `if [ ! -f "${marker}" ]; then touch "${marker}"; echo "not yet" >&2; exit 7; fi; echo done`,
+        },
+      ],
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await expect(handle.result()).resolves.toMatchObject({ steps: [{ name: 'flaky', ok: true }] });
+    const step = h.server.stepsOf(handle.id)[0];
+    expect(step?.attempts).toBe(2);
+    const failed = h.server.callsOf('failStep')[0]?.body as { error: { name: string; data: Record<string, unknown> } };
+    expect(failed.error.name).toBe('ShellCommandFailed');
+    expect(failed.error.data).toMatchObject({ exitCode: 7, stderrTail: 'not yet\n', timedOut: false });
+  });
+
+  it('fails the run when a step keeps failing, unless it may continue', async () => {
+    const wf = defineShellWorkflow({
+      name: 'shell-continue',
+      retry: { maxAttempts: 1 },
+      steps: [
+        { name: 'optional', run: 'exit 4', continueOnError: true },
+        { name: 'after', run: 'echo still here' },
+      ],
+    });
+    const strict = defineShellWorkflow({
+      name: 'shell-strict',
+      retry: { maxAttempts: 1 },
+      steps: [
+        { name: 'required', run: 'exit 5' },
+        { name: 'never', run: 'echo never' },
+      ],
+    });
+    h.startWorker([wf, strict]);
+    const output = (await (await h.client.start(wf)).result()) as ShellWorkflowOutput;
+    expect(output.steps).toEqual([
+      {
+        name: 'optional',
+        ok: false,
+        exitCode: 4,
+        durationMs: expect.any(Number),
+        error: 'ShellCommandFailed: command exited with code 4',
+      },
+      { name: 'after', ok: true, exitCode: 0, durationMs: expect.any(Number) },
+    ]);
+    const failing = await h.client.start(strict);
+    await expect(failing.result()).rejects.toThrow(/step "required" failed after 1 attempt\(s\): ShellCommandFailed/);
+    expect(h.server.stepsOf(failing.id).map((s) => s.key)).toEqual(['required']);
+  });
+
+  it('takes the steps from the input when it has no fixed ones', async () => {
+    const adhoc = defineShellWorkflow({ name: 'shell-adhoc' });
+    const fixed = defineShellWorkflow({ name: 'shell-fixed', steps: [{ name: 'a', run: 'true' }] });
+    h.startWorker([adhoc, fixed]);
+    const output = (await (
+      await h.client.start(adhoc, { steps: [{ name: 'x', run: ['echo', 'x'] }] })
+    ).result()) as ShellWorkflowOutput;
+    expect(output.steps.map((s) => s.name)).toEqual(['x']);
+    await expect((await h.client.start(adhoc)).result()).rejects.toThrow('input.steps: required');
+    await expect((await h.client.start(adhoc, { steps: [{ name: 'x', run: 1 }] } as never)).result()).rejects.toThrow(
+      'input.steps[0].run: expected a command string',
+    );
+    await expect((await h.client.start(fixed, { steps: [{ name: 'b', run: 'true' }] })).result()).rejects.toThrow(
+      'input.steps: not allowed',
+    );
+  });
+
+  it('stops the command when the run is cancelled', async () => {
+    const pidFile = join(dir, 'pid');
+    const wf = defineShellWorkflow({
+      name: 'shell-cancel',
+      killGracePeriod: '5s',
+      steps: [{ name: 'long', run: `sleep 30 & echo $! > "${pidFile}"; wait` }],
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').includes('\n'), 'the command to start');
+    await handle.cancel('enough');
+    await waitUntil(() => !alive(pidFrom(pidFile)), 'the command to be stopped');
+    expect(h.server.run(handle.id).status).toBe('cancelled');
+    // The interrupted attempt is not recorded as a failure.
+    expect(h.server.callsOf('failStep')).toHaveLength(0);
+  });
+
+  it('validates its options when defined', () => {
+    expect(() => defineShellWorkflow({ name: 'x', steps: [] })).toThrow(
+      'workflow "x": steps: expected at least one step',
+    );
+    expect(() =>
+      defineShellWorkflow({
+        name: 'x',
+        steps: [
+          { name: 'a', run: 'true' },
+          { name: 'a', run: 'true' },
+        ],
+      }),
+    ).toThrow('workflow "x": steps[1].name: duplicate step name "a"');
+    expect(() => defineShellWorkflow({ name: 'x', env: { 'A-B': '1' } })).toThrow(ShellConfigError);
+    expect(() => defineShellWorkflow({ name: 'x', killGracePeriod: 'later' })).toThrow('killGracePeriod');
+    expect(() => defineShellWorkflow({ name: 'x', outputTailBytes: -1 })).toThrow('outputTailBytes');
+    expect(() => defineShellWorkflow({ name: '', steps: [{ name: 'a', run: 'true' }] })).toThrow(RangeError);
+  });
+});
