@@ -24,6 +24,12 @@ fn main() -> ExitCode {
         Command::Backup { db, dest } => server::backup(&db, &dest).map(|()| {
             eprintln!("backup written to {}", dest.display());
         }),
+        Command::Restore { db, backup } => server::restore(&backup, &db).map(|kept| {
+            eprintln!("{} restored from {}", db.display(), backup.display());
+            if let Some(kept) = kept {
+                eprintln!("the previous database was kept as {}", kept.display());
+            }
+        }),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

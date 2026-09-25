@@ -592,3 +592,120 @@ async fn state_survives_sigkill_of_the_server_process() {
     let wal_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
     assert_eq!(wal_len, 0, "WAL checkpointed on graceful shutdown");
 }
+
+fn cli(args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_chibitempo"))
+        .args(args)
+        .output()
+        .expect("run chibitempo")
+}
+
+async fn start_runs(server: &Server, n: usize) {
+    for _ in 0..n {
+        let (status, _) = server
+            .http("POST", "/v1/runs", Some(&json!({ "workflow": "w" })))
+            .await
+            .expect("start");
+        assert_eq!(status, StatusCode::CREATED);
+    }
+}
+
+async fn pending_runs(server: &Server) -> i64 {
+    let (status, body) = server.http("GET", "/v1/stats", None).await.expect("stats");
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let stats: Value = serde_json::from_slice(&body).expect("json");
+    stats["runs"]["pending"].as_i64().expect("count")
+}
+
+/// Restoring after a crash: copying the backup over the database by hand
+/// would let SQLite replay the stale WAL onto it (corruption); `restore`
+/// removes it, and refuses to run while a server uses the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_after_a_crash_ignores_the_stale_wal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("r.db");
+    let backup = dir.path().join("r-backup.db");
+    let mut server = Server::spawn(&db);
+    server.wait_ready().await;
+    start_runs(&server, 30).await;
+    let out = cli(&[
+        "backup".as_ref(),
+        "--db".as_ref(),
+        db.as_os_str(),
+        backup.as_os_str(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    start_runs(&server, 30).await;
+
+    // A second server, and a restore, refuse a database in use.
+    let out = cli(&[
+        "restore".as_ref(),
+        "--db".as_ref(),
+        db.as_os_str(),
+        backup.as_os_str(),
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("in use"),
+        "{out:?}"
+    );
+    let mut second = Server::spawn(&db);
+    let exit = second.child.wait().expect("wait");
+    assert!(!exit.success(), "a second server must not start");
+
+    server.child.kill().expect("kill");
+    server.child.wait().expect("wait");
+    drop(server);
+    let wal = dir.path().join("r.db-wal");
+    assert!(
+        std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0),
+        "stale WAL left behind"
+    );
+
+    let out = cli(&[
+        "restore".as_ref(),
+        "--db".as_ref(),
+        db.as_os_str(),
+        backup.as_os_str(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!wal.exists());
+
+    let mut server = Server::spawn(&db);
+    server.wait_ready().await;
+    assert_eq!(pending_runs(&server).await, 30, "the backup's state");
+    start_runs(&server, 1).await;
+    drop(server);
+    assert_invariants(&db);
+    let conn = rusqlite::Connection::open(&db).expect("open");
+    let check: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .expect("integrity check");
+    assert_eq!(check, "ok");
+    // The replaced database was kept, complete.
+    let kept = rusqlite::Connection::open(dir.path().join("r.db.pre-restore")).expect("open");
+    let n: i64 = kept
+        .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(n, 60);
+
+    // A damaged backup is refused before anything is touched.
+    let garbage = dir.path().join("garbage.db");
+    std::fs::write(&garbage, b"not a database").expect("write");
+    let out = cli(&[
+        "restore".as_ref(),
+        "--db".as_ref(),
+        db.as_os_str(),
+        garbage.as_os_str(),
+    ]);
+    assert!(!out.status.success());
+    assert!(db.exists());
+}

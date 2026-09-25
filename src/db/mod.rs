@@ -38,6 +38,37 @@ const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 /// Pages written to the WAL before an automatic checkpoint.
 const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
 
+/// Takes the advisory lock that marks `db_path` as in use by a serving
+/// process, creating the file (and its directory) if needed. The lock is an
+/// `flock` on the database file itself, independent of SQLite's own (POSIX
+/// record) locks, and is held as long as the returned file stays open. A
+/// second server, and `chibitempo restore`, refuse to touch a locked
+/// database. File systems without `flock` support only get a warning.
+pub fn lock_database(db_path: &Path) -> anyhow::Result<std::fs::File> {
+    if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating directory {}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(db_path)
+        .with_context(|| format!("opening {}", db_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "database {} is in use by another chibitempo process",
+            db_path.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => {
+            tracing::warn!(error = %e, db = %db_path.display(), "could not lock the database file");
+        }
+    }
+    Ok(file)
+}
+
 /// Path of the write-ahead log belonging to `db_path`.
 pub fn wal_path(db_path: &Path) -> PathBuf {
     let mut name = db_path.as_os_str().to_owned();

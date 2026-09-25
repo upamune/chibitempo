@@ -186,6 +186,104 @@ pub fn backup(db: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Replaces `db` with the backup file `backup` (see `chibitempo restore`).
+/// Returns where the previous database was kept, if there was one.
+///
+/// Copying a backup over the database by hand is unsafe: after a crash the
+/// old `-wal` file is still there and SQLite replays its frames onto the
+/// restored file on the next open, corrupting it; and a file copied in by
+/// root is not writable by the (dynamic or container) user the server runs
+/// as.
+pub fn restore(backup: &Path, db: &Path) -> anyhow::Result<Option<std::path::PathBuf>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // 1. The backup must be a complete, known database.
+    {
+        let conn = rusqlite::Connection::open_with_flags(
+            backup,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening backup {}", backup.display()))?;
+        let check: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .with_context(|| format!("checking backup {}", backup.display()))?;
+        anyhow::ensure!(
+            check == "ok",
+            "backup {} is damaged: {check}",
+            backup.display()
+        );
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(
+            (1..=crate::db::SCHEMA_VERSION).contains(&version),
+            "{} is not a chibitempo database of a supported version (schema {version})",
+            backup.display()
+        );
+    }
+
+    // 2. No server may be using the database; hold its lock until done.
+    let existing = std::fs::metadata(db).ok();
+    let _lock = crate::db::lock_database(db)
+        .with_context(|| "stop the server before restoring".to_owned())?;
+    let dir = db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+
+    // 3. Copy to a temporary file next to the database, durable before use.
+    let mut tmp_name = db.as_os_str().to_owned();
+    tmp_name.push(".restore-tmp");
+    let tmp = std::path::PathBuf::from(tmp_name);
+    std::fs::copy(backup, &tmp).with_context(|| format!("copying to {}", tmp.display()))?;
+    let (uid, gid, mode) = match &existing {
+        Some(m) if m.len() > 0 => (m.uid(), m.gid(), m.mode() & 0o7777),
+        _ => {
+            let d = std::fs::metadata(dir)?;
+            (d.uid(), d.gid(), 0o600)
+        }
+    };
+    let copied = std::fs::metadata(&tmp)?;
+    if (copied.uid(), copied.gid()) != (uid, gid) {
+        std::os::unix::fs::chown(&tmp, Some(uid), Some(gid)).with_context(|| {
+            format!(
+                "giving {} to uid {uid} / gid {gid} (the owner of the database; run as root)",
+                tmp.display()
+            )
+        })?;
+    }
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+    std::fs::File::open(&tmp)?.sync_all()?;
+
+    // 4. Keep the old database (after folding in its WAL, so the kept copy is
+    //    complete), drop stale WAL / shared-memory files, swap in the copy.
+    let mut kept = None;
+    if existing.as_ref().is_some_and(|m| m.len() > 0) {
+        let conn = rusqlite::Connection::open(db)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        // Best effort: a damaged database cannot be checkpointed.
+        if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+            warn!(error = %e, "could not checkpoint the database being replaced");
+        }
+        drop(conn);
+        let mut name = db.as_os_str().to_owned();
+        name.push(".pre-restore");
+        let dest = std::path::PathBuf::from(name);
+        std::fs::rename(db, &dest)?;
+        kept = Some(dest);
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::remove_file(std::path::PathBuf::from(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    std::fs::rename(&tmp, db)?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(kept)
+}
+
 /// Performs `GET /readyz` against a running server with a tiny blocking
 /// HTTP/1.1 client (keeps the binary free of an HTTP client dependency).
 pub fn healthcheck(mut addr: SocketAddr, timeout: Duration) -> anyhow::Result<()> {

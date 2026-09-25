@@ -577,6 +577,22 @@ immediately. `shutdown()` then stops the timer loop, lets the writer drain its
 queue, runs `PRAGMA optimize`, and closes connections. Operations after
 `shutdown()` fail with `EngineError::Unavailable`.
 
+### 4.8 Database ownership, backup and restore
+
+* While an engine is open it holds an advisory `flock` on the database file
+  (independent of SQLite's own POSIX locks, released by `shutdown()` or when
+  the process dies). A second server on the same file refuses to start.
+* `chibitempo backup --db <db> <dest>` writes a consistent snapshot with
+  `VACUUM INTO`; safe while the server runs.
+* `chibitempo restore --db <db> <backup>` (server stopped): checks the backup
+  (`integrity_check`, known schema version), takes the database lock (refuses
+  while a server holds it), copies the backup next to the database with the
+  owner and mode of the file it replaces, checkpoints the old database and
+  keeps it as `<db>.pre-restore`, deletes `<db>-wal` / `<db>-shm`, and renames
+  the copy into place. Copying a backup over the file by hand is unsafe: a
+  `-wal` left by a crash is replayed onto the restored file and corrupts it,
+  and a root-owned copy is not writable by the service's user.
+
 ---------------------------------------------------------------------------
 
 ## 5. Error mapping

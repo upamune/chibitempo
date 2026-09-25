@@ -337,10 +337,10 @@ pub(crate) fn wake_run(tx: &mut Tx<'_>, run_id: &str) -> Result<()> {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .optional()?;
-    if let Some((status, queue)) = woken {
-        if status == RunStatus::Suspended.as_str() {
-            tx.notify_queue(&queue);
-        }
+    if let Some((status, queue)) = woken
+        && status == RunStatus::Suspended.as_str()
+    {
+        tx.notify_queue(&queue);
     }
     Ok(())
 }

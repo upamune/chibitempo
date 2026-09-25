@@ -15,7 +15,8 @@ build: ## Debug build of the server
 release: ## Optimized build (target/release/chibitempo)
 	$(CARGO) build --release
 
-static: ## Fully static musl build (needs musl-tools)
+static: ## Fully static musl build (needs musl-tools and `rustup target add x86_64-unknown-linux-musl`)
+	@! command -v rustup >/dev/null || rustup target list --installed | grep -qx '$(MUSL_TARGET)' || { echo "missing Rust target: run 'rustup target add $(MUSL_TARGET)'" >&2; exit 1; }
 	$(CARGO) build --release --target $(MUSL_TARGET)
 	@ls -l target/$(MUSL_TARGET)/release/chibitempo
 

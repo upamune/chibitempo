@@ -62,7 +62,7 @@ async fn execute(s: &Shared, task: Value) {
             };
             sum += out.as_u64().expect("u64");
         }
-        if n % SIGNAL_EVERY == 0 {
+        if n.is_multiple_of(SIGNAL_EVERY) {
             let st = match steps.get("go") {
                 Some(st) => st.clone(),
                 None => {

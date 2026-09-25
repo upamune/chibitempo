@@ -1,7 +1,17 @@
-# Template for running a TypeScript worker next to the server.
-# One instance per worker project, e.g. /opt/jobs/worker.ts:
+# Template for running a TypeScript worker next to the server, sandboxed.
+# One instance per worker project, installed in /opt/<name> and compiled to
+# JavaScript (Node cannot run worker.ts directly), e.g. /opt/jobs/worker.js:
 #
 #   sudo systemctl enable --now chibitempo-worker@jobs
+#
+# Workers run user workflow code and its npm dependencies on inputs that API
+# clients choose, so the unit runs them as an unprivileged dynamic user with a
+# read-only view of the system. Grant exactly what the jobs need with a
+# drop-in (`systemctl edit chibitempo-worker@jobs`), for example:
+#
+#   [Service]
+#   ReadWritePaths=/srv/backups
+#   BindReadOnlyPaths=/srv/data
 #
 # The SDK worker handles SIGTERM gracefully: it stops polling, lets running
 # steps finish (shutdownGraceMs, default 30s) and hands the rest back to the
@@ -15,13 +25,56 @@ Wants=chibitempo.service
 [Service]
 Type=exec
 WorkingDirectory=/opt/%i
-ExecStart=/usr/bin/env node --enable-source-maps worker.js
 Environment=CHIBITEMPO_URL=http://127.0.0.1:7777
-#Environment=CHIBITEMPO_TOKEN=...
+Environment=NODE_ENV=production
+# Auth token: put it in /etc/chibitempo/auth-token (mode 0600, root) and
+# uncomment the next two lines. systemd hands the file to the service as a
+# credential; the SDK reads CHIBITEMPO_AUTH_TOKEN, which is set only inside the
+# process (not in the unit, where `systemctl show` would reveal it).
+#LoadCredential=auth-token:/etc/chibitempo/auth-token
+#ExecStart=
+#ExecStart=/bin/sh -c 'CHIBITEMPO_AUTH_TOKEN="$(cat "$CREDENTIALS_DIRECTORY/auth-token")" exec /usr/bin/env node --enable-source-maps worker.js'
+ExecStart=/usr/bin/env node --enable-source-maps worker.js
 Restart=always
 RestartSec=2s
 TimeoutStopSec=45s
 KillMode=mixed
+
+# Scratch space the jobs may use (/var/lib/chibitempo-worker-<name>).
+StateDirectory=chibitempo-worker-%i
+StateDirectoryMode=0700
+
+# Resource guard rails; adjust to the jobs.
+MemoryHigh=384M
+MemoryMax=512M
+TasksMax=256
+
+# Hardening (V8 needs writable + executable memory, so no MemoryDenyWriteExecute).
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
 
 [Install]
 WantedBy=multi-user.target

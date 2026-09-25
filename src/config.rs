@@ -50,6 +50,18 @@ pub enum Command {
         /// Destination file (must not exist).
         dest: PathBuf,
     },
+    /// Replace the database with a backup. The server must be stopped. Checks
+    /// the backup, removes stale `-wal` / `-shm` files (which SQLite would
+    /// otherwise replay onto the restored file, corrupting it), keeps the
+    /// previous database as `<db>.pre-restore` and gives the restored file
+    /// the owner and mode of the one it replaces.
+    Restore {
+        /// Database file to replace.
+        #[arg(long, env = "CHIBITEMPO_DB", default_value = "chibitempo.db")]
+        db: PathBuf,
+        /// Backup written by `chibitempo backup`.
+        backup: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

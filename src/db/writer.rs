@@ -229,10 +229,11 @@ fn run_batch(conn: &Connection, batch: &mut Vec<Box<dyn Job>>, metrics: &Metrics
         Ok(succeeded) => (succeeded, exec(conn, "COMMIT").err().map(|e| e.to_string())),
         Err(e) => (0, Some(e.to_string())),
     };
-    if commit_error.is_some() && !conn.is_autocommit() {
-        if let Err(e) = exec(conn, "ROLLBACK") {
-            tracing::error!(error = %e, "rolling back a failed write transaction failed");
-        }
+    if commit_error.is_some()
+        && !conn.is_autocommit()
+        && let Err(e) = exec(conn, "ROLLBACK")
+    {
+        tracing::error!(error = %e, "rolling back a failed write transaction failed");
     }
     metrics.db_write_batches.inc();
     metrics

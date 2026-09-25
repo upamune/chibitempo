@@ -208,10 +208,10 @@ impl Inner {
         for run_id in &effects.finished_runs {
             self.run_waiters.notify(run_id);
         }
-        if let Some(at) = effects.timer_at {
-            if at < self.timer_next.load(Ordering::Acquire) {
-                self.timer_wake.notify_one();
-            }
+        if let Some(at) = effects.timer_at
+            && at < self.timer_next.load(Ordering::Acquire)
+        {
+            self.timer_wake.notify_one();
         }
         effects.apply_metrics(&self.metrics);
     }
@@ -457,6 +457,9 @@ fn raw(value: &Option<JsonValue>) -> Option<&str> {
 pub struct Engine {
     inner: Arc<Inner>,
     timer: Mutex<Option<JoinHandle<()>>>,
+    /// Advisory lock on the database file ([`db::lock_database`]), released
+    /// by [`Engine::shutdown`] (or when the engine is dropped).
+    db_lock: Mutex<Option<std::fs::File>>,
     timer_stop: watch::Sender<bool>,
     /// Held for the duration of [`Engine::shutdown`]; `true` once it completed.
     shutdown_done: tokio::sync::Mutex<bool>,
@@ -478,12 +481,14 @@ impl Engine {
         timers: bool,
     ) -> Result<Arc<Engine>> {
         let cfg = config.clone();
-        let (write_conn, read_conns) = tokio::task::spawn_blocking(move || {
+        let (db_lock, write_conn, read_conns) = tokio::task::spawn_blocking(move || {
+            // Before anything touches the database (migrations included).
+            let db_lock = db::lock_database(&cfg.db_path)?;
             let write_conn = db::open_write_connection(&cfg)?;
             let read_conns = (0..cfg.read_connections.max(1))
                 .map(|_| db::open_read_connection(&cfg))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            anyhow::Ok((write_conn, read_conns))
+            anyhow::Ok((db_lock, write_conn, read_conns))
         })
         .await
         .map_err(|e| EngineError::Internal(e.into()))??;
@@ -519,6 +524,7 @@ impl Engine {
         Ok(Arc::new(Engine {
             inner,
             timer: Mutex::new(timer),
+            db_lock: Mutex::new(Some(db_lock)),
             timer_stop,
             shutdown_done: tokio::sync::Mutex::new(false),
         }))
@@ -547,14 +553,18 @@ impl Engine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(timer) = timer {
-            if let Err(e) = timer.await {
-                tracing::warn!(error = %e, "timer loop ended abnormally");
-            }
+        if let Some(timer) = timer
+            && let Err(e) = timer.await
+        {
+            tracing::warn!(error = %e, "timer loop ended abnormally");
         }
         self.inner.closed.store(true, Ordering::Release);
         self.inner.readers.close();
         self.inner.writer.shutdown().await;
+        self.db_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         *done = true;
         tracing::info!("database closed");
     }
