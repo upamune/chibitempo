@@ -295,9 +295,20 @@ AI エージェントやスクリプトから使うことを前提に、次の�
   サーバーのエラー(RFC 9457 の problem)は `type` / `title` / `detail` / `run_id` などもそのまま含みます。
 - **安定した終了コード**(下表)。`run execute` / `run result` / `run wait` は run の結果も終了コードで返します。
 - JSON の引数(`--input`, `--metadata`, `--data`)はインライン、`@ファイル`、`-`(標準入力)のどれでもよく、送る前に検証します。
-  期間は `30s` / `5m` / `1h30m`(単位の無い数値はエラー)、時刻は RFC 3339 です。
-- 読み取り・待機・冪等な書き込みは、一時的な失敗(接続拒否、タイムアウト、408 / 429 / 502〜504)をバックオフ付きで再試行します。
+  CLI 自身が読み戻せない値(64 ビット浮動小数点数の範囲を超える数値、120 段より深い入れ子)は送らずに終了コード 2 にします。
+  期間は `ms` / `s` / `m` / `h` / `d`(小文字)の単位付きの整数だけで、`30s` / `5m` / `1h30m` のように組み合わせられます
+  (単位の無い数値、`5M`、`1.5h`、`1y` などはエラー)。時刻は RFC 3339 です。
+- 読み取り・待機・冪等な書き込みは、一時的な失敗(接続拒否、タイムアウト、408 / 429 / 502〜504)をバックオフ付きで再試行します
+  (待機の再試行は残り時間だけを要求します)。
   run の開始とシグナル送信は、冪等キーが無ければ、リクエストが届いていないことが確実なとき(接続拒否)だけ再試行します。
+- 成功は 2xx だけです。リダイレクトはたどらず(トークンが別の場所へ送られるため)、`--address` に指定すべき URL を示すエラー(終了コード 6)にします。
+- 注意すべき状況は stderr の `note:` 行で知らせます: その workflow / queue をポーリングしているワーカーがいない、
+  冪等キーで既存の run が返った(入力が違えばその旨)、run が別の名前のシグナルを待っている、など。
+- `chibitempo api` はレスポンスのボディをそのまま(整形だけして)出力するので、64 ビットを超える数値も変わりません。
+  ほかのコマンドの JSON 出力は 64 ビットの数値として読み直すため、それを超える整数や 17 桁を超える小数は丸められます。
+  `schedule update` は保存済みの `input` / `metadata` をバイト単位でそのまま送り返します。
+- テキスト出力では、サーバー由来の文字列(ワーカー ID、エラーメッセージなど)の制御文字をエスケープして表示します。
+  標準出力が閉じられたとき(`| head` など)は何も言わずに終了コード 0 で終わります。
   `--command-timeout` でコマンド全体の時間を制限できます。
 - `chibitempo guide` はエージェント向けのガイド(概念、全コマンドの例、JSON の形、落とし穴)を、
   `chibitempo commands --json` は clap の定義から生成したコマンド・オプションの一覧を出力します。
@@ -318,12 +329,13 @@ chibitempo run cancel <run-id> --reason 'wrong input'
 chibitempo run retry <run-id>                              # 失敗 / キャンセルした run を最後に完了したステップから再開
 chibitempo run cancel --workflow import --status pending --dry-run   # バッチ: 対象を確認してから --yes
 chibitempo schedule create nightly --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
-chibitempo schedule toggle nightly --pause --reason 'ディスク移行'
+chibitempo schedule pause nightly                          # 再開は schedule unpause(resume でも可)
 chibitempo worker list
 chibitempo api GET '/v1/runs?status=failed&limit=5'       # 任意のエンドポイントを叩く抜け道
 ```
 
-`runs` / `schedules` / `workers` のような複数形も使えます。オプションは名詞の後に置きます(`chibitempo run list -o json`)。
+`runs` / `schedules` / `workers` のような複数形も使えます。接続と出力のオプションは名詞の前後どちらにも置けます
+(`chibitempo run list -o json` も `chibitempo -o json run list` も同じ)。ただし `serve` などサーバー側のコマンドの前には置けません。
 
 | 終了コード | 意味 |
 |---|---|
@@ -333,7 +345,7 @@ chibitempo api GET '/v1/runs?status=failed&limit=5'       # 任意のエンド�
 | 3 | 見つからない(404) |
 | 4 | 競合(409: `invalid_state` / `lease_lost` / `step_conflict` / `idempotency_conflict`、`schedule create` で既に存在する) |
 | 5 | 認証エラー(401 / 403) |
-| 6 | サーバー・通信のエラー(5xx、408、429、接続拒否、タイムアウト) |
+| 6 | サーバー・通信のエラー(5xx、408、429、リダイレクト、接続拒否、タイムアウト)。コード `response_unreadable` は書き込み自体は成功しているので繰り返さないこと |
 | 124 | 待機または `--command-timeout` が先に終わった(run は動き続けている) |
 
 JSON のラッパー: `run start` / `schedule trigger` は `{run, created, dashboard_url}`、`run wait` は `{runs, missing, pending}`、
@@ -355,12 +367,17 @@ JSON のラッパー: `run start` / `schedule trigger` は `{run, created, dashb
 | `--color` | `CHIBITEMPO_COLOR` | `auto`(`NO_COLOR` を尊重) |
 
 環境変数は SDK や `chibitempo-shell` と共通です。トークンは出力にもエラーにも表示しません(`--token` はプロセス一覧から見えるので `--token-file` を推奨)。
-接続先を名前で切り替えるには `chibitempo env set prod --url https://jobs.example.com --token-file /etc/chibitempo/token` のように登録し、
+接続先を名前で切り替えるには `chibitempo env set prod --url http://10.0.0.5:7777 --token-file /etc/chibitempo/token` のように登録し、
 `--env prod`(または `CHIBITEMPO_ENV=prod`)で使います。設定は `~/.config/chibitempo/cli.json`(`CHIBITEMPO_CONFIG_FILE` で変更可、モード 0600)に保存され、
 トークンそのものは `--token` を明示したときだけ保存します。優先順位はフラグ、`--env`、環境変数の順です。
 
+トークンはそれを設定したサーバーにだけ送ります。名前付き環境のトークンはその環境の URL に、`CHIBITEMPO_AUTH_TOKEN(_FILE)` は `CHIBITEMPO_URL`
+(未設定なら `http://127.0.0.1:7777`)にだけ送り、`--address` で別のサーバーを指したときは、コマンドラインに `--token` / `--token-file` が無い限り送りません
+(401 になったときはエラーの `hint` が理由と対処を示します)。ループバック以外のホストへ平文の `http://` でトークンを送るときは、stderr に警告を 1 行出します。
+
 HTTPS(TLS 終端のリバースプロキシの後ろのサーバー)に接続するには `cargo build --release --features tls` でビルドしてください。
-既定のビルドは平文の HTTP だけです(TLS を入れるとバイナリが約 1.4 MB 増えるため。静的リンクのビルドでも使えます)。
+既定のビルドと Docker イメージは平文の HTTP だけです(TLS を入れるとバイナリが約 1.4 MB 増えるため。静的リンクのビルドでも使えます)。
+GitHub のリリースで配布する静的バイナリ([deploy/github-workflows/release.yml](deploy/github-workflows/release.yml))は `--features tls` 付きでビルドしています。
 `localhost` は名前解決せずにループバックアドレスへ接続します。それ以外のホスト名は OS の名前解決を使うので、
 静的リンク版を NSS の無い環境(Docker イメージの中など)で使うときは IP アドレスか `localhost` を指定してください。
 
@@ -378,11 +395,11 @@ HTTPS(TLS 終端のリバースプロキシの後ろのサーバー)に接続す
 | `temporal workflow result -w ID` | `chibitempo run result <run-id>` |
 | `temporal workflow trace -w ID` | `chibitempo run trace <run-id>` |
 | `temporal workflow signal -w ID --name N --input '{...}'` | `chibitempo run signal <run-id> --name N -i '{...}'` |
-| `temporal workflow cancel` / `terminate` | `chibitempo run cancel`(即座に止まる。terminate に相当) |
+| `temporal workflow cancel` / `terminate` | `chibitempo run cancel`(即座に止まる。terminate に相当。`run terminate` でも可) |
 | `temporal workflow reset` | `chibitempo run retry`(失敗したステップから再開) |
 | `temporal workflow delete` | `chibitempo run delete` |
 | `temporal workflow cancel --query '...' --yes`(バッチ) | `chibitempo run cancel --status ... --workflow ... --yes`(`retry` / `delete` も同様) |
-| `temporal schedule create / update / describe / list / delete / toggle / trigger` | `chibitempo schedule ...`(同名。`upsert` もある) |
+| `temporal schedule create / update / describe / list / delete / toggle / trigger` | `chibitempo schedule ...`(同名。`upsert` と、toggle の代わりの `pause` / `unpause` もある) |
 | `temporal task-queue describe`(ポーラー) | `chibitempo worker list` |
 | `temporal operator cluster health` | `chibitempo server status` |
 | `temporal env set / get / list / delete` | `chibitempo env set / get / list / delete` |

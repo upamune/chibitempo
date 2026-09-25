@@ -23,11 +23,13 @@ jobs:
           toolchain: stable
       # Embeds the dependency list so scanners can audit the released binary.
       - run: cargo install --locked cargo-auditable --version 0.7.6
-      - name: Build (static glibc, see Dockerfile)
+      # With `tls`: the released CLI reaches servers behind an HTTPS reverse
+      # proxy (the default build and the Docker image speak plain HTTP only).
+      - name: Build (static glibc, see Dockerfile; with TLS for the client)
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
-          cargo auditable build --release --locked --target x86_64-unknown-linux-gnu
+          cargo auditable build --release --locked --features tls --target x86_64-unknown-linux-gnu
           bin=target/x86_64-unknown-linux-gnu/release/chibitempo
           if readelf --program-headers "$bin" | grep -q INTERP || readelf --dynamic "$bin" | grep -q NEEDED; then
             echo "not statically linked" >&2
