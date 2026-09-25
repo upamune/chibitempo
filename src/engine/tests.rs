@@ -2286,6 +2286,48 @@ async fn maintenance_pass_runs_optimize() {
     assert!(next <= h.now() + 30_000);
 }
 
+/// `EXPLAIN QUERY PLAN` details of `sql` (on the writer: explaining an
+/// UPDATE / DELETE needs a writable connection).
+async fn query_plan(h: &Harness, sql: String) -> String {
+    h.engine
+        .inner
+        .write(move |tx| {
+            let mut stmt = tx.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
+            let details = stmt
+                .query_map(rusqlite::params_from_iter(nulls), |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(details.join("\n"))
+        })
+        .await
+        .expect("explain")
+}
+
+#[tokio::test]
+async fn list_runs_queries_use_their_indexes() {
+    let h = manual().await;
+    let cases: [(&[&str], &str); 9] = [
+        (&[], "sqlite_autoindex_runs_1"),
+        (&["id < ?"], "sqlite_autoindex_runs_1"),
+        (&["status = ?"], "runs_status (status=?)"),
+        (&["status = ?", "id < ?"], "runs_status (status=? AND id<?)"),
+        (&["workflow = ?"], "runs_workflow (workflow=?)"),
+        (&["workflow = ?", "id < ?"], "runs_workflow (workflow=? AND id<?)"),
+        (&["queue = ?", "id < ?"], "runs_queue (queue=? AND id<?)"),
+        (&["schedule_id = ?"], "runs_schedule (schedule_id=?)"),
+        (&["parent_run_id = ?"], "runs_parent (parent_run_id=?)"),
+    ];
+    for (conditions, expected) in cases {
+        let sql = reads::list_runs_sql(conditions);
+        let plan = query_plan(&h, sql.clone()).await;
+        assert!(plan.contains(expected), "{sql}\n{plan}");
+        // Rows come out of the index already in `id DESC` order.
+        assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+    }
+}
+
 #[tokio::test]
 async fn hot_queries_use_their_indexes() {
     let h = manual().await;
@@ -2307,22 +2349,7 @@ async fn hot_queries_use_their_indexes() {
         (runs::ACTIVE_DESCENDANTS_SQL, &["runs_parent"]),
     ];
     for (sql, expected) in cases {
-        let plan = h
-            .engine
-            .inner
-            // The writer: EXPLAIN of an UPDATE / DELETE needs a writable connection.
-            .write(move |tx| {
-                let mut stmt = tx.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
-                let details = stmt
-                    .query_map(rusqlite::params_from_iter(nulls), |row| {
-                        row.get::<_, String>(3)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(details.join("\n"))
-            })
-            .await
-            .expect("explain");
+        let plan = query_plan(&h, sql.to_owned()).await;
         for index in expected {
             assert!(plan.contains(index), "{sql}\n{plan}");
         }
@@ -2335,5 +2362,9 @@ async fn hot_queries_use_their_indexes() {
             !plan.lines().any(|l| l.trim() == "SCAN runs"),
             "full table scan: {sql}\n{plan}"
         );
+        // The statistics scan every run: they must stream, not sort.
+        if sql == reads::RUN_COUNTS_SQL || sql == reads::WORKFLOW_COUNTS_SQL {
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+        }
     }
 }

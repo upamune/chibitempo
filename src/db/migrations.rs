@@ -114,6 +114,10 @@ CREATE TABLE schedules (
 ) STRICT;
 CREATE INDEX schedules_due ON schedules(next_fire_at) WHERE next_fire_at IS NOT NULL;
 "#,
+    // 2: listing runs by queue walks that queue only instead of every run.
+    r#"
+CREATE INDEX runs_queue ON runs(queue, id);
+"#,
 ];
 
 /// Schema version of a fully migrated database.
