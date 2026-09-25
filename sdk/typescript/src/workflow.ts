@@ -63,9 +63,9 @@ export interface InvokeOptions {
  * Workflow code outside steps runs again on every execution and therefore
  * must be deterministic with respect to the step keys it produces.
  *
- * Results are handed to workflow code in the order in which they first
- * became available (by the server's completion time), on the first execution
- * and on every replay, so code that races operations (`Promise.race`) or
+ * Results are handed to workflow code in the order in which the server
+ * resolved the steps (`Step.seq`), on the first execution and on every
+ * replay, so code that races operations (`Promise.race`) or
  * continues per item as results come in (`Promise.all` over items with
  * follow-up steps) takes the same path each time. Code between operations
  * must not wait for timers or I/O outside steps for this to hold.

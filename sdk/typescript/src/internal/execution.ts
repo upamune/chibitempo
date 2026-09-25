@@ -8,6 +8,7 @@ import {
   SerializationError,
   SignalTimeoutError,
   StepFailedError,
+  StepOutputTooLargeError,
   StepTimeoutError,
   serializeError,
   WorkerShutdownError,
@@ -54,12 +55,14 @@ export interface ExecutionOptions {
 
 /**
  * Position of a step result in the order in which workflow code observes
- * results: the step's `completed_at` (server clock, milliseconds), then its
- * key. See "Result order" on {@link Execution}.
+ * results. See "Result order" on {@link Execution}.
  */
 export interface Order {
-  readonly at: number;
-  readonly key: string;
+  /**
+   * The step's `seq`: its position in the order in which the server resolved
+   * the run's steps (`Infinity` if the server did not report one).
+   */
+  readonly seq: number;
   /** `true` for results of calls made in this execution (as opposed to recorded ones). */
   readonly live: boolean;
 }
@@ -152,23 +155,33 @@ const IDLE_SETTLE_ROUNDS = 2;
  * react to whichever finishes first (`Promise.race`, `Promise.all` over items
  * whose follow-up steps get automatic `#n` keys). To make such code take the
  * same path on every execution, results are handed to workflow code one at a
- * time in {@link Order} (`completed_at`, then step key) rather than in call
- * order, on the first execution and on replays alike:
+ * time in the order in which the server resolved the steps rather than in
+ * call order, on the first execution and on replays alike. That order is
+ * `Step.seq`: a per-run counter (1, 2, 3, …) assigned in the transaction that
+ * resolves a step, so it does not depend on the server's clock.
  *
- * - Results of recorded steps are queued and released in that order, one per
+ * - Results of recorded steps are queued and released in `seq` order, one per
  *   macrotask, so that workflow code can react to each (and issue the calls
  *   that follow from it) before the next one is released.
- * - Results of calls made in this execution carry the `completed_at` the
- *   server returned, which is not earlier than any recorded one. Such a
- *   result is held back until every API call that was already in flight when
- *   it arrived has finished, because the server may have completed those
- *   first (responses can arrive out of order).
- * - A `signal` or `invoke` step can be resolved by the server while the run is
- *   leased. Before a result of this execution is released, blocked signal and
- *   child waits are re-read, and any that resolved earlier are released first,
- *   exactly as a later replay will order them.
+ * - Results of calls made in this execution carry the `seq` the server
+ *   returned. As the numbers have no gaps, the execution knows whether it has
+ *   seen every step resolved before such a result. If it has, the result is
+ *   released right away. If not, the missing ones were resolved by a call
+ *   whose response has not arrived yet, or by the server itself, and:
+ *   - the result is held back until every API call that was already in
+ *     flight when it arrived has finished (responses can arrive out of
+ *     order, and only a response tells its step's `seq`);
+ *   - then blocked `signal` / `invoke` waits are re-read (the call that
+ *     created them is idempotent): a signal or child run may have resolved
+ *     one while the run is leased, which nothing else would reveal. Those
+ *     that resolved earlier are released first, exactly as a later replay
+ *     will order them.
+ *   Calls started after a result arrived cannot resolve earlier than it.
  *
- * This relies on the server's clock not going backwards.
+ * A step the server resolved during this lease that workflow code has not
+ * reached yet (a recorded wait it awaits only later) stays unknown; the gap
+ * it leaves only costs each later live result the wait for earlier calls
+ * and a re-read.
  */
 export class Execution {
   readonly runId: string;
@@ -187,6 +200,10 @@ export class Execution {
   private readonly steps = new Map<string, Step>();
   /** The step objects of the task (to tell recorded results from results of this execution). */
   private readonly recordedSteps: WeakSet<Step>;
+  /** Every step `seq` in `1..seqPrefix` has been seen (task steps and responses). */
+  private seqPrefix = 0;
+  /** Seen `seq` numbers above `seqPrefix + 1`. */
+  private readonly seqsAhead = new Set<number>();
   /** Per base key: how many times it has been used in this execution. */
   private readonly keyCounts = new Map<string, number>();
   /** Every final step key handed out in this execution. */
@@ -251,6 +268,7 @@ export class Execution {
     this.serverTimeMs = Date.parse(options.task.server_time);
     for (const step of options.task.steps) {
       this.steps.set(step.key, step);
+      this.noteSeq(step);
     }
     this.recordedSteps = new WeakSet(options.task.steps);
     this.resolvedRecorded = options.task.steps.filter((s) => isResolved(s)).length;
@@ -509,8 +527,34 @@ export class Execution {
 
   /** Where the result of `step` goes in the order results are handed to workflow code. */
   private orderOf(step: Step): Order {
-    const at = Date.parse(step.completed_at ?? step.updated_at);
-    return { at: Number.isNaN(at) ? 0 : at, key: step.key, live: !this.recordedSteps.has(step) };
+    // A resolved step always has a `seq`; should one be missing (a server
+    // predating it), the result goes last and is treated as having a gap
+    // before it, i.e. it is held back and blocked waits are re-read.
+    return { seq: step.seq ?? Number.POSITIVE_INFINITY, live: !this.recordedSteps.has(step) };
+  }
+
+  /** Records that the step with `step.seq` is known to this execution. */
+  private noteSeq(step: Step): void {
+    const seq = step.seq;
+    if (seq === null || seq === undefined || seq <= this.seqPrefix) {
+      return;
+    }
+    if (seq !== this.seqPrefix + 1) {
+      this.seqsAhead.add(seq);
+      return;
+    }
+    this.seqPrefix = seq;
+    while (this.seqsAhead.delete(this.seqPrefix + 1)) {
+      this.seqPrefix++;
+    }
+  }
+
+  /**
+   * `true` if a step resolved before the one at `order` may be unknown to
+   * this execution (see "Result order" on {@link Execution}).
+   */
+  private hasGapBefore(order: Order): boolean {
+    return this.seqPrefix < order.seq - 1;
   }
 
   /**
@@ -525,6 +569,7 @@ export class Execution {
     wait?: { readonly refresh: () => Promise<Step>; readonly timeoutMs?: number | undefined },
   ): Resolution<T> {
     this.steps.set(step.key, step);
+    this.noteSeq(step);
     if (step.kind !== expected) {
       return this.kindMismatch(step.key, step.kind, expected);
     }
@@ -604,10 +649,15 @@ export class Execution {
         }),
       );
     } catch (err) {
-      // The output was rejected (e.g. larger than the server's body limit):
-      // retrying would produce the same output, so fail the step for good.
+      // The output was rejected: too large (for the body limit or the run's
+      // history limit) or invalid. Retrying would produce the same output,
+      // so fail the step for good.
       if (isRejectedBody(err)) {
-        return this.reportStepFailure<T>(stepKey, attempt, err, policy, true);
+        const error =
+          err.status === 413
+            ? new StepOutputTooLargeError(stepKey, err.problem?.detail ?? err.message, { cause: err })
+            : err;
+        return this.reportStepFailure<T>(stepKey, attempt, error, policy, true);
       }
       throw err;
     }
@@ -897,6 +947,7 @@ export class Execution {
           next.order.live &&
           this.externalWaits.size > 0 &&
           this.state === 'running' &&
+          this.hasGapBefore(next.order) &&
           (next.n > this.refreshed.upTo || this.refreshed.generation !== this.externalGeneration)
         ) {
           // A signal or child run may have resolved a blocked step before this
@@ -919,7 +970,7 @@ export class Execution {
 
   /** `true` if `delivery` is a live result that must wait for an earlier API call to finish. */
   private isHeldBack(delivery: Delivery): boolean {
-    if (!delivery.order.live) {
+    if (!delivery.order.live || !this.hasGapBefore(delivery.order)) {
       return false;
     }
     for (const id of this.callsInFlight) {
@@ -1155,7 +1206,7 @@ export class Execution {
   }
 }
 
-/** A binary min-heap of {@link Delivery} by {@link Order}. Exported for tests. */
+/** A binary min-heap of {@link Delivery} by {@link Order} (then enqueue order). Exported for tests. */
 export class DeliveryQueue {
   private readonly heap: Delivery[] = [];
 
@@ -1219,7 +1270,7 @@ export class DeliveryQueue {
 }
 
 function before(a: Delivery, b: Delivery): boolean {
-  return a.order.at < b.order.at || (a.order.at === b.order.at && a.order.key < b.order.key);
+  return a.order.seq < b.order.seq || (a.order.seq === b.order.seq && a.n < b.n);
 }
 
 /** `true` for steps whose outcome is final (replayed without any work). */
@@ -1228,7 +1279,7 @@ function isResolved(step: Step): boolean {
 }
 
 /** `true` if the server rejected a request body as invalid or too large. */
-function isRejectedBody(err: unknown): boolean {
+function isRejectedBody(err: unknown): err is ApiError {
   return err instanceof ApiError && (err.status === 400 || err.status === 413);
 }
 

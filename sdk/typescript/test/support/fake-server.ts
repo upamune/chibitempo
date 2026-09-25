@@ -45,6 +45,8 @@ interface FakeRun {
   updated_at: number;
   started_at: number | null;
   completed_at: number | null;
+  /** Last step resolution number handed out (`runs.step_seq`). */
+  step_seq: number;
 }
 
 interface FakeStep {
@@ -60,6 +62,7 @@ interface FakeStep {
   created_at: number;
   updated_at: number;
   completed_at: number | null;
+  seq: number | null;
 }
 
 interface FakeSignal {
@@ -104,6 +107,7 @@ class HttpError extends Error {
 }
 
 const TERMINAL: ReadonlySet<RunStatus> = new Set(['completed', 'failed', 'cancelled']);
+const RESOLVED: ReadonlySet<StepStatus> = new Set(['completed', 'failed', 'timed_out']);
 
 /** The fake server. Use {@link FakeServer.fetch} as the client's `fetch`. */
 export class FakeServer {
@@ -129,6 +133,17 @@ export class FakeServer {
   readonly active = new Map<string, number>();
   /** The most requests of one operation handled at the same time. */
   readonly maxActive = new Map<string, number>();
+  /**
+   * Added to the time the fake records on steps (`created_at`, `updated_at`,
+   * `completed_at`); set it to a negative value to simulate a server clock
+   * that steps backwards.
+   */
+  stepClockOffsetMs = 0;
+  /**
+   * `completeStep` is rejected with `413 payload_too_large` when it would grow
+   * the run's step history beyond this (like `--max-history-bytes`).
+   */
+  maxHistoryBytes = Number.POSITIVE_INFINITY;
   private readonly faults: Array<{ op: string; fault: Fault; remaining: number }> = [];
   private readonly listeners = new Set<() => void>();
   private seq = 0;
@@ -204,6 +219,7 @@ export class FakeServer {
       updated_at: now,
       started_at: null,
       completed_at: null,
+      step_seq: 0,
       ...extra,
     };
     this.runs.set(run.id, run);
@@ -214,19 +230,28 @@ export class FakeServer {
 
   /** Records a step as completed directly (simulates another execution winning). */
   completeStepDirect(runId: string, key: string, output: Json): void {
-    const now = Date.now();
     const steps = this.stepsOf(runId);
     const existing = steps.find((s) => s.key === key);
     if (existing) {
-      Object.assign(existing, { status: 'completed', output, attempts: existing.attempts + 1, updated_at: now });
+      this.resolve(runId, existing, { status: 'completed', output, attempts: existing.attempts + 1 });
     } else {
-      steps.push(this.newStep(key, 'run', 'completed', { attempts: 1, output, completed_at: now }));
+      steps.push(this.resolve(runId, this.newStep(key, 'run', 'completed'), { attempts: 1, output }));
     }
   }
 
-  /** Inserts a recorded step directly. */
+  /**
+   * Inserts a recorded step directly. A resolved step without an explicit
+   * `seq` takes the run's next one.
+   */
   addStep(runId: string, step: Partial<FakeStep> & Pick<FakeStep, 'key' | 'kind' | 'status'>): void {
-    this.stepsOf(runId).push({ ...this.newStep(step.key, step.kind, step.status), ...step });
+    const created = { ...this.newStep(step.key, step.kind, step.status), ...step };
+    const run = this.runs.get(runId);
+    if (created.seq === null && RESOLVED.has(created.status)) {
+      created.seq = run ? ++run.step_seq : null;
+    } else if (run && created.seq !== null) {
+      run.step_seq = Math.max(run.step_seq, created.seq);
+    }
+    this.stepsOf(runId).push(created);
   }
 
   /** Resolves when `predicate` holds (checked after every state change and every 10 ms). */
@@ -502,10 +527,14 @@ export class FakeServer {
     if (run.status !== 'failed' && run.status !== 'cancelled') {
       throw new HttpError(409, 'invalid_state', `run is ${run.status}`);
     }
-    this.steps.set(
-      runId,
-      this.stepsOf(runId).filter((s) => s.status !== 'failed'),
-    );
+    const kept = this.stepsOf(runId).filter((s) => s.status !== 'failed');
+    this.steps.set(runId, kept);
+    // Close the gaps in `seq`, keeping the order (like the real server).
+    const resolved = kept.filter((s) => s.seq !== null).sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0));
+    resolved.forEach((s, i) => {
+      s.seq = i + 1;
+    });
+    run.step_seq = resolved.length;
     const now = Date.now();
     Object.assign(run, {
       status: 'pending',
@@ -543,8 +572,7 @@ export class FakeServer {
     };
     this.signals.push(signal);
     if (waiting) {
-      const now = Date.now();
-      Object.assign(waiting, { status: 'completed', output: payload, completed_at: now, updated_at: now });
+      this.resolve(runId, waiting, { status: 'completed', output: payload });
       this.wake(run);
     }
     this.notify();
@@ -674,14 +702,19 @@ export class FakeServer {
         started_at: run.started_at ?? now,
         updated_at: now,
       });
-      for (const step of this.stepsOf(run.id)) {
-        if (step.status === 'waiting' && step.wake_at !== null && step.wake_at <= now) {
-          if (step.kind === 'sleep') {
-            Object.assign(step, { status: 'completed', completed_at: now, updated_at: now });
-          } else if (step.kind === 'signal') {
-            Object.assign(step, { status: 'timed_out', completed_at: now, updated_at: now });
-          }
-        }
+      // Due timers resolve in (wake_at, creation) order.
+      const due = this.stepsOf(run.id)
+        .map((step, index) => ({ step, index }))
+        .filter(
+          ({ step }) =>
+            step.status === 'waiting' &&
+            (step.kind === 'sleep' || step.kind === 'signal') &&
+            step.wake_at !== null &&
+            step.wake_at <= now,
+        )
+        .sort((x, y) => (x.step.wake_at ?? 0) - (y.step.wake_at ?? 0) || x.index - y.index);
+      for (const { step } of due) {
+        this.resolve(run.id, step, { status: step.kind === 'sleep' ? 'completed' : 'timed_out' });
       }
       tasks.push({
         run: this.toRun(run),
@@ -735,13 +768,19 @@ export class FakeServer {
   private opCompleteStep(runId: string, body: Record<string, unknown>): { status: number; body: unknown } {
     this.leaseCheck(runId, body);
     const key = body['key'] as string;
-    const now = Date.now();
     const step = this.findStep(runId, key);
+    if (step?.status !== 'completed') {
+      const size = (s: { key: string; output?: Json; error?: Json }): number =>
+        256 + Buffer.byteLength(s.key) + jsonBytes(s.output) + jsonBytes(s.error);
+      const history = this.stepsOf(runId).reduce((sum, s) => sum + size(s), 0);
+      if (history + size({ key, output: body['output'] }) > this.maxHistoryBytes) {
+        throw new HttpError(413, 'payload_too_large', `step ${key}: the run's step history would exceed its limit`);
+      }
+    }
     if (!step) {
-      const created = this.newStep(key, 'run', 'completed', {
+      const created = this.resolve(runId, this.newStep(key, 'run', 'completed'), {
         attempts: 1,
         output: body['output'] ?? null,
-        completed_at: now,
       });
       this.stepsOf(runId).push(created);
       return ok(toStep(created));
@@ -753,14 +792,12 @@ export class FakeServer {
       throw new HttpError(409, 'invalid_state', `step ${key} failed`);
     }
     if (step.status === 'retrying') {
-      Object.assign(step, {
+      this.resolve(runId, step, {
         status: 'completed',
         attempts: step.attempts + 1,
         output: body['output'] ?? null,
         error: null,
         wake_at: null,
-        completed_at: now,
-        updated_at: now,
       });
     }
     return ok(toStep(step));
@@ -790,7 +827,7 @@ export class FakeServer {
     if (delay !== undefined && delay !== null) {
       Object.assign(step, { status: 'retrying', wake_at: now + delay });
     } else {
-      Object.assign(step, { status: 'failed', wake_at: null, completed_at: now });
+      this.resolve(runId, step, { status: 'failed', wake_at: null });
     }
     return ok(toStep(step));
   }
@@ -809,7 +846,7 @@ export class FakeServer {
     const wake = body['until'] != null ? Date.parse(body['until'] as string) : now + (body['duration_ms'] as number);
     const step =
       wake <= now
-        ? this.newStep(key, 'sleep', 'completed', { completed_at: now })
+        ? this.resolve(runId, this.newStep(key, 'sleep', 'completed'), { wake_at: wake })
         : this.newStep(key, 'sleep', 'waiting', { wake_at: wake });
     this.stepsOf(runId).push(step);
     return ok(toStep(step));
@@ -831,7 +868,9 @@ export class FakeServer {
     let step: FakeStep;
     if (buffered) {
       buffered.consumed_by_step = key;
-      step = this.newStep(key, 'signal', 'completed', { signal: name, output: buffered.payload, completed_at: now });
+      step = this.resolve(runId, this.newStep(key, 'signal', 'completed', { signal: name }), {
+        output: buffered.payload,
+      });
     } else {
       const timeout = body['timeout_ms'] as number | undefined;
       step = this.newStep(key, 'signal', 'waiting', {
@@ -1037,19 +1076,16 @@ export class FakeServer {
     if (!parent || !step || step.status !== 'waiting') {
       return;
     }
-    const now = Date.now();
     if (child.status === 'completed') {
-      Object.assign(step, { status: 'completed', output: child.output, completed_at: now, updated_at: now });
+      this.resolve(parent.id, step, { status: 'completed', output: child.output });
     } else {
-      Object.assign(step, {
+      this.resolve(parent.id, step, {
         status: 'failed',
         error: {
           name: child.status === 'cancelled' ? 'ChildRunCancelled' : 'ChildRunFailed',
           message: `child run ${child.id} ${child.status}`,
           data: { child_run_id: child.id, error: child.error },
         },
-        completed_at: now,
-        updated_at: now,
       });
     }
     if (!TERMINAL.has(parent.status)) {
@@ -1069,8 +1105,27 @@ export class FakeServer {
     return this.stepsOf(runId).find((s) => s.key === key);
   }
 
+  /** The time recorded on steps (see {@link stepClockOffsetMs}). */
+  private now(): number {
+    return Date.now() + this.stepClockOffsetMs;
+  }
+
+  /**
+   * Applies `patch` to a step that becomes resolved and gives it the run's
+   * next `seq` (like the real server, in the same "transaction").
+   */
+  private resolve(runId: string, step: FakeStep, patch: Partial<FakeStep>): FakeStep {
+    const now = this.now();
+    const run = this.runs.get(runId);
+    Object.assign(step, { completed_at: now, updated_at: now }, patch);
+    if (step.seq === null) {
+      step.seq = run ? ++run.step_seq : null;
+    }
+    return step;
+  }
+
   private newStep(key: string, kind: StepKind, status: StepStatus, extra: Partial<FakeStep> = {}): FakeStep {
-    const now = Date.now();
+    const now = this.now();
     return {
       key,
       kind,
@@ -1084,6 +1139,7 @@ export class FakeServer {
       created_at: now,
       updated_at: now,
       completed_at: null,
+      seq: null,
       ...extra,
     };
   }
@@ -1181,6 +1237,11 @@ function toStep(step: FakeStep): Step {
     updated_at: iso(step.updated_at) as string,
     completed_at: iso(step.completed_at),
   };
+}
+
+/** Size of a stored JSON column (`null` is not stored). */
+function jsonBytes(value: Json): number {
+  return value === null || value === undefined ? 0 : Buffer.byteLength(JSON.stringify(value));
 }
 
 function iso(ms: number | null): string | null {

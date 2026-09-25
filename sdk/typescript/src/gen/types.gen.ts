@@ -636,6 +636,15 @@ export type Step = {
     created_at: string;
     updated_at: string;
     completed_at: string | null;
+    /**
+     * Resolution order within the run: 1, 2, 3, … in the order in which the
+     * run's steps became `completed`, `failed` or `timed_out`; `null` while
+     * the step is `waiting` or `retrying`. Assigned in the transaction that
+     * resolves the step, so unlike `completed_at` it does not depend on the
+     * server clock. `retry_run` renumbers the remaining steps 1…n, keeping
+     * their order.
+     */
+    seq: number | null;
 };
 
 /**

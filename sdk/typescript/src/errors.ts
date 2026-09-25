@@ -271,6 +271,28 @@ export class IdempotencyConflictError extends ChibitempoError {
   }
 }
 
+/**
+ * The server refused to store a step's output as too large (`413
+ * payload_too_large`): the request exceeded its body limit
+ * (`--max-body-bytes`), or the output would grow the run's step history
+ * beyond `--max-history-bytes`. Retrying would produce the same output, so
+ * the step fails at once, without further attempts: workflow code sees a
+ * {@link StepFailedError} whose `info.name` is `"StepOutputTooLargeError"`.
+ * Return large data by reference (e.g. a key in a blob store) instead.
+ */
+export class StepOutputTooLargeError extends ChibitempoError {
+  /** Key of the step whose output was rejected. */
+  readonly stepKey: string;
+  /** Structured details stored with the step error (`detail`: the server's explanation). */
+  readonly data: { step_key: string; detail: string };
+
+  constructor(stepKey: string, detail: string, options?: ErrorOptions) {
+    super(`output of step "${stepKey}" is too large for the server: ${detail}`, options);
+    this.stepKey = stepKey;
+    this.data = { step_key: stepKey, detail };
+  }
+}
+
 /** A value that must be stored (input, step output, run output, payload) is not JSON-serializable. */
 export class SerializationError extends ChibitempoError {}
 

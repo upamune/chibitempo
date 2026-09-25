@@ -176,6 +176,114 @@ describe('replay delivers results in their recorded order', () => {
     expect(h.server.run(handle.id).attempt).toBe(2);
   });
 
+  it('orders results by resolution order, not by the server clock', async () => {
+    const wf = defineWorkflow({
+      name: 'clock-steps-back',
+      async run(ctx, input: { ids: number[] }) {
+        const items = await Promise.all(
+          input.ids.map(async (id) => {
+            const fetched = await ctx.step('fetch', async () => {
+              await delay(id === 1 ? 60 : 5);
+              // The server clock steps back an hour before `fetch` (id 1)
+              // is recorded, after `fetch#2` (id 2) was.
+              if (id === 1) {
+                h.server.stepClockOffsetMs = -3_600_000;
+              }
+              return id;
+            });
+            const doubled = await ctx.step('double', () => ({ id: fetched, doubled: fetched * 2 }));
+            return { id, fetched, doubled };
+          }),
+        );
+        await ctx.sleep('pause', 30);
+        return items;
+      },
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf, { ids: [1, 2] });
+    await expect(handle.result()).resolves.toEqual([
+      { id: 1, fetched: 1, doubled: { id: 1, doubled: 2 } },
+      { id: 2, fetched: 2, doubled: { id: 2, doubled: 4 } },
+    ]);
+    expect(h.server.run(handle.id).attempt).toBe(2);
+    const steps = new Map(h.server.stepsOf(handle.id).map((s) => [s.key, s]));
+    // Recorded later, but with an earlier completion time.
+    expect(steps.get('fetch')?.seq).toBeGreaterThan(steps.get('fetch#2')?.seq ?? Number.POSITIVE_INFINITY);
+    expect(steps.get('fetch')?.completed_at).toBeLessThan(steps.get('fetch#2')?.completed_at ?? 0);
+  });
+
+  it('releases a result at once when every earlier resolution is known', async () => {
+    // Recording `a` reaches the server only after `b` was recorded.
+    let aRecordedAt = Number.POSITIVE_INFINITY;
+    const slowA: typeof fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const isA =
+        request.method === 'POST' &&
+        new URL(request.url).pathname.endsWith('/steps/complete') &&
+        ((await request.clone().json()) as { key: string }).key === 'a';
+      if (isA) {
+        await delay(300);
+      }
+      const response = await h.server.fetch(request);
+      if (isA) {
+        aRecordedAt = Date.now();
+      }
+      return response;
+    };
+    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: slowA });
+    let bSeenAt = 0;
+    const wf = defineWorkflow({
+      name: 'no-hold-back',
+      async run(ctx) {
+        const a = ctx.step('a', () => 'a');
+        const b = ctx.step('b', async () => {
+          await delay(20);
+          return 'b';
+        });
+        const first = await Promise.race([a, b]);
+        bSeenAt = Date.now();
+        return { first, both: await Promise.all([a, b]) };
+      },
+    });
+    const worker = new Worker({ client, workflows: [wf], logger: silentLogger, handleSignals: false, pollWaitMs: 200 });
+    void worker.run();
+    try {
+      const handle = await client.start(wf);
+      await expect(handle.result()).resolves.toEqual({ first: 'b', both: ['a', 'b'] });
+      // `b` (seq 1) was handed over while the call recording `a` was still in flight.
+      expect(bSeenAt).toBeLessThan(aRecordedAt);
+      const seqs = h.server.stepsOf(handle.id).map((s) => [s.key, s.seq]);
+      expect(seqs).toEqual([
+        ['b', 1],
+        ['a', 2],
+      ]);
+    } finally {
+      await worker.shutdown();
+    }
+  });
+
+  it('re-reads blocked waits only when an earlier resolution may be unknown', async () => {
+    const wf = defineWorkflow({
+      name: 'no-needless-rereads',
+      async run(ctx) {
+        const cancel = ctx.waitForSignal('cancel').then(() => -1);
+        const work = (async () => {
+          let sum = 0;
+          for (let i = 1; i <= 5; i++) {
+            sum += await ctx.step('n', () => i);
+          }
+          return sum;
+        })();
+        return Promise.race([cancel, work]);
+      },
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await expect(handle.result()).resolves.toBe(15);
+    // Only the call that started the wait: no step resolved behind the executor's back.
+    expect(h.server.callsOf('waitSignalStep')).toHaveLength(1);
+  });
+
   it('orders results by server completion even when responses arrive out of order', async () => {
     // The response to recording `fetch:1` (completed first) arrives after the one for `fetch:2`.
     const reordering: typeof fetch = async (input, init) => {

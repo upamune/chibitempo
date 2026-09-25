@@ -89,6 +89,10 @@ const handle = await client.start(sendReport, { userId: 'u-123' }, { idempotency
 const result = await handle.result(); // { sent: boolean; rows: number } 型
 ```
 
+`defineWorkflow` は呼び出した時点でオプション(ワークフロー名・キュー名、`concurrency`、リトライポリシー、
+`timeout` などの Duration、スケジュールの `id` / `cron`)を検証し、不正なら `RangeError` / `TypeError` を投げます。
+設定ミスは各 run の実行時ではなく、モジュールの読み込み時(ワーカーの起動時)に分かります。
+
 `examples/` に動かせるサンプルがあります(`npm run build` 後、Node.js 22.18 以降なら `node examples/basic.ts` で直接実行できます)。
 
 - [`examples/basic.ts`](examples/basic.ts) — ステップ + durable sleep の基本形
@@ -131,7 +135,9 @@ const result = await handle.result(); // { sent: boolean; rows: number } 型
 ループ内で同じキーを使っても構いませんが、呼び出し順は決定的である必要があります。
 
 **結果が渡される順序。** ステップ・シグナル・子ワークフローなどの結果は、呼び出し順ではなく
-「結果が最初に得られた順」(サーバーの完了時刻順)に 1 つずつワークフローへ渡されます。初回実行でもリプレイでも同じ順序なので、
+「サーバーがステップを確定させた順」に 1 つずつワークフローへ渡されます。この順序はステップの `seq`
+(run ごとに 1, 2, 3, ... と確定した順に振られる番号。`client.runs.steps()` の `Step.seq`)で、サーバーの時計には依存しません
+(NTP などで時計が戻っても変わりません)。初回実行でもリプレイでも同じ順序なので、
 次のようなコードもリプレイで別の分岐に入ったり、別の要素の結果を受け取ったりしません。
 
 ```ts
@@ -149,8 +155,10 @@ await Promise.all(ids.map(async (id) => {
 ```
 
 ただし、これはステップ間のワークフローコードがタイマーやステップ外の I/O を待たない場合に限ります(ルール 6)。
-なお、実行中にシグナルや子 run の完了が届いた場合は、それより後に完了したステップの結果を渡す前に SDK がそれを確認し、
-suspend せずに同じ実行の中で受け取ります。
+`seq` には欠番が無いので、SDK はある結果より前に確定したステップをすべて把握しているかどうかが分かります。
+把握していれば結果をすぐに渡します。把握していない場合(応答がまだ届いていない API 呼び出しがある、
+または実行中にシグナルや子 run の完了が届いた場合)は、先に始まった API 呼び出しの完了を待ち、待機中のシグナル・子 run を
+確認してから、先に確定したものから順に渡します。実行中に届いたシグナルや子 run の結果は、suspend せずに同じ実行の中で受け取ります。
 
 ## WorkflowContext API
 
@@ -207,14 +215,20 @@ await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['Valid
 ```
 
 - `NonRetryableError` を投げるか、`error.name` が `nonRetryableErrors` に含まれる場合は即座に失敗します。
+- ステップの戻り値が大きすぎてサーバーに拒否された場合(`413 payload_too_large`: リクエストボディの上限 `--max-body-bytes`、
+  または run のステップ履歴の上限 `--max-history-bytes` を超える)も、リトライしても同じ結果になるので即座に失敗します。
+  ワークフローには `info.name` が `'StepOutputTooLargeError'` の `StepFailedError` が投げられます。
+  大きなデータはストレージに置き、ステップからはその参照(キーなど)を返してください。
+- 戻り値が JSON にできない場合(`SerializationError`)もリトライせずに失敗します。
 - 試行回数を使い切ると、ワークフローには `StepFailedError` が投げられます。catch して補償処理を書くこともできます。
   catch しなければ run が失敗し、`client.runs.retry(runId)` / `handle.retry()` で**失敗したステップから**再開できます
   (完了済みのステップはそのまま)。バグを直したワーカーをデプロイしてから retry する、という運用ができます。
 
-ワーカー内の API 呼び出し(ポーリング、heartbeat、ステップの記録、スケジュールの登録)と `handle.result()` は、
-一時的な失敗(ネットワークエラー、408、429、5xx)を指数バックオフで自動的にリトライします。
-`Client` のその他のメソッド(`client.start()`、`client.runs.*`、`client.schedules.*` など)はリトライせず、
-`ConnectionError` / `ApiError` を投げます([Client API](#client-api) を参照)。
+ワーカー内の API 呼び出し(ポーリング、heartbeat、スケジュールの登録と `pruneSchedules` による削除、
+run 実行中の呼び出し: ステップの記録、sleep / シグナル待ち / 子 run の開始、suspend、run の完了・失敗)と `handle.result()` は、
+一時的な失敗(応答なし・タイムアウト、408、429、5xx)を指数バックオフで自動的にリトライします。
+`Client` のその他のメソッド(`client.start()`、`client.runs.*`、`client.schedules.*`、`client.workers()`、`client.stats()`)は
+リトライせず、`ConnectionError` / `ApiError` を投げます([Client API](#client-api) を参照)。
 
 ## シグナル
 
@@ -418,6 +432,7 @@ const { data, error } = await api.getStats(); // HTTP エラーでも throw せ�
 | `ApiError` | サーバーがエラーステータスを返した | `status`, `code` (`not_found`, `invalid_state`, ...), `problem` |
 | `ConnectionError` | レスポンスが得られない(接続失敗、タイムアウト) | `cause` |
 | `StepFailedError` | ステップが最終的に失敗した(ワークフロー内で投げられる) | `stepKey`, `attempts`, `info` (最後のエラー) |
+| `StepOutputTooLargeError` | ステップの戻り値がサーバーに大きすぎるとして拒否された(413)。リトライせずにステップを失敗させ、ワークフローには `info.name` がこの名前の `StepFailedError` として届く | `stepKey`, `data.detail` |
 | `ChildRunFailedError` | 子 run が失敗 / キャンセルされた(`StepFailedError` のサブクラス) | `childRunId`, `childError`, `cancelled` |
 | `RunFailedError` | `handle.result()`: run が失敗した(`RunTimedOut` を含む) | `runId`, `info` |
 | `RunCancelledError` | `handle.result()`: run がキャンセルされた | `runId`, `info` |
@@ -425,7 +440,7 @@ const { data, error } = await api.getStats(); // HTTP エラーでも throw せ�
 | `NonRetryableError` | ステップ内で投げるとリトライせず即失敗 | `data` |
 | `StepTimeoutError` | ステップの試行が `timeout` を超えた | `stepKey`, `timeoutMs` |
 | `SignalTimeoutError` | `ctx.waitForSignal(name, { timeout })` がタイムアウトした(ワークフロー内で投げられる) | `signalName`, `stepKey`, `timeoutMs` |
-| `IdempotencyConflictError` | `client.start()`: `idempotencyKey` が別のワークフローの run で使われている | `idempotencyKey`, `existingRunId`, `existingWorkflow` |
+| `IdempotencyConflictError` | `client.start()`: `idempotencyKey` が別のワークフローの run で使われている(サーバーの `409 idempotency_conflict`) | `idempotencyKey`, `workflow`, `existingRunId`, `existingWorkflow` |
 | `NonDeterminismError` | キーが別の種類のステップで再利用された(サーバーの `409 step_conflict`)。run は失敗する | `stepKey` |
 | `LeaseLostError` | リースを失った(キャンセル、タイムアウト、期限切れ)。`AbortSignal` の理由として使われる | `runId`, `runStatus` |
 | `WorkerShutdownError` | ワーカー停止で中断された。`AbortSignal` の理由として使われる | |
@@ -491,5 +506,5 @@ npm run format      # Biome でフォーマット
 - E2E テスト(`test/e2e/`)は `CHIBITEMPO_BIN`(既定 `../../target/debug/chibitempo`)のバイナリを空きポートと
   一時 DB で起動し、ワーカーの `kill -9`、サーバーの再起動(SIGTERM / SIGKILL)、durable sleep、
   `Promise.all` による並列ステップ、シグナル、リトライ、キャンセル、子ワークフロー、cron スケジュール、
-  同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズ上限などを検証します。
+  同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズとステップ履歴の上限などを検証します。
   バイナリが無い場合はスキップされます。先に `cargo build` してください。

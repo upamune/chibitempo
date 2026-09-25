@@ -184,6 +184,21 @@ CREATE TRIGGER steps_history_update AFTER UPDATE OF output, error ON steps BEGIN
   WHERE id = NEW.run_id;
 END;
 "#,
+    // 7: the order in which each run's steps were resolved (`steps.seq`,
+    // 1, 2, 3, … per run; NULL while a step is open) and the per-run counter
+    // it is drawn from. Unlike `completed_at` it does not depend on the
+    // server clock. Existing resolved steps are numbered in
+    // `(completed_at, id)` order.
+    r#"
+ALTER TABLE runs ADD COLUMN step_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE steps ADD COLUMN seq INTEGER;
+UPDATE steps SET seq = r.n FROM (
+  SELECT id, row_number() OVER (PARTITION BY run_id ORDER BY completed_at, id) AS n
+  FROM steps WHERE status IN ('completed', 'failed', 'timed_out')) AS r
+WHERE steps.id = r.id;
+UPDATE runs SET step_seq = (SELECT COUNT(seq) FROM steps WHERE run_id = runs.id)
+WHERE id IN (SELECT run_id FROM steps WHERE seq IS NOT NULL);
+"#,
 ];
 
 /// Schema version of a fully migrated database.
@@ -287,5 +302,70 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM run_inputs", [], |r| r.get(0))
             .expect("count");
         assert_eq!(left, 1);
+    }
+
+    /// Upgrading from version 6 numbers the resolved steps of every run in
+    /// `(completed_at, id)` order and sets each run's counter to match.
+    #[test]
+    fn upgrading_from_version_6_numbers_resolved_steps() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.pragma_update(None, "foreign_keys", "ON").expect("fk");
+        for sql in &MIGRATIONS[..6] {
+            conn.execute_batch(sql).expect("old migration");
+        }
+        conn.pragma_update(None, "user_version", 6)
+            .expect("version");
+        conn.execute_batch(
+            r#"INSERT INTO runs (id, workflow, queue, status, created_at, updated_at) VALUES
+                 ('r1', 'a', 'default', 'suspended', 0, 0),
+                 ('r2', 'a', 'default', 'completed', 0, 0),
+                 ('r3', 'a', 'default', 'pending', 0, 0);
+               INSERT INTO steps (id, run_id, key, kind, status, error, wake_at, signal,
+                 created_at, updated_at, completed_at) VALUES
+                 (1, 'r1', 'late', 'run', 'completed', NULL, NULL, NULL, 0, 0, 300),
+                 (2, 'r1', 'open', 'run', 'retrying', '{"name":"E","message":"m"}', 900, NULL, 0, 0, NULL),
+                 (3, 'r1', 'early', 'run', 'failed', '{"name":"E","message":"m"}', NULL, NULL, 0, 0, 100),
+                 (4, 'r1', 'tie-b', 'signal', 'timed_out', NULL, 50, 'go', 0, 0, 200),
+                 (5, 'r1', 'tie-a', 'sleep', 'completed', NULL, 50, NULL, 0, 0, 200),
+                 (6, 'r2', 'only', 'run', 'completed', NULL, NULL, NULL, 0, 0, 5),
+                 (7, 'r3', 'waiting', 'signal', 'waiting', NULL, NULL, 'go', 0, 0, NULL);"#,
+        )
+        .expect("seed");
+
+        migrate(&conn).expect("migrate");
+
+        let seqs: Vec<(String, String, Option<i64>)> = conn
+            .prepare("SELECT run_id, key, seq FROM steps ORDER BY id")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .expect("steps");
+        let expected = [
+            ("r1", "late", Some(4)),
+            ("r1", "open", None),
+            ("r1", "early", Some(1)),
+            ("r1", "tie-b", Some(2)),
+            ("r1", "tie-a", Some(3)),
+            ("r2", "only", Some(1)),
+            ("r3", "waiting", None),
+        ]
+        .map(|(r, k, s)| (r.to_owned(), k.to_owned(), s));
+        assert_eq!(seqs, expected);
+        let counters: Vec<(String, i64)> = conn
+            .prepare("SELECT id, step_seq FROM runs ORDER BY id")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .expect("runs");
+        assert_eq!(
+            counters,
+            [
+                ("r1".to_owned(), 4),
+                ("r2".to_owned(), 1),
+                ("r3".to_owned(), 0)
+            ]
+        );
     }
 }

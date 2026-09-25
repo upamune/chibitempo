@@ -37,6 +37,7 @@ export {
   SerializationError,
   SignalTimeoutError,
   StepFailedError,
+  StepOutputTooLargeError,
   StepTimeoutError,
   serializeError,
   WaitTimeoutError,

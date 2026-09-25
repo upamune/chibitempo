@@ -47,7 +47,7 @@ macro_rules! run_from {
 macro_rules! step_cols {
     () => {
         "key, kind, status, attempts, output, error, wake_at, signal, child_run_id, \
-         created_at, updated_at, completed_at"
+         created_at, updated_at, completed_at, seq"
     };
 }
 
@@ -192,6 +192,7 @@ pub(crate) fn step(row: &Row<'_>) -> rusqlite::Result<Step> {
         created_at: ts(row, 9)?,
         updated_at: ts(row, 10)?,
         completed_at: ts_opt(row, 11)?,
+        seq: row.get(12)?,
     })
 }
 

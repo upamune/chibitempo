@@ -119,11 +119,12 @@ describe.skipIf(!serverAvailable)('server with a small body limit (real server)'
     });
     pool.start(client, [wf]);
     const handle = await client.start(wf);
-    await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ caught: 'ApiError' });
+    await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ caught: 'StepOutputTooLargeError' });
     expect(attempts).toBe(1);
     const [step] = await client.runs.steps(handle.id);
     expect(step).toMatchObject({ key: 'huge', status: 'failed', attempts: 1 });
-    expect(step?.error?.message).toContain('413');
+    expect(step?.error).toMatchObject({ name: 'StepOutputTooLargeError', data: { step_key: 'huge' } });
+    expect(step?.error?.message).toContain('request body too large');
   });
 
   it('still retries a step whose error details are too large', async () => {
@@ -163,5 +164,65 @@ describe.skipIf(!serverAvailable)('server with a small body limit (real server)'
     expect(info.name).toBe('Error');
     expect(info.message.startsWith('boom yyy')).toBe(true);
     expect(info.message.length).toBeLessThan(LIMIT);
+  });
+});
+
+describe.skipIf(!serverAvailable)('server with a small step history limit (real server)', () => {
+  const LIMIT = 64 * 1024;
+  let server: TestServer;
+  let client: Client;
+  const pool = workerPool();
+
+  beforeAll(async () => {
+    server = await TestServer.start(['--max-history-bytes', String(LIMIT)]);
+    client = server.client();
+  });
+
+  afterEach(() => pool.stopAll());
+
+  afterAll(async () => {
+    await server?.dispose();
+  });
+
+  it('fails the step that would exceed the history limit at once, and the workflow can carry on', async () => {
+    const calls = new Map<string, number>();
+    const wf = defineWorkflow({
+      name: 'e2e-history-limit',
+      retry: { maxAttempts: 5, initialInterval: '100ms' },
+      async run(ctx) {
+        const stored: number[] = [];
+        for (let i = 0; i < 5; i++) {
+          try {
+            const chunk = await ctx.step('chunk', ({ stepKey }) => {
+              calls.set(stepKey, (calls.get(stepKey) ?? 0) + 1);
+              return 'x'.repeat(20 * 1024);
+            });
+            stored.push(chunk.length);
+          } catch (err) {
+            if (err instanceof StepFailedError) {
+              return { stored, failed: { key: err.stepKey, attempts: err.attempts, name: err.info.name } };
+            }
+            throw err;
+          }
+        }
+        return { stored, failed: null };
+      },
+    });
+    pool.start(client, [wf]);
+    const handle = await client.start(wf);
+    await expect(handle.result({ timeout: '30s' })).resolves.toEqual({
+      stored: [20 * 1024, 20 * 1024, 20 * 1024],
+      failed: { key: 'chunk#4', attempts: 1, name: 'StepOutputTooLargeError' },
+    });
+    // The rejected step ran once: retrying cannot make its output fit.
+    expect(calls.get('chunk#4')).toBe(1);
+    const steps = await client.runs.steps(handle.id);
+    expect(steps.map((s) => [s.key, s.status, s.seq])).toEqual([
+      ['chunk', 'completed', 1],
+      ['chunk#2', 'completed', 2],
+      ['chunk#3', 'completed', 3],
+      ['chunk#4', 'failed', 4],
+    ]);
+    expect(steps[3]?.error?.message).toContain('--max-history-bytes');
   });
 });

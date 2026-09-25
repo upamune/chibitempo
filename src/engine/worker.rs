@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::json::JsonObject;
 use super::reads::{load_input, run_status, run_steps};
 use super::rows::{self, STEP_OVERHEAD_BYTES, run_row_cols, step_cols, summary_cols, timestamp};
-use super::runs::{Finish, NewRun, StartAt, error_json, finish_run, insert_run};
+use super::runs::{Finish, NewRun, StartAt, error_json, finish_run, insert_run, next_step_seq};
 use super::tx::{Stat, Tx};
 use super::validate::add_ms;
 use crate::error::{EngineError, Result};
@@ -184,6 +184,18 @@ fn fail_oversized(
     Ok(())
 }
 
+/// Resolves the due timers of run `?1` at time `?2`: `sleep` steps complete,
+/// `signal` waits time out. They take the run's next `seq` numbers in
+/// `(wake_at, id)` order (the caller advances `runs.step_seq`).
+pub(crate) const DUE_TIMERS_SQL: &str = "UPDATE steps SET \
+       status = CASE kind WHEN 'sleep' THEN 'completed' ELSE 'timed_out' END, \
+       seq = due.base + due.n, completed_at = ?2, updated_at = ?2 \
+     FROM (SELECT id, row_number() OVER (ORDER BY wake_at, id) AS n, \
+             (SELECT step_seq FROM runs WHERE id = ?1) AS base \
+           FROM steps WHERE run_id = ?1 AND status = 'waiting' \
+           AND kind IN ('sleep', 'signal') AND wake_at <= ?2) AS due \
+     WHERE steps.id = due.id RETURNING seq, key, kind";
+
 /// Leases one ready run and builds its task.
 fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Task> {
     let now = tx.now;
@@ -217,20 +229,25 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Task> {
     tx.event(run_id, RunEventType::RunStarted, None, Some(&data))?;
 
     // Timers of this run that are due resolve now: sleeps complete, signal
-    // waits time out.
-    let resolved = tx
+    // waits time out. They are numbered (`seq`) in the order they fell due.
+    let mut resolved = tx
         .conn
-        .prepare_cached(
-            "UPDATE steps SET status = CASE kind WHEN 'sleep' THEN 'completed' ELSE 'timed_out' END, \
-             completed_at = ?2, updated_at = ?2 \
-             WHERE run_id = ?1 AND status = 'waiting' AND kind IN ('sleep', 'signal') \
-             AND wake_at <= ?2 RETURNING key, kind",
-        )?
+        .prepare_cached(DUE_TIMERS_SQL)?
         .query_map(params![run_id, now], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (key, kind) in &resolved {
+    if !resolved.is_empty() {
+        tx.conn
+            .prepare_cached("UPDATE runs SET step_seq = step_seq + ?2 WHERE id = ?1")?
+            .execute(params![run_id, resolved.len() as i64])?;
+        resolved.sort_unstable_by_key(|(seq, ..)| *seq);
+    }
+    for (_, key, kind) in &resolved {
         let event = if kind == StepKind::Sleep.as_str() {
             RunEventType::StepCompleted
         } else {
@@ -459,17 +476,19 @@ impl<'a> NewStep<'a> {
     }
 }
 
+/// Inserts a step; a resolved one gets the run's next `seq`.
 fn insert_step(tx: &Tx<'_>, run_id: &str, s: &NewStep<'_>) -> Result<Step> {
     let finished = matches!(
         s.status,
         StepStatus::Completed | StepStatus::Failed | StepStatus::TimedOut
     );
+    let seq = finished.then(|| next_step_seq(tx, run_id)).transpose()?;
     Ok(tx
         .conn
         .prepare_cached(concat!(
             "INSERT INTO steps (run_id, key, kind, status, attempts, output, error, wake_at, \
-             signal, child_run_id, created_at, updated_at, completed_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12) RETURNING ",
+             signal, child_run_id, created_at, updated_at, completed_at, seq) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13) RETURNING ",
             step_cols!()
         ))?
         .query_row(
@@ -486,6 +505,7 @@ fn insert_step(tx: &Tx<'_>, run_id: &str, s: &NewStep<'_>) -> Result<Step> {
                 s.child_run_id,
                 tx.now,
                 finished.then_some(tx.now),
+                seq,
             ],
             rows::step,
         )?)
@@ -529,15 +549,17 @@ pub(crate) fn complete_step(
             expect_kind(&existing, StepKind::Run)?;
             match existing.status {
                 StepStatus::Completed => return Ok(existing),
-                StepStatus::Retrying => tx
-                    .conn
-                    .prepare_cached(concat!(
-                        "UPDATE steps SET status = 'completed', attempts = attempts + 1, \
-                         output = ?3, error = NULL, wake_at = NULL, completed_at = ?4, \
-                         updated_at = ?4 WHERE run_id = ?1 AND key = ?2 RETURNING ",
-                        step_cols!()
-                    ))?
-                    .query_row(params![run_id, key, output, tx.now], rows::step)?,
+                StepStatus::Retrying => {
+                    let seq = next_step_seq(tx, run_id)?;
+                    tx.conn
+                        .prepare_cached(concat!(
+                            "UPDATE steps SET status = 'completed', attempts = attempts + 1, \
+                             output = ?3, error = NULL, wake_at = NULL, completed_at = ?4, \
+                             updated_at = ?4, seq = ?5 WHERE run_id = ?1 AND key = ?2 RETURNING ",
+                            step_cols!()
+                        ))?
+                        .query_row(params![run_id, key, output, tx.now, seq], rows::step)?
+                }
                 status => {
                     return Err(EngineError::InvalidState(format!(
                         "step {key:?} is {}",
@@ -600,14 +622,18 @@ pub(crate) fn fail_step(
         None => (StepStatus::Failed, None),
     };
     let completed_at = (status == StepStatus::Failed).then_some(now);
+    let seq = completed_at
+        .map(|_| next_step_seq(tx, run_id))
+        .transpose()?;
     let step = tx
         .conn
         .prepare_cached(concat!(
             "INSERT INTO steps (run_id, key, kind, status, attempts, error, wake_at, created_at, \
-             updated_at, completed_at) VALUES (?1, ?2, 'run', ?3, ?4, ?5, ?6, ?7, ?7, ?8) \
+             updated_at, completed_at, seq) VALUES (?1, ?2, 'run', ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9) \
              ON CONFLICT (run_id, key) DO UPDATE SET status = excluded.status, \
              attempts = excluded.attempts, error = excluded.error, wake_at = excluded.wake_at, \
-             updated_at = excluded.updated_at, completed_at = excluded.completed_at \
+             updated_at = excluded.updated_at, completed_at = excluded.completed_at, \
+             seq = excluded.seq \
              RETURNING ",
             step_cols!()
         ))?
@@ -620,7 +646,8 @@ pub(crate) fn fail_step(
                 error_json,
                 wake_at,
                 now,
-                completed_at
+                completed_at,
+                seq
             ],
             rows::step,
         )?;
