@@ -262,21 +262,37 @@ pub fn millis(flag: &str, d: Duration) -> CliResult<i64> {
     i64::try_from(d.as_millis()).map_err(|_| CliError::usage(format!("{flag}: duration too large")))
 }
 
-/// Parses a duration given to an MCP tool: a string like `5m`, or an
-/// integer number of milliseconds.
+/// Parses a duration given to an MCP tool: a string like `"5m"`, as
+/// [`parse_duration`] reads it. A number is refused like a string without a
+/// unit (its unit would be a guess), except `0`; so is an integral float
+/// such as `60.0`.
 pub fn duration_value(name: &str, v: &serde_json::Value) -> CliResult<Duration> {
+    let expected = || {
+        CliError::usage(format!(
+            "{name}: expected a duration string such as \"30s\", \"5m\" or \"1h30m\" (units: \
+             ms, s, m, h, d)"
+        ))
+    };
     match v {
-        serde_json::Value::Number(n) => n.as_u64().map(Duration::from_millis).ok_or_else(|| {
-            CliError::usage(format!(
-                "{name}: expected a non-negative integer (milliseconds) or a string like \"30s\""
-            ))
-        }),
+        serde_json::Value::Number(n) => {
+            let whole = n.as_u64().or_else(|| {
+                n.as_f64()
+                    .filter(|f| *f >= 0.0 && f.fract() == 0.0 && *f < 9.0e15)
+                    .map(|f| f as u64)
+            });
+            match whole {
+                Some(0) => Ok(Duration::ZERO),
+                Some(n) => Err(CliError::usage(format!(
+                    "{name}: {}",
+                    no_unit(&n.to_string())
+                ))),
+                None => Err(expected()),
+            }
+        }
         serde_json::Value::String(s) => {
             parse_duration(s).map_err(|e| CliError::usage(format!("{name}: {e}")))
         }
-        _ => Err(CliError::usage(format!(
-            "{name}: expected a duration string like \"30s\" or integer milliseconds"
-        ))),
+        _ => Err(expected()),
     }
 }
 
@@ -476,18 +492,38 @@ mod tests {
         );
     }
 
+    /// MCP durations are strings; a number is refused like a string
+    /// without a unit (60 is not silently 60 ms), except 0.
     #[test]
     fn mcp_durations() {
         use serde_json::json;
         assert_eq!(
-            duration_value("timeout", &json!(1500)).expect("ms"),
-            Duration::from_millis(1500)
-        );
-        assert_eq!(
             duration_value("timeout", &json!("2m")).expect("str"),
             Duration::from_secs(120)
         );
-        assert!(duration_value("timeout", &json!(-1)).is_err());
-        assert!(duration_value("timeout", &json!(true)).is_err());
+        assert_eq!(
+            duration_value("timeout", &json!(0)).expect("zero"),
+            Duration::ZERO
+        );
+        for number in [json!(60), json!(60.0), json!(1500)] {
+            let err = duration_value("timeout", &number).expect_err("a number");
+            assert!(err.message.starts_with("timeout: \""), "{}", err.message);
+            assert!(
+                err.message.contains("has no unit; write e.g."),
+                "{}",
+                err.message
+            );
+        }
+        let err = duration_value("timeout", &json!(60)).expect_err("60");
+        let string = duration_value("timeout", &json!("60")).expect_err("\"60\"");
+        assert_eq!(err.message, string.message);
+        assert!(err.message.contains("60s, 60ms or 60m"), "{}", err.message);
+        for bad in [json!(-1), json!(1.5), json!(true), json!(null), json!([1])] {
+            let err = duration_value("timeout", &bad).expect_err("not a duration");
+            assert!(
+                err.message.contains("expected a duration string"),
+                "{bad}: {err}"
+            );
+        }
     }
 }

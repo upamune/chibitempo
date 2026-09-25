@@ -1503,9 +1503,11 @@ only. The connection (URL, token, `--env`) is resolved once at start.
   and is echoed exactly as sent, integers beyond 64 bits included (the id
   is kept as raw JSON text). Invalid requests get `-32600`, with id null
   when the id itself is unusable; `params` that are not an object get
-  `-32602`. Objects with `result` or `error` and no `method` are responses:
-  never answered (the server sends no requests), only logged. Unknown
-  methods are `-32601`.
+  `-32602`. A request whose id is that of a `tools/call` still queued or
+  running is refused with `-32600` and id null (logged on stderr): an answer
+  carrying the id could not be told apart from the call's own. Objects with
+  `result` or `error` and no `method` are responses: never answered (the
+  server sends no requests), only logged. Unknown methods are `-32601`.
 * **Lifecycle.** `initialize` requires `params.protocolVersion` (`-32602`
   otherwise) and answers with it if it is one of 2025-11-25, 2025-06-18,
   2025-03-26, 2024-11-05, else the newest; capabilities `{tools:
@@ -1519,10 +1521,12 @@ only. The connection (URL, token, `--env`) is resolved once at start.
   2025-06-18 or later, which removed batching, a batch gets one `-32600`.
   When stdin closes, waits end at their next slice and the calls in
   progress get up to 2 s to write their responses (a `start_run` still
-  reports the run it created); then output stops and the server exits 0.
+  reports the run it created; queued calls start as slots free, those not
+  started by then never do); then output stops and the server exits 0.
 * `tools/list` returns the tools with a JSON Schema per input
   (`additionalProperties: false`; plain types only: durations are strings
-  like `"30s"`, with integer milliseconds accepted but not advertised;
+  like `"30s"`; a number is refused like a string without a unit, `60` as
+  much as `60.0` and `"60"` (the unit would be a guess), except `0`;
   `integer` also accepts `3.0`, as JSON Schema does; `input`, `metadata`
   and `payload` have no type and are described as JSON values not to be
   JSON-encoded into strings) and the annotations `readOnlyHint`,
@@ -1534,9 +1538,10 @@ only. The connection (URL, token, `--env`) is resolved once at start.
   (idempotent); `cancel_run`, `delete_run`, `delete_schedule`,
   `upsert_schedule` (destructive; their descriptions say what cannot be
   undone). `list_runs` `status` is an array of statuses (one string, also
-  comma-separated, is accepted too but not advertised, like integer
-  milliseconds); `pause_schedule` takes an optional `reason`
-  (`paused_reason`). `--read-only` lists and accepts only the read-only ones.
+  comma-separated, is accepted too but not advertised); `list_steps` takes `status` the same way (step statuses,
+  e.g. the open ones `["waiting", "retrying"]`); `pause_schedule` takes an
+  optional `reason` (`paused_reason`). `--read-only` lists and accepts only
+  the read-only ones.
   Descriptions point to a recent run's input to learn the input a workflow
   expects.
 * `tools/call` with a missing or non-string `name`, non-object `arguments`
@@ -1544,13 +1549,24 @@ only. The connection (URL, token, `--env`) is resolved once at start.
   available tools, and with `--read-only` a hidden tool is "not available:
   the server was started with --read-only"). Otherwise the tool runs on its
   own thread (so a long wait does not hold up `ping` or other calls), at
-  most 16 at once: another call gets the tool error `busy` with `retryable:
-  true` at once rather than queueing behind waits of up to an hour. It uses
-  the same `cli::ops` functions through a copy of the client with its own
-  `--command-timeout` deadline (the option bounds each call, not the
-  server's lifetime) and a cancel flag. `notifications/cancelled` for a call
-  in progress sets the flag, which stops its HTTP work, and its response is
-  not sent; cancellations of any other id are ignored (nothing is stored).
+  most 16 at once; further calls wait in a queue (first in, first out, up
+  to 256; beyond that a call gets the tool error `busy` with `retryable:
+  true` at once). The reader only enqueues, so `ping` and cancellations are
+  answered while calls wait; a call starts when a running one ends or is
+  cancelled. It uses the same `cli::ops` functions through a copy of the
+  client with its own `--command-timeout` deadline (the option bounds each
+  call, not the server's lifetime) and a cancel flag.
+  `notifications/cancelled` for a queued call removes it: it never runs.
+  For a running call it sets the flag and gives the call's slot back at
+  once. The flag stops the call's HTTP work at its next check (before each
+  request, between retries, between the 1 s slices of a wait); a request
+  already sent is not interrupted but runs to its answer or timeout (30 s,
+  or a slice plus 5 s for a long-poll) on the call's thread, which then ends
+  in the background with its answer dropped. At most 64 threads finish that
+  way; beyond, a cancelled call keeps its slot until its thread ends, which
+  bounds the threads. Either way its response is not sent (a batch stops
+  waiting for it); cancellations of any other id are ignored (nothing is
+  stored).
   The result carries the API's JSON as `structuredContent` and the same
   JSON as text content; failures, including invalid or unknown arguments,
   are results with `isError: true` and the CLI's `{"error": {...}}`.
@@ -1561,12 +1577,16 @@ only. The connection (URL, token, `--env`) is resolved once at start.
   `error.data.error.stack`; `get_run` has them). A pending run (`get_run`,
   `start_run`, `retry_run`, `trigger_schedule`, unfinished runs of
   `wait_runs`) gets a `hint` from `ops::no_worker_hint` when no recently
-  seen worker serves its workflow on its queue.
+  seen worker serves its workflow on its queue. The hint's lookups are
+  advisory (`ops::advisory`: sent once, 1.5 s in all, never past the call's
+  deadline, left out when they fail).
 * **Waits** (`wait_runs`, `start_run` with `wait`) take `0s` to `1h`
   (default 30 s; more is a usage error, not clamped) and long-poll in 1 s
   slices (`ops::poll_runs_held`), checking between them for cancellation,
-  stdin closing and the call's deadline (they stop 0.5 s before it,
-  returning the runs still unfinished rather than an error). Only the hold
+  stdin closing and the call's deadline (they stop 0.5 s before it, or a
+  quarter of a `--command-timeout` shorter than 2 s, returning the runs
+  still unfinished rather than an error, with a `note` that the wait was cut
+  short, in `wait_runs` as in `start_run`). Only the hold
   is sliced: transient failures are retried up to the end of the wait, so a
   server that stays unreachable fails the wait after the client's five
   attempts (about 4 s) instead of looking like a run that has not finished. With `_meta.progressToken` they send

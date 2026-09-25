@@ -437,16 +437,23 @@ claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 \
 
 他の MCP クライアントでは、stdio のサーバーとして `{"command": "chibitempo", "args": ["mcp"], "env": {"CHIBITEMPO_URL": "http://127.0.0.1:7777"}}` を登録してください。
 
-- ツール呼び出しはそれぞれ別スレッドで動き、同時に 16 個までです(超えた分はすぐにリトライ可能なエラー `busy` になります)。
+- ツール呼び出しはそれぞれ別スレッドで動き、同時に 16 個までです。超えた分は順番待ちのキューに入り(最大 256 個。
+  それも超えるとリトライ可能なエラー `busy`)、その間も `ping` やキャンセルにはすぐ応答します。
   `--command-timeout` / `CHIBITEMPO_COMMAND_TIMEOUT` はサーバーの寿命ではなく、呼び出しごとの制限時間として働きます。
-- `notifications/cancelled` は呼び出しの HTTP 処理を止め、その応答は送りません。待機(`wait_runs`、`start_run` の `wait`)は 0 秒から 1 時間までで
+  待機はその少し前(0.5 秒前。短い制限ならその 4 分の 1)に終わり、途中で打ち切られたことを `note` で伝えます。
+- `notifications/cancelled` を受けると、キューで待っている呼び出しは実行されず、実行中の呼び出しはすぐに枠を空けます
+  (送信済みの HTTP リクエストは中断できないため、その応答かタイムアウトまでバックグラウンドで続き、結果は捨てられます)。応答は送りません。
+  処理中(キュー待ちを含む)の呼び出しと同じ id のリクエストは、id が null のエラーで拒否します。
+  待機(`wait_runs`、`start_run` の `wait`)は 0 秒から 1 時間までで
   (それより長い値はエラー)、`_meta.progressToken` を付けると `notifications/progress` を送ります。
 - 結果はコンテキストを節約するため、一覧・サマリー・`wait_runs`・`start_run` では run の入力と `error` 内のスタックトレースを省きます(`get_run` には含まれます)。
   ワーカーのいない pending の run には `hint` が付きます。`start_run` の待機が失敗しても結果には `run.id`・`created`・`wait_error` が入るので、
   同じ run を二重に起動せずに済みます。
 - `list_runs` の `status` は状態の配列です(`["pending", "running", "suspended"]` で実行中のもの全部。文字列 1 つでも可)。
+  `list_steps` の `status` も同様です(`["waiting", "retrying"]` で未確定のステップだけ)。
   `pause_schedule` は任意の `reason` を受け取り、スケジュールの `paused_reason` に保存します。
   期間は CLI と同じ単位付きの文字列(`"500ms"`、`"30s"`、`"5m"`、`"1h30m"`、`"2d"`)です。
+  数値は単位が推測になるので受け付けません(`60` をミリ秒とは解釈しません。`0` だけは可)。
 - JSON-RPC のメッセージは仕様どおりに検証します(バッチはプロトコル 2025-03-26 以前でだけ受け付けます)。標準入力が閉じると、
   実行中の呼び出しに最大 2 秒の猶予を与えて応答を書き出してから終了します。
 

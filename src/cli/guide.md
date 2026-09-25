@@ -385,8 +385,9 @@ claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 -e CHIBITEMPO_
 ```
 
 * `--command-timeout` / `CHIBITEMPO_COMMAND_TIMEOUT` bound each tool call, not the
-  server's lifetime; a wait ends a little before that deadline with the runs still
-  unfinished.
+  server's lifetime; a wait ends a little before that deadline (0.5 s, or a
+  quarter of a shorter limit) with the runs still unfinished, and a `note` says
+  it was cut short (`wait_runs` and `start_run` alike).
 * Results are the API's JSON, trimmed for the context window: lists, summaries,
   `wait_runs` and `start_run` leave out run inputs and the stack traces in `error`
   (`get_run` has them). A pending run comes with a `hint` when no worker serves its
@@ -397,10 +398,18 @@ claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 -e CHIBITEMPO_
 * Waits (`wait_runs` `timeout`, `start_run` `wait_timeout`) are `0s` to `1h`
   (default `30s`); longer values are rejected. With `_meta.progressToken` a wait
   sends `notifications/progress`; `notifications/cancelled` stops a call.
-* At most 16 tool calls run at once; another gets the retryable error `busy`.
+* At most 16 tool calls run at once; more wait in a queue, in order (up to 256;
+  beyond that a call gets the retryable error `busy`); `ping` and cancellations
+  are answered meanwhile. A cancelled queued call never runs; a cancelled running
+  one frees its slot at once (a request it already sent may still finish in the
+  background, up to its timeout). A request reusing the id of a call in progress
+  is refused with id null.
 * `list_runs` `status` is an array of statuses (`["pending","running","suspended"]`
-  for everything in flight); one status string is accepted too. `pause_schedule`
-  takes an optional `reason`, stored as the schedule's `paused_reason`.
+  for everything in flight); one status string is accepted too. `list_steps`
+  takes `status` the same way (`["waiting","retrying"]`: the open steps).
+  `pause_schedule` takes an optional `reason`, stored as the schedule's
+  `paused_reason`.
 * Durations are strings with the CLI's units (`"500ms"`, `"30s"`, `"5m"`, `"1h30m"`,
-  `"2d"`); `input`, `metadata` and `payload` are JSON values, not JSON-encoded
+  `"2d"`); a number is refused (`60` is not taken as milliseconds), except `0`.
+  `input`, `metadata` and `payload` are JSON values, not JSON-encoded
   strings. To learn the input a workflow expects, `get_run` a recent run of it.

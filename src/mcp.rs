@@ -8,17 +8,24 @@
 //!   UTF-8 JSON gets -32700; an invalid request (`jsonrpc` not `"2.0"`, a
 //!   method that is not a string, an id that is not a string or an integer)
 //!   gets -32600, with id null when the id itself is unusable. Ids are echoed
-//!   exactly as sent (also integers beyond 64 bits). Responses sent to the
+//!   exactly as sent (also integers beyond 64 bits). A request reusing the
+//!   id of a call in progress is refused with id null (an answer with that
+//!   id could not be told apart from the call's). Responses sent to the
 //!   server are never answered: it sends no requests.
 //! * Methods: `initialize`, `ping`, `tools/list`, `tools/call`; the
 //!   notifications `notifications/initialized` and `notifications/cancelled`.
-//! * `tools/call` runs on its own thread, at most 16 at once (further calls
-//!   get a retryable `busy` tool error at once), so a long wait does not
-//!   block `ping` or other calls. Each call has its own client: a fresh
+//! * `tools/call` runs on its own thread, so a long wait does not block
+//!   `ping` or other calls: at most 16 at once, further calls wait in a queue
+//!   (up to 256; beyond, a retryable `busy` tool error), in order. The
+//!   reader never blocks on them. Each call has its own client: a fresh
 //!   `--command-timeout` deadline and a cancel flag, which
-//!   `notifications/cancelled` sets to stop the call's HTTP work; a cancelled
-//!   call's response is not sent. Waits long-poll in slices of 1 s, so
-//!   cancellation, stdin closing and progress notifications
+//!   `notifications/cancelled` sets. A cancelled call's response is not
+//!   sent; a queued one never runs; a running one gives its slot back at
+//!   once while its thread ends in the background (at most 64 such threads):
+//!   the flag is checked before each request, between retries and between
+//!   the 1 s slices of a wait, but a request already sent runs to its end or
+//!   timeout (30 s; a long-poll slice plus 5 s). Waits long-poll in slices of
+//!   1 s, so cancellation, stdin closing and progress notifications
 //!   (`_meta.progressToken`) take effect between them.
 //! * Batches (JSON arrays) belong to protocol 2025-03-26 and older: then
 //!   their items are handled like single messages and answered with one
@@ -33,7 +40,7 @@
 //!   an unknown tool or a malformed `tools/call` is a JSON-RPC error
 //!   (-32602).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead as _, Write};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,8 +67,17 @@ const NO_BATCHES_SINCE: &str = "2025-06-18";
 const DEFAULT_WAIT: Duration = Duration::from_secs(30);
 const MAX_WAIT: Duration = Duration::from_secs(3600);
 
-/// Most `tools/call` requests in progress at once.
+/// Most `tools/call` requests running at once.
 const MAX_CALLS: usize = 16;
+
+/// Most `tools/call` requests waiting for a slot; a call beyond them is
+/// answered `busy`.
+const MAX_QUEUED: usize = 256;
+
+/// Most threads of cancelled calls that gave their slot back and are still
+/// finishing an HTTP request; beyond them, a cancelled call keeps its slot
+/// until its thread ends, so threads stay bounded.
+const MAX_DETACHED: usize = 64;
 
 /// Longest long-poll of a wait: cancellation and stdin closing are noticed
 /// between two.
@@ -71,7 +87,8 @@ const WAIT_SLICE: Duration = Duration::from_secs(1);
 const IDLE_PAUSE: Duration = Duration::from_millis(200);
 
 /// A wait stops this long before the call's `--command-timeout` deadline, so
-/// that its last long-poll is answered instead of cut off.
+/// that its last long-poll is answered instead of cut off (a quarter of a
+/// shorter `--command-timeout`, see [`deadline_margin`]).
 const DEADLINE_MARGIN: Duration = Duration::from_millis(500);
 
 /// Progress notifications of a wait come at least this far apart, unless a
@@ -119,7 +136,7 @@ fn instructions(read_only: bool) -> String {
          list_workers); results for pending runs carry a hint when there is none. list_runs \
          takes several statuses (status [\"pending\", \"running\", \"suspended\"]: everything \
          in flight). Durations are strings with the units ms, s, m, h, d, like \"30s\", \"5m\", \
-         \"1h30m\"; timestamps are RFC 3339. Results are the \
+         \"1h30m\" (not bare numbers); timestamps are RFC 3339. Results are the \
          chibitempo HTTP API's JSON; lists and summaries leave out run inputs and the stack \
          traces in errors (get_run has them).",
     );
@@ -181,8 +198,8 @@ fn name(what: &str) -> Value {
     json!({ "type": "string", "minLength": 1, "maxLength": 256, "description": what })
 }
 
-/// A duration: a string for the schema (integer milliseconds are accepted
-/// too, but not advertised: a union type trips some clients).
+/// A duration: a string. A number is refused like a string without a unit
+/// (its unit would be a guess), except `0`.
 fn duration(what: &str) -> Value {
     json!({
         "type": "string",
@@ -374,8 +391,10 @@ fn tools() -> Vec<Tool> {
                 most timeout (default 30s, 0s to 1h). Returns {runs, missing, pending}: finished \
                 runs with their output or error (without input and stack traces; get_run has \
                 them), ids that do not exist, and ids still unfinished when the wait ended (call \
-                again to keep waiting); a hint is added when unfinished runs are pending with no \
-                worker to execute them. Prefer this to polling get_run.",
+                again to keep waiting); a note says when the wait was cut short before its \
+                timeout (the server's per-call time limit, or the client closing stdin), and a \
+                hint is added when unfinished runs are pending with no worker to execute them. \
+                Prefer this to polling get_run.",
             properties: json!({
                 "run_ids": {
                     "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -390,11 +409,21 @@ fn tools() -> Vec<Tool> {
             handler: |x, a| {
                 let ids = a.strings("run_ids")?;
                 let timeout = a.wait_timeout("timeout")?;
-                let (w, _) = wait(x, &ids, timeout)?;
+                let (w, end) = wait(x, &ids, timeout)?;
                 let hint = pending_hint(x, &w.pending);
+                let note = cut_short(end).filter(|_| !w.pending.is_empty()).map(|why| {
+                    format!(
+                        "{why}: {} run(s) had not finished (they keep going; call wait_runs \
+                         again with their ids to wait longer)",
+                        w.pending.len()
+                    )
+                });
                 let mut runs = w.runs;
                 runs.iter_mut().for_each(strip_run);
                 let mut v = json!({ "runs": runs, "missing": w.missing, "pending": w.pending });
+                if let Some(note) = note {
+                    v["note"] = Value::from(note);
+                }
                 if let Some(hint) = hint {
                     v["hint"] = Value::from(hint);
                 }
@@ -461,7 +490,9 @@ fn tools() -> Vec<Tool> {
             description: "Send a signal (a named event with an optional JSON payload) to an \
                 unfinished run. It is delivered at once if the run waits for this signal name, \
                 otherwise buffered until it does. With idempotency_key, sending again is ignored \
-                (duplicate=true). Returns {signal_id, delivered_to_step, duplicate}.",
+                (duplicate=true; the first payload wins); the key names that one signal, so using \
+                it for a signal of another name is error idempotency_conflict. Returns \
+                {signal_id, delivered_to_step, duplicate}.",
             properties: json!({
                 "run_id": run_id(),
                 "name": name("Signal name the workflow waits for."),
@@ -738,7 +769,8 @@ fn strip_run(run: &mut Value) {
     }
 }
 
-/// The no-worker hint for a run that is pending, if any.
+/// The no-worker hint for a run that is pending, if any (an advisory lookup:
+/// at most 1.5 s, within the call's deadline, skipped when it fails).
 fn run_hint(x: &Ctx, run: &Value) -> Option<String> {
     let field = |key: &str| run.get(key).and_then(Value::as_str);
     if field("status") != Some("pending") || x.server.closing() {
@@ -748,31 +780,36 @@ fn run_hint(x: &Ctx, run: &Value) -> Option<String> {
 }
 
 /// The no-worker hints for unfinished runs that are pending (looking at the
-/// first [`HINT_LOOKUPS`] of them), joined.
+/// first [`HINT_LOOKUPS`] of them), joined. The lookups are advisory: at
+/// most 1.5 s in all, within the call's deadline, skipped when they fail.
 fn pending_hint(x: &Ctx, ids: &[String]) -> Option<String> {
-    if x.server.closing() {
+    if x.server.closing() || ids.is_empty() {
         return None;
     }
-    let mut targets: Vec<(String, String)> = Vec::new();
-    for id in ids.iter().take(HINT_LOOKUPS) {
-        let Ok(run) = ops::get_run_summary(&x.c, id) else {
-            break; // the server is unreachable or the deadline has passed
-        };
-        let field = |key: &str| run.get(key).and_then(Value::as_str).map(str::to_owned);
-        if let (Some("pending"), Some(workflow), Some(queue)) = (
-            run.get("status").and_then(Value::as_str),
-            field("workflow"),
-            field("queue"),
-        ) && !targets.contains(&(workflow.clone(), queue.clone()))
-        {
-            targets.push((workflow, queue));
-        }
-    }
-    let hints: Vec<String> = targets
-        .iter()
-        .filter_map(|(workflow, queue)| ops::no_worker_hint(&x.c, workflow, queue))
+    let advisory = ops::advisory(&x.c, None)?;
+    let hints: Vec<String> = ops::idle_hints(&advisory, ids, HINT_LOOKUPS)
+        .into_iter()
+        .map(|(_, hint)| hint)
         .collect();
     (!hints.is_empty()).then(|| hints.join(" "))
+}
+
+/// Why a wait that ended this way was cut short, if it was.
+fn cut_short(end: WaitEnd) -> Option<&'static str> {
+    match end {
+        WaitEnd::Closing => Some("the wait was cut short because the client closed stdin"),
+        WaitEnd::CommandTimeout => {
+            Some("the wait was cut short by --command-timeout, the server's time limit for a call")
+        }
+        WaitEnd::Finished | WaitEnd::Timeout => None,
+    }
+}
+
+/// How long before the call's deadline a wait stops: [`DEADLINE_MARGIN`],
+/// or a quarter of a shorter `--command-timeout`, so that a short limit
+/// still leaves most of its time to the wait.
+fn deadline_margin(call_timeout: Option<Duration>) -> Duration {
+    call_timeout.map_or(DEADLINE_MARGIN, |t| DEADLINE_MARGIN.min(t / 4))
 }
 
 /// Why a wait ended.
@@ -815,6 +852,7 @@ fn wait(x: &Ctx, ids: &[String], timeout: Duration) -> CliResult<(WaitOutcome, W
     let mut missing: Vec<String> = Vec::new();
     let mut progress = Progress::new();
     let mut first = true;
+    let margin = deadline_margin(x.server.call_timeout);
     let end = loop {
         if x.cancelled() {
             return Err(cancelled());
@@ -822,10 +860,10 @@ fn wait(x: &Ctx, ids: &[String], timeout: Duration) -> CliResult<(WaitOutcome, W
         let now = Instant::now();
         let mut until = wait_end;
         if let Some(left) = x.c.remaining() {
-            if left <= DEADLINE_MARGIN && !first {
+            if left <= margin && !first {
                 break WaitEnd::CommandTimeout;
             }
-            let cut = now + left.saturating_sub(DEADLINE_MARGIN);
+            let cut = now + left.saturating_sub(margin);
             until = Some(until.map_or(cut, |u| u.min(cut)));
         }
         first = false;
@@ -897,11 +935,7 @@ fn wait_for_started(x: &Ctx, v: &mut Value, timeout: Duration) {
                 strip_run(&mut run);
                 v["run"] = run;
             }
-            let why = match end {
-                WaitEnd::Closing => "the wait was cut short because the client closed stdin",
-                WaitEnd::CommandTimeout => "the wait was cut short by --command-timeout",
-                _ => "wait_timeout elapsed",
-            };
+            let why = cut_short(end).unwrap_or("wait_timeout elapsed");
             v["note"] = Value::from(format!(
                 "run {id} has not finished ({why}); it keeps going: call wait_runs with its id \
                  to wait longer"
@@ -969,7 +1003,7 @@ impl Progress {
             message: format!(
                 "{finished} of {total} run(s) finished after {}s (waiting at most {})",
                 waited.as_secs(),
-                humantime::format_duration(timeout)
+                input::format_duration(timeout)
             ),
         };
         let line = format!(
@@ -1009,14 +1043,16 @@ fn tool_result(outcome: CliResult<Value>) -> Value {
     }
 }
 
-/// The result of a call refused because [`MAX_CALLS`] calls are in progress.
+/// The result of a call refused because [`MAX_CALLS`] calls are running and
+/// [`MAX_QUEUED`] more are waiting.
 fn busy() -> Value {
     tool_result(Err(CliError::new(
         Exit::Server,
         "busy",
         format!(
-            "{MAX_CALLS} tool calls are already in progress (the most this server runs at \
-             once); retry when one has finished (wait_runs waits for many runs in one call)"
+            "{MAX_CALLS} tool calls are running and {MAX_QUEUED} more are waiting (the most \
+             this server holds); retry when some have finished (wait_runs waits for many runs \
+             in one call)"
         ),
     )
     .with("retryable", true)))
@@ -1077,15 +1113,12 @@ impl ToolArgs<'_> {
         }
     }
 
-    /// A duration string, or integer milliseconds (also written as `300.0`).
+    /// A duration string such as `"30s"`; a number is refused like a string
+    /// without a unit (`60` is not silently 60 ms), except `0`.
     fn duration(&self, key: &str) -> CliResult<Option<Duration>> {
-        let Some(v) = self.get(key) else {
-            return Ok(None);
-        };
-        match integral(v) {
-            Some(ms) if ms >= 0 => Ok(Some(Duration::from_millis(ms as u64))),
-            _ => input::duration_value(key, v).map(Some),
-        }
+        self.get(key)
+            .map(|v| input::duration_value(key, v))
+            .transpose()
     }
 
     fn millis(&self, key: &str) -> CliResult<Option<i64>> {
@@ -1101,7 +1134,7 @@ impl ToolArgs<'_> {
             return Err(CliError::usage(format!(
                 "{key}: {} is too long; the allowed range is 0s to 1h (call wait_runs again to \
                  wait longer)",
-                humantime::format_duration(d)
+                input::format_duration(d)
             )));
         }
         Ok(d)
@@ -1306,6 +1339,20 @@ fn error_response(id: &RawValue, code: i64, message: &str) -> String {
     .expect("serialize a response")
 }
 
+/// The answer to a request whose id is that of a call in progress: an
+/// error with id null (JSON-RPC: the id cannot be determined), since a
+/// response with that id could not be told apart from the call's own.
+fn duplicate_id(id: &str) -> String {
+    log(&format!(
+        "refused a request with id {id}: a call with that id is in progress"
+    ));
+    error_response(
+        RawValue::NULL,
+        INVALID_REQUEST,
+        &format!("invalid request: id {id} is already used by a call in progress"),
+    )
+}
+
 /// A diagnostic on stderr; failing to write it is ignored.
 fn log(message: &str) {
     let _ = writeln!(std::io::stderr(), "chibitempo mcp: {message}");
@@ -1318,13 +1365,61 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ----- the server ------------------------------------------------------------------
 
-/// A `tools/call` in progress.
+/// A `tools/call` the server accepted, until it is answered or cancelled.
 struct Call {
-    /// Set by `notifications/cancelled`: the call stops its HTTP work and
-    /// its response is not sent.
+    /// Set by `notifications/cancelled` (and at shutdown): the call's HTTP
+    /// work stops at its next check (a request already sent runs to its end
+    /// or timeout) and its response is not sent.
     cancel: Arc<AtomicBool>,
     /// `_meta.progressToken`, when the client asked for progress.
     progress_token: Option<Box<RawValue>>,
+    /// The request's id and where its response goes, taken by whoever
+    /// settles the call first: its thread with the result, or a
+    /// cancellation with none.
+    reply: Mutex<Option<(Box<RawValue>, Reply)>>,
+    /// Cancelled while running, it gave its slot back; its thread ends in
+    /// the background. Changed under the lock of [`Calls`].
+    detached: AtomicBool,
+}
+
+/// A call waiting for a slot.
+struct Queued {
+    /// The request's id as sent.
+    key: String,
+    /// Index of the tool in [`Server::tools`].
+    tool: usize,
+    args: Map<String, Value>,
+    call: Arc<Call>,
+}
+
+/// The `tools/call` requests the server has accepted.
+#[derive(Default)]
+struct Calls {
+    /// Every call queued or running, by its id as sent (cancellation looks
+    /// them up; a request reusing one of these ids is refused).
+    by_id: HashMap<String, Arc<Call>>,
+    /// Calls waiting for a slot, oldest first.
+    queue: VecDeque<Queued>,
+    /// Slots in use: running calls (cancelled ones that kept their slot
+    /// included); at most [`MAX_CALLS`].
+    running: usize,
+    /// Threads of cancelled calls that gave their slot back and have not
+    /// ended; at most [`MAX_DETACHED`].
+    detached: usize,
+}
+
+impl Calls {
+    /// Takes queued calls for the free slots.
+    fn dispatch(&mut self) -> Vec<Queued> {
+        let mut started = Vec::new();
+        while self.running < MAX_CALLS
+            && let Some(job) = self.queue.pop_front()
+        {
+            self.running += 1;
+            started.push(job);
+        }
+        started
+    }
 }
 
 /// What a tool handler works with.
@@ -1376,9 +1471,9 @@ struct Server {
     read_only: bool,
     /// Where messages go; `None` once the server has shut down.
     out: Mutex<Option<Box<dyn Write + Send>>>,
-    /// The `tools/call` requests in progress, by their id as sent.
-    calls: Mutex<HashMap<String, Arc<Call>>>,
-    /// Signalled when a call ends.
+    /// The `tools/call` requests queued and running.
+    calls: Mutex<Calls>,
+    /// Signalled when a call ends or is cancelled.
     call_ended: Condvar,
     /// The protocol version agreed on by `initialize`.
     protocol: Mutex<Option<&'static str>>,
@@ -1402,7 +1497,7 @@ impl Server {
             hidden: hidden.iter().map(|t| t.name).collect(),
             read_only,
             out: Mutex::new(Some(out)),
-            calls: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Calls::default()),
             call_ended: Condvar::new(),
             protocol: Mutex::new(None),
             closing: AtomicBool::new(false),
@@ -1427,6 +1522,19 @@ impl Server {
             // The client is gone.
             std::process::exit(0);
         }
+    }
+
+    /// Settles a call once: sends its response (`result`, unless it was
+    /// cancelled), or with `None` nothing (a batch stops waiting for it).
+    /// Later calls do nothing.
+    fn settle(&self, call: &Call, result: Option<&Value>) {
+        let Some((id, reply)) = lock(&call.reply).take() else {
+            return;
+        };
+        let response = result
+            .filter(|_| !call.cancel.load(Ordering::SeqCst))
+            .map(|r| result_response(&id, r));
+        self.deliver(&reply, response);
     }
 
     /// Delivers the response of a call that ran on its own thread (`None`:
@@ -1595,6 +1703,9 @@ impl Server {
                 "invalid request: id must be a string or an integer",
             ));
         }
+        if lock(&self.calls).by_id.contains_key(id.get()) {
+            return Some(duplicate_id(id.get()));
+        }
         if envelope.params.is_some_and(|p| !p.get().starts_with('{')) {
             return Some(error_response(
                 id,
@@ -1621,7 +1732,7 @@ impl Server {
         })
     }
 
-    fn notification(&self, method: &str, params: Option<&RawValue>) {
+    fn notification(self: &Arc<Self>, method: &str, params: Option<&RawValue>) {
         // notifications/initialized and others need no action.
         if method != "notifications/cancelled" {
             return;
@@ -1637,10 +1748,37 @@ impl Server {
         else {
             return;
         };
-        // Only calls in progress can be cancelled; any other id (unknown,
-        // finished, not a tools/call) is ignored.
-        if let Some(call) = lock(&self.calls).get(cancelled.request_id.get()) {
+        self.cancel(cancelled.request_id.get());
+    }
+
+    /// Cancels the call with this id (as sent), if it is queued or running;
+    /// any other id (unknown, finished, not a tools/call) is ignored. A
+    /// queued call never runs. A running one gives its slot back at once
+    /// (unless [`MAX_DETACHED`] threads are already finishing that way): its
+    /// thread may still be blocked in a request for a while. Either way no
+    /// response is sent.
+    fn cancel(self: &Arc<Self>, key: &str) {
+        let (call, started) = {
+            let mut calls = lock(&self.calls);
+            let Some(call) = calls.by_id.remove(key) else {
+                return;
+            };
             call.cancel.store(true, Ordering::SeqCst);
+            let mut started = Vec::new();
+            if let Some(i) = calls.queue.iter().position(|q| Arc::ptr_eq(&q.call, &call)) {
+                calls.queue.remove(i);
+            } else if calls.detached < MAX_DETACHED {
+                call.detached.store(true, Ordering::SeqCst);
+                calls.running -= 1;
+                calls.detached += 1;
+                started = calls.dispatch();
+            }
+            (call, started)
+        };
+        self.settle(&call, None);
+        self.call_ended.notify_all();
+        for job in started {
+            self.start(job);
         }
     }
 
@@ -1675,8 +1813,9 @@ impl Server {
         }))
     }
 
-    /// Checks a `tools/call` and starts it on its own thread; returns the
-    /// response if it is ready at once (an error, or `busy`).
+    /// Checks a `tools/call` and starts it on its own thread, or queues it
+    /// while [`MAX_CALLS`] calls run; returns the response if it is ready at
+    /// once (an error, or `busy`).
     fn tools_call(
         self: &Arc<Self>,
         id: &RawValue,
@@ -1737,53 +1876,92 @@ impl Server {
         let call = Arc::new(Call {
             cancel: Arc::new(AtomicBool::new(false)),
             progress_token,
+            reply: Mutex::new(Some((id.to_owned(), reply.clone()))),
+            detached: AtomicBool::new(false),
         });
         let key = id.get().to_owned();
-        {
-            let mut calls = lock(&self.calls);
-            if calls.contains_key(&key) {
-                return Some(error_response(
-                    id,
-                    INVALID_REQUEST,
-                    &format!("invalid request: id {key} is already used by a call in progress"),
-                ));
-            }
-            if calls.len() >= MAX_CALLS {
-                return Some(result_response(id, &busy()));
-            }
-            calls.insert(key.clone(), Arc::clone(&call));
-        }
+        // Counted before the call can run and settle; the reader holds the
+        // batch open meanwhile, so undoing it below cannot complete it.
         if let Reply::Batch(batch) = reply {
             lock(&batch.state).running += 1;
         }
+        /// Why a call was not taken.
+        enum Refusal {
+            DuplicateId,
+            Busy,
+        }
+        let job = Queued {
+            key: key.clone(),
+            tool: index,
+            args,
+            call: Arc::clone(&call),
+        };
+        let mut calls = lock(&self.calls);
+        let refusal = if calls.by_id.contains_key(&key) {
+            Refusal::DuplicateId
+        } else if calls.running < MAX_CALLS && calls.queue.is_empty() {
+            calls.running += 1;
+            calls.by_id.insert(key, call);
+            drop(calls);
+            self.start(job);
+            return None;
+        } else if calls.queue.len() < MAX_QUEUED {
+            calls.by_id.insert(key, call);
+            calls.queue.push_back(job);
+            return None;
+        } else {
+            Refusal::Busy
+        };
+        drop(calls);
+        if let Reply::Batch(batch) = reply {
+            lock(&batch.state).running -= 1;
+        }
+        Some(match refusal {
+            Refusal::Busy => result_response(id, &busy()),
+            Refusal::DuplicateId => duplicate_id(&key),
+        })
+    }
+
+    /// Runs a call that has a slot on a thread of its own; it answers and
+    /// ends there.
+    fn start(self: &Arc<Self>, job: Queued) {
         let server = Arc::clone(self);
-        let thread_reply = reply.clone();
-        let thread_id = id.to_owned();
-        let thread_key = key.clone();
+        let call = Arc::clone(&job.call);
+        let key = job.key.clone();
         let spawned = std::thread::Builder::new()
             .name("mcp-call".to_owned())
             .spawn(move || {
-                let result = server.run_tool(&server.tools[index], &args, &call);
-                let response = (!call.cancel.load(Ordering::SeqCst))
-                    .then(|| result_response(&thread_id, &result));
-                // Answered before it leaves `calls`, so that shutting down
-                // waits for the response to be written.
-                server.deliver(&thread_reply, response);
-                server.end_call(&thread_key);
+                let result = server.run_tool(&server.tools[job.tool], &job.args, &job.call);
+                // Answered before the call ends, so that shutting down waits
+                // for the response to be written.
+                server.settle(&job.call, Some(&result));
+                server.end_call(&job.key, &job.call);
             });
         if spawned.is_err() {
-            self.end_call(&key);
-            if let Reply::Batch(batch) = reply {
-                lock(&batch.state).running -= 1;
-            }
-            return Some(result_response(id, &busy()));
+            self.settle(&call, Some(&busy()));
+            self.end_call(&key, &call);
         }
-        None
     }
 
-    fn end_call(&self, key: &str) {
-        lock(&self.calls).remove(key);
+    /// A call's thread has ended: its slot (or its place among the detached
+    /// threads) is free, and a queued call may take it.
+    fn end_call(self: &Arc<Self>, key: &str, call: &Arc<Call>) {
+        let started = {
+            let mut calls = lock(&self.calls);
+            if calls.by_id.get(key).is_some_and(|c| Arc::ptr_eq(c, call)) {
+                calls.by_id.remove(key);
+            }
+            if call.detached.load(Ordering::SeqCst) {
+                calls.detached -= 1;
+            } else {
+                calls.running -= 1;
+            }
+            calls.dispatch()
+        };
         self.call_ended.notify_all();
+        for job in started {
+            self.start(job);
+        }
     }
 
     /// Runs a tool: the result, with `isError` for failures.
@@ -1826,13 +2004,15 @@ impl Server {
         tool_result(outcome)
     }
 
-    /// Stdin has closed: waits end early, the calls in progress get up to
-    /// `grace` to write their responses, then nothing more is written.
+    /// Stdin has closed: waits end early, the calls queued or running get up
+    /// to `grace` to write their responses (queued ones start as slots
+    /// free), then the rest are cancelled, queued ones never start, and
+    /// nothing more is written.
     fn shut_down(&self, grace: Duration) {
         self.closing.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + grace;
         let mut calls = lock(&self.calls);
-        while !calls.is_empty() {
+        while !calls.by_id.is_empty() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -1843,7 +2023,8 @@ impl Server {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        for call in calls.values() {
+        calls.queue.clear();
+        for call in calls.by_id.values() {
             call.cancel.store(true, Ordering::SeqCst);
         }
         drop(calls);
@@ -2244,7 +2425,7 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call"}),
         );
         assert_eq!(r["error"]["code"], -32602);
-        assert!(lock(&s.calls).is_empty());
+        assert!(lock(&s.calls).by_id.is_empty());
     }
 
     #[test]
@@ -2298,17 +2479,29 @@ mod tests {
         }
     }
 
+    /// Integers may be written as `3.0`; durations are strings with a unit:
+    /// a number (also `60.0`) is refused like `"60"`, except 0.
     #[test]
-    fn integers_and_durations_accept_integral_numbers() {
-        let map =
-            json!({"limit": 3.0, "big": 300.0, "frac": 1.5, "t": 300.0, "neg": -1.0, "s": "2m"});
+    fn integers_accept_integral_numbers_and_durations_need_units() {
+        let map = json!({"limit": 3.0, "big": 300.0, "frac": 1.5, "t": 300.0, "n": 60,
+                         "neg": -1.0, "s": "2m", "zero": 0});
         let a = ToolArgs {
             map: map.as_object().unwrap(),
         };
         assert_eq!(a.integer("limit").unwrap(), Some(3));
         assert_eq!(a.integer("big").unwrap(), Some(300));
         assert!(a.integer("frac").is_err());
-        assert_eq!(a.duration("t").unwrap(), Some(Duration::from_millis(300)));
+        for bare in ["t", "n"] {
+            let err = a.duration(bare).unwrap_err();
+            assert!(err.message.contains("has no unit; write e.g."), "{err}");
+        }
+        assert!(
+            a.duration("n")
+                .unwrap_err()
+                .message
+                .contains("60s, 60ms or 60m")
+        );
+        assert_eq!(a.duration("zero").unwrap(), Some(Duration::ZERO));
         assert_eq!(a.duration("s").unwrap(), Some(Duration::from_secs(120)));
         assert!(a.duration("frac").is_err());
         assert!(a.duration("neg").is_err());
@@ -2380,7 +2573,7 @@ mod tests {
             assert!(r[0]["id"].is_null());
             assert!(r[0]["error"]["message"].as_str().unwrap().contains(version));
         }
-        assert!(lock(&s.calls).is_empty());
+        assert!(lock(&s.calls).by_id.is_empty());
     }
 
     #[test]
@@ -2433,39 +2626,101 @@ mod tests {
                 json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params});
             assert!(exchange(&s, &out, &line.to_string()).is_empty());
         }
-        assert!(lock(&s.calls).is_empty());
+        assert!(lock(&s.calls).by_id.is_empty());
+    }
+
+    /// A call "in progress" with no thread behind it.
+    fn fake_call() -> Arc<Call> {
+        Arc::new(Call {
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress_token: None,
+            reply: Mutex::new(None),
+            detached: AtomicBool::new(false),
+        })
+    }
+
+    /// Fills the slots with calls that are "running" (no threads); returns
+    /// their cancel flags.
+    fn fill_slots(s: &Server) -> Vec<Arc<AtomicBool>> {
+        let mut calls = lock(&s.calls);
+        let mut flags = Vec::new();
+        for i in 0..MAX_CALLS {
+            let call = fake_call();
+            flags.push(Arc::clone(&call.cancel));
+            calls.by_id.insert(format!("\"slot{i}\""), call);
+        }
+        calls.running = MAX_CALLS;
+        flags
     }
 
     #[test]
-    fn calls_in_progress_are_bounded_and_cancellable() {
+    fn calls_beyond_the_slots_wait_in_a_bounded_queue() {
         let (s, out) = server();
-        // Fill the slots with calls that are "in progress".
-        let mut flags = Vec::new();
-        for i in 0..MAX_CALLS {
-            let call = Arc::new(Call {
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress_token: None,
-            });
-            flags.push(Arc::clone(&call.cancel));
-            lock(&s.calls).insert(format!("\"slot{i}\""), call);
+        let flags = fill_slots(&s);
+        let get_stats = |id: Value| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "get_stats"}})
+                .to_string()
+        };
+        // Queued, not answered, not refused; ping is still answered at once.
+        assert!(exchange(&s, &out, &get_stats(json!(9))).is_empty());
+        assert_eq!(lock(&s.calls).queue.len(), 1);
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": "p", "method": "ping"}),
+        );
+        assert_eq!(r["result"], json!({}));
+        // A request reusing the id of a call in progress (running or queued)
+        // is refused with id null, which cannot be mistaken for the call's.
+        for id in [json!("slot3"), json!(9)] {
+            let r = ask(&s, &out, serde_json::from_str(&get_stats(id)).unwrap());
+            assert_eq!(r["error"]["code"], -32600, "{r}");
+            assert!(r["id"].is_null(), "{r}");
+            assert!(
+                r["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("already used")
+            );
+        }
+        // Up to MAX_QUEUED wait; the next is busy (retryable).
+        {
+            let mut calls = lock(&s.calls);
+            for i in 1..MAX_QUEUED {
+                // Invalid arguments: each fails at once when it runs.
+                let call = fake_call();
+                calls.by_id.insert(format!("\"fq{i}\""), Arc::clone(&call));
+                calls.queue.push_back(Queued {
+                    key: format!("\"fq{i}\""),
+                    tool: s.tools.iter().position(|t| t.name == "get_run").unwrap(),
+                    args: Map::new(),
+                    call,
+                });
+            }
         }
         let r = ask(
             &s,
             &out,
-            json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "get_stats"}}),
+            serde_json::from_str(&get_stats(json!(10))).unwrap(),
         );
-        assert_eq!(r["result"]["isError"], true);
+        assert_eq!(r["id"], 10);
         let error = &r["result"]["structuredContent"]["error"];
-        assert_eq!(error["code"], "busy");
+        assert_eq!(error["code"], "busy", "{r}");
         assert_eq!(error["retryable"], true);
-        // A second request with the id of one in progress is refused.
-        let r = ask(
+        // A cancelled queued call leaves the queue and never runs.
+        exchange(
             &s,
             &out,
-            json!({"jsonrpc": "2.0", "id": "slot3", "method": "tools/call", "params": {"name": "get_stats"}}),
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9}}"#,
         );
-        assert_eq!(r["error"]["code"], -32600);
-        // Cancelling sets the call's flag (which its client checks).
+        {
+            let calls = lock(&s.calls);
+            assert_eq!(calls.queue.len(), MAX_QUEUED - 1);
+            assert!(!calls.by_id.contains_key("9"));
+            assert_eq!(calls.running, MAX_CALLS);
+        }
+        // Cancelling a running call gives its slot back at once (its thread
+        // may still be blocked in a request): the queued calls take it.
         exchange(
             &s,
             &out,
@@ -2473,6 +2728,20 @@ mod tests {
         );
         assert!(flags[3].load(Ordering::SeqCst));
         assert!(!flags[2].load(Ordering::SeqCst));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let calls = lock(&s.calls);
+            if calls.queue.is_empty() && calls.running == MAX_CALLS - 1 {
+                assert_eq!(calls.detached, 1);
+                break;
+            }
+            drop(calls);
+            assert!(Instant::now() < deadline, "the queue was not served");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Nothing was answered for the cancelled calls (the queued fakes
+        // have nowhere to answer).
+        assert!(out.lines().is_empty());
         // Shutting down gives up on calls that do not end, cancels them and
         // stops all output.
         let started = Instant::now();
@@ -2481,6 +2750,41 @@ mod tests {
         assert!(flags.iter().all(|f| f.load(Ordering::SeqCst)));
         s.send(r#"{"late":true}"#);
         assert!(out.lines().is_empty());
+    }
+
+    /// The slots given back by cancelled calls whose threads are still
+    /// finishing are bounded: beyond that, a cancelled call keeps its slot.
+    #[test]
+    fn detached_threads_are_bounded() {
+        let (s, out) = server();
+        let flags = fill_slots(&s);
+        lock(&s.calls).detached = MAX_DETACHED;
+        exchange(
+            &s,
+            &out,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"slot0"}}"#,
+        );
+        assert!(flags[0].load(Ordering::SeqCst));
+        let calls = lock(&s.calls);
+        assert_eq!((calls.running, calls.detached), (MAX_CALLS, MAX_DETACHED));
+        assert!(!calls.by_id.contains_key("\"slot0\""));
+    }
+
+    #[test]
+    fn short_call_timeouts_keep_most_of_their_time_for_waits() {
+        assert_eq!(deadline_margin(None), DEADLINE_MARGIN);
+        assert_eq!(
+            deadline_margin(Some(Duration::from_secs(30))),
+            DEADLINE_MARGIN
+        );
+        assert_eq!(
+            deadline_margin(Some(Duration::from_millis(400))),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            deadline_margin(Some(Duration::from_millis(1))),
+            Duration::from_micros(250)
+        );
     }
 
     #[test]
