@@ -26,11 +26,15 @@ struct PoolInner {
 
 impl PoolInner {
     fn checkout(&self) -> Result<Connection> {
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
-            .ok_or_else(|| EngineError::Internal(anyhow!("read pool has no idle connection")))
+        let conn = self.idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        conn.ok_or_else(|| {
+            if self.permits.is_closed() {
+                // `close` ran between acquiring the permit and the checkout.
+                EngineError::Unavailable
+            } else {
+                EngineError::Internal(anyhow!("read pool has no idle connection"))
+            }
+        })
     }
 
     fn checkin(&self, conn: Connection) {

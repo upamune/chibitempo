@@ -439,7 +439,8 @@ pub struct Engine {
     inner: Arc<Inner>,
     timer: Mutex<Option<JoinHandle<()>>>,
     timer_stop: watch::Sender<bool>,
-    shutdown_started: AtomicBool,
+    /// Held for the duration of [`Engine::shutdown`]; `true` once it completed.
+    shutdown_done: tokio::sync::Mutex<bool>,
 }
 
 impl Engine {
@@ -499,7 +500,7 @@ impl Engine {
             inner,
             timer: Mutex::new(timer),
             timer_stop,
-            shutdown_started: AtomicBool::new(false),
+            shutdown_done: tokio::sync::Mutex::new(false),
         }))
     }
 
@@ -512,9 +513,11 @@ impl Engine {
 
     /// Final shutdown phase (after the HTTP server stopped): stops background
     /// tasks, drains queued writes, runs `PRAGMA optimize` and closes the
-    /// database. Idempotent. Calls made afterwards fail with `Unavailable`.
+    /// database. Idempotent; concurrent callers all return once the database
+    /// is closed. Calls made afterwards fail with `Unavailable`.
     pub async fn shutdown(&self) {
-        if self.shutdown_started.swap(true, Ordering::AcqRel) {
+        let mut done = self.shutdown_done.lock().await;
+        if *done {
             return;
         }
         self.initiate_shutdown();
@@ -532,6 +535,7 @@ impl Engine {
         self.inner.closed.store(true, Ordering::Release);
         self.inner.readers.close();
         self.inner.writer.shutdown().await;
+        *done = true;
         tracing::info!("database closed");
     }
 
@@ -671,7 +675,10 @@ impl Engine {
     pub async fn wait_run(&self, run_id: &str, timeout: Duration) -> Result<Run> {
         let inner = &self.inner;
         inner.ensure_open()?;
-        let deadline = Instant::now() + timeout;
+        // A timeout too large to represent means "no timeout" (until shutdown).
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
         let mut shutdown = inner.shutting_down.subscribe();
         let subscription = inner.run_waiters.subscribe(run_id);
         loop {

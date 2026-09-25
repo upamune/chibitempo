@@ -13,6 +13,12 @@ pub(crate) const WORKER_TTL_MS: i64 = 5 * 60 * 1000;
 /// cannot grow without bound between timer-loop prunes.
 const PRUNE_THRESHOLD: usize = 1024;
 
+/// Hard cap on tracked workers. A client inventing a new worker id on every
+/// request must not be able to grow the registry (each entry may hold up to
+/// 1000 workflow names) until the process runs out of memory; beyond the cap
+/// the least recently seen worker is forgotten.
+const MAX_WORKERS: usize = 4 * PRUNE_THRESHOLD;
+
 struct Entry {
     queue: String,
     workflows: Vec<String>,
@@ -50,6 +56,15 @@ impl Registry {
         }
         if workers.len() >= PRUNE_THRESHOLD {
             workers.retain(|_, e| now - e.last_seen <= WORKER_TTL_MS);
+        }
+        if workers.len() >= MAX_WORKERS {
+            let oldest = workers
+                .iter()
+                .min_by_key(|(_, e)| e.last_seen)
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                workers.remove(&oldest);
+            }
         }
         let mut entry = Entry::new(queue, now);
         update(&mut entry);
@@ -145,5 +160,21 @@ mod tests {
         assert_eq!(r.count(2_000 + WORKER_TTL_MS + 1), 1);
         r.prune(3_000 + WORKER_TTL_MS + 1);
         assert_eq!(r.count(0), 0);
+    }
+
+    #[test]
+    fn registry_size_is_capped() {
+        let r = Registry::default();
+        // All live (within the TTL), so pruning stale entries cannot help.
+        for i in 0..MAX_WORKERS + 10 {
+            r.record_heartbeat(&format!("w{i:05}"), 0, i as i64);
+        }
+        let list = r.list(MAX_WORKERS as i64 + 10);
+        assert_eq!(list.len(), MAX_WORKERS);
+        // The least recently seen ones were dropped.
+        assert_eq!(list[0].worker_id, "w00010");
+        // Known workers are still updated in place at the cap.
+        r.record_heartbeat("w00010", 5, MAX_WORKERS as i64 + 20);
+        assert_eq!(r.list(MAX_WORKERS as i64 + 20).len(), MAX_WORKERS);
     }
 }

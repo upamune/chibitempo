@@ -2240,6 +2240,48 @@ async fn operations_fail_after_shutdown() {
     );
 }
 
+/// Regression: a second `shutdown` made while the first was still draining
+/// returned at once, before the database was closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_shutdowns_wait_for_the_database_to_close() {
+    let h = system().await;
+    h.start("wf").await;
+    // A slow queued write keeps the first shutdown busy draining.
+    let inner = Arc::clone(&h.engine.inner);
+    let slow = tokio::spawn(async move {
+        inner
+            .write(|_| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let engine = h.engine.clone();
+    let first = tokio::spawn(async move { engine.shutdown().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    h.engine.shutdown().await;
+    // The WAL is checkpointed and removed only when the last connection closes.
+    let wal = db::wal_path(&h.dir.path().join("test.db"));
+    assert!(!wal.exists(), "second shutdown returned before the database was closed");
+    slow.await.expect("join").expect("queued write drained");
+    first.await.expect("join");
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn wait_run_accepts_huge_timeouts() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    h.engine.initiate_shutdown();
+    let got = h
+        .engine
+        .wait_run(&run.summary.id, Duration::MAX)
+        .await
+        .expect("wait");
+    assert_eq!(got.summary.status, RunStatus::Pending);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_timer_loop_expires_leases() {
     let dir = tempfile::tempdir().expect("tempdir");
