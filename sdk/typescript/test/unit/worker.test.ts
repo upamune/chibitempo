@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { defineWorkflow, silentLogger, Worker } from '../../src/index.js';
+import { Client, defineWorkflow, silentLogger, Worker } from '../../src/index.js';
 import { createHarness, delay, type Harness } from '../support/harness.js';
 
 let h: Harness;
@@ -177,6 +177,19 @@ describe('graceful shutdown', () => {
     expect(process.listenerCount('SIGTERM')).toBe(before);
   });
 
+  it('supports grace periods longer than the maximum timer delay', async () => {
+    const wf = defineWorkflow({
+      name: 'long-grace',
+      run: (ctx) => ctx.step('work', () => delay(150).then(() => 'finished')),
+    });
+    const worker = h.startWorker([wf], { shutdownGraceMs: 1e12 });
+    const handle = await h.client.start(wf);
+    await h.server.until(() => worker.activeRuns === 1);
+    await worker.shutdown();
+    expect(h.server.callsOf('releaseRun')).toHaveLength(0);
+    await expect(handle.result()).resolves.toBe('finished');
+  });
+
   it('can be shut down before it was started', async () => {
     const worker = new Worker({ client: h.client, workflows: [defineWorkflow({ name: 'x', run: () => 1 })] });
     await worker.shutdown();
@@ -218,6 +231,49 @@ describe('resilience', () => {
     const bad = await h.client.start(wf);
     await expect(bad.result()).rejects.toThrow(/sync/);
     await expect((await h.client.start(ok)).result()).resolves.toBe('fine');
+  });
+
+  it('retries a hung heartbeat before the leases expire', async () => {
+    let heartbeats = 0;
+    // The second heartbeat request never gets an answer.
+    const fetchWithHungHeartbeat: typeof fetch = (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (new URL(request.url).pathname === '/v1/worker/heartbeat' && ++heartbeats === 2) {
+        return new Promise((_, reject) =>
+          request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true }),
+        );
+      }
+      return h.server.fetch(request);
+    };
+    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: fetchWithHungHeartbeat });
+    let executions = 0;
+    const wf = defineWorkflow({
+      name: 'hung-heartbeat',
+      run: (ctx) =>
+        ctx.step('long', async () => {
+          executions++;
+          await delay(2_000);
+          return 'ok';
+        }),
+    });
+    const worker = new Worker({
+      client,
+      workflows: [wf],
+      logger: silentLogger,
+      handleSignals: false,
+      leaseMs: 1_000,
+      pollWaitMs: 200,
+    });
+    void worker.run();
+    try {
+      const handle = await client.start(wf);
+      await expect(handle.result()).resolves.toBe('ok');
+      expect(executions).toBe(1);
+      expect(h.server.run(handle.id).attempt).toBe(1);
+      expect(heartbeats).toBeGreaterThan(2);
+    } finally {
+      await worker.shutdown();
+    }
   });
 
   it('heartbeats leases while a long step runs', async () => {
@@ -272,5 +328,51 @@ describe('schedules', () => {
       catchup_window_ms: 600_000,
       paused: true,
     });
+  });
+
+  it('deletes undeclared schedules of its workflows only with pruneSchedules', async () => {
+    const seed = (id: string, workflow: string, queue = 'default'): void => {
+      h.server.schedules.set(id, {
+        id,
+        cron: '@daily',
+        timezone: 'UTC',
+        workflow,
+        queue,
+        input: null,
+        timeout_ms: null,
+        metadata: null,
+        overlap_policy: 'skip',
+        catchup_window_ms: 86_400_000,
+        paused: false,
+        next_fire_at: null,
+        last_fire_at: null,
+        last_run_id: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+    };
+    seed('renamed-away', 'backup');
+    seed('other-workflow', 'unrelated');
+    seed('other-queue', 'backup', 'elsewhere');
+    const wf = defineWorkflow({
+      name: 'backup',
+      schedules: [{ id: 'backup-nightly', cron: '0 3 * * *' }],
+      run: () => 1,
+    });
+
+    const keeping = h.startWorker([wf]);
+    await h.server.until(() => h.server.schedules.has('backup-nightly'));
+    await keeping.shutdown();
+    expect([...h.server.schedules.keys()].sort()).toEqual([
+      'backup-nightly',
+      'other-queue',
+      'other-workflow',
+      'renamed-away',
+    ]);
+
+    h.startWorker([wf], { pruneSchedules: true });
+    await h.server.until(() => !h.server.schedules.has('renamed-away'));
+    expect([...h.server.schedules.keys()].sort()).toEqual(['backup-nightly', 'other-queue', 'other-workflow']);
+    expect(h.logs.some((l) => l.message === 'schedule deleted: no longer declared')).toBe(true);
   });
 });
