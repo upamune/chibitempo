@@ -112,8 +112,12 @@ export interface ShellCommandOptions {
  * lines go to `onOutput` and their last `tailBytes` bytes (cut at a UTF-8
  * character boundary) are returned. When the command exits, processes it
  * left behind in its process group are killed, so a finished command leaves
- * nothing running (a process that starts its own session, like a daemon, is
- * not affected). Stopping it (`signal`, `timeoutMs`) sends SIGTERM to the
+ * nothing running. A process that has moved to a session of its own by
+ * then is not affected, but the output pipes are closed 2 s after the
+ * command exited, so it must not hold them: detach it in the foreground
+ * with all three standard streams redirected (`setsid -f daemon </dev/null
+ * >/dev/null 2>&1`; with `setsid daemon &` the shell can exit, and the group
+ * be killed, before `setsid` left it). Stopping it (`signal`, `timeoutMs`) sends SIGTERM to the
  * whole group and SIGKILL after `killGraceMs`; the promise settles only once
  * the command has exited.
  *

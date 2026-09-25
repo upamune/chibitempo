@@ -1060,9 +1060,15 @@ handlers.
       last stderr line, `data: { exitCode, signal, timedOut, durationMs,
       stdoutTail, stderrTail, code? }`), which the retry policy retries.
       When the command exits, whatever it left running in its process group
-      is killed with SIGKILL (processes that start their own session, such
-      as daemons, are not in it); the output pipes are then read to the end
-      (or closed after 2 s if a process outside the group holds them).
+      is killed with SIGKILL (processes that have moved to a session of
+      their own by then are not in it); the output pipes are then read to
+      the end (or closed after 2 s if a process outside the group holds
+      them, which then dies of SIGPIPE on its next write). A process meant to
+      outlive its step must therefore be detached in the foreground with all
+      standard streams redirected (`setsid -f cmd </dev/null >/dev/null
+      2>&1`: with `setsid cmd &` the shell may exit, and the group be killed,
+      before `setsid` has left it), or better be started by the service
+      manager.
     * The step `timeout` is enforced inside the step function, not by
       `ctx.step`: SIGTERM to the process group, SIGKILL after
       `killGracePeriod` (default 10 s), and the attempt fails

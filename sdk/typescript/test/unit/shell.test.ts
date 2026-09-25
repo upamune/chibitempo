@@ -257,6 +257,19 @@ describe('runShellCommand', () => {
     await waitUntil(() => !alive(pidFrom(pidFile)), 'the background process to be killed');
   });
 
+  it('leaves a process detached as documented (setsid -f, streams redirected) running', async () => {
+    const marker = join(dir, 'detached');
+    const result = await runShellCommand({
+      run: `command -v setsid >/dev/null || exit 0; setsid -f sh -c 'sleep 0.3; touch "${marker}"' </dev/null >/dev/null 2>&1 || exit 0; echo detached`,
+    });
+    if (result.stdoutTail !== 'detached\n') {
+      return; // no setsid with -f here
+    }
+    // The step did not wait for it, and it was not killed with the group.
+    expect(result.durationMs).toBeLessThan(250);
+    await waitUntil(() => existsSync(marker), 'the detached process to finish');
+  });
+
   it('lets callers wait for commands still running', async () => {
     const controller = new AbortController();
     const running = runShellCommand({ run: 'sleep 30', signal: controller.signal }).catch(() => 'stopped');
