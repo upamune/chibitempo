@@ -49,7 +49,8 @@
     "generate": "openapi-ts",
     "generate:check": "openapi-ts && git diff --exit-code -- src/gen",
     "check": "npm run typecheck && npm run lint && npm run test",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "bench": "npm run build && node bench/throughput.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.14",
