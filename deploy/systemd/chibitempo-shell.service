@@ -29,12 +29,15 @@
 #   #   User=backup
 #
 # Stopping: SIGTERM reaches only chibitempo-shell (KillMode=mixed). It stops
-# polling, lets running steps finish for --shutdown-grace (default 30s), then
-# sends SIGTERM to the process groups of the remaining commands (SIGKILL after
-# each job's killGracePeriod, default 10s) and hands their runs back to the
-# server, which resumes them from the interrupted step. A step interrupted this
-# way does not count as a failed attempt. TimeoutStopSec covers both periods;
-# whatever is left after it is killed together with the unit's cgroup.
+# polling and starting new steps, lets running steps finish for
+# --shutdown-grace (default 30s; a run whose step finished is handed back
+# before its next step), then sends SIGTERM to the process groups of the
+# remaining commands (SIGKILL after each job's killGracePeriod, default 10s)
+# and, once they have exited, hands their runs back to the server, which
+# resumes them from the interrupted step (never while the old command still
+# runs). A step interrupted this way does not count as a failed attempt.
+# TimeoutStopSec covers both periods (plus a few seconds); whatever is left
+# after it is killed together with the unit's cgroup.
 
 [Unit]
 Description=chibitempo shell jobs

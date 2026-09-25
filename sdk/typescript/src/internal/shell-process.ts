@@ -11,7 +11,7 @@ export const DEFAULT_KILL_GRACE_MS = 10_000;
 /** Longest line handed to the output callback; longer lines are split. */
 const MAX_LINE_CHARS = 8192;
 /** After the command exited, how long its output pipes may stay open (held by a process outside its group). */
-const PIPE_DRAIN_MS = 2_000;
+export const PIPE_DRAIN_MS = 2_000;
 
 /**
  * A command failed: it exited with a non-zero code, was killed by a signal,
@@ -292,13 +292,7 @@ function track(pid: number): () => void {
     // Nobody would collect the results of commands still running when the
     // process exits: do not leave them behind.
     process.once('exit', () => {
-      for (const group of running.keys()) {
-        try {
-          process.kill(-group, 'SIGKILL');
-        } catch {
-          // already gone
-        }
-      }
+      killShellCommands();
     });
   }
   return () => {
@@ -308,6 +302,24 @@ function track(pid: number): () => void {
       wake();
     }
   };
+}
+
+/**
+ * Kills the process groups of all commands started by
+ * {@link runShellCommand} that are still running (SIGKILL). Returns their
+ * number.
+ */
+export function killShellCommands(): number {
+  let n = 0;
+  for (const group of running.keys()) {
+    try {
+      process.kill(-group, 'SIGKILL');
+      n++;
+    } catch {
+      // already gone
+    }
+  }
+  return n;
 }
 
 /** Number of commands started by {@link runShellCommand} that are still running. */

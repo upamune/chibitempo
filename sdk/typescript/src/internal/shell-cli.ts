@@ -29,7 +29,7 @@ import {
   type ShellJob,
   type ShellJobsConfig,
 } from './shell-config.js';
-import { waitForShellCommands } from './shell-process.js';
+import { killShellCommands, waitForShellCommands } from './shell-process.js';
 
 /** Exit codes. */
 export const EXIT = {
@@ -71,8 +71,9 @@ run:
   -c, --config <file>      job file (JSON)
   --concurrency <n>        runs executing at once, per queue (default ${DEFAULT_CONCURRENCY})
   --prune-schedules        delete schedules of these jobs that the file no longer declares
-  --shutdown-grace <time>  on SIGTERM / SIGINT, let running steps finish this long before
-                           stopping them (default 30s; a second signal stops them at once)
+  --shutdown-grace <time>  on SIGTERM / SIGINT / SIGHUP, let running steps finish this long
+                           (starting no new ones) before stopping them (default 30s; a
+                           second SIGTERM / SIGINT stops them at once, a third kills them)
   --lease <time>           lease duration (default 30s)
   --worker-id <id>         worker id (default <hostname>:<pid>:<random>)
   --log-level <level>      debug, info, warn or error (env CHIBITEMPO_LOG_LEVEL, default info)
@@ -365,22 +366,61 @@ async function runWorkers(config: ShellJobsConfig, values: Values, io: CliIo): P
   } catch (err) {
     throw new UsageError(err instanceof Error ? err.message : String(err));
   }
-  const results = await Promise.allSettled(
-    workers.map((worker) =>
-      worker.run().catch((err: unknown) => {
-        // One queue's worker failed to start (e.g. a schedule was rejected): stop the others too.
-        for (const other of workers) {
-          void other.shutdown();
+  // The workers handle SIGINT / SIGTERM (graceful, then without grace).
+  // Here: SIGHUP (the terminal went away) shuts down gracefully too, a third
+  // signal kills the commands still running, and so does any signal once
+  // the workers have stopped. Without a handler, a signal would end the
+  // process at once, leaving its commands (in sessions of their own)
+  // running with nobody to record their results.
+  let signals = 0;
+  let workersStopped = false;
+  const onSignal = (signal: NodeJS.Signals): void => {
+    signals++;
+    if (!workersStopped && signals < 3) {
+      if (signal === 'SIGHUP') {
+        log.info('received SIGHUP, shutting down gracefully');
+        for (const worker of workers) {
+          void worker.shutdown();
         }
-        throw err;
-      }),
-    ),
-  );
-  // Commands stopped during shutdown get their kill grace period to exit.
-  const left = await waitForShellCommands(killGraceMs + 1_000);
-  if (left > 0) {
-    log.warn('commands still running at exit; killing them', { commands: left });
+      }
+      return;
+    }
+    const killed = killShellCommands();
+    log.warn(`received ${signal}; killing the commands still running`, { commands: killed });
+  };
+  const handled: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const signal of handled) {
+    process.on(signal, onSignal);
   }
+  try {
+    const results = await Promise.allSettled(
+      workers.map((worker) =>
+        worker.run().catch((err: unknown) => {
+          // One queue's worker failed to start (e.g. a schedule was rejected): stop the others too.
+          for (const other of workers) {
+            void other.shutdown();
+          }
+          throw err;
+        }),
+      ),
+    );
+    workersStopped = true;
+    // The workers hand runs back once their commands have exited; wait for
+    // any command that outlived that (up to its kill grace period).
+    const left = await waitForShellCommands(killGraceMs + 1_000);
+    if (left > 0) {
+      log.warn('commands still running at exit; killing them', { commands: left });
+    }
+    return exitCode(results, io);
+  } finally {
+    for (const signal of handled) {
+      process.off(signal, onSignal);
+    }
+  }
+}
+
+/** The exit code of a worker process, from the outcomes of its workers. */
+function exitCode(results: ReadonlyArray<PromiseSettledResult<void>>, io: CliIo): number {
   const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
   if (failure !== undefined) {
     const err = failure.reason;

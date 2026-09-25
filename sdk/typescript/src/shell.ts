@@ -28,6 +28,7 @@
 
 import { type Duration, toMillis } from './duration.js';
 import { StepFailedError } from './errors.js';
+import { setStepStopTimeout } from './internal/execution.js';
 import {
   checkInputEnv,
   expectObject,
@@ -44,6 +45,7 @@ import {
   DEFAULT_KILL_GRACE_MS,
   DEFAULT_TAIL_BYTES,
   inheritedEnv,
+  PIPE_DRAIN_MS,
   runShellCommand,
   type ShellCommandFailure,
 } from './internal/shell-process.js';
@@ -52,6 +54,7 @@ import { defineWorkflow, type ScheduleDefinition, type WorkflowContext, type Wor
 
 export { type InputEnv, ShellConfigError } from './internal/shell-config.js';
 export {
+  killShellCommands,
   runningShellCommands,
   runShellCommand,
   ShellCommandFailed,
@@ -230,7 +233,7 @@ export function defineShellWorkflow(
     }
   });
 
-  return defineWorkflow<ShellWorkflowInput | undefined, ShellWorkflowOutput>({
+  const workflow = defineWorkflow<ShellWorkflowInput | undefined, ShellWorkflowOutput>({
     name: options.name,
     ...(options.queue === undefined ? {} : { queue: options.queue }),
     ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
@@ -283,7 +286,15 @@ export function defineShellWorkflow(
       return { steps: summaries };
     },
   });
+  // A stopped command gets its kill grace period (and its pipes a moment to
+  // drain) before its step function returns: the worker waits that long
+  // before the run's slot is reused or the run handed back.
+  setStepStopTimeout(workflow, killGraceMs + PIPE_DRAIN_MS + STOP_MARGIN_MS);
+  return workflow;
 }
+
+/** Added to the time a stopped command may take to exit (see `setStepStopTimeout`). */
+const STOP_MARGIN_MS = 1_000;
 
 /** The steps and environment of a run: validated input (at `path`) over the definition. */
 function parseInput(

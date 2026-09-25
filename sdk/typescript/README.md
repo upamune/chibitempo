@@ -351,6 +351,7 @@ const worker = new Worker({
   leaseMs: 30_000,           // リース期間。heartbeat は leaseMs / 3 ごと。サーバーの --lease-timeout ではなくこの値が使われる
   pollWaitMs: 30_000,        // ロングポーリングの待ち時間
   shutdownGraceMs: 30_000,   // 停止時に実行中の run を待つ時間
+  stepStopTimeoutMs: 15_000, // 中断したステップ関数が戻るのを待つ上限(下記)
   workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>。Worker ごとに一意にすること(下記)
   logger,                    // 既定はコンソール
   handleSignals: true,       // SIGINT / SIGTERM を処理する
@@ -372,9 +373,15 @@ await worker.run();
   heartbeat のタイムアウトはリースの残り時間に収まるように決まり、失敗したらすぐにバックオフ付きで再送するので、
   1 回の応答の遅れでリースを失うことはありません。
 - **graceful shutdown**: `SIGINT` / `SIGTERM`(または `worker.shutdown()`)でポーリングを止め、
-  実行中の run を最大 `shutdownGraceMs` 待ちます。残った run は `AbortSignal`(理由 `WorkerShutdownError`)で中断され、
-  サーバーに返却(release)されるので、別のワーカーが最後のチェックポイントからすぐに再開します。
-  シグナルをもう一度送ると待たずに返却します。最後にポーリングを中断したうえでサーバーに登録解除
+  実行中の run を最大 `shutdownGraceMs` 待ちます。この間、run は**新しいステップを開始しません**。実行中のステップは
+  最後まで実行されて記録され、次のステップの手前で run はサーバーに返却されます(次のワーカーがそのステップから始めます)。
+  猶予が過ぎても残った run は `AbortSignal`(理由 `WorkerShutdownError`)で中断され、サーバーに返却(release)されるので、
+  別のワーカーが最後のチェックポイントからすぐに再開します。シグナルをもう一度送ると猶予を待たずに中断します。
+- 中断(キャンセル、リースの喪失、停止)されたステップ関数が実際に戻るまで、run はワーカーのスロット(ワークフローの
+  `concurrency` の枠も)を使い続け、停止時の返却もその後になります(その間もリースは延長されます)。同じステップの
+  新しい試行が、止めている最中の古い試行と同時に動かないようにするためです。待つのは最大 `stepStopTimeoutMs`
+  (既定 15 秒。`chibitempo/shell` のワークフローは自動的に `killGracePeriod` + 3 秒以上になります)なので、
+  ステップ関数は `signal` を尊重し、それより早く戻るようにしてください。最後にポーリングを中断したうえでサーバーに登録解除
   (`deregisterWorker`)を送るので、中断したポーリングにサーバーがリースしていた run(応答が届かなかったもの)も
   リース期限を待たずにすぐ別のワーカーへ渡ります(登録解除に失敗しても停止は妨げません)。
   登録解除はその `workerId` にリースされているすべての run を返却するので、`workerId` は `Worker` インスタンスごとに
@@ -475,6 +482,9 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
   ステップより長生きするプロセスを残したい場合は `setsid` などで別セッションにしてください。
 - run のキャンセル、リースの喪失、ワーカーの停止ではプロセスグループ全体に SIGTERM を送り、`killGracePeriod` 後に SIGKILL します。
   この中断は失敗した試行としては数えられず、run は別のワーカー(再起動後のワーカー)で中断したステップから再開します。
+  run が返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に実行されることはありません。
+- ワーカーの停止中(`--shutdown-grace` の間)は新しいステップを開始しません。実行中のコマンドは最後まで実行され、
+  次のステップの手前で run が返却されます。
 
 コマンドには次の環境変数が渡されます(優先度の低い順: ワーカーの環境 → ジョブの `env` → ステップの `env` → run の入力の `env`)。
 
@@ -509,7 +519,7 @@ chibitempo-shell validate --config <file>          定義ファイルを検証�
 | `--url` / `--token` / `--token-file` | 接続先とトークン(既定は `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN` / `CHIBITEMPO_AUTH_TOKEN_FILE`)。`--token` は `ps` から見えるので `--token-file` を推奨 |
 | `--concurrency <n>` | 同時に実行する run の数(キューごと、既定 4) |
 | `--prune-schedules` | このファイルのジョブのスケジュールのうち、ファイルに無くなったものを起動時に削除する |
-| `--shutdown-grace <time>` | 停止時に実行中のステップの完了を待つ時間(既定 30s)。過ぎたらコマンドを止めて run をサーバーに返却する |
+| `--shutdown-grace <time>` | 停止時(SIGTERM / SIGINT / SIGHUP)に実行中のステップの完了を待つ時間(既定 30s)。この間は新しいステップを始めない。過ぎたらコマンドを止め、終了したら run をサーバーに返却する。2 回目の SIGTERM / SIGINT で猶予を打ち切り、3 回目で残ったコマンドを SIGKILL する |
 | `--lease <time>` / `--worker-id <id>` | リース期間(既定 30s)/ ワーカー ID |
 | `--log-level` / `--log-format` | `debug` / `info` / `warn` / `error`、`text` / `json`(journald なら `json` が便利) |
 | `start`: `--config <file>` | ジョブのキューとタイムアウトをファイルから取り、入力を事前に検証する(既定は `CHIBITEMPO_SHELL_CONFIG`。ワーカーのコマンドの中ではワーカーの定義ファイル) |
