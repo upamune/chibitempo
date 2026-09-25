@@ -257,9 +257,28 @@ What each command prints with `-o json`:
 `retry_run`, `delete_run`, `send_signal`, `list_steps`, `list_events`,
 `list_schedules`, `get_schedule`, `upsert_schedule`, `pause_schedule`,
 `resume_schedule`, `trigger_schedule`, `delete_schedule`, `list_workers`,
-`get_stats`. `--read-only` offers only the tools that change nothing.
+`get_stats`. `--read-only` offers only the tools that change nothing (calling
+another says it is not available in read-only mode).
 
 ```sh
 claude mcp add chibitempo -- chibitempo mcp
 claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 -e CHIBITEMPO_AUTH_TOKEN_FILE=/etc/chibitempo/token -- chibitempo mcp
 ```
+
+* `--command-timeout` / `CHIBITEMPO_COMMAND_TIMEOUT` bound each tool call, not the
+  server's lifetime; a wait ends a little before that deadline with the runs still
+  unfinished.
+* Results are the API's JSON, trimmed for the context window: lists, summaries,
+  `wait_runs` and `start_run` leave out run inputs and the stack traces in `error`
+  (`get_run` has them). A pending run comes with a `hint` when no worker serves its
+  workflow on its queue.
+* `start_run` with `wait`: if the run has not finished when the wait ends, `note`
+  says so; if waiting fails, the result still has `run.id` and `created` plus
+  `wait_error`: the run exists, do not start it again.
+* Waits (`wait_runs` `timeout`, `start_run` `wait_timeout`) are `0s` to `1h`
+  (default `30s`); longer values are rejected. With `_meta.progressToken` a wait
+  sends `notifications/progress`; `notifications/cancelled` stops a call.
+* At most 16 tool calls run at once; another gets the retryable error `busy`.
+* Durations are strings (`"30s"`, `"5m"`); `input`, `metadata` and `payload` are
+  JSON values, not JSON-encoded strings. To learn the input a workflow expects,
+  `get_run` a recent run of it.

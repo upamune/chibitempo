@@ -1332,33 +1332,81 @@ key, and filter flags replace the query language.
 ### MCP server
 
 `chibitempo mcp [--read-only]` serves the Model Context Protocol over stdio:
-newline-delimited JSON-RPC 2.0, diagnostics on stderr, serde_json only.
+newline-delimited JSON-RPC 2.0, diagnostics on stderr (write errors are
+ignored, so a host that closes stderr does not stop the server), serde_json
+only. The connection (URL, token, `--env`) is resolved once at start.
 
-* `initialize` answers with the client's protocol version if it is one of
-  2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05, else the newest;
-  capabilities `{tools: {listChanged: false}}`, `serverInfo`, and
-  `instructions` (the concepts in one paragraph). `ping` answers `{}`.
-  `notifications/initialized` is accepted; `notifications/cancelled` drops
-  the response of the named call if it is still running. Other methods are
-  `-32601`, malformed JSON `-32700`, a message that is not a request object
-  `-32600`. Arrays (2025-03-26 batches) are handled in order and answered
-  with one array.
+* **Messages.** Stdin is read as bytes, one message per line; a line that is
+  not UTF-8 or not JSON is answered with `-32700` (id null) and the server
+  carries on. A message must be an object with `"jsonrpc": "2.0"`; a
+  request's id must be a string or an integer (not null, not fractional)
+  and is echoed exactly as sent, integers beyond 64 bits included (the id
+  is kept as raw JSON text). Invalid requests get `-32600`, with id null
+  when the id itself is unusable; `params` that are not an object get
+  `-32602`. Objects with `result` or `error` and no `method` are responses:
+  never answered (the server sends no requests), only logged. Unknown
+  methods are `-32601`.
+* **Lifecycle.** `initialize` requires `params.protocolVersion` (`-32602`
+  otherwise) and answers with it if it is one of 2025-11-25, 2025-06-18,
+  2025-03-26, 2024-11-05, else the newest; capabilities `{tools:
+  {listChanged: false}}`, `serverInfo`, and `instructions` (the concepts in
+  one paragraph, naming only the tools offered). `ping` answers `{}`.
+  `notifications/initialized` is accepted. Batches (JSON arrays) exist up to
+  2025-03-26: with such a negotiated version, or before `initialize`, their
+  items are handled like single messages (`tools/call` on its own thread,
+  never on the reader; `initialize` in a batch is `-32600`) and answered
+  with one array once all are done, cancelled calls left out. With
+  2025-06-18 or later, which removed batching, a batch gets one `-32600`.
+  When stdin closes, waits end at their next slice and the calls in
+  progress get up to 2 s to write their responses (a `start_run` still
+  reports the run it created); then output stops and the server exits 0.
 * `tools/list` returns the tools with a JSON Schema per input
-  (`additionalProperties: false`; durations are strings like `"30s"` or
-  integer milliseconds) and the annotations `readOnlyHint`,
+  (`additionalProperties: false`; plain types only: durations are strings
+  like `"30s"`, with integer milliseconds accepted but not advertised;
+  `integer` also accepts `3.0`, as JSON Schema does; `input`, `metadata`
+  and `payload` have no type and are described as JSON values not to be
+  JSON-encoded into strings) and the annotations `readOnlyHint`,
   `destructiveHint`, `idempotentHint` and `openWorldHint: false`:
   `list_runs`, `get_run`, `wait_runs`, `list_steps`, `list_events`,
   `list_schedules`, `get_schedule`, `list_workers`, `get_stats` (read-only);
-  `start_run` (with `wait` / `wait_timeout`, default 30 s, at most 1 h),
-  `retry_run`, `send_signal`, `trigger_schedule` (not idempotent);
-  `pause_schedule`, `resume_schedule` (idempotent); `cancel_run`,
-  `delete_run`, `delete_schedule`, `upsert_schedule` (destructive; their
-  descriptions say what cannot be undone). `--read-only` lists and accepts
-  only the read-only ones.
-* `tools/call` runs the tool on its own thread (so a long wait does not hold
-  up `ping` or other calls) through the same `cli::ops` functions. The
-  result carries the API's JSON as `structuredContent` and the same JSON as
-  text content; failures, including invalid or unknown arguments, are
-  results with `isError: true` and the CLI's `{"error": {...}}`. An unknown
-  tool name is a JSON-RPC error (`-32602`). The connection (URL, token,
-  `--env`) is resolved once at start.
+  `start_run` (with `wait` / `wait_timeout`), `retry_run`, `send_signal`,
+  `trigger_schedule` (not idempotent); `pause_schedule`, `resume_schedule`
+  (idempotent); `cancel_run`, `delete_run`, `delete_schedule`,
+  `upsert_schedule` (destructive; their descriptions say what cannot be
+  undone). `--read-only` lists and accepts only the read-only ones.
+  Descriptions point to a recent run's input to learn the input a workflow
+  expects.
+* `tools/call` with a missing or non-string `name`, non-object `arguments`
+  or an unknown tool is a JSON-RPC error (`-32602`; the message lists the
+  available tools, and with `--read-only` a hidden tool is "not available:
+  the server was started with --read-only"). Otherwise the tool runs on its
+  own thread (so a long wait does not hold up `ping` or other calls), at
+  most 16 at once: another call gets the tool error `busy` with `retryable:
+  true` at once rather than queueing behind waits of up to an hour. It uses
+  the same `cli::ops` functions through a copy of the client with its own
+  `--command-timeout` deadline (the option bounds each call, not the
+  server's lifetime) and a cancel flag. `notifications/cancelled` for a call
+  in progress sets the flag, which stops its HTTP work, and its response is
+  not sent; cancellations of any other id are ignored (nothing is stored).
+  The result carries the API's JSON as `structuredContent` and the same
+  JSON as text content; failures, including invalid or unknown arguments,
+  are results with `isError: true` and the CLI's `{"error": {...}}`.
+* **Results for a context window.** `list_runs` items, `get_run` with
+  `summary`, the runs of `wait_runs` and the run of `start_run` /
+  `trigger_schedule` leave out `input` and the stack traces in `error`
+  (`error.stack` and those of wrapped errors, such as the SDK's
+  `error.data.error.stack`; `get_run` has them). A pending run (`get_run`,
+  `start_run`, `retry_run`, `trigger_schedule`, unfinished runs of
+  `wait_runs`) gets a `hint` from `ops::no_worker_hint` when no recently
+  seen worker serves its workflow on its queue.
+* **Waits** (`wait_runs`, `start_run` with `wait`) take `0s` to `1h`
+  (default 30 s; more is a usage error, not clamped) and long-poll in 1 s
+  slices, checking between them for cancellation, stdin closing and the
+  call's deadline (they stop 0.5 s before it, returning the runs still
+  unfinished rather than an error). With `_meta.progressToken` they send
+  `notifications/progress` (progress: seconds waited; total: the timeout)
+  when a run finishes, otherwise at most every 5 s. `start_run` checks every
+  argument before it starts the run; when its wait ends first, a `note`
+  says why, and when waiting fails the result still has `run` and
+  `created` plus `wait_error` and a `note` (the run exists: do not start
+  it again).
