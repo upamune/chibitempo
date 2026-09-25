@@ -46,11 +46,7 @@ impl ApiError {
             .unwrap_or_else(|| "internal".to_owned());
         Problem {
             problem_type: format!("https://chibitempo.dev/problems/{code}"),
-            title: self
-                .status
-                .canonical_reason()
-                .unwrap_or("Error")
-                .to_owned(),
+            title: self.status.canonical_reason().unwrap_or("Error").to_owned(),
             status: self.status.as_u16(),
             detail: self.detail.clone(),
             code: self.code,
@@ -129,13 +125,19 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 /// The request was malformed or invalid.
 #[derive(ToResponse)]
-#[response(description = "Invalid request", content_type = "application/problem+json")]
+#[response(
+    description = "Invalid request",
+    content_type = "application/problem+json"
+)]
 #[allow(dead_code)]
 pub struct BadRequest(Problem);
 
 /// Missing or invalid bearer token.
 #[derive(ToResponse)]
-#[response(description = "Unauthorized", content_type = "application/problem+json")]
+#[response(
+    description = "Unauthorized",
+    content_type = "application/problem+json"
+)]
 #[allow(dead_code)]
 pub struct Unauthorized(Problem);
 
@@ -154,6 +156,9 @@ pub struct Conflict(Problem);
 
 /// Unexpected error.
 #[derive(ToResponse)]
-#[response(description = "Internal error", content_type = "application/problem+json")]
+#[response(
+    description = "Internal error",
+    content_type = "application/problem+json"
+)]
 #[allow(dead_code)]
 pub struct InternalError(Problem);

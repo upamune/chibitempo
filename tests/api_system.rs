@@ -1,0 +1,367 @@
+//! Conformance tests for authentication, system endpoints and HTTP plumbing
+//! (DESIGN §4.6, §5).
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use serde_json::{Value, json};
+
+use common::*;
+
+fn raw(method: Method, uri: &str, auth: Option<&str>) -> Request<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(a) = auth {
+        b = b.header(header::AUTHORIZATION, a);
+    }
+    b.body(Body::empty()).expect("request")
+}
+
+#[tokio::test]
+async fn auth_token_is_enforced_on_the_api_and_metrics() {
+    let app = TestApp::build(AppOptions {
+        auth_token: Some("s3cret".to_owned()),
+        ..AppOptions::default()
+    })
+    .await;
+
+    for uri in [
+        "/v1/runs",
+        "/v1/schedules",
+        "/v1/workers",
+        "/v1/stats",
+        "/metrics",
+        "/v1/runs/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+    ] {
+        for auth in [
+            None,
+            Some("Bearer wrong"),
+            Some("Bearer s3cret2"),
+            Some("Basic s3cret"),
+            Some("s3cret"),
+            Some("Bearer "),
+        ] {
+            let r = app.send(raw(Method::GET, uri, auth)).await;
+            r.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        let r = app.send(raw(Method::GET, uri, Some("Bearer s3cret"))).await;
+        assert!(
+            r.status == StatusCode::OK || r.status == StatusCode::NOT_FOUND,
+            "{uri}: {}",
+            r.status
+        );
+        let r = app.send(raw(Method::GET, uri, Some("bearer s3cret"))).await;
+        assert!(
+            r.status == StatusCode::OK || r.status == StatusCode::NOT_FOUND,
+            "{uri}: {}",
+            r.status
+        );
+    }
+    // Mutations too, before the body is even looked at.
+    let req = Request::post("/v1/runs")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"workflow":"w"}"#))
+        .expect("request");
+    app.send(req)
+        .await
+        .assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+    let req = Request::post("/v1/runs")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("garbage"))
+        .expect("request");
+    app.send(req)
+        .await
+        .assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+    // The authenticated helper works.
+    app.start_simple("w").await;
+
+    // Probes and the OpenAPI document stay public.
+    for uri in ["/healthz", "/readyz", "/openapi.json", "/docs", "/"] {
+        let r = app.send(raw(Method::GET, uri, None)).await;
+        r.assert_status(StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn no_auth_token_means_open_access() {
+    let app = TestApp::new().await;
+    let r = app.send(raw(Method::GET, "/v1/runs", None)).await;
+    r.assert_status(StatusCode::OK);
+    // A token sent anyway is ignored.
+    let r = app
+        .send(raw(Method::GET, "/v1/runs", Some("Bearer whatever")))
+        .await;
+    r.assert_status(StatusCode::OK);
+}
+
+#[tokio::test]
+async fn probes() {
+    let app = TestApp::new().await;
+    let r = app.get("/healthz").await;
+    r.assert_status(StatusCode::OK);
+    assert_eq!(r.text(), "ok");
+    let r = app.get("/readyz").await;
+    r.assert_status(StatusCode::OK);
+    assert_eq!(r.text(), "ok");
+}
+
+#[tokio::test]
+async fn openapi_document_is_served_and_matches_the_checked_in_file() {
+    let app = TestApp::new().await;
+    let r = app.get("/openapi.json").await;
+    r.assert_status(StatusCode::OK);
+    assert!(r.content_type().starts_with("application/json"));
+    let served = r.json();
+    assert!(
+        served["openapi"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("3.1"))
+    );
+    let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json"))
+        .expect("read openapi.json");
+    let file: Value = serde_json::from_str(&file).expect("parse openapi.json");
+    assert_eq!(
+        served, file,
+        "openapi.json is stale: run `cargo run -- openapi -o openapi.json`"
+    );
+    // Every operation has a unique operationId (needed by SDK generators).
+    let mut ids = std::collections::HashSet::new();
+    for (_, item) in served["paths"].as_object().expect("paths") {
+        for (_, op) in item.as_object().expect("path item") {
+            let id = op["operationId"].as_str().expect("operationId");
+            assert!(ids.insert(id.to_owned()), "duplicate operationId {id}");
+        }
+    }
+    assert_eq!(ids.len(), 30);
+
+    let docs = app.get("/docs").await;
+    docs.assert_status(StatusCode::OK);
+    assert!(docs.content_type().starts_with("text/html"));
+    assert!(docs.text().contains("/openapi.json"));
+}
+
+#[tokio::test]
+async fn ui_can_be_disabled() {
+    let app = TestApp::new().await;
+    let r = app.get("/").await;
+    r.assert_status(StatusCode::OK);
+    assert!(r.content_type().starts_with("text/html"));
+    assert!(r.headers.contains_key(header::CONTENT_SECURITY_POLICY));
+    app.get("/ui").await.assert_status(StatusCode::OK);
+
+    let app = TestApp::build(AppOptions {
+        enable_ui: false,
+        ..AppOptions::default()
+    })
+    .await;
+    app.get("/")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
+    app.get("/ui")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
+}
+
+#[tokio::test]
+async fn unknown_routes_are_problem_json() {
+    let app = TestApp::new().await;
+    for uri in [
+        "/nope",
+        "/v1",
+        "/v1/unknown",
+        "/v2/runs",
+        "/v1/runs/a/b/c/d",
+    ] {
+        app.get(uri)
+            .await
+            .assert_problem(StatusCode::NOT_FOUND, "not_found");
+    }
+    // Unknown routes are not revealed to unauthenticated callers either way.
+    let r = app.call(Method::PATCH, "/v1/runs", None).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn request_bodies_over_the_limit_are_rejected() {
+    let app = TestApp::build(AppOptions {
+        max_body_bytes: 1024,
+        ..AppOptions::default()
+    })
+    .await;
+    let big = "x".repeat(2048);
+    // With a Content-Length header (what real clients send).
+    let r = app
+        .post("/v1/runs", json!({ "workflow": "w", "input": big }))
+        .await;
+    r.assert_problem(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    // Without Content-Length (e.g. a chunked upload).
+    let body = serde_json::to_vec(&json!({ "workflow": "w", "input": big })).expect("json");
+    let req = Request::post("/v1/runs")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .expect("request");
+    app.send(req)
+        .await
+        .assert_problem(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    // Optional bodies (cancel) are limited too.
+    let id = app.start_simple("w").await;
+    let r = app
+        .post(&format!("/v1/runs/{id}/cancel"), json!({ "reason": big }))
+        .await;
+    r.assert_problem(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    // Just under the limit is fine.
+    let ok = "y".repeat(900);
+    app.post("/v1/runs", json!({ "workflow": "w", "input": ok }))
+        .await
+        .assert_status(StatusCode::CREATED);
+    assert_eq!(app.run(&id).await["status"], "pending");
+    assert!(app.metrics.http_errors_4xx.get() >= 3);
+}
+
+#[tokio::test]
+async fn stats_and_workers() {
+    let app = TestApp::new().await;
+    let a = app.start_simple("alpha").await;
+    app.start_simple("alpha").await;
+    let b = app.start_simple("beta").await;
+    app.post_empty(&format!("/v1/runs/{b}/cancel"))
+        .await
+        .assert_status(StatusCode::OK);
+    let t = app
+        .poll_with(
+            &["alpha"],
+            json!({ "worker_id": "zz-worker", "queue": "default" }),
+        )
+        .await
+        .pop()
+        .expect("task");
+    assert_eq!(task_run_id(&t), a);
+    app.post(
+        "/v1/worker/poll",
+        json!({ "worker_id": "aa-worker", "queue": "other", "workflows": [{ "name": "x" }, { "name": "y" }], "wait_ms": 0 }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    app.post(
+        "/v1/worker/heartbeat",
+        json!({ "worker_id": "zz-worker", "leases": [{ "run_id": a, "lease_id": lease_of(&t) }, { "run_id": "x", "lease_id": "y" }] }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    app.put(
+        "/v1/schedules/s1",
+        json!({ "cron": "@daily", "workflow": "alpha" }),
+    )
+    .await
+    .assert_status(StatusCode::CREATED);
+
+    let r = app.get("/v1/stats").await;
+    r.assert_status(StatusCode::OK);
+    let s = r.json();
+    assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
+    assert!(s["uptime_ms"].as_i64().is_some_and(|u| u >= 0));
+    assert!((ms(&s["server_time"]) - now_ms()).abs() < 5_000);
+    assert_eq!(
+        s["runs"],
+        json!({ "pending": 1, "running": 1, "suspended": 0, "completed": 0, "failed": 0, "cancelled": 1 })
+    );
+    let mut wfs = s["workflows"].as_array().expect("workflows").clone();
+    wfs.sort_by_key(|w| w["workflow"].as_str().unwrap_or_default().to_owned());
+    assert_eq!(
+        wfs,
+        vec![
+            json!({ "workflow": "alpha", "counts": { "pending": 1, "running": 1, "suspended": 0, "completed": 0, "failed": 0, "cancelled": 0 } }),
+            json!({ "workflow": "beta", "counts": { "pending": 0, "running": 0, "suspended": 0, "completed": 0, "failed": 0, "cancelled": 1 } }),
+        ]
+    );
+    assert_eq!(s["schedules"], 1);
+    assert_eq!(s["workers"], 2);
+
+    let w = app.get("/v1/workers").await;
+    w.assert_status(StatusCode::OK);
+    let items = w.json()["items"].as_array().expect("items").clone();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["worker_id"], "aa-worker");
+    assert_eq!(items[0]["queue"], "other");
+    assert_eq!(items[0]["workflows"], json!(["x", "y"]));
+    assert_eq!(items[0]["active_leases"], 0);
+    assert_eq!(items[1]["worker_id"], "zz-worker");
+    assert_eq!(items[1]["queue"], "default");
+    assert_eq!(items[1]["workflows"], json!(["alpha"]));
+    assert_eq!(items[1]["active_leases"], 2);
+    assert!(ms(&items[1]["first_seen_at"]) <= ms(&items[1]["last_seen_at"]));
+}
+
+#[tokio::test]
+async fn metrics_exposition() {
+    let app = TestApp::new().await;
+    let id = app.start_simple("w").await;
+    let t = app.poll_one("w").await.expect("task");
+    app.complete_step(&id, &lease_of(&t), "s", json!(1))
+        .await
+        .assert_status(StatusCode::OK);
+    app.complete_run(&id, &lease_of(&t), json!(1))
+        .await
+        .assert_status(StatusCode::OK);
+    app.start_simple("w").await;
+    app.get("/v1/runs/missing").await; // a 4xx
+
+    let r = app.get("/metrics").await;
+    r.assert_status(StatusCode::OK);
+    assert!(r.content_type().starts_with("text/plain"));
+    let text = r.text();
+    let value = |line_prefix: &str| -> f64 {
+        text.lines()
+            .find(|l| l.starts_with(line_prefix) && l[line_prefix.len()..].starts_with(' '))
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("metric {line_prefix} missing in\n{text}"))
+    };
+    assert_eq!(value("chibitempo_runs_created_total"), 2.0);
+    assert_eq!(value("chibitempo_runs_leased_total"), 1.0);
+    assert_eq!(value("chibitempo_steps_completed_total"), 1.0);
+    assert_eq!(
+        value("chibitempo_runs_finished_total{status=\"completed\"}"),
+        1.0
+    );
+    assert_eq!(value("chibitempo_runs{status=\"pending\"}"), 1.0);
+    assert_eq!(value("chibitempo_runs{status=\"completed\"}"), 1.0);
+    assert_eq!(value("chibitempo_runs{status=\"running\"}"), 0.0);
+    assert_eq!(value("chibitempo_workers"), 1.0);
+    assert_eq!(value("chibitempo_poll_waiters"), 0.0);
+    assert!(value("chibitempo_db_size_bytes") > 0.0);
+    assert!(value("chibitempo_db_write_batches_total") >= 1.0);
+    assert!(value("chibitempo_http_errors_total{class=\"4xx\"}") >= 1.0);
+    assert!(value("chibitempo_http_requests_total") >= 6.0);
+    // Every sample has HELP and TYPE lines.
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let name = line.split(['{', ' ']).next().expect("name");
+        assert!(
+            text.contains(&format!("# TYPE {name} ")),
+            "no TYPE for {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn poll_waiters_gauge_counts_long_polls() {
+    let app = std::sync::Arc::new(TestApp::new().await);
+    let poller = {
+        let app = app.clone();
+        tokio::spawn(async move { app.poll_with(&["w"], json!({ "wait_ms": 5_000 })).await })
+    };
+    app.eventually(std::time::Duration::from_secs(3), "poll waiter", || async {
+        let text = app.get("/metrics").await.text();
+        text.lines()
+            .any(|l| l == "chibitempo_poll_waiters 1")
+            .then_some(())
+    })
+    .await;
+    app.start_simple("w").await;
+    assert_eq!(poller.await.expect("poller").len(), 1);
+    let text = app.get("/metrics").await.text();
+    assert!(
+        text.lines().any(|l| l == "chibitempo_poll_waiters 0"),
+        "{text}"
+    );
+}

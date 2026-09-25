@@ -1,0 +1,419 @@
+# chibitempo TypeScript SDK
+
+[chibitempo](../../README.md) は 1 台のマシンで動く Temporal 風の durable execution エンジンです。
+この SDK を使うと、ジョブ(ワークフロー)を TypeScript の普通の async 関数として書くだけで、
+各ステップの結果がサーバー(SQLite)にチェックポイントされ、ワーカーのクラッシュ・デプロイ・再起動の後も
+**最後に完了したステップから再開**できます。
+
+- ランタイム依存ゼロ(`fetch` と Node.js 標準ライブラリのみ)。ESM + 型定義付き。Node.js 20 以上
+- `defineWorkflow` から入力・出力の型が推論され、`client.start()` / `ctx.invoke()` まで型が通る
+- ステップの自動リトライ(指数バックオフ + ジッター、durable)、durable sleep、シグナル、子ワークフロー、cron スケジュール
+- ワーカーの同時実行数制限(全体 / ワークフロー単位)、リース heartbeat、SIGINT / SIGTERM での graceful shutdown
+- 低レベル HTTP クライアントは OpenAPI から自動生成(`src/gen/`)
+
+## 目次
+
+- [インストール](#インストール)
+- [クイックスタート](#クイックスタート)
+- [実行モデルと決定性のルール](#実行モデルと決定性のルール)
+- [WorkflowContext API](#workflowcontext-api)
+- [リトライ](#リトライ)
+- [シグナル](#シグナル)
+- [スケジュール (cron)](#スケジュール-cron)
+- [子ワークフロー](#子ワークフロー)
+- [キャンセル](#キャンセル)
+- [Worker と graceful shutdown](#worker-と-graceful-shutdown)
+- [Client API](#client-api)
+- [エラー型](#エラー型)
+- [ログ](#ログ)
+- [Duration の書式](#duration-の書式)
+- [生成クライアントの再生成](#生成クライアントの再生成)
+- [開発とテスト](#開発とテスト)
+
+## インストール
+
+```sh
+npm install chibitempo
+```
+
+サーバーを起動しておきます(デフォルトは `http://127.0.0.1:7777`)。
+
+```sh
+chibitempo serve --db /var/lib/chibitempo/chibitempo.db
+```
+
+SDK は次の環境変数を既定値として使います。
+
+| 変数 | 意味 | 既定値 |
+|---|---|---|
+| `CHIBITEMPO_URL` | サーバーの URL | `http://127.0.0.1:7777` |
+| `CHIBITEMPO_AUTH_TOKEN` | Bearer トークン(サーバーを `--auth-token` 付きで起動した場合) | なし |
+| `CHIBITEMPO_LOG_LEVEL` | 既定のコンソールロガーのレベル (`debug` / `info` / `warn` / `error`) | `info` |
+
+## クイックスタート
+
+```ts
+// workflows.ts
+import { defineWorkflow } from 'chibitempo';
+
+export const sendReport = defineWorkflow({
+  name: 'send-report',
+  retry: { maxAttempts: 5 },                   // このワークフローのステップの既定リトライポリシー
+  timeout: '1h',                               // run 全体のタイムアウト
+  async run(ctx, input: { userId: string }) {  // 入力の型はここから推論される
+    const data = await ctx.step('load', () => loadReport(input.userId));
+    await ctx.sleep('cool-down', '5m');        // durable sleep: プロセスが落ちても OK
+    await ctx.step('send', ({ idempotencyKey }) => sendMail(data, { idempotencyKey }));
+    return { sent: true, rows: data.rows.length }; // 出力の型も推論される
+  },
+});
+```
+
+```ts
+// worker.ts — ワーカープロセス(常駐)
+import { Client, Worker } from 'chibitempo';
+import { sendReport } from './workflows.js';
+
+const worker = new Worker({ client: new Client(), workflows: [sendReport], concurrency: 4 });
+await worker.run(); // SIGINT / SIGTERM で graceful shutdown して resolve する
+```
+
+```ts
+// client.ts — ジョブの投入と結果の取得
+import { Client } from 'chibitempo';
+import { sendReport } from './workflows.js';
+
+const client = new Client();
+const handle = await client.start(sendReport, { userId: 'u-123' }, { idempotencyKey: 'report:u-123:2026-09' });
+const result = await handle.result(); // { sent: boolean; rows: number } 型
+```
+
+`examples/` に動かせるサンプルがあります(`npm run build` 後、Node.js 22.18 以降なら `node examples/basic.ts` で直接実行できます)。
+
+- [`examples/basic.ts`](examples/basic.ts) — ステップ + durable sleep の基本形
+- [`examples/backup.ts`](examples/backup.ts) — `node:child_process` で `tar` を実行するバックアップ。リトライ、ステップタイムアウト、cron スケジュール
+- [`examples/approval.ts`](examples/approval.ts) — シグナルを使った承認フロー
+
+## 実行モデルと決定性のルール
+
+ワーカーは run をリース(貸し出し)するたびに**ワークフロー関数を先頭から実行し直します**。
+`ctx.step(key, fn)` はそのキーの結果が既に記録されていれば `fn` を呼ばずに記録済みの値を返すので、
+実際に実行されるのは新しい仕事だけです(メモ化されたリプレイ)。
+
+- `ctx.sleep` / `ctx.waitForSignal` / `ctx.invoke` / リトライ待ちのステップのように「今は進めない」分岐はブロックされます。
+  実行中のステップも API 呼び出しも無く、ブロックされた分岐がある状態になると、SDK は run を
+  **suspend** してメモリから捨てます。タイマー・シグナル・子 run の完了でサーバーが run を再びキューに載せ、
+  次のワーカーがリプレイして続きから実行します。
+- ワークフロー関数が return / throw すると、実行中のステップを待ってから run を完了 / 失敗させます。
+
+このため、ワークフローのコードには次のルールがあります。
+
+1. **副作用はステップの中で行う。** ステップ外のコードは実行のたびに再実行されます。
+2. **ステップの外は決定的に。** 同じ入力と同じ記録済み結果に対して、同じキー・同じ種類のステップを呼ぶこと。
+   `Date.now()`、`Math.random()`、外部 API の結果などで分岐したい場合は、その値をステップで取得して記録します。
+   ```ts
+   const now = await ctx.step('now', () => Date.now());
+   ```
+3. **キーを別の種類のステップで再利用しない。** 例えば `ctx.step('a')` として記録されたキーを後から
+   `ctx.sleep('a')` として使うと `NonDeterminismError` で run が失敗します。
+4. **ステップは at-least-once。** ステップ関数の実行後、結果を記録する前にワーカーが落ちると再実行されます
+   (結果の記録は exactly-once)。外部 API には `StepContext.idempotencyKey`(`<runId>:<stepKey>`)を渡してください。
+5. **ステップの結果・入力・出力は JSON。** `undefined` は `null` になり、`Date` は ISO 文字列になります
+   (初回実行でも記録後の値が返るので、初回とリプレイで値が変わりません)。`bigint`、関数、`Map`、`Set`、
+   循環参照などは `SerializationError` になります。
+6. **ステップ以外の Promise を長く await しない。** 他の分岐がブロックされている間に `setTimeout` や
+   ステップ外の `fetch` を待っていると、その間に run が suspend され、その処理は再実行時にやり直しになります
+   (ブロック中の分岐が無ければ suspend はされません)。待つ処理はステップ・`ctx.sleep` にしてください。
+
+同じキーを 1 回の実行中に複数回使うと、呼び出し順に `key`, `key#2`, `key#3`, ... というキーになります。
+ループ内で同じキーを使っても構いませんが、呼び出し順は決定的である必要があります。
+
+## WorkflowContext API
+
+`run(ctx, input)` の `ctx`(`WorkflowContext<In>`)で使えるもの:
+
+| メンバー | 説明 |
+|---|---|
+| `ctx.runId` | run の ID |
+| `ctx.workflow` | ワークフロー名 |
+| `ctx.attempt` | この run がワーカーにリースされた回数(初回は 1) |
+| `ctx.input` | 入力(`run` の第 2 引数と同じ) |
+| `ctx.signal` | `AbortSignal`。キャンセル、リース喪失(タイムアウト等)、ワーカー停止で abort される |
+| `ctx.log` | run に紐づいたロガー。リプレイ中は出力されない(同じログが重複しない) |
+| `ctx.isReplaying` | 記録済みステップをリプレイ中なら `true` |
+| `ctx.step(key, fn)` / `ctx.step(key, options, fn)` | ステップを実行し結果を記録する。`options`: `{ retry?, timeout? }` |
+| `ctx.sleep(key, duration)` | durable sleep |
+| `ctx.sleepUntil(key, date)` | 指定時刻まで durable sleep(`Date`、ISO 文字列、epoch ミリ秒) |
+| `ctx.waitForSignal<T>(name, { key?, timeout? })` | シグナルを待ち、ペイロードを返す。タイムアウトなら `null` |
+| `ctx.invoke(key, workflow, input, { queue?, timeout?, metadata? })` | 子ワークフローを起動して結果を待つ |
+
+ステップ関数は `StepContext` を受け取ります。
+
+```ts
+await ctx.step('upload', { timeout: '2m' }, async ({ attempt, signal, runId, stepKey, idempotencyKey }) => {
+  // signal: ステップのタイムアウト、キャンセル、リース喪失、ワーカー停止で abort される
+  await fetch(url, { method: 'PUT', body, signal, headers: { 'Idempotency-Key': idempotencyKey } });
+});
+```
+
+`timeout` を超えたステップは `signal` が abort され、その試行は `StepTimeoutError` で失敗します(リトライ対象)。
+`signal` を無視する関数はバックグラウンドで走り続けるので、長い処理には必ず `signal` を渡してください。
+
+## リトライ
+
+ステップが例外を投げると、リトライポリシーに従って再試行されます。既定値:
+
+```ts
+{ maxAttempts: 3, initialInterval: '1s', backoffCoefficient: 2, maxInterval: '5m' }
+```
+
+`n` 回目の失敗後の待ち時間は `min(initialInterval * backoffCoefficient^(n-1), maxInterval)` に ±10% のジッターを加えたものです。
+リトライは **durable** です。ステップはサーバー上で `retrying` になり、run は suspend され、待ち時間が過ぎると再開されます
+(何時間のバックオフでもワーカーのリソースを消費しません)。
+
+ポリシーは `defaults ← defineWorkflow({ retry }) ← ctx.step(key, { retry })` の順にフィールド単位でマージされます。
+
+```ts
+import { NonRetryableError } from 'chibitempo';
+
+await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['ValidationError'] } }, async () => {
+  if (!validCard) throw new NonRetryableError('card rejected', { data: { reason: 'expired' } }); // 即失敗
+  return chargeCard();
+});
+```
+
+- `NonRetryableError` を投げるか、`error.name` が `nonRetryableErrors` に含まれる場合は即座に失敗します。
+- 試行回数を使い切ると、ワークフローには `StepFailedError` が投げられます。catch して補償処理を書くこともできます。
+  catch しなければ run が失敗し、`client.runs.retry(runId)` / `handle.retry()` で**失敗したステップから**再開できます
+  (完了済みのステップはそのまま)。バグを直したワーカーをデプロイしてから retry する、という運用ができます。
+
+API 呼び出しの一時的な失敗(ネットワークエラー、5xx、503)は SDK が指数バックオフで自動的にリトライします。
+
+## シグナル
+
+```ts
+const approval = defineWorkflow({
+  name: 'approval',
+  async run(ctx, input: { amount: number }) {
+    const decision = await ctx.waitForSignal<{ approved: boolean }>('decision', { timeout: '1d' });
+    if (decision === null) return 'expired';
+    return decision.approved ? 'approved' : 'rejected';
+  },
+});
+
+// 別のプロセスから
+await client.runs.signal(runId, 'decision', { approved: true });
+// あるいは
+await client.getHandle(runId).signal('decision', { approved: true }, { idempotencyKey: 'mail-click-123' });
+```
+
+- ワークフローが待ち始める前に届いたシグナルはバッファされ、`waitForSignal` の時点で即座に消費されます。
+- 待っている間 run は suspend され、シグナルが届くとすぐに再開されます。
+- ステップキーの既定値は `signal:<name>` です。同じ名前を複数回待つと `signal:<name>#2` ... になります。
+- `idempotencyKey` を付けると同じシグナルの二重送信を防げます。
+
+## スケジュール (cron)
+
+ワークフローにスケジュールを宣言すると、ワーカー起動時にサーバーへ upsert されます。
+定義が変わらない限り次回発火時刻は維持されるので、ワーカーを何度再起動しても発火が重複したり飛んだりしません。
+
+```ts
+const nightly = defineWorkflow({
+  name: 'nightly-backup',
+  schedules: [
+    {
+      id: 'nightly-backup',
+      cron: '0 3 * * *',           // 5 フィールド、秒付き 6 フィールド、@daily などのマクロ
+      timezone: 'Asia/Tokyo',       // 既定 UTC
+      input: { full: true },
+      overlapPolicy: 'skip',        // 前回の run が終わっていなければスキップ(既定)。'allow' で並行実行
+      catchupWindow: '6h',          // サーバー停止中に逃した発火を起動時に 1 回だけ実行する猶予(既定 24h)
+    },
+  ],
+  async run(ctx, input: { full: boolean }) { /* ... */ },
+});
+```
+
+クライアントからも操作できます: `client.schedules.upsert(id, { workflow, cron, ... })`, `get`, `list`, `pause`, `resume`,
+`trigger`(今すぐ 1 回実行)、`delete`。
+
+## 子ワークフロー
+
+```ts
+import { ChildRunFailedError } from 'chibitempo';
+
+const parent = defineWorkflow({
+  name: 'parent',
+  async run(ctx, input: { ids: string[] }) {
+    // 並列に起動して待つ
+    const results = await Promise.all(input.ids.map((id) => ctx.invoke(`resize:${id}`, resizeImage, { id })));
+    try {
+      await ctx.invoke('notify', notify, { count: results.length }, { timeout: '10m' });
+    } catch (err) {
+      if (err instanceof ChildRunFailedError) ctx.log.warn('notify failed', { child: err.childRunId });
+      else throw err;
+    }
+    return results;
+  },
+});
+```
+
+- 子 run の出力が `invoke` の戻り値になり、型は子ワークフローの定義から推論されます。
+- 子が失敗・キャンセルされると `ChildRunFailedError`(`childRunId`, `childError`, `cancelled`)が投げられます。
+- 親が終了・キャンセルされると、実行中の子 run はキャンセルされます。
+- ワークフロー名の文字列でも起動できます: `ctx.invoke<Out>('key', 'workflow-name', input)`。
+
+## キャンセル
+
+```ts
+await client.runs.cancel(runId, 'no longer needed'); // または handle.cancel(reason)
+```
+
+run(と子孫の run)は即座に `cancelled` になります。実行中のワーカーは次の heartbeat(`leaseMs / 3` ごと)か
+API 呼び出しでそれを知り、`ctx.signal` とステップの `signal` を abort して実行を静かに破棄します。
+`handle.result()` は `RunCancelledError` を投げます。キャンセルされた run も `retry()` で再開できます。
+
+## Worker と graceful shutdown
+
+```ts
+const worker = new Worker({
+  client,
+  workflows: [a, b],
+  queue: 'default',          // ワークフローの queue 宣言から推論。1 つの Worker は 1 つのキューを担当
+  concurrency: 10,           // 同時に実行する run の最大数
+  leaseMs: 30_000,           // リース期間。heartbeat は leaseMs / 3 ごと
+  pollWaitMs: 30_000,        // ロングポーリングの待ち時間
+  shutdownGraceMs: 30_000,   // 停止時に実行中の run を待つ時間
+  workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>
+  logger,                    // 既定はコンソール
+  handleSignals: true,       // SIGINT / SIGTERM を処理する
+});
+await worker.run();
+```
+
+- ポーリングは空きスロット数だけタスクを要求します。`defineWorkflow({ concurrency })` を指定すると
+  ワークフロー単位の同時実行数も制限されます(1 台のマシン上のワーカー 1 つあたり)。
+  ロングポーリング中に制限の空いたワークフローがあれば、実行中のポーリングを中断せずに
+  追加のポーリングを送ります(サーバーが既にリースした run を取りこぼさないため)。
+- 実行中のすべての run のリースを 1 本の heartbeat でまとめて延長します。リースを失った run は abort されます。
+- **graceful shutdown**: `SIGINT` / `SIGTERM`(または `worker.shutdown()`)でポーリングを止め、
+  実行中の run を最大 `shutdownGraceMs` 待ちます。残った run は `AbortSignal`(理由 `WorkerShutdownError`)で中断され、
+  サーバーに返却(release)されるので、別のワーカーが最後のチェックポイントからすぐに再開します。
+  シグナルをもう一度送ると待たずに返却します。
+- 1 つの run の失敗(例外、シリアライズできない値、同期的な throw など)でプロセスが落ちることはありません。
+
+## Client API
+
+```ts
+const client = new Client({ baseUrl, token, fetch, headers, requestTimeout });
+
+const handle = await client.start(workflowOrName, input, {
+  queue, idempotencyKey, startAt, delay, timeout, metadata,
+});
+handle.id; handle.created;        // created: idempotencyKey で既存 run が返った場合は false
+await handle.result({ timeout, signal }); // 完了を待つ(サーバー再起動にも耐える)
+await handle.describe();          // 現在の状態 (Run)
+await handle.cancel(reason);
+await handle.retry();
+await handle.signal(name, payload, { idempotencyKey });
+client.getHandle<Out>(runId);
+
+await client.runs.get(runId);
+await client.runs.list({ status, workflow, queue, scheduleId, parentRunId, limit, cursor });
+for await (const run of client.runs.iterate({ status: 'failed' })) { /* 全ページを遅延取得 */ }
+await client.runs.cancel(runId, reason);
+await client.runs.retry(runId);
+await client.runs.signal(runId, name, payload);
+await client.runs.wait(runId, { timeout: '30s' }); // 1 回だけロングポーリング
+await client.runs.steps(runId);
+await client.runs.events(runId, { after, limit });
+await client.runs.delete(runId);
+
+await client.schedules.upsert(id, options);  // get / list / delete / pause / resume / trigger
+await client.workers();
+await client.stats();
+client.api;                                  // 生成された低レベル SDK (ChibitempoApi)
+```
+
+レスポンスの型(`Run`, `Step`, `Schedule`, `ErrorInfo` など)は OpenAPI から生成されたもので、
+フィールド名はサーバーの JSON と同じ snake_case です。生成された SDK 全体は `chibitempo/api` からも import できます。
+
+## エラー型
+
+すべて `ChibitempoError` を継承しています(`error.name` はクラス名)。
+
+| クラス | いつ | 主なフィールド |
+|---|---|---|
+| `ApiError` | サーバーがエラーステータスを返した | `status`, `code` (`not_found`, `invalid_state`, ...), `problem` |
+| `ConnectionError` | レスポンスが得られない(接続失敗、タイムアウト) | `cause` |
+| `StepFailedError` | ステップが最終的に失敗した(ワークフロー内で投げられる) | `stepKey`, `attempts`, `info` (最後のエラー) |
+| `ChildRunFailedError` | 子 run が失敗 / キャンセルされた(`StepFailedError` のサブクラス) | `childRunId`, `childError`, `cancelled` |
+| `RunFailedError` | `handle.result()`: run が失敗した(`RunTimedOut` を含む) | `runId`, `info` |
+| `RunCancelledError` | `handle.result()`: run がキャンセルされた | `runId`, `info` |
+| `WaitTimeoutError` | `handle.result({ timeout })` が時間切れ | `runId`, `timeoutMs` |
+| `NonRetryableError` | ステップ内で投げるとリトライせず即失敗 | `data` |
+| `StepTimeoutError` | ステップの試行が `timeout` を超えた | `stepKey`, `timeoutMs` |
+| `NonDeterminismError` | キーが別の種類のステップで再利用された(サーバーの `409 step_conflict`)。run は失敗する | `stepKey` |
+| `LeaseLostError` | リースを失った(キャンセル、タイムアウト、期限切れ)。`AbortSignal` の理由として使われる | `runId`, `runStatus` |
+| `WorkerShutdownError` | ワーカー停止で中断された。`AbortSignal` の理由として使われる | |
+| `SerializationError` | 値が JSON にできない | |
+
+ワークフローが投げたエラーは `ErrorInfo` `{ name, message, stack?, data? }` として保存されます。
+`data` はエラーの `data` プロパティ(JSON にできる場合)か、Node.js の `code`(`ENOENT` など)から作られます。
+
+## ログ
+
+`Logger` は `debug` / `info` / `warn` / `error(message, fields?)` を持つだけのインターフェースなので、
+pino などを簡単に差し込めます。
+
+```ts
+import pino from 'pino';
+const p = pino();
+const logger = {
+  debug: (msg, f) => p.debug(f ?? {}, msg),
+  info: (msg, f) => p.info(f ?? {}, msg),
+  warn: (msg, f) => p.warn(f ?? {}, msg),
+  error: (msg, f) => p.error(f ?? {}, msg),
+};
+new Worker({ client, workflows, logger });
+```
+
+既定のロガーは `createConsoleLogger({ level, format: 'text' | 'json' })` で作れます。`silentLogger` は何も出力しません。
+
+## Duration の書式
+
+時間を受け取る引数はミリ秒の数値か文字列を受け付けます: `500`, `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`, `"1h30m"`, `"1.5s"`。
+
+## 生成クライアントの再生成
+
+`src/gen/` は [`@hey-api/openapi-ts`](https://heyapi.dev/) がリポジトリルートの `openapi.json` から生成したコードです。
+**手で編集しないでください。** サーバーの API を変更したら次を実行します。
+
+```sh
+# リポジトリルートで OpenAPI ドキュメントを更新
+cargo run -- openapi -o openapi.json
+# SDK を再生成
+cd sdk/typescript
+npm run generate
+```
+
+設定は `openapi-ts.config.ts` にあります(fetch クライアント、ランタイム依存なし)。
+`npm run generate:check` は再生成して `src/gen/` に差分が無いことを確認します(CI 用)。
+
+## 開発とテスト
+
+```sh
+npm install
+npm run check       # typecheck + lint (Biome) + ユニットテスト
+npm run build       # dist/ に ESM と .d.ts を出力
+npm run test:e2e    # 実サーバーを起動する E2E テスト
+npm run format      # Biome でフォーマット
+```
+
+- ユニットテスト(`test/unit/`)は HTTP API のインメモリ実装(`test/support/fake-server.ts`)に対して動き、
+  サーバーは不要です。
+- E2E テスト(`test/e2e/`)は `CHIBITEMPO_BIN`(既定 `../../target/debug/chibitempo`)のバイナリを空きポートと
+  一時 DB で起動し、ワーカーの `kill -9`、サーバーの再起動(SIGTERM / SIGKILL)、durable sleep、
+  `Promise.all` による並列ステップ、シグナル、リトライ、キャンセル、子ワークフロー、cron スケジュール、
+  同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズ上限などを検証します。
+  バイナリが無い場合はスキップされます。先に `cargo build` してください。

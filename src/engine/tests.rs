@@ -1,0 +1,2418 @@
+//! Engine integration tests against temporary SQLite databases.
+//!
+//! Most tests use a manual [`Clock`] and drive the timer loop by hand
+//! ([`Inner::run_timers`]), so leases, timeouts, schedules and retention are
+//! exercised without sleeping. Long-poll tests use the system clock.
+
+use std::time::Duration;
+
+use chrono::{TimeZone as _, Utc};
+use serde_json::value::RawValue;
+use tempfile::TempDir;
+
+use super::timers::TimerState;
+use super::*;
+use crate::model::ErrorCode;
+
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 86_400_000;
+
+/// 2026-01-01T00:00:30Z.
+fn t0() -> i64 {
+    Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 30)
+        .single()
+        .expect("valid date")
+        .timestamp_millis()
+}
+
+fn ms(t: &Option<chrono::DateTime<Utc>>) -> Option<i64> {
+    t.map(|t| t.timestamp_millis())
+}
+
+fn json(s: &str) -> Box<RawValue> {
+    RawValue::from_string(s.to_owned()).expect("valid json")
+}
+
+fn text(v: &Option<Box<RawValue>>) -> Option<&str> {
+    v.as_deref().map(RawValue::get)
+}
+
+fn start_req(workflow: &str) -> StartRunRequest {
+    StartRunRequest {
+        workflow: workflow.to_owned(),
+        queue: None,
+        input: None,
+        idempotency_key: None,
+        start_at: None,
+        delay_ms: None,
+        timeout_ms: None,
+        metadata: None,
+    }
+}
+
+fn poll_req(workflows: &[&str], max_tasks: u32, wait_ms: u64) -> PollRequest {
+    PollRequest {
+        worker_id: "worker-1".to_owned(),
+        queue: None,
+        workflows: workflows
+            .iter()
+            .map(|w| PollWorkflow {
+                name: (*w).to_owned(),
+                max_tasks: None,
+            })
+            .collect(),
+        max_tasks: Some(max_tasks),
+        wait_ms: Some(wait_ms),
+        lease_ms: None,
+    }
+}
+
+fn code<T: std::fmt::Debug>(result: Result<T>) -> ErrorCode {
+    result.expect_err("expected an error").code()
+}
+
+fn error(name: &str, message: &str) -> ErrorInfo {
+    ErrorInfo::new(name, message)
+}
+
+struct Harness {
+    engine: Arc<Engine>,
+    clock: Clock,
+    dir: TempDir,
+}
+
+async fn open_at(dir: TempDir, clock: Clock) -> Harness {
+    let config = EngineConfig::with_db_path(dir.path().join("test.db"));
+    let engine = Engine::start(config, Arc::new(Metrics::default()), clock.clone(), false)
+        .await
+        .expect("open engine");
+    Harness { engine, clock, dir }
+}
+
+/// Engine with a manual clock at [`t0`] and no background timer loop.
+async fn manual() -> Harness {
+    open_at(tempfile::tempdir().expect("tempdir"), Clock::manual(t0())).await
+}
+
+/// Engine with the system clock (for real long-polls), no timer loop.
+async fn system() -> Harness {
+    open_at(tempfile::tempdir().expect("tempdir"), Clock::System).await
+}
+
+impl Harness {
+    fn now(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    fn advance(&self, ms: i64) {
+        self.clock.advance(ms);
+    }
+
+    fn metrics(&self) -> &Metrics {
+        self.engine.metrics()
+    }
+
+    async fn start(&self, workflow: &str) -> Run {
+        self.engine
+            .start_run(start_req(workflow))
+            .await
+            .expect("start run")
+            .run
+    }
+
+    async fn poll(&self, workflows: &[&str], max_tasks: u32) -> Vec<Task> {
+        self.engine
+            .poll(poll_req(workflows, max_tasks, 0))
+            .await
+            .expect("poll")
+            .tasks
+    }
+
+    async fn claim(&self, workflow: &str) -> Task {
+        let mut tasks = self.poll(&[workflow], 1).await;
+        assert_eq!(tasks.len(), 1, "expected one task for {workflow}");
+        tasks.remove(0)
+    }
+
+    async fn run(&self, id: &str) -> Run {
+        self.engine.get_run(id).await.expect("get run")
+    }
+
+    async fn step(&self, run_id: &str, key: &str) -> Step {
+        self.engine
+            .list_steps(run_id)
+            .await
+            .expect("list steps")
+            .items
+            .into_iter()
+            .find(|s| s.key == key)
+            .expect("step exists")
+    }
+
+    async fn events(&self, run_id: &str) -> Vec<RunEventType> {
+        self.engine
+            .list_events(run_id, ListEventsParams::default())
+            .await
+            .expect("list events")
+            .items
+            .into_iter()
+            .map(|e| e.event_type)
+            .collect()
+    }
+
+    async fn tick(&self) {
+        let mut state = TimerState::new(self.now());
+        self.engine
+            .inner
+            .run_timers(&mut state)
+            .await
+            .expect("timer pass");
+    }
+
+    async fn complete_step(&self, task: &Task, key: &str, output: &str) -> Result<Step> {
+        self.engine
+            .complete_step(
+                &task.run.summary.id,
+                CompleteStepRequest {
+                    lease_id: task.lease_id.clone(),
+                    key: key.to_owned(),
+                    output: Some(json(output)),
+                },
+            )
+            .await
+    }
+
+    async fn fail_step(
+        &self,
+        task: &Task,
+        key: &str,
+        attempt: u32,
+        retry: Option<u64>,
+    ) -> Result<Step> {
+        self.engine
+            .fail_step(
+                &task.run.summary.id,
+                FailStepRequest {
+                    lease_id: task.lease_id.clone(),
+                    key: key.to_owned(),
+                    attempt,
+                    error: error("Error", "boom"),
+                    retry_delay_ms: retry,
+                },
+            )
+            .await
+    }
+
+    async fn sleep(&self, task: &Task, key: &str, duration_ms: u64) -> Result<Step> {
+        self.engine
+            .sleep_step(
+                &task.run.summary.id,
+                SleepStepRequest {
+                    lease_id: task.lease_id.clone(),
+                    key: key.to_owned(),
+                    duration_ms: Some(duration_ms),
+                    until: None,
+                },
+            )
+            .await
+    }
+
+    async fn wait_signal(
+        &self,
+        task: &Task,
+        key: &str,
+        signal: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<Step> {
+        self.engine
+            .wait_signal_step(
+                &task.run.summary.id,
+                WaitSignalStepRequest {
+                    lease_id: task.lease_id.clone(),
+                    key: key.to_owned(),
+                    signal: signal.to_owned(),
+                    timeout_ms,
+                },
+            )
+            .await
+    }
+
+    async fn invoke(&self, task: &Task, key: &str, workflow: &str) -> Result<Step> {
+        self.engine
+            .invoke_step(
+                &task.run.summary.id,
+                InvokeStepRequest {
+                    lease_id: task.lease_id.clone(),
+                    key: key.to_owned(),
+                    workflow: workflow.to_owned(),
+                    queue: None,
+                    input: Some(json(r#"{"n":1}"#)),
+                    timeout_ms: None,
+                    metadata: None,
+                },
+            )
+            .await
+    }
+
+    async fn signal(
+        &self,
+        run_id: &str,
+        name: &str,
+        payload: &str,
+        key: Option<&str>,
+    ) -> Result<SendSignalResponse> {
+        self.engine
+            .send_signal(
+                run_id,
+                SendSignalRequest {
+                    name: name.to_owned(),
+                    payload: Some(json(payload)),
+                    idempotency_key: key.map(str::to_owned),
+                },
+            )
+            .await
+    }
+
+    async fn suspend(&self, task: &Task) -> Result<RunSummary> {
+        self.engine
+            .suspend_run(
+                &task.run.summary.id,
+                LeaseRequest {
+                    lease_id: task.lease_id.clone(),
+                },
+            )
+            .await
+    }
+
+    async fn complete_run(&self, task: &Task, output: &str) -> Result<RunSummary> {
+        self.engine
+            .complete_run(
+                &task.run.summary.id,
+                CompleteRunRequest {
+                    lease_id: task.lease_id.clone(),
+                    output: Some(json(output)),
+                },
+            )
+            .await
+    }
+
+    async fn fail_run(&self, task: &Task) -> Result<RunSummary> {
+        self.engine
+            .fail_run(
+                &task.run.summary.id,
+                FailRunRequest {
+                    lease_id: task.lease_id.clone(),
+                    error: error("TypeError", "bad input"),
+                },
+            )
+            .await
+    }
+
+    async fn cancel(&self, run_id: &str, reason: Option<&str>) -> Result<Run> {
+        self.engine
+            .cancel_run(
+                run_id,
+                CancelRunRequest {
+                    reason: reason.map(str::to_owned),
+                },
+            )
+            .await
+    }
+
+    async fn upsert(
+        &self,
+        id: &str,
+        cron: &str,
+        f: impl FnOnce(&mut UpsertScheduleRequest),
+    ) -> Result<(Schedule, bool)> {
+        let mut req = UpsertScheduleRequest {
+            cron: cron.to_owned(),
+            timezone: None,
+            workflow: "tick".to_owned(),
+            queue: None,
+            input: Some(json(r#"{"from":"schedule"}"#)),
+            timeout_ms: None,
+            metadata: None,
+            overlap_policy: None,
+            catchup_window_ms: None,
+            paused: None,
+        };
+        f(&mut req);
+        self.engine.upsert_schedule(id, req).await
+    }
+
+    async fn runs_of_schedule(&self, id: &str) -> Vec<RunSummary> {
+        self.engine
+            .list_runs(ListRunsParams {
+                schedule_id: Some(id.to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("list runs")
+            .items
+    }
+}
+
+// ----- database ---------------------------------------------------------------
+
+#[tokio::test]
+async fn migrations_are_idempotent_and_data_survives_reopen() {
+    let h = manual().await;
+    let run = h.start("persisted").await;
+    h.engine.shutdown().await;
+    let dir = h.dir;
+
+    let config = EngineConfig::with_db_path(dir.path().join("test.db"));
+    let conn = db::open_write_connection(&config).expect("reopen");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .expect("user_version");
+    assert_eq!(version, db::SCHEMA_VERSION);
+    db::migrate(&conn).expect("second migration is a no-op");
+    let auto_vacuum: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        .expect("auto_vacuum");
+    assert_eq!(auto_vacuum, 2, "incremental auto-vacuum");
+    conn.pragma_update(None, "user_version", 999)
+        .expect("bump version");
+    assert!(db::migrate(&conn).is_err(), "newer schema is rejected");
+    conn.pragma_update(None, "user_version", db::SCHEMA_VERSION)
+        .expect("restore version");
+    drop(conn);
+
+    let h = open_at(dir, Clock::manual(t0())).await;
+    let reopened = h.run(&run.summary.id).await;
+    assert_eq!(reopened.summary.workflow, "persisted");
+    assert_eq!(reopened.summary.status, RunStatus::Pending);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_starts_are_group_committed() {
+    let h = system().await;
+    let mut handles = Vec::new();
+    for i in 0..300 {
+        let engine = h.engine.clone();
+        handles.push(tokio::spawn(async move {
+            engine.start_run(start_req(&format!("wf-{}", i % 3))).await
+        }));
+    }
+    let mut ids = HashSet::new();
+    for handle in handles {
+        let res = handle.await.expect("join").expect("start");
+        assert!(ids.insert(res.run.summary.id));
+    }
+    assert_eq!(h.metrics().runs_created.get(), 300);
+    assert!(h.metrics().db_write_jobs.get() >= 300);
+    assert!(h.metrics().db_write_batches.get() < h.metrics().db_write_jobs.get());
+    let stats = h.engine.stats().await.expect("stats");
+    assert_eq!(stats.runs.pending, 300);
+}
+
+// ----- start_run ----------------------------------------------------------------
+
+#[tokio::test]
+async fn start_run_creates_a_pending_run() {
+    let h = manual().await;
+    let mut req = start_req("send-report");
+    req.input = Some(json(r#"{"to":"a@b.c"}"#));
+    req.metadata = Some(json(r#"{"team":"x"}"#));
+    let res = h.engine.start_run(req).await.expect("start");
+    assert!(res.created);
+    let s = &res.run.summary;
+    assert_eq!(s.status, RunStatus::Pending);
+    assert_eq!(s.queue, DEFAULT_QUEUE);
+    assert_eq!(s.attempt, 0);
+    assert_eq!(ms(&s.wake_at), Some(t0()));
+    assert_eq!(s.created_at.timestamp_millis(), t0());
+    assert_eq!(s.deadline_at, None);
+    assert_eq!(text(&res.run.input), Some(r#"{"to":"a@b.c"}"#));
+    assert_eq!(text(&s.metadata), Some(r#"{"team":"x"}"#));
+    assert_eq!(h.events(&s.id).await, vec![RunEventType::RunCreated]);
+    assert_eq!(h.metrics().runs_created.get(), 1);
+    let fetched = h.run(&s.id).await;
+    assert_eq!(text(&fetched.input), Some(r#"{"to":"a@b.c"}"#));
+}
+
+#[tokio::test]
+async fn start_run_is_idempotent() {
+    let h = manual().await;
+    let mut req = start_req("wf");
+    req.idempotency_key = Some("order-42".to_owned());
+    let first = h.engine.start_run(req).await.expect("first");
+    assert!(first.created);
+    let mut again = start_req("other-workflow");
+    again.idempotency_key = Some("order-42".to_owned());
+    let second = h.engine.start_run(again).await.expect("second");
+    assert!(!second.created);
+    assert_eq!(second.run.summary.id, first.run.summary.id);
+    assert_eq!(second.run.summary.workflow, "wf");
+    assert_eq!(h.metrics().runs_created.get(), 1);
+}
+
+#[tokio::test]
+async fn start_run_honours_delay_start_at_and_timeout() {
+    let h = manual().await;
+    let mut delayed = start_req("wf");
+    delayed.delay_ms = Some(5_000);
+    delayed.timeout_ms = Some(1_000);
+    let delayed = h.engine.start_run(delayed).await.expect("delayed").run;
+    assert_eq!(ms(&delayed.summary.wake_at), Some(t0() + 5_000));
+    assert_eq!(ms(&delayed.summary.deadline_at), Some(t0() + 6_000));
+    assert_eq!(delayed.summary.timeout_ms, Some(1_000));
+
+    let mut past = start_req("wf");
+    past.start_at = Utc.timestamp_millis_opt(t0() - DAY).single();
+    let past = h.engine.start_run(past).await.expect("past").run;
+    assert_eq!(ms(&past.summary.wake_at), Some(t0()));
+
+    let mut future = start_req("wf");
+    future.start_at = Utc.timestamp_millis_opt(t0() + 10_000).single();
+    let future = h.engine.start_run(future).await.expect("future").run;
+    assert_eq!(ms(&future.summary.wake_at), Some(t0() + 10_000));
+
+    // Only the run due now is claimable.
+    let tasks = h.poll(&["wf"], 10).await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].run.summary.id, past.summary.id);
+    h.advance(5_000);
+    let tasks = h.poll(&["wf"], 10).await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].run.summary.id, delayed.summary.id);
+    h.advance(5_000);
+    assert_eq!(
+        h.poll(&["wf"], 10).await[0].run.summary.id,
+        future.summary.id
+    );
+}
+
+#[tokio::test]
+async fn start_run_validation() {
+    let h = manual().await;
+    let invalid = |f: fn(&mut StartRunRequest)| {
+        let mut req = start_req("wf");
+        f(&mut req);
+        req
+    };
+    let cases = [
+        invalid(|r| r.workflow = String::new()),
+        invalid(|r| r.workflow = "a".repeat(257)),
+        invalid(|r| r.workflow = "bad\u{0}name".to_owned()),
+        invalid(|r| r.queue = Some(String::new())),
+        invalid(|r| r.idempotency_key = Some(String::new())),
+        invalid(|r| r.idempotency_key = Some("k".repeat(513))),
+        invalid(|r| r.delay_ms = Some(-1)),
+        invalid(|r| r.timeout_ms = Some(0)),
+        invalid(|r| r.timeout_ms = Some(-5)),
+        invalid(|r| {
+            r.delay_ms = Some(1);
+            r.start_at = Some(Utc::now());
+        }),
+        invalid(|r| r.delay_ms = Some(i64::MAX)),
+    ];
+    for req in cases {
+        let desc = format!("{req:?}");
+        assert_eq!(
+            code(h.engine.start_run(req).await),
+            ErrorCode::InvalidRequest,
+            "{desc}"
+        );
+    }
+    assert_eq!(h.metrics().runs_created.get(), 0);
+}
+
+// ----- polling ------------------------------------------------------------------
+
+#[tokio::test]
+async fn poll_claims_in_order_and_honours_limits() {
+    let h = manual().await;
+    let a1 = h.start("a").await;
+    let a2 = h.start("a").await;
+    let b1 = h.start("b").await;
+    h.start("c").await;
+    let mut other_queue = start_req("a");
+    other_queue.queue = Some("other".to_owned());
+    h.engine.start_run(other_queue).await.expect("start");
+
+    let tasks = h.poll(&["a", "b"], 10).await;
+    let ids: Vec<_> = tasks.iter().map(|t| t.run.summary.id.clone()).collect();
+    assert_eq!(
+        ids,
+        vec![a1.summary.id.clone(), a2.summary.id, b1.summary.id]
+    );
+    let task = &tasks[0];
+    assert_eq!(task.run.summary.status, RunStatus::Running);
+    assert_eq!(task.run.summary.attempt, 1);
+    assert_eq!(task.run.summary.worker_id.as_deref(), Some("worker-1"));
+    assert_eq!(task.run.summary.wake_at, None);
+    assert_eq!(ms(&task.run.summary.started_at), Some(t0()));
+    assert_eq!(task.lease_expires_at.timestamp_millis(), t0() + 30_000);
+    assert_eq!(task.server_time.timestamp_millis(), t0());
+    assert!(task.steps.is_empty());
+    assert_eq!(
+        h.events(&a1.summary.id).await,
+        vec![RunEventType::RunCreated, RunEventType::RunStarted]
+    );
+    assert_eq!(h.metrics().runs_leased.get(), 3);
+    assert!(h.poll(&["a", "b"], 10).await.is_empty());
+
+    // Per-workflow limits.
+    let a3 = h.start("a").await;
+    h.start("a").await;
+    let b2 = h.start("b").await;
+    let mut req = poll_req(&["a", "b"], 10, 0);
+    req.workflows[0].max_tasks = Some(1);
+    let tasks = h.engine.poll(req).await.expect("poll").tasks;
+    let ids: Vec<_> = tasks.iter().map(|t| t.run.summary.id.clone()).collect();
+    assert_eq!(ids, vec![a3.summary.id, b2.summary.id]);
+
+    // Earlier wake_at wins over creation order.
+    let mut later = start_req("d");
+    later.delay_ms = Some(100);
+    let later = h.engine.start_run(later).await.expect("start").run;
+    h.advance(1);
+    let sooner = h.start("d").await;
+    h.advance(200);
+    assert_eq!(h.poll(&["d"], 1).await[0].run.summary.id, sooner.summary.id);
+    assert_eq!(h.poll(&["d"], 1).await[0].run.summary.id, later.summary.id);
+
+    // Queues are separate.
+    let mut req = poll_req(&["a"], 10, 0);
+    req.queue = Some("other".to_owned());
+    assert_eq!(h.engine.poll(req).await.expect("poll").tasks.len(), 1);
+}
+
+#[tokio::test]
+async fn poll_validation() {
+    let h = manual().await;
+    let modified = |f: fn(&mut PollRequest)| {
+        let mut req = poll_req(&["a"], 1, 0);
+        f(&mut req);
+        req
+    };
+    let cases = vec![
+        poll_req(&[], 1, 0),
+        poll_req(&["a", "a"], 1, 0),
+        poll_req(&["a"], 0, 0),
+        poll_req(&["a"], 101, 0),
+        poll_req(&["a"], 1, 60_001),
+        poll_req(&[""], 1, 0),
+        modified(|r| r.lease_ms = Some(999)),
+        modified(|r| r.lease_ms = Some(3_600_001)),
+        modified(|r| r.worker_id = String::new()),
+        modified(|r| r.workflows[0].max_tasks = Some(0)),
+    ];
+    for req in cases {
+        let desc = format!("{req:?}");
+        assert_eq!(
+            code(h.engine.poll(req).await),
+            ErrorCode::InvalidRequest,
+            "{desc}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_poll_is_woken_by_a_new_run() {
+    let h = system().await;
+    let engine = h.engine.clone();
+    let poller = tokio::spawn(async move { engine.poll(poll_req(&["wf"], 1, 10_000)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.engine.gauges().await.expect("gauges").poll_waiters, 1);
+    let started = std::time::Instant::now();
+    let run = h.start("wf").await;
+    let tasks = tokio::time::timeout(Duration::from_secs(5), poller)
+        .await
+        .expect("poll returned")
+        .expect("join")
+        .expect("poll")
+        .tasks;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].run.summary.id, run.summary.id);
+    assert_eq!(h.engine.gauges().await.expect("gauges").poll_waiters, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_poll_is_woken_when_wake_at_arrives() {
+    let h = system().await;
+    let mut req = start_req("wf");
+    req.delay_ms = Some(300);
+    let run = h.engine.start_run(req).await.expect("start").run;
+    let started = std::time::Instant::now();
+    let tasks = h
+        .engine
+        .poll(poll_req(&["wf"], 1, 10_000))
+        .await
+        .expect("poll")
+        .tasks;
+    let waited = started.elapsed();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].run.summary.id, run.summary.id);
+    assert!(waited >= Duration::from_millis(250), "{waited:?}");
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_poll_times_out_empty() {
+    let h = system().await;
+    let started = std::time::Instant::now();
+    let tasks = h
+        .engine
+        .poll(poll_req(&["wf"], 1, 150))
+        .await
+        .expect("poll")
+        .tasks;
+    assert!(tasks.is_empty());
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert_eq!(h.metrics().polls.get(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_polls_return_empty_on_shutdown() {
+    let h = system().await;
+    let engine = h.engine.clone();
+    let poller = tokio::spawn(async move { engine.poll(poll_req(&["wf"], 1, 30_000)).await });
+    let run = h.start("other").await;
+    let engine = h.engine.clone();
+    let id = run.summary.id.clone();
+    let waiter = tokio::spawn(async move { engine.wait_run(&id, Duration::from_secs(30)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    h.engine.initiate_shutdown();
+    h.engine.initiate_shutdown();
+    let tasks = poller.await.expect("join").expect("poll").tasks;
+    assert!(tasks.is_empty());
+    let waited = waiter.await.expect("join").expect("wait");
+    assert_eq!(waited.summary.status, RunStatus::Pending);
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // New polls return immediately without claiming.
+    h.start("wf").await;
+    let tasks = h
+        .engine
+        .poll(poll_req(&["wf"], 1, 30_000))
+        .await
+        .expect("poll")
+        .tasks;
+    assert!(tasks.is_empty());
+    assert_eq!(h.metrics().runs_leased.get(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_poll_releases_claimed_runs() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let (spec, _) = h
+        .engine
+        .inner
+        .validate_poll(poll_req(&["wf"], 1, 0))
+        .expect("valid");
+    // Poll the claim once (which starts it) and drop it immediately, like a
+    // request whose client disconnected.
+    let claim = h.engine.inner.claim_detached(Arc::new(spec));
+    let _ = tokio::time::timeout(Duration::ZERO, claim).await;
+
+    let mut released = false;
+    for _ in 0..500 {
+        if h.events(&id).await.contains(&RunEventType::RunReleased) {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(released, "claimed run was not released");
+    let run = h.run(&id).await;
+    assert_eq!(run.summary.status, RunStatus::Pending);
+    assert_eq!(run.summary.lease_expires_at, None);
+    let events = h
+        .engine
+        .list_events(&id, ListEventsParams::default())
+        .await
+        .expect("events");
+    let released = events
+        .items
+        .iter()
+        .find(|e| e.event_type == RunEventType::RunReleased)
+        .expect("released event");
+    assert_eq!(text(&released.data), Some(r#"{"reason":"poll aborted"}"#));
+    let task = h.claim("wf").await;
+    assert_eq!(task.run.summary.attempt, 2);
+}
+
+/// Regression: the in-memory effects of a committed write (long-poll wake-ups,
+/// metrics) used to be applied by the caller after the commit, so a caller
+/// that stopped waiting (an HTTP client that disconnected) swallowed them and
+/// a long-poll slept through a run that was already claimable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn effects_of_a_committed_write_survive_a_dropped_caller() {
+    let h = system().await;
+    // Keep the writer busy so that the writes below queue up behind it.
+    let inner = Arc::clone(&h.engine.inner);
+    let blocker = tokio::spawn(async move {
+        inner
+            .write(|_| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A long-poll whose first claim is queued before the start below.
+    let engine = h.engine.clone();
+    let poller = tokio::spawn(async move { engine.poll(poll_req(&["wf"], 1, 10_000)).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The caller gives up while its write is still queued; the write commits.
+    let started = std::time::Instant::now();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(50),
+        h.engine.start_run(start_req("wf")),
+    )
+    .await;
+    assert!(dropped.is_err(), "the start must still be queued");
+    blocker.await.expect("join").expect("blocker");
+
+    let tasks = tokio::time::timeout(Duration::from_secs(5), poller)
+        .await
+        .expect("the long-poll was not woken by the committed start")
+        .expect("join")
+        .expect("poll")
+        .tasks;
+    assert_eq!(tasks.len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(h.metrics().runs_created.get(), 1);
+}
+
+// ----- leases -----------------------------------------------------------------
+
+#[tokio::test]
+async fn lease_checks_and_extension() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let task = h.claim("wf").await;
+
+    let mut wrong = h.claim_like(&task, "not-the-lease");
+    assert_eq!(
+        code(h.complete_step(&wrong, "a", "1").await),
+        ErrorCode::LeaseLost
+    );
+    wrong.run.summary.id = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".to_owned();
+    assert_eq!(
+        code(h.complete_step(&wrong, "a", "1").await),
+        ErrorCode::NotFound
+    );
+
+    // A successful call extends the lease to now + lease_ms.
+    h.advance(20_000);
+    h.complete_step(&task, "a", "1")
+        .await
+        .expect("complete step");
+    assert_eq!(
+        ms(&h.run(&id).await.summary.lease_expires_at),
+        Some(t0() + 20_000 + 30_000)
+    );
+
+    // An expired but not yet reaped lease is still valid.
+    h.advance(40_000);
+    h.complete_step(&task, "b", "2")
+        .await
+        .expect("late but valid");
+
+    let hb = h
+        .engine
+        .heartbeat(HeartbeatRequest {
+            worker_id: "worker-1".to_owned(),
+            leases: vec![
+                LeaseRef {
+                    run_id: id.clone(),
+                    lease_id: task.lease_id.clone(),
+                },
+                LeaseRef {
+                    run_id: id.clone(),
+                    lease_id: "stale".to_owned(),
+                },
+                LeaseRef {
+                    run_id: "missing".to_owned(),
+                    lease_id: "x".to_owned(),
+                },
+            ],
+        })
+        .await
+        .expect("heartbeat")
+        .leases;
+    assert!(hb[0].ok);
+    assert_eq!(ms(&hb[0].lease_expires_at), Some(t0() + 60_000 + 30_000));
+    assert_eq!(hb[0].run_status, Some(RunStatus::Running));
+    assert!(!hb[1].ok);
+    assert_eq!(hb[1].run_status, Some(RunStatus::Running));
+    assert!(!hb[2].ok);
+    assert_eq!(hb[2].run_status, None);
+    let workers = h.engine.list_workers().await.expect("workers").items;
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].active_leases, 3);
+
+    h.cancel(&id, None).await.expect("cancel");
+    let hb = h
+        .engine
+        .heartbeat(HeartbeatRequest {
+            worker_id: "worker-1".to_owned(),
+            leases: vec![LeaseRef {
+                run_id: id.clone(),
+                lease_id: task.lease_id.clone(),
+            }],
+        })
+        .await
+        .expect("heartbeat")
+        .leases;
+    assert!(!hb[0].ok);
+    assert_eq!(hb[0].run_status, Some(RunStatus::Cancelled));
+    assert_eq!(
+        code(h.complete_step(&task, "c", "3").await),
+        ErrorCode::LeaseLost
+    );
+    assert_eq!(
+        code(
+            h.engine
+                .heartbeat(HeartbeatRequest {
+                    worker_id: String::new(),
+                    leases: vec![],
+                })
+                .await
+        ),
+        ErrorCode::InvalidRequest
+    );
+}
+
+impl Harness {
+    /// A copy of `task` carrying another lease id.
+    fn claim_like(&self, task: &Task, lease_id: &str) -> Task {
+        Task {
+            run: Run {
+                summary: task.run.summary.clone(),
+                input: None,
+                output: None,
+            },
+            lease_id: lease_id.to_owned(),
+            lease_expires_at: task.lease_expires_at,
+            steps: Vec::new(),
+            server_time: task.server_time,
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_leases_are_requeued() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let mut req = poll_req(&["wf"], 1, 0);
+    req.lease_ms = Some(1_000);
+    let task = h.engine.poll(req).await.expect("poll").tasks.remove(0);
+    assert_eq!(task.lease_expires_at.timestamp_millis(), t0() + 1_000);
+
+    h.advance(999);
+    h.tick().await;
+    assert_eq!(h.run(&id).await.summary.status, RunStatus::Running);
+
+    h.advance(1);
+    h.tick().await;
+    let run = h.run(&id).await;
+    assert_eq!(run.summary.status, RunStatus::Pending);
+    assert_eq!(ms(&run.summary.wake_at), Some(h.now()));
+    assert_eq!(run.summary.lease_expires_at, None);
+    assert_eq!(run.summary.worker_id.as_deref(), Some("worker-1"));
+    assert_eq!(
+        h.events(&id).await.last(),
+        Some(&RunEventType::RunLeaseExpired)
+    );
+    assert_eq!(h.metrics().leases_expired.get(), 1);
+    assert_eq!(
+        code(h.complete_step(&task, "a", "1").await),
+        ErrorCode::LeaseLost
+    );
+    assert_eq!(h.claim("wf").await.run.summary.attempt, 2);
+}
+
+// ----- steps ------------------------------------------------------------------
+
+#[tokio::test]
+async fn complete_step_is_idempotent_and_detects_kind_conflicts() {
+    let h = manual().await;
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    let first = h
+        .complete_step(&task, "fetch", r#"{"v":1}"#)
+        .await
+        .expect("first");
+    assert_eq!(first.kind, StepKind::Run);
+    assert_eq!(first.status, StepStatus::Completed);
+    assert_eq!(first.attempts, 1);
+    assert_eq!(text(&first.output), Some(r#"{"v":1}"#));
+    assert_eq!(ms(&first.completed_at), Some(t0()));
+
+    let second = h
+        .complete_step(&task, "fetch", r#"{"v":2}"#)
+        .await
+        .expect("second");
+    assert_eq!(text(&second.output), Some(r#"{"v":1}"#), "first write wins");
+    assert_eq!(h.metrics().steps_completed.get(), 1);
+
+    assert_eq!(
+        code(h.sleep(&task, "fetch", 10).await),
+        ErrorCode::StepConflict
+    );
+    h.sleep(&task, "nap", 10_000).await.expect("sleep");
+    assert_eq!(
+        code(h.complete_step(&task, "nap", "1").await),
+        ErrorCode::StepConflict
+    );
+    assert_eq!(
+        code(h.wait_signal(&task, "nap", "s", None).await),
+        ErrorCode::StepConflict
+    );
+    assert_eq!(
+        code(h.invoke(&task, "nap", "child").await),
+        ErrorCode::StepConflict
+    );
+    assert_eq!(
+        code(h.complete_step(&task, "", "1").await),
+        ErrorCode::InvalidRequest
+    );
+    let steps = h
+        .engine
+        .list_steps(&task.run.summary.id)
+        .await
+        .expect("steps")
+        .items;
+    assert_eq!(
+        steps.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+        vec!["fetch", "nap"]
+    );
+}
+
+#[tokio::test]
+async fn fail_step_retries_durably() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let task = h.claim("wf").await;
+
+    let step = h
+        .fail_step(&task, "call", 1, Some(5_000))
+        .await
+        .expect("fail");
+    assert_eq!(step.status, StepStatus::Retrying);
+    assert_eq!(step.attempts, 1);
+    assert_eq!(ms(&step.wake_at), Some(t0() + 5_000));
+    assert_eq!(
+        step.error.as_ref().map(|e| e.message.as_str()),
+        Some("boom")
+    );
+    let duplicate = h
+        .fail_step(&task, "call", 1, Some(9_000))
+        .await
+        .expect("dup");
+    assert_eq!(
+        ms(&duplicate.wake_at),
+        Some(t0() + 5_000),
+        "duplicate report ignored"
+    );
+    assert_eq!(h.metrics().steps_retried.get(), 1);
+
+    let suspended = h.suspend(&task).await.expect("suspend");
+    assert_eq!(suspended.status, RunStatus::Suspended);
+    assert_eq!(ms(&suspended.wake_at), Some(t0() + 5_000));
+    assert_eq!(suspended.lease_expires_at, None);
+    assert!(h.poll(&["wf"], 1).await.is_empty());
+
+    h.advance(5_000);
+    let task = h.claim("wf").await;
+    assert_eq!(task.run.summary.attempt, 2);
+    assert_eq!(task.steps[0].status, StepStatus::Retrying);
+    let done = h
+        .complete_step(&task, "call", "42")
+        .await
+        .expect("complete");
+    assert_eq!(done.status, StepStatus::Completed);
+    assert_eq!(done.attempts, 2);
+    assert!(done.error.is_none());
+    assert_eq!(done.wake_at, None);
+    assert_eq!(
+        code(h.fail_step(&task, "call", 3, None).await),
+        ErrorCode::InvalidState
+    );
+
+    let failed = h
+        .fail_step(&task, "fatal", 1, None)
+        .await
+        .expect("fail permanently");
+    assert_eq!(failed.status, StepStatus::Failed);
+    assert!(failed.completed_at.is_some());
+    let again = h
+        .fail_step(&task, "fatal", 1, None)
+        .await
+        .expect("re-sent report");
+    assert_eq!(again.updated_at, failed.updated_at);
+    assert_eq!(
+        code(h.fail_step(&task, "fatal", 2, None).await),
+        ErrorCode::InvalidState
+    );
+    assert_eq!(
+        code(h.complete_step(&task, "fatal", "1").await),
+        ErrorCode::InvalidState
+    );
+    assert_eq!(
+        code(h.fail_step(&task, "x", 0, None).await),
+        ErrorCode::InvalidRequest
+    );
+    h.sleep(&task, "nap", 10).await.expect("sleep");
+    assert_eq!(
+        code(h.fail_step(&task, "nap", 1, None).await),
+        ErrorCode::StepConflict
+    );
+    assert_eq!(h.metrics().steps_failed.get(), 1);
+
+    let events = h.events(&id).await;
+    assert!(events.contains(&RunEventType::StepRetryScheduled));
+    assert!(events.contains(&RunEventType::StepFailed));
+    assert!(events.contains(&RunEventType::RunSuspended));
+}
+
+#[tokio::test]
+async fn sleep_steps() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let task = h.claim("wf").await;
+
+    let zero = h.sleep(&task, "zero", 0).await.expect("zero");
+    assert_eq!(zero.status, StepStatus::Completed);
+    assert_eq!(zero.kind, StepKind::Sleep);
+    let past = h
+        .engine
+        .sleep_step(
+            &id,
+            SleepStepRequest {
+                lease_id: task.lease_id.clone(),
+                key: "past".to_owned(),
+                duration_ms: None,
+                until: Utc.timestamp_millis_opt(t0() - 1_000).single(),
+            },
+        )
+        .await
+        .expect("past");
+    assert_eq!(past.status, StepStatus::Completed);
+
+    let nap = h.sleep(&task, "nap", 10_000).await.expect("nap");
+    assert_eq!(nap.status, StepStatus::Waiting);
+    assert_eq!(ms(&nap.wake_at), Some(t0() + 10_000));
+    let again = h.sleep(&task, "nap", 99_000).await.expect("idempotent");
+    assert_eq!(ms(&again.wake_at), Some(t0() + 10_000));
+
+    for (duration_ms, until) in [(None, None), (Some(1), Some(Utc::now()))] {
+        let res = h
+            .engine
+            .sleep_step(
+                &id,
+                SleepStepRequest {
+                    lease_id: task.lease_id.clone(),
+                    key: "bad".to_owned(),
+                    duration_ms,
+                    until,
+                },
+            )
+            .await;
+        assert_eq!(code(res), ErrorCode::InvalidRequest);
+    }
+
+    let suspended = h.suspend(&task).await.expect("suspend");
+    assert_eq!(ms(&suspended.wake_at), Some(t0() + 10_000));
+    h.advance(9_999);
+    assert!(h.poll(&["wf"], 1).await.is_empty());
+    h.advance(1);
+    let task = h.claim("wf").await;
+    let nap = task.steps.iter().find(|s| s.key == "nap").expect("nap");
+    assert_eq!(nap.status, StepStatus::Completed);
+    assert_eq!(ms(&nap.completed_at), Some(t0() + 10_000));
+    assert_eq!(
+        h.events(&id).await,
+        vec![
+            RunEventType::RunCreated,
+            RunEventType::RunStarted,
+            RunEventType::StepCompleted,
+            RunEventType::StepCompleted,
+            RunEventType::StepSleeping,
+            RunEventType::RunSuspended,
+            RunEventType::RunStarted,
+            RunEventType::StepCompleted,
+        ]
+    );
+}
+
+// ----- signals ----------------------------------------------------------------
+
+#[tokio::test]
+async fn buffered_signal_is_consumed_by_wait_signal_step() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let sent = h
+        .signal(&id, "go", r#"{"a":1}"#, None)
+        .await
+        .expect("signal");
+    assert_eq!(sent.delivered_to_step, None);
+    assert!(!sent.duplicate);
+    let second = h
+        .signal(&id, "go", r#"{"a":2}"#, None)
+        .await
+        .expect("signal");
+    assert!(second.signal_id > sent.signal_id);
+
+    let task = h.claim("wf").await;
+    let step = h.wait_signal(&task, "w1", "go", None).await.expect("wait");
+    assert_eq!(step.status, StepStatus::Completed);
+    assert_eq!(step.kind, StepKind::Signal);
+    assert_eq!(step.signal.as_deref(), Some("go"));
+    assert_eq!(text(&step.output), Some(r#"{"a":1}"#), "oldest first");
+    let step = h.wait_signal(&task, "w2", "go", None).await.expect("wait");
+    assert_eq!(text(&step.output), Some(r#"{"a":2}"#));
+    let step = h.wait_signal(&task, "w3", "go", None).await.expect("wait");
+    assert_eq!(step.status, StepStatus::Waiting);
+    assert_eq!(step.wake_at, None);
+    assert_eq!(h.metrics().signals_received.get(), 2);
+}
+
+#[tokio::test]
+async fn signal_is_delivered_to_a_waiting_step_and_wakes_the_run() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let task = h.claim("wf").await;
+    h.wait_signal(&task, "approval", "approve", None)
+        .await
+        .expect("wait");
+    let suspended = h.suspend(&task).await.expect("suspend");
+    assert_eq!(suspended.wake_at, None, "waits for the signal only");
+    h.advance(DAY);
+    assert!(h.poll(&["wf"], 1).await.is_empty());
+
+    let sent = h
+        .signal(&id, "approve", r#"{"ok":true}"#, None)
+        .await
+        .expect("signal");
+    assert_eq!(sent.delivered_to_step.as_deref(), Some("approval"));
+    let run = h.run(&id).await;
+    assert_eq!(run.summary.status, RunStatus::Suspended);
+    assert_eq!(ms(&run.summary.wake_at), Some(h.now()));
+    let task = h.claim("wf").await;
+    assert_eq!(task.steps[0].status, StepStatus::Completed);
+    assert_eq!(text(&task.steps[0].output), Some(r#"{"ok":true}"#));
+    let events = h.events(&id).await;
+    assert!(events.contains(&RunEventType::SignalReceived));
+    assert!(events.contains(&RunEventType::StepWaitingSignal));
+}
+
+#[tokio::test]
+async fn signal_while_running_sets_wake_pending() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let task = h.claim("wf").await;
+    h.wait_signal(&task, "w", "x", None).await.expect("wait");
+    let sent = h.signal(&id, "x", "1", None).await.expect("signal");
+    assert_eq!(sent.delivered_to_step.as_deref(), Some("w"));
+    assert_eq!(h.run(&id).await.summary.status, RunStatus::Running);
+    let suspended = h.suspend(&task).await.expect("suspend");
+    assert_eq!(ms(&suspended.wake_at), Some(h.now()), "wakes immediately");
+    assert_eq!(h.claim("wf").await.run.summary.attempt, 2);
+}
+
+#[tokio::test]
+async fn signal_wait_times_out_at_claim() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let task = h.claim("wf").await;
+    let step = h
+        .wait_signal(&task, "w", "x", Some(1_000))
+        .await
+        .expect("wait");
+    assert_eq!(ms(&step.wake_at), Some(t0() + 1_000));
+    let suspended = h.suspend(&task).await.expect("suspend");
+    assert_eq!(ms(&suspended.wake_at), Some(t0() + 1_000));
+    h.advance(1_000);
+    // The timeout passed: the signal is buffered instead of delivered.
+    let sent = h.signal(&id, "x", "1", None).await.expect("signal");
+    assert_eq!(sent.delivered_to_step, None);
+    let task = h.claim("wf").await;
+    assert_eq!(task.steps[0].status, StepStatus::TimedOut);
+    assert!(task.steps[0].output.is_none());
+    assert!(h.events(&id).await.contains(&RunEventType::StepTimedOut));
+}
+
+#[tokio::test]
+async fn signal_idempotency_and_errors() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let first = h.signal(&id, "s", "1", Some("k1")).await.expect("first");
+    let again = h.signal(&id, "s", "2", Some("k1")).await.expect("again");
+    assert!(again.duplicate);
+    assert_eq!(again.signal_id, first.signal_id);
+    assert_eq!(h.metrics().signals_received.get(), 1);
+    assert_eq!(
+        code(h.signal(&id, "", "1", None).await),
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(
+        code(h.signal("missing", "s", "1", None).await),
+        ErrorCode::NotFound
+    );
+    h.cancel(&id, None).await.expect("cancel");
+    assert_eq!(
+        code(h.signal(&id, "s", "1", None).await),
+        ErrorCode::InvalidState
+    );
+}
+
+// ----- child runs -------------------------------------------------------------
+
+#[tokio::test]
+async fn child_completion_completes_the_parent_step_and_wakes_the_parent() {
+    let h = manual().await;
+    let parent = h.start("parent").await;
+    let pid = parent.summary.id.clone();
+    let task = h.claim("parent").await;
+    let step = h.invoke(&task, "child", "child-wf").await.expect("invoke");
+    assert_eq!(step.kind, StepKind::Invoke);
+    assert_eq!(step.status, StepStatus::Waiting);
+    let child_id = step.child_run_id.clone().expect("child id");
+    let again = h
+        .invoke(&task, "child", "child-wf")
+        .await
+        .expect("idempotent");
+    assert_eq!(again.child_run_id.as_deref(), Some(child_id.as_str()));
+
+    let child = h.run(&child_id).await;
+    assert_eq!(child.summary.parent_run_id.as_deref(), Some(pid.as_str()));
+    assert_eq!(child.summary.parent_step_key.as_deref(), Some("child"));
+    assert_eq!(child.summary.queue, DEFAULT_QUEUE);
+    assert_eq!(text(&child.input), Some(r#"{"n":1}"#));
+    assert!(
+        h.events(&pid)
+            .await
+            .contains(&RunEventType::StepChildStarted)
+    );
+
+    let suspended = h.suspend(&task).await.expect("suspend");
+    assert_eq!(suspended.wake_at, None);
+
+    let child_task = h.claim("child-wf").await;
+    h.complete_run(&child_task, r#"{"r":2}"#)
+        .await
+        .expect("complete child");
+    let step = h.step(&pid, "child").await;
+    assert_eq!(step.status, StepStatus::Completed);
+    assert_eq!(text(&step.output), Some(r#"{"r":2}"#));
+    assert_eq!(ms(&h.run(&pid).await.summary.wake_at), Some(h.now()));
+    let task = h.claim("parent").await;
+    assert_eq!(text(&task.steps[0].output), Some(r#"{"r":2}"#));
+    let children = h
+        .engine
+        .list_runs(ListRunsParams {
+            parent_run_id: Some(pid.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("list");
+    assert_eq!(children.items.len(), 1);
+}
+
+#[tokio::test]
+async fn child_failure_or_cancellation_fails_the_parent_step() {
+    let h = manual().await;
+    h.start("parent").await;
+    let task = h.claim("parent").await;
+    let pid = task.run.summary.id.clone();
+    let failing = h
+        .invoke(&task, "a", "child")
+        .await
+        .expect("invoke")
+        .child_run_id
+        .expect("id");
+    let cancelled = h
+        .invoke(&task, "b", "child")
+        .await
+        .expect("invoke")
+        .child_run_id
+        .expect("id");
+
+    let child_task = h.claim("child").await;
+    assert_eq!(child_task.run.summary.id, failing);
+    h.fail_run(&child_task).await.expect("fail child");
+    let step = h.step(&pid, "a").await;
+    assert_eq!(step.status, StepStatus::Failed);
+    let err = step.error.expect("error");
+    assert_eq!(err.name, "ChildRunFailed");
+    assert!(err.message.contains("bad input"), "{}", err.message);
+    let data: serde_json::Value =
+        serde_json::from_str(err.data.as_deref().map(RawValue::get).expect("data")).expect("json");
+    assert_eq!(data["child_run_id"], failing.as_str());
+    assert_eq!(data["error"]["name"], "TypeError");
+
+    h.cancel(&cancelled, Some("no longer needed"))
+        .await
+        .expect("cancel child");
+    let step = h.step(&pid, "b").await;
+    assert_eq!(step.status, StepStatus::Failed);
+    assert_eq!(step.error.expect("error").name, "ChildRunCancelled");
+
+    // The parent was running: its next suspend returns immediately.
+    let suspended = h.suspend(&task).await.expect("suspend");
+    assert_eq!(ms(&suspended.wake_at), Some(h.now()));
+}
+
+#[tokio::test]
+async fn cancelling_a_parent_cascades_to_descendants() {
+    let h = manual().await;
+    h.start("parent").await;
+    let task = h.claim("parent").await;
+    let pid = task.run.summary.id.clone();
+    let child = h
+        .invoke(&task, "c", "child")
+        .await
+        .expect("invoke")
+        .child_run_id
+        .expect("id");
+    let child_task = h.claim("child").await;
+    let grandchild = h
+        .invoke(&child_task, "g", "grandchild")
+        .await
+        .expect("invoke")
+        .child_run_id
+        .expect("id");
+
+    let cancelled = h.cancel(&pid, Some("operator")).await.expect("cancel");
+    assert_eq!(cancelled.summary.status, RunStatus::Cancelled);
+    let err = cancelled.summary.error.expect("error");
+    assert_eq!(err.name, "RunCancelled");
+    assert_eq!(err.message, "operator");
+    for id in [&child, &grandchild] {
+        let run = h.run(id).await;
+        assert_eq!(run.summary.status, RunStatus::Cancelled);
+        assert_eq!(
+            run.summary.error.expect("error").message,
+            "parent run cancelled"
+        );
+    }
+    assert_eq!(h.metrics().runs_cancelled.get(), 3);
+    // The parent's step is updated even though the parent is terminal.
+    assert_eq!(h.step(&pid, "c").await.status, StepStatus::Failed);
+    assert_eq!(
+        code(h.complete_step(&child_task, "x", "1").await),
+        ErrorCode::LeaseLost
+    );
+}
+
+#[tokio::test]
+async fn finishing_a_parent_cancels_running_children() {
+    let h = manual().await;
+    h.start("parent").await;
+    let task = h.claim("parent").await;
+    let child = h
+        .invoke(&task, "c", "child")
+        .await
+        .expect("invoke")
+        .child_run_id
+        .expect("id");
+    let summary = h.complete_run(&task, "\"done\"").await.expect("complete");
+    assert_eq!(summary.status, RunStatus::Completed);
+    let child = h.run(&child).await;
+    assert_eq!(child.summary.status, RunStatus::Cancelled);
+    assert_eq!(
+        child.summary.error.expect("error").message,
+        "parent run finished"
+    );
+}
+
+// ----- run transitions --------------------------------------------------------
+
+#[tokio::test]
+async fn suspend_requires_something_to_wait_for() {
+    let h = manual().await;
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    assert_eq!(code(h.suspend(&task).await), ErrorCode::InvalidState);
+    h.complete_step(&task, "a", "1").await.expect("step");
+    assert_eq!(code(h.suspend(&task).await), ErrorCode::InvalidState);
+    assert_eq!(
+        h.run(&task.run.summary.id).await.summary.status,
+        RunStatus::Running
+    );
+}
+
+#[tokio::test]
+async fn complete_fail_and_release_runs() {
+    let h = manual().await;
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    let id = task.run.summary.id.clone();
+    let done = h
+        .complete_run(&task, r#"{"total":3}"#)
+        .await
+        .expect("complete");
+    assert_eq!(done.status, RunStatus::Completed);
+    assert_eq!(ms(&done.completed_at), Some(t0()));
+    assert_eq!(done.lease_expires_at, None);
+    assert_eq!(text(&h.run(&id).await.output), Some(r#"{"total":3}"#));
+    assert_eq!(code(h.complete_run(&task, "1").await), ErrorCode::LeaseLost);
+    assert_eq!(h.metrics().runs_completed.get(), 1);
+
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    let failed = h.fail_run(&task).await.expect("fail");
+    assert_eq!(failed.status, RunStatus::Failed);
+    assert_eq!(failed.error.expect("error").name, "TypeError");
+    assert_eq!(h.metrics().runs_failed.get(), 1);
+
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    let id = task.run.summary.id.clone();
+    let released = h
+        .engine
+        .release_run(
+            &id,
+            ReleaseRunRequest {
+                lease_id: task.lease_id.clone(),
+                delay_ms: Some(1_000),
+            },
+        )
+        .await
+        .expect("release");
+    assert_eq!(released.status, RunStatus::Pending);
+    assert_eq!(ms(&released.wake_at), Some(t0() + 1_000));
+    assert_eq!(released.worker_id.as_deref(), Some("worker-1"));
+    assert!(h.poll(&["wf"], 1).await.is_empty());
+    h.advance(1_000);
+    assert_eq!(h.claim("wf").await.run.summary.attempt, 2);
+    assert!(h.events(&id).await.contains(&RunEventType::RunReleased));
+}
+
+#[tokio::test]
+async fn cancel_retry_and_delete_state_rules() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let cancelled = h.cancel(&id, None).await.expect("cancel");
+    assert_eq!(cancelled.summary.status, RunStatus::Cancelled);
+    assert_eq!(
+        cancelled.summary.error.as_ref().expect("error").message,
+        "cancelled"
+    );
+    assert_eq!(cancelled.summary.wake_at, None);
+    assert!(cancelled.summary.completed_at.is_some());
+    let again = h.cancel(&id, Some("twice")).await.expect("idempotent");
+    assert_eq!(again.summary.error.expect("error").message, "cancelled");
+    assert_eq!(h.metrics().runs_cancelled.get(), 1);
+    assert_eq!(code(h.cancel("missing", None).await), ErrorCode::NotFound);
+
+    // Retry of a cancelled run.
+    let retried = h.engine.retry_run(&id).await.expect("retry");
+    assert_eq!(retried.summary.status, RunStatus::Pending);
+    assert!(retried.summary.error.is_none());
+    assert_eq!(retried.summary.completed_at, None);
+    assert_eq!(ms(&retried.summary.wake_at), Some(t0()));
+    assert_eq!(code(h.engine.retry_run(&id).await), ErrorCode::InvalidState);
+    assert_eq!(
+        code(h.engine.delete_run(&id).await),
+        ErrorCode::InvalidState
+    );
+
+    // Retry of a failed run keeps completed steps and drops failed ones.
+    let mut req = start_req("timed");
+    req.timeout_ms = Some(60_000);
+    h.engine.start_run(req).await.expect("start");
+    let task = h.claim("timed").await;
+    let tid = task.run.summary.id.clone();
+    h.complete_step(&task, "ok", "1").await.expect("ok");
+    h.fail_step(&task, "bad", 1, None).await.expect("bad");
+    h.fail_run(&task).await.expect("fail run");
+    h.advance(10_000);
+    let retried = h.engine.retry_run(&tid).await.expect("retry");
+    assert_eq!(
+        ms(&retried.summary.deadline_at),
+        Some(t0() + 10_000 + 60_000)
+    );
+    let steps = h.engine.list_steps(&tid).await.expect("steps").items;
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].key, "ok");
+    assert!(h.events(&tid).await.contains(&RunEventType::RunRetried));
+
+    // Completed runs can be neither cancelled nor retried, but deleted.
+    let task = h.claim("timed").await;
+    h.complete_run(&task, "1").await.expect("complete");
+    assert_eq!(code(h.cancel(&tid, None).await), ErrorCode::InvalidState);
+    assert_eq!(
+        code(h.engine.retry_run(&tid).await),
+        ErrorCode::InvalidState
+    );
+    h.signal(&tid, "late", "1", None)
+        .await
+        .expect_err("terminal");
+    h.engine.delete_run(&tid).await.expect("delete");
+    assert_eq!(code(h.engine.get_run(&tid).await), ErrorCode::NotFound);
+    assert_eq!(code(h.engine.list_steps(&tid).await), ErrorCode::NotFound);
+    assert_eq!(
+        code(
+            h.engine
+                .list_events(&tid, ListEventsParams::default())
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+    assert_eq!(code(h.engine.delete_run(&tid).await), ErrorCode::NotFound);
+    assert_eq!(code(h.engine.retry_run(&tid).await), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn run_timeout_fails_the_run_and_cancels_children() {
+    let h = manual().await;
+    let mut req = start_req("wf");
+    req.timeout_ms = Some(5_000);
+    let run = h.engine.start_run(req).await.expect("start").run;
+    let id = run.summary.id.clone();
+    let task = h.claim("wf").await;
+    let child = h
+        .invoke(&task, "c", "child")
+        .await
+        .expect("invoke")
+        .child_run_id
+        .expect("id");
+
+    h.advance(4_999);
+    h.tick().await;
+    assert_eq!(h.run(&id).await.summary.status, RunStatus::Running);
+    h.advance(1);
+    h.tick().await;
+    let run = h.run(&id).await;
+    assert_eq!(run.summary.status, RunStatus::Failed);
+    assert_eq!(run.summary.deadline_at, None);
+    let err = run.summary.error.expect("error");
+    assert_eq!(err.name, "RunTimedOut");
+    assert_eq!(err.message, "run exceeded its timeout of 5000 ms");
+    // The cancelled child fails the parent's (already terminal) invoke step.
+    let events = h.events(&id).await;
+    assert_eq!(
+        &events[events.len() - 2..],
+        &[RunEventType::RunTimedOut, RunEventType::StepFailed]
+    );
+    assert_eq!(h.step(&id, "c").await.status, StepStatus::Failed);
+    assert_eq!(h.run(&child).await.summary.status, RunStatus::Cancelled);
+    assert_eq!(h.metrics().runs_timed_out.get(), 1);
+    assert_eq!(h.metrics().runs_failed.get(), 1);
+    assert_eq!(
+        code(h.complete_step(&task, "x", "1").await),
+        ErrorCode::LeaseLost
+    );
+}
+
+#[tokio::test]
+async fn happy_path_history() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let task = h.claim("wf").await;
+    h.complete_step(&task, "a", "1").await.expect("step");
+    h.sleep(&task, "nap", 1_000).await.expect("sleep");
+    h.suspend(&task).await.expect("suspend");
+    h.advance(1_000);
+    let task = h.claim("wf").await;
+    assert_eq!(task.steps.len(), 2);
+    h.complete_run(&task, "\"ok\"").await.expect("complete");
+    let events = h
+        .engine
+        .list_events(&id, ListEventsParams::default())
+        .await
+        .expect("events");
+    let types: Vec<_> = events.items.iter().map(|e| e.event_type).collect();
+    assert_eq!(
+        types,
+        vec![
+            RunEventType::RunCreated,
+            RunEventType::RunStarted,
+            RunEventType::StepCompleted,
+            RunEventType::StepSleeping,
+            RunEventType::RunSuspended,
+            RunEventType::RunStarted,
+            RunEventType::StepCompleted,
+            RunEventType::RunCompleted,
+        ]
+    );
+    assert_eq!(events.next_after, None);
+    let created: serde_json::Value =
+        serde_json::from_str(text(&events.items[0].data).expect("data")).expect("json");
+    assert_eq!(created["workflow"], "wf");
+    assert_eq!(created["queue"], "default");
+    assert_eq!(created["wake_at"], "2026-01-01T00:00:30.000Z");
+    assert_eq!(events.items[2].step_key.as_deref(), Some("a"));
+
+    // Pagination.
+    let mut after = None;
+    let mut seen = Vec::new();
+    loop {
+        let page = h
+            .engine
+            .list_events(
+                &id,
+                ListEventsParams {
+                    after,
+                    limit: Some(3),
+                },
+            )
+            .await
+            .expect("page");
+        seen.extend(page.items.iter().map(|e| e.id));
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen, events.items.iter().map(|e| e.id).collect::<Vec<_>>());
+    assert_eq!(
+        code(
+            h.engine
+                .list_events(
+                    &id,
+                    ListEventsParams {
+                        after: None,
+                        limit: Some(1001)
+                    }
+                )
+                .await
+        ),
+        ErrorCode::InvalidRequest
+    );
+}
+
+// ----- wait_run ---------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_run_returns_when_the_run_finishes() {
+    let h = system().await;
+    let run = h.start("wf").await;
+    let id = run.summary.id.clone();
+    let now = h.engine.wait_run(&id, Duration::ZERO).await.expect("wait");
+    assert_eq!(now.summary.status, RunStatus::Pending);
+
+    let engine = h.engine.clone();
+    let waiter_id = id.clone();
+    let waiter =
+        tokio::spawn(async move { engine.wait_run(&waiter_id, Duration::from_secs(10)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    let task = h.claim("wf").await;
+    h.complete_run(&task, "7").await.expect("complete");
+    let done = waiter.await.expect("join").expect("wait");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(done.summary.status, RunStatus::Completed);
+    assert_eq!(text(&done.output), Some("7"));
+
+    let immediate = h
+        .engine
+        .wait_run(&id, Duration::from_secs(10))
+        .await
+        .expect("wait");
+    assert_eq!(immediate.summary.status, RunStatus::Completed);
+    assert_eq!(
+        code(h.engine.wait_run("missing", Duration::ZERO).await),
+        ErrorCode::NotFound
+    );
+
+    let other = h.start("wf").await;
+    let started = std::time::Instant::now();
+    let timed_out = h
+        .engine
+        .wait_run(&other.summary.id, Duration::from_millis(100))
+        .await
+        .expect("wait");
+    assert_eq!(timed_out.summary.status, RunStatus::Pending);
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert_eq!(
+        h.engine.inner.run_waiters.len(),
+        0,
+        "subscriptions cleaned up"
+    );
+}
+
+// ----- schedules --------------------------------------------------------------
+
+#[tokio::test]
+async fn schedule_upsert_semantics() {
+    let h = manual().await;
+    let (s, created) = h
+        .upsert("every-minute", "* * * * *", |_| {})
+        .await
+        .expect("create");
+    assert!(created);
+    assert_eq!(s.timezone, "UTC");
+    assert_eq!(s.queue, DEFAULT_QUEUE);
+    assert_eq!(s.overlap_policy, OverlapPolicy::Skip);
+    assert_eq!(s.catchup_window_ms, DAY);
+    assert!(!s.paused);
+    assert_eq!(ms(&s.next_fire_at), Some(t0() + 30_000));
+    assert_eq!(text(&s.input), Some(r#"{"from":"schedule"}"#));
+
+    // Re-declaring an unchanged schedule keeps the next fire time.
+    h.advance(45_000);
+    let (s, created) = h
+        .upsert("every-minute", "* * * * *", |_| {})
+        .await
+        .expect("update");
+    assert!(!created);
+    assert_eq!(ms(&s.next_fire_at), Some(t0() + 30_000));
+    assert_eq!(s.created_at.timestamp_millis(), t0());
+
+    // A cron change recomputes it from now (00:01:15).
+    let (s, _) = h
+        .upsert("every-minute", "*/5 * * * *", |_| {})
+        .await
+        .expect("update");
+    assert_eq!(ms(&s.next_fire_at), Some(t0() - 30_000 + 5 * MINUTE));
+
+    let (s, _) = h
+        .upsert("every-minute", "*/5 * * * *", |r| r.paused = Some(true))
+        .await
+        .expect("pause");
+    assert!(s.paused);
+    assert_eq!(s.next_fire_at, None);
+    let (s, _) = h
+        .upsert("every-minute", "*/5 * * * *", |_| {})
+        .await
+        .expect("keep paused");
+    assert!(s.paused);
+    assert_eq!(s.next_fire_at, None);
+    let (s, _) = h
+        .upsert("every-minute", "*/5 * * * *", |r| r.paused = Some(false))
+        .await
+        .expect("unpause");
+    assert!(!s.paused);
+    assert_eq!(ms(&s.next_fire_at), Some(t0() - 30_000 + 5 * MINUTE));
+
+    let (s, _) = h
+        .upsert("seconds", "*/10 * * * * *", |_| {})
+        .await
+        .expect("6 fields");
+    assert_eq!(ms(&s.next_fire_at), Some(h.now() + 5_000));
+    let (s, _) = h.upsert("hourly", "@hourly", |_| {}).await.expect("macro");
+    assert_eq!(ms(&s.next_fire_at), Some(t0() - 30_000 + 60 * MINUTE));
+    let (s, _) = h
+        .upsert("created-paused", "@daily", |r| r.paused = Some(true))
+        .await
+        .expect("paused");
+    assert!(s.paused && s.next_fire_at.is_none());
+
+    let list = h.engine.list_schedules().await.expect("list").items;
+    let ids: Vec<_> = list.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["created-paused", "every-minute", "hourly", "seconds"]
+    );
+}
+
+/// Adjusts an upsert request in a table-driven test.
+type Customize = fn(&mut UpsertScheduleRequest);
+
+#[tokio::test]
+async fn schedule_validation() {
+    let h = manual().await;
+    let bad: Vec<(&str, &str, Customize)> = vec![
+        ("has space", "* * * * *", |_| {}),
+        ("", "* * * * *", |_| {}),
+        ("ok", "not a cron", |_| {}),
+        ("ok", "* * * * * * *", |_| {}),
+        ("ok", "@reboot", |_| {}),
+        ("ok", "0 0 30 2 *", |_| {}),
+        ("ok", "* * * * *", |r| {
+            r.timezone = Some("Mars/Olympus".to_owned())
+        }),
+        ("ok", "* * * * *", |r| r.workflow = String::new()),
+        ("ok", "* * * * *", |r| r.queue = Some(String::new())),
+        ("ok", "* * * * *", |r| r.timeout_ms = Some(0)),
+        ("ok", "* * * * *", |r| r.catchup_window_ms = Some(-1)),
+    ];
+    for (id, cron, f) in bad {
+        assert_eq!(
+            code(h.upsert(id, cron, f).await),
+            ErrorCode::InvalidRequest,
+            "{id:?} {cron:?}"
+        );
+    }
+    assert!(
+        h.engine
+            .list_schedules()
+            .await
+            .expect("list")
+            .items
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn schedules_fire_with_idempotency_keys_and_overlap_policy() {
+    let h = manual().await;
+    h.upsert("s1", "* * * * *", |r| r.timeout_ms = Some(DAY))
+        .await
+        .expect("create");
+    h.tick().await;
+    assert!(h.runs_of_schedule("s1").await.is_empty(), "not due yet");
+
+    // 00:01:00
+    h.advance(30_000);
+    h.tick().await;
+    let runs = h.runs_of_schedule("s1").await;
+    assert_eq!(runs.len(), 1);
+    let first_fire = t0() + 30_000;
+    assert_eq!(
+        runs[0].idempotency_key.as_deref(),
+        Some(format!("schedule:s1:{first_fire}").as_str())
+    );
+    assert_eq!(runs[0].workflow, "tick");
+    assert_eq!(runs[0].timeout_ms, Some(DAY));
+    let s = h.engine.get_schedule("s1").await.expect("get");
+    assert_eq!(ms(&s.last_fire_at), Some(first_fire));
+    assert_eq!(s.last_run_id.as_deref(), Some(runs[0].id.as_str()));
+    assert_eq!(ms(&s.next_fire_at), Some(first_fire + MINUTE));
+    assert_eq!(h.metrics().schedule_fires.get(), 1);
+
+    // 00:02:00: the previous run is still pending -> skipped.
+    h.advance(MINUTE);
+    h.tick().await;
+    assert_eq!(h.runs_of_schedule("s1").await.len(), 1);
+    assert_eq!(h.metrics().schedule_skips.get(), 1);
+    let s = h.engine.get_schedule("s1").await.expect("get");
+    assert_eq!(ms(&s.next_fire_at), Some(first_fire + 2 * MINUTE));
+    assert_eq!(ms(&s.last_fire_at), Some(first_fire));
+
+    // 00:03:00 after the run finished -> fires again.
+    h.cancel(&runs[0].id, None).await.expect("cancel");
+    h.advance(MINUTE);
+    h.tick().await;
+    assert_eq!(h.runs_of_schedule("s1").await.len(), 2);
+
+    // With overlap allowed runs pile up.
+    h.upsert("s1", "* * * * *", |r| {
+        r.overlap_policy = Some(OverlapPolicy::Allow)
+    })
+    .await
+    .expect("update");
+    h.advance(MINUTE);
+    h.tick().await;
+    assert_eq!(h.runs_of_schedule("s1").await.len(), 3);
+    assert_eq!(h.metrics().schedule_fires.get(), 3);
+}
+
+#[tokio::test]
+async fn missed_fires_outside_the_catchup_window_are_skipped() {
+    let h = manual().await;
+    h.upsert("s", "* * * * *", |r| r.catchup_window_ms = Some(1_000))
+        .await
+        .expect("create");
+    // Down for a while: the latest occurrence (00:05:00) is 5 s old.
+    h.advance(30_000 + 4 * MINUTE + 5_000);
+    h.tick().await;
+    assert!(h.runs_of_schedule("s").await.is_empty());
+    assert_eq!(h.metrics().schedule_skips.get(), 1);
+    let s = h.engine.get_schedule("s").await.expect("get");
+    assert_eq!(ms(&s.next_fire_at), Some(t0() + 30_000 + 5 * MINUTE));
+
+    // Within the window only the latest missed occurrence fires, once.
+    h.upsert("s", "* * * * *", |r| {
+        r.catchup_window_ms = Some(10 * MINUTE)
+    })
+    .await
+    .expect("update");
+    h.advance(3 * MINUTE);
+    h.tick().await;
+    let runs = h.runs_of_schedule("s").await;
+    assert_eq!(runs.len(), 1);
+    let latest = t0() + 30_000 + 7 * MINUTE;
+    assert_eq!(
+        runs[0].idempotency_key.as_deref(),
+        Some(format!("schedule:s:{latest}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn schedule_timezones() {
+    let h = manual().await;
+    // 2026-01-01T00:00:30Z is 09:00:30 in Tokyo: the next 09:00 is tomorrow.
+    let (s, _) = h
+        .upsert("tokyo", "0 9 * * *", |r| {
+            r.timezone = Some("Asia/Tokyo".to_owned())
+        })
+        .await
+        .expect("create");
+    assert_eq!(s.timezone, "Asia/Tokyo");
+    assert_eq!(ms(&s.next_fire_at), Some(t0() - 30_000 + DAY));
+    let (s, _) = h
+        .upsert("ny", "0 9 * * *", |r| {
+            r.timezone = Some("America/New_York".to_owned())
+        })
+        .await
+        .expect("create");
+    // 09:00 EST = 14:00 UTC.
+    assert_eq!(ms(&s.next_fire_at), Some(t0() - 30_000 + 14 * 60 * MINUTE));
+    // Changing only the time zone recomputes the next fire time.
+    let (s, _) = h.upsert("ny", "0 9 * * *", |_| {}).await.expect("to UTC");
+    assert_eq!(ms(&s.next_fire_at), Some(t0() - 30_000 + 9 * 60 * MINUTE));
+}
+
+#[tokio::test]
+async fn pause_resume_trigger_and_delete_schedules() {
+    let h = manual().await;
+    h.upsert("s", "* * * * *", |_| {}).await.expect("create");
+    let paused = h.engine.pause_schedule("s").await.expect("pause");
+    assert!(paused.paused);
+    assert_eq!(paused.next_fire_at, None);
+    let again = h.engine.pause_schedule("s").await.expect("pause again");
+    assert_eq!(again.updated_at, paused.updated_at);
+    h.advance(10 * MINUTE);
+    h.tick().await;
+    assert!(h.runs_of_schedule("s").await.is_empty());
+
+    let resumed = h.engine.resume_schedule("s").await.expect("resume");
+    assert!(!resumed.paused);
+    let expected_next = t0() + 30_000 + 10 * MINUTE;
+    assert_eq!(ms(&resumed.next_fire_at), Some(expected_next));
+    let again = h.engine.resume_schedule("s").await.expect("resume again");
+    assert_eq!(ms(&again.next_fire_at), Some(expected_next));
+
+    h.engine.pause_schedule("s").await.expect("pause");
+    let triggered = h.engine.trigger_schedule("s").await.expect("trigger");
+    assert!(triggered.created);
+    assert_eq!(triggered.run.summary.schedule_id.as_deref(), Some("s"));
+    assert_eq!(triggered.run.summary.idempotency_key, None);
+    assert_eq!(text(&triggered.run.input), Some(r#"{"from":"schedule"}"#));
+    let s = h.engine.get_schedule("s").await.expect("get");
+    assert_eq!(
+        s.last_run_id.as_deref(),
+        Some(triggered.run.summary.id.as_str())
+    );
+    assert_eq!(s.last_fire_at, None);
+    // Triggering ignores the overlap policy.
+    assert!(
+        h.engine
+            .trigger_schedule("s")
+            .await
+            .expect("trigger")
+            .created
+    );
+
+    h.engine.delete_schedule("s").await.expect("delete");
+    assert_eq!(code(h.engine.get_schedule("s").await), ErrorCode::NotFound);
+    assert_eq!(
+        code(h.engine.delete_schedule("s").await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(h.engine.pause_schedule("s").await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(h.engine.resume_schedule("s").await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(h.engine.trigger_schedule("s").await),
+        ErrorCode::NotFound
+    );
+    // Runs keep their schedule id.
+    assert_eq!(h.runs_of_schedule("s").await.len(), 2);
+}
+
+// ----- retention, listing, stats ------------------------------------------------
+
+#[tokio::test]
+async fn retention_purges_old_terminal_runs() {
+    let h = manual().await;
+    h.start("wf").await;
+    let old = h.claim("wf").await;
+    h.complete_step(&old, "a", "1").await.expect("step");
+    h.signal(&old.run.summary.id, "s", "1", None)
+        .await
+        .expect("signal");
+    h.complete_run(&old, "1").await.expect("complete");
+    h.advance(10 * DAY);
+    h.start("wf").await;
+    let recent = h.claim("wf").await;
+    h.complete_run(&recent, "2").await.expect("complete");
+    let pending = h.start("wf").await;
+
+    h.advance(20 * DAY + 1);
+    h.tick().await;
+    assert_eq!(
+        code(h.engine.get_run(&old.run.summary.id).await),
+        ErrorCode::NotFound
+    );
+    h.run(&recent.run.summary.id).await;
+    h.run(&pending.summary.id).await;
+    assert_eq!(h.metrics().runs_purged.get(), 1);
+    let orphans: i64 = h
+        .engine
+        .inner
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM steps) + (SELECT COUNT(*) FROM signals) \
+                 + (SELECT COUNT(*) FROM events WHERE run_id NOT IN (SELECT id FROM runs))",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .expect("count");
+    assert_eq!(orphans, 0, "steps, signals and events cascade");
+}
+
+#[tokio::test]
+async fn list_runs_pagination_and_filters() {
+    let h = manual().await;
+    let mut ids = Vec::new();
+    for i in 0..7 {
+        ids.push(h.start(if i < 4 { "a" } else { "b" }).await.summary.id);
+    }
+    ids.reverse();
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = h
+            .engine
+            .list_runs(ListRunsParams {
+                limit: Some(3),
+                cursor: cursor.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("page");
+        pages += 1;
+        seen.extend(page.items.into_iter().map(|r| r.id));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen, ids, "newest first, no duplicates");
+
+    let list = |params: ListRunsParams| {
+        let engine = h.engine.clone();
+        async move { engine.list_runs(params).await.expect("list").items.len() }
+    };
+    assert_eq!(list(ListRunsParams::default()).await, 7);
+    assert_eq!(
+        list(ListRunsParams {
+            workflow: Some("b".to_owned()),
+            ..Default::default()
+        })
+        .await,
+        3
+    );
+    h.claim("a").await;
+    assert_eq!(
+        list(ListRunsParams {
+            status: Some(RunStatus::Running),
+            ..Default::default()
+        })
+        .await,
+        1
+    );
+    assert_eq!(
+        list(ListRunsParams {
+            status: Some(RunStatus::Pending),
+            workflow: Some("a".to_owned()),
+            queue: Some(DEFAULT_QUEUE.to_owned()),
+            ..Default::default()
+        })
+        .await,
+        3
+    );
+    assert_eq!(
+        list(ListRunsParams {
+            queue: Some("other".to_owned()),
+            ..Default::default()
+        })
+        .await,
+        0
+    );
+    for params in [
+        ListRunsParams {
+            cursor: Some("not-a-cursor".to_owned()),
+            ..Default::default()
+        },
+        ListRunsParams {
+            limit: Some(0),
+            ..Default::default()
+        },
+        ListRunsParams {
+            limit: Some(501),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            code(h.engine.list_runs(params).await),
+            ErrorCode::InvalidRequest
+        );
+    }
+}
+
+#[tokio::test]
+async fn stats_gauges_and_workers() {
+    let h = manual().await;
+    h.start("a").await;
+    h.start("a").await;
+    h.start("b").await;
+    let task = h.claim("b").await;
+    h.complete_run(&task, "1").await.expect("complete");
+    h.upsert("s", "@daily", |_| {}).await.expect("schedule");
+
+    let stats = h.engine.stats().await.expect("stats");
+    assert_eq!(stats.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(stats.server_time.timestamp_millis(), t0());
+    assert_eq!(stats.runs.pending, 2);
+    assert_eq!(stats.runs.completed, 1);
+    assert_eq!(stats.schedules, 1);
+    assert_eq!(stats.workers, 1);
+    assert_eq!(stats.workflows.len(), 2);
+    assert_eq!(stats.workflows[0].workflow, "a");
+    assert_eq!(stats.workflows[0].counts.pending, 2);
+    assert_eq!(stats.workflows[1].workflow, "b");
+    assert_eq!(stats.workflows[1].counts.completed, 1);
+
+    let gauges = h.engine.gauges().await.expect("gauges");
+    assert_eq!(gauges.runs.pending, 2);
+    assert_eq!(gauges.runs.completed, 1);
+    assert_eq!(gauges.workers, 1);
+    assert_eq!(gauges.poll_waiters, 0);
+    assert!(gauges.db_size_bytes > 0);
+    let rendered = h.metrics().render(&gauges);
+    assert!(rendered.contains("chibitempo_runs_created_total 3"));
+    assert!(rendered.contains("chibitempo_db_write_batches_total"));
+
+    let workers = h.engine.list_workers().await.expect("workers").items;
+    assert_eq!(workers[0].worker_id, "worker-1");
+    assert_eq!(workers[0].workflows, vec!["b".to_owned()]);
+    h.advance(registry::WORKER_TTL_MS + 1);
+    h.tick().await;
+    assert!(
+        h.engine
+            .list_workers()
+            .await
+            .expect("workers")
+            .items
+            .is_empty()
+    );
+    h.engine.ready().await.expect("ready");
+}
+
+#[tokio::test]
+async fn operations_fail_after_shutdown() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    h.engine.shutdown().await;
+    h.engine.shutdown().await;
+    assert_eq!(
+        code(h.engine.start_run(start_req("wf")).await),
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(h.engine.get_run(&run.summary.id).await),
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        code(h.engine.poll(poll_req(&["wf"], 1, 0)).await),
+        ErrorCode::Unavailable
+    );
+    assert_eq!(code(h.engine.ready().await), ErrorCode::Unavailable);
+    assert_eq!(
+        code(h.engine.wait_run(&run.summary.id, Duration::ZERO).await),
+        ErrorCode::Unavailable
+    );
+}
+
+/// Regression: a second `shutdown` made while the first was still draining
+/// returned at once, before the database was closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_shutdowns_wait_for_the_database_to_close() {
+    let h = system().await;
+    h.start("wf").await;
+    // A slow queued write keeps the first shutdown busy draining.
+    let inner = Arc::clone(&h.engine.inner);
+    let slow = tokio::spawn(async move {
+        inner
+            .write(|_| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let engine = h.engine.clone();
+    let first = tokio::spawn(async move { engine.shutdown().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    h.engine.shutdown().await;
+    // The WAL is checkpointed and removed only when the last connection closes.
+    let wal = db::wal_path(&h.dir.path().join("test.db"));
+    assert!(
+        !wal.exists(),
+        "second shutdown returned before the database was closed"
+    );
+    slow.await.expect("join").expect("queued write drained");
+    first.await.expect("join");
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn wait_run_accepts_huge_timeouts() {
+    let h = manual().await;
+    let run = h.start("wf").await;
+    h.engine.initiate_shutdown();
+    let got = h
+        .engine
+        .wait_run(&run.summary.id, Duration::MAX)
+        .await
+        .expect("wait");
+    assert_eq!(got.summary.status, RunStatus::Pending);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_timer_loop_expires_leases() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = EngineConfig::with_db_path(dir.path().join("bg.db"));
+    let engine = Engine::open(config, Arc::new(Metrics::default()))
+        .await
+        .expect("open");
+    engine.start_run(start_req("wf")).await.expect("start");
+    let mut req = poll_req(&["wf"], 1, 0);
+    req.lease_ms = Some(1_000);
+    let task = engine.poll(req).await.expect("poll").tasks.remove(0);
+    // The claim woke the timer loop, which now sleeps until the expiry.
+    let mut expired = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if engine
+            .get_run(&task.run.summary.id)
+            .await
+            .expect("get")
+            .summary
+            .status
+            == RunStatus::Pending
+        {
+            expired = true;
+            break;
+        }
+    }
+    assert!(expired, "lease was not expired by the timer loop");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn maintenance_pass_runs_optimize() {
+    let h = manual().await;
+    // A state whose retention sweep and optimize are both due.
+    let mut state = TimerState::new(h.now() - 6 * 3_600_000);
+    let next = h
+        .engine
+        .inner
+        .run_timers(&mut state)
+        .await
+        .expect("timer pass");
+    assert!(next > h.now());
+    assert!(next <= h.now() + 30_000);
+}
+
+/// `EXPLAIN QUERY PLAN` details of `sql` (on the writer: explaining an
+/// UPDATE / DELETE needs a writable connection).
+async fn query_plan(h: &Harness, sql: String) -> String {
+    h.engine
+        .inner
+        .write(move |tx| {
+            let mut stmt = tx.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
+            let details = stmt
+                .query_map(rusqlite::params_from_iter(nulls), |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(details.join("\n"))
+        })
+        .await
+        .expect("explain")
+}
+
+#[tokio::test]
+async fn list_runs_queries_use_their_indexes() {
+    let h = manual().await;
+    let cases: [(&[&str], &str); 9] = [
+        (&[], "sqlite_autoindex_runs_1"),
+        (&["id < ?"], "sqlite_autoindex_runs_1"),
+        (&["status = ?"], "runs_status (status=?)"),
+        (&["status = ?", "id < ?"], "runs_status (status=? AND id<?)"),
+        (&["workflow = ?"], "runs_workflow (workflow=?)"),
+        (
+            &["workflow = ?", "id < ?"],
+            "runs_workflow (workflow=? AND id<?)",
+        ),
+        (&["queue = ?", "id < ?"], "runs_queue (queue=? AND id<?)"),
+        (&["schedule_id = ?"], "runs_schedule (schedule_id=?)"),
+        (&["parent_run_id = ?"], "runs_parent (parent_run_id=?)"),
+    ];
+    for (conditions, expected) in cases {
+        let sql = reads::list_runs_sql(conditions);
+        let plan = query_plan(&h, sql.clone()).await;
+        assert!(plan.contains(expected), "{sql}\n{plan}");
+        // Rows come out of the index already in `id DESC` order.
+        assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+    }
+}
+
+#[tokio::test]
+async fn hot_queries_use_their_indexes() {
+    let h = manual().await;
+    let cases: [(&str, &[&str]); 9] = [
+        (worker::READY_SQL, &["COVERING INDEX runs_ready"]),
+        (
+            reads::NEXT_DUE_SQL,
+            &["runs_lease", "runs_deadline", "schedules_due"],
+        ),
+        (reads::RUN_COUNTS_SQL, &["COVERING INDEX runs_status"]),
+        (
+            reads::WORKFLOW_COUNTS_SQL,
+            &["COVERING INDEX runs_workflow"],
+        ),
+        (timers::EXPIRE_LEASES_SQL, &["runs_lease"]),
+        (timers::DUE_DEADLINES_SQL, &["runs_deadline"]),
+        (timers::DUE_SCHEDULES_SQL, &["schedules_due"]),
+        (timers::PURGE_SQL, &["runs_finished"]),
+        (runs::ACTIVE_DESCENDANTS_SQL, &["runs_parent"]),
+    ];
+    for (sql, expected) in cases {
+        let plan = query_plan(&h, sql.to_owned()).await;
+        for index in expected {
+            assert!(plan.contains(index), "{sql}\n{plan}");
+        }
+        // Only the per-status statistics may walk the status index.
+        assert!(
+            sql == reads::RUN_COUNTS_SQL || !plan.contains("runs_status"),
+            "{sql}\n{plan}"
+        );
+        assert!(
+            !plan.lines().any(|l| l.trim() == "SCAN runs"),
+            "full table scan: {sql}\n{plan}"
+        );
+        // The statistics scan every run: they must stream, not sort.
+        if sql == reads::RUN_COUNTS_SQL || sql == reads::WORKFLOW_COUNTS_SQL {
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+        }
+    }
+}

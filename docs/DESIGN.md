@@ -540,7 +540,11 @@ Bodies are RFC 9457 problems: `{type, title, status, detail, code}`.
     returns a typed workflow definition usable by `client.start` and `ctx.invoke`.
   * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, workerId?, logger?, handleSignals? })`
     with `run()` / `shutdown()`: one poll loop requesting `min(free slots)` tasks
-    and per-workflow `max_tasks` for workflow-level concurrency; one heartbeat
+    and per-workflow `max_tasks` for workflow-level concurrency. A poll in
+    flight is never aborted to change its request (the server may already
+    have leased runs to it; see 4.2 "Lost responses"): when a workflow excluded
+    from it becomes eligible, an additional poll is sent for the capacity not
+    reserved by polls in flight. Polls are aborted only on shutdown. One heartbeat
     loop every `leaseMs / 3` for all active leases; graceful shutdown on
     SIGINT/SIGTERM (stop polling, wait up to `shutdownGraceMs` for runs, then
     abort their `AbortSignal`s and `releaseRun` whatever is left); upserts

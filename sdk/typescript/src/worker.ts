@@ -1,0 +1,596 @@
+import { randomBytes } from 'node:crypto';
+import { hostname } from 'node:os';
+import { type Client, scheduleRequest } from './client.js';
+import { LeaseLostError } from './errors.js';
+import type { PollRequest, PollWorkflow, Task } from './gen/types.gen.js';
+import { linkSignals, sleep } from './internal/async.js';
+import { Execution } from './internal/execution.js';
+import { isTransient, retryTransient, type Transport } from './internal/transport.js';
+import { createConsoleLogger, type Logger, withFields } from './logger.js';
+import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
+import { type AnyWorkflow, validateName } from './workflow.js';
+
+/** Options of {@link Worker}. */
+export interface WorkerOptions {
+  /** Client used to talk to the server. */
+  client: Client;
+  /** Workflows this worker executes. */
+  workflows: ReadonlyArray<AnyWorkflow>;
+  /**
+   * Queue to poll. Defaults to the queue declared by the workflows (they must
+   * all agree), then `default`. Run one worker per queue.
+   */
+  queue?: string;
+  /** Maximum number of runs executing at once. Default `10`. */
+  concurrency?: number;
+  /** Lease duration requested from the server (1000-3600000). Default `30000`. */
+  leaseMs?: number;
+  /** Long-poll duration when no work is available (100-60000). Default `30000`. */
+  pollWaitMs?: number;
+  /** On shutdown, how long to wait for executing runs before releasing them. Default `30000`. */
+  shutdownGraceMs?: number;
+  /** Stable worker identifier. Default `<hostname>:<pid>:<random>`. */
+  workerId?: string;
+  /** Logger for worker messages and `ctx.log`. Default: console. */
+  logger?: Logger;
+  /** Shut down gracefully on SIGINT / SIGTERM (a second signal skips the grace period). Default `true`. */
+  handleSignals?: boolean;
+}
+
+const DEFAULT_CONCURRENCY = 10;
+const DEFAULT_LEASE_MS = 30_000;
+const DEFAULT_POLL_WAIT_MS = 30_000;
+const DEFAULT_SHUTDOWN_GRACE_MS = 30_000;
+/** The server hands out at most this many tasks per poll. */
+const MAX_TASKS_PER_POLL = 100;
+/** Extra time granted to a poll request on top of its long-poll duration. */
+const POLL_TIMEOUT_MARGIN_MS = 15_000;
+
+/** A poll request in flight and the worker capacity it reserves. */
+interface InflightPoll {
+  /** Aborted only when the worker shuts down. */
+  readonly controller: AbortController;
+  /** Worker slots reserved: the most tasks the poll can return. */
+  readonly maxTasks: number;
+  /**
+   * The workflows asked for. For workflows with a concurrency limit, the
+   * value is the number of their slots reserved by this poll.
+   */
+  readonly workflows: ReadonlyMap<string, number | undefined>;
+}
+
+/**
+ * Polls the server for runs of its workflows and executes them.
+ *
+ * @example
+ * const worker = new Worker({ client, workflows: [sendReport] });
+ * await worker.run(); // until SIGINT / SIGTERM or worker.shutdown()
+ */
+export class Worker {
+  /** Identifier reported to the server. */
+  readonly workerId: string;
+  /** Queue this worker polls. */
+  readonly queue: string;
+
+  private readonly transport: Transport;
+  private readonly client: Client;
+  private readonly workflows: ReadonlyMap<string, AnyWorkflow>;
+  private readonly concurrency: number;
+  private readonly leaseMs: number;
+  private readonly pollWaitMs: number;
+  private readonly shutdownGraceMs: number;
+  private readonly logger: Logger;
+  private readonly handleSignals: boolean;
+
+  private readonly executions = new Map<string, Execution>();
+  private state: 'idle' | 'running' | 'stopped' = 'idle';
+  /** Aborted to stop polling (first phase of shutdown). */
+  private readonly stopController = new AbortController();
+  /** Aborted to skip the rest of the shutdown grace period. */
+  private readonly forceController = new AbortController();
+  /** Aborted to stop the heartbeat loop (after all runs are gone). */
+  private readonly heartbeatController = new AbortController();
+  /** Resolved (and cleared) whenever a run finishes or a poll ends. */
+  private wakeups: Array<() => void> = [];
+  /** Poll requests in flight. */
+  private readonly polls = new Set<InflightPoll>();
+  /** Consecutive polls that failed (no response or an error status). */
+  private pollFailures = 0;
+  /** Consecutive polls answered at once without tasks (a shutting-down server). */
+  private earlyEmptyPolls = 0;
+  /** No poll is started before this time (`Date.now()` ms); set by back-off. */
+  private pollBackoffUntil = 0;
+  private stopped: Promise<void> | undefined;
+  private removeSignalHandlers: (() => void) | undefined;
+
+  constructor(options: WorkerOptions) {
+    this.client = options.client;
+    this.transport = options.client.transport;
+    this.logger = options.logger ?? createConsoleLogger();
+    if (options.workflows.length === 0) {
+      throw new RangeError('Worker: at least one workflow is required');
+    }
+    const workflows = new Map<string, AnyWorkflow>();
+    for (const workflow of options.workflows) {
+      if (workflows.has(workflow.name)) {
+        throw new RangeError(`Worker: workflow "${workflow.name}" is registered twice`);
+      }
+      workflows.set(workflow.name, workflow);
+    }
+    this.workflows = workflows;
+    this.queue = resolveQueue(options.queue, options.workflows);
+    this.concurrency = positiveInteger(
+      'concurrency',
+      options.concurrency ?? DEFAULT_CONCURRENCY,
+      1,
+      Number.MAX_SAFE_INTEGER,
+    );
+    this.leaseMs = positiveInteger('leaseMs', options.leaseMs ?? DEFAULT_LEASE_MS, 1_000, 3_600_000);
+    this.pollWaitMs = positiveInteger('pollWaitMs', options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS, 100, 60_000);
+    this.shutdownGraceMs = positiveInteger(
+      'shutdownGraceMs',
+      options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS,
+      0,
+      Number.MAX_SAFE_INTEGER,
+    );
+    this.workerId = options.workerId ?? `${hostname()}:${process.pid}:${randomBytes(3).toString('hex')}`;
+    validateName('workerId', this.workerId);
+    this.handleSignals = options.handleSignals ?? true;
+  }
+
+  /** Number of runs currently executing. */
+  get activeRuns(): number {
+    return this.executions.size;
+  }
+
+  /**
+   * Starts the worker: upserts the workflows' schedules, then polls and
+   * executes runs until {@link shutdown} is called (or SIGINT / SIGTERM is
+   * received). Resolves once the worker has fully stopped.
+   *
+   * @throws if a schedule definition is rejected by the server.
+   */
+  run(): Promise<void> {
+    if (this.state !== 'idle') {
+      return Promise.reject(new Error('Worker.run() can only be called once'));
+    }
+    this.state = 'running';
+    this.stopped = this.runLoops();
+    return this.stopped;
+  }
+
+  /**
+   * Stops the worker gracefully: stops polling, waits up to `shutdownGraceMs`
+   * for executing runs, then aborts the rest and releases them to the server.
+   * Resolves once the worker has stopped. Safe to call more than once.
+   */
+  shutdown(): Promise<void> {
+    if (this.state === 'idle') {
+      this.state = 'stopped';
+      return Promise.resolve();
+    }
+    this.stopController.abort();
+    return (this.stopped ?? Promise.resolve()).catch(() => {});
+  }
+
+  private async runLoops(): Promise<void> {
+    this.installSignalHandlers();
+    this.logger.info('worker started', {
+      worker_id: this.workerId,
+      queue: this.queue,
+      workflows: [...this.workflows.keys()],
+      concurrency: this.concurrency,
+    });
+    const heartbeats = this.heartbeatLoop();
+    try {
+      await this.upsertSchedules();
+      await this.pollLoop();
+    } finally {
+      await this.drain();
+      this.heartbeatController.abort();
+      await heartbeats;
+      this.removeSignalHandlers?.();
+      this.state = 'stopped';
+      this.logger.info('worker stopped', { worker_id: this.workerId });
+    }
+  }
+
+  private async upsertSchedules(): Promise<void> {
+    const signal = this.stopController.signal;
+    for (const workflow of this.workflows.values()) {
+      for (const schedule of workflow.schedules) {
+        if (signal.aborted) {
+          return;
+        }
+        const body = scheduleRequest({ ...schedule, workflow, queue: this.queue });
+        try {
+          await retryTransient(
+            () =>
+              this.transport.call(
+                (s) => this.client.api.upsertSchedule({ path: { schedule_id: schedule.id }, body, signal: s }),
+                { signal },
+              ),
+            { signal, logger: this.logger, what: `upserting schedule "${schedule.id}"` },
+          );
+          this.logger.info('schedule registered', {
+            schedule_id: schedule.id,
+            cron: schedule.cron,
+            workflow: workflow.name,
+          });
+        } catch (err) {
+          if (signal.aborted) {
+            return;
+          }
+          this.logger.error('schedule rejected by the server', { schedule_id: schedule.id, error: err });
+          throw err;
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Polling
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Starts long-polls for free capacity until the worker is stopped.
+   *
+   * A poll in flight is never aborted to change what it asks for: the server
+   * may already have leased runs to it, and a response lost that way would
+   * leave those runs stuck until their leases expire. Instead, when a
+   * workflow becomes eligible that no poll in flight asks for (a per-workflow
+   * concurrency slot freed up), another poll is started for the capacity the
+   * polls in flight have not reserved. Polls are only aborted on shutdown.
+   */
+  private async pollLoop(): Promise<void> {
+    const stop = this.stopController.signal;
+    while (!stop.aborted) {
+      const request = this.nextPollRequest();
+      if (request === undefined) {
+        await this.waitForWakeup(this.pollBackoffUntil - Date.now(), stop);
+      } else {
+        this.startPoll(request);
+      }
+    }
+    for (const poll of this.polls) {
+      poll.controller.abort(stop.reason);
+    }
+    while (this.polls.size > 0) {
+      await this.waitForWakeup(0);
+    }
+  }
+
+  /**
+   * The poll to start now, or `undefined` if none should start: the worker
+   * is backing off, has no unreserved capacity, or the polls in flight
+   * already ask for every eligible workflow.
+   */
+  private nextPollRequest(): PollRequest | undefined {
+    if (Date.now() < this.pollBackoffUntil) {
+      return undefined;
+    }
+    const request = this.pollRequest();
+    if (request === undefined) {
+      return undefined;
+    }
+    const requested = (name: string): boolean => [...this.polls].some((poll) => poll.workflows.has(name));
+    if (this.polls.size > 0 && request.workflows.every((w) => requested(w.name))) {
+      return undefined;
+    }
+    return request;
+  }
+
+  /**
+   * Builds a poll request for the capacity that neither executing runs nor
+   * polls in flight use, or returns `undefined` if there is none.
+   */
+  private pollRequest(): PollRequest | undefined {
+    let reserved = 0;
+    for (const poll of this.polls) {
+      reserved += poll.maxTasks;
+    }
+    const free = this.concurrency - this.executions.size - reserved;
+    if (free <= 0) {
+      return undefined;
+    }
+    const workflows: PollWorkflow[] = [];
+    for (const workflow of this.workflows.values()) {
+      if (workflow.concurrency === undefined) {
+        workflows.push({ name: workflow.name });
+        continue;
+      }
+      const available = workflow.concurrency - this.activeRunsOf(workflow.name) - this.reservedSlotsOf(workflow.name);
+      if (available > 0) {
+        workflows.push({ name: workflow.name, max_tasks: Math.min(available, MAX_TASKS_PER_POLL) });
+      }
+    }
+    if (workflows.length === 0) {
+      return undefined;
+    }
+    return {
+      worker_id: this.workerId,
+      queue: this.queue,
+      workflows,
+      max_tasks: Math.min(free, MAX_TASKS_PER_POLL),
+      wait_ms: this.pollWaitMs,
+      lease_ms: this.leaseMs,
+    };
+  }
+
+  private activeRunsOf(workflow: string): number {
+    let n = 0;
+    for (const execution of this.executions.values()) {
+      if (execution.workflowName === workflow) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  /** Slots of a concurrency-limited workflow reserved by polls in flight. */
+  private reservedSlotsOf(workflow: string): number {
+    let n = 0;
+    for (const poll of this.polls) {
+      n += poll.workflows.get(workflow) ?? 0;
+    }
+    return n;
+  }
+
+  /** Sends `request` in the background; its capacity stays reserved until it ends. */
+  private startPoll(request: PollRequest): void {
+    const maxTasks = request.max_tasks ?? 1;
+    const poll: InflightPoll = {
+      controller: new AbortController(),
+      maxTasks,
+      workflows: new Map(
+        request.workflows.map((w) => [
+          w.name,
+          typeof w.max_tasks === 'number' ? Math.min(w.max_tasks, maxTasks) : undefined,
+        ]),
+      ),
+    };
+    this.polls.add(poll);
+    void this.poll(request, poll.controller.signal).finally(() => {
+      this.polls.delete(poll);
+      this.wake();
+    });
+  }
+
+  /** Performs one poll: starts the returned runs, or schedules a back-off. Never rejects. */
+  private async poll(request: PollRequest, signal: AbortSignal): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      const response = await this.transport.call((s) => this.client.api.pollTasks({ body: request, signal: s }), {
+        signal,
+        timeoutMs: this.pollWaitMs + POLL_TIMEOUT_MARGIN_MS,
+      });
+      this.pollFailures = 0;
+      // Started even while shutting down: the drain releases them properly.
+      for (const task of response.tasks) {
+        this.startExecution(task);
+      }
+      // A shutting-down server answers long-polls immediately with no
+      // tasks; back off instead of spinning.
+      if (response.tasks.length === 0 && Date.now() - startedAt < this.pollWaitMs / 2) {
+        this.earlyEmptyPolls++;
+        this.backOff(backoffMs(TRANSIENT_BACKOFF, this.earlyEmptyPolls));
+      } else {
+        this.earlyEmptyPolls = 0;
+      }
+    } catch (err) {
+      if (signal.aborted) {
+        return;
+      }
+      this.pollFailures++;
+      const delay = backoffMs(TRANSIENT_BACKOFF, this.pollFailures);
+      if (isTransient(err)) {
+        const failures = this.pollFailures;
+        const log = failures === 1 || failures % 10 === 0 ? this.logger.warn : this.logger.debug;
+        log.call(this.logger, 'poll failed, retrying', { error: err, failures, retry_in_ms: delay });
+      } else {
+        this.logger.error('poll rejected by the server, retrying', {
+          error: err,
+          failures: this.pollFailures,
+          retry_in_ms: delay,
+        });
+      }
+      this.backOff(delay);
+    }
+  }
+
+  /** Delays the next poll by at least `ms`. */
+  private backOff(ms: number): void {
+    this.pollBackoffUntil = Math.max(this.pollBackoffUntil, Date.now() + ms);
+  }
+
+  /**
+   * Resolves on the next {@link wake} (a run finished or a poll ended), when
+   * `signal` is aborted, or after `timeoutMs` if it is positive.
+   */
+  private waitForWakeup(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve();
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      if (timeoutMs > 0) {
+        timer = setTimeout(done, timeoutMs);
+      }
+      signal?.addEventListener('abort', done, { once: true });
+      this.wakeups.push(done);
+    });
+  }
+
+  /** Wakes everything waiting in {@link waitForWakeup}. */
+  private wake(): void {
+    const waiters = this.wakeups;
+    this.wakeups = [];
+    for (const wake of waiters) {
+      wake();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Executions
+  // ---------------------------------------------------------------------------
+
+  private startExecution(task: Task): void {
+    const runId = task.run.id;
+    const workflow = this.workflows.get(task.run.workflow);
+    const log = withFields(this.logger, { run_id: runId, workflow: task.run.workflow });
+    if (!workflow) {
+      log.error('received a run of an unknown workflow; releasing it');
+      void this.transport
+        .call((signal) =>
+          this.client.api.releaseRun({ path: { run_id: runId }, body: { lease_id: task.lease_id }, signal }),
+        )
+        .catch((err: unknown) => log.debug('releaseRun failed', { error: err }));
+      return;
+    }
+    // A run we still consider active was leased to us again (our lease expired
+    // in the meantime): the old execution is stale.
+    this.executions.get(runId)?.abort(new LeaseLostError(runId, 'the run was leased again'));
+    const execution = new Execution({
+      transport: this.transport,
+      task,
+      workflow,
+      logger: log,
+      userLogger: this.logger,
+    });
+    this.executions.set(runId, execution);
+    log.debug('run leased', { attempt: task.run.attempt, recorded_steps: task.steps.length });
+    void execution.run().then((outcome) => {
+      log.debug('execution finished', { outcome });
+      if (this.executions.get(runId) === execution) {
+        this.executions.delete(runId);
+      }
+      this.wake();
+    });
+  }
+
+  private async heartbeatLoop(): Promise<void> {
+    const signal = this.heartbeatController.signal;
+    const interval = Math.max(100, Math.floor(this.leaseMs / 3));
+    let failures = 0;
+    while (!signal.aborted) {
+      try {
+        await sleep(interval, signal);
+      } catch {
+        return;
+      }
+      const sent = [...this.executions.values()].filter((e) => !e.isDone);
+      try {
+        const response = await this.transport.call(
+          (s) =>
+            this.client.api.heartbeat({
+              body: { worker_id: this.workerId, leases: sent.map((e) => ({ run_id: e.runId, lease_id: e.leaseId })) },
+              signal: s,
+            }),
+          { signal, timeoutMs: Math.max(interval, 5_000) },
+        );
+        failures = 0;
+        const byRun = new Map(sent.map((e) => [e.runId, e]));
+        for (const lease of response.leases) {
+          const execution = byRun.get(lease.run_id);
+          if (!lease.ok && execution && !execution.isDone) {
+            this.logger.info('lease lost; stopping execution', {
+              run_id: lease.run_id,
+              workflow: execution.workflowName,
+              run_status: lease.run_status,
+            });
+            execution.abort(
+              new LeaseLostError(lease.run_id, `the run is ${lease.run_status ?? 'gone'}`, lease.run_status),
+            );
+          }
+        }
+      } catch (err) {
+        if (signal.aborted) {
+          return;
+        }
+        failures++;
+        const log = failures === 1 || failures % 10 === 0 ? this.logger.warn : this.logger.debug;
+        log.call(this.logger, 'heartbeat failed', { error: err, failures });
+      }
+    }
+  }
+
+  /** Waits for executing runs (up to the grace period), then aborts and releases the rest. */
+  private async drain(): Promise<void> {
+    if (this.executions.size > 0) {
+      this.logger.info('waiting for executing runs to finish', {
+        runs: this.executions.size,
+        grace_ms: this.shutdownGraceMs,
+      });
+      // One timer for the whole grace period, cancelled as soon as all runs
+      // are done so it does not keep the process alive.
+      const graceOver = new AbortController();
+      const wait = linkSignals(this.forceController.signal, graceOver.signal);
+      const grace = sleep(this.shutdownGraceMs, wait.signal).catch(() => {});
+      try {
+        while (this.executions.size > 0 && !wait.signal.aborted) {
+          const finished = new Promise<void>((resolve) => this.wakeups.push(resolve));
+          if ((await Promise.race([finished.then(() => false), grace.then(() => true)])) === true) {
+            break;
+          }
+        }
+      } finally {
+        graceOver.abort();
+        wait.dispose();
+      }
+    }
+    const remaining = [...this.executions.values()];
+    if (remaining.length > 0) {
+      this.logger.warn('releasing runs that did not finish in time', { runs: remaining.map((e) => e.runId) });
+      await Promise.all(remaining.map((e) => e.shutdown()));
+      this.executions.clear();
+    }
+  }
+
+  private installSignalHandlers(): void {
+    if (!this.handleSignals) {
+      return;
+    }
+    const handler = (signal: NodeJS.Signals): void => {
+      if (!this.stopController.signal.aborted) {
+        this.logger.info(`received ${signal}, shutting down gracefully (send again to stop immediately)`);
+        this.stopController.abort();
+      } else {
+        this.logger.warn(`received ${signal} again, releasing runs now`);
+        this.forceController.abort();
+      }
+    };
+    process.on('SIGINT', handler);
+    process.on('SIGTERM', handler);
+    this.removeSignalHandlers = () => {
+      process.off('SIGINT', handler);
+      process.off('SIGTERM', handler);
+    };
+  }
+}
+
+function resolveQueue(explicit: string | undefined, workflows: ReadonlyArray<AnyWorkflow>): string {
+  const declared = new Set(workflows.map((w) => w.queue).filter((q): q is string => q !== undefined));
+  const queue = explicit ?? (declared.size === 1 ? [...declared][0] : undefined) ?? 'default';
+  validateName('queue', queue);
+  for (const workflow of workflows) {
+    if (workflow.queue !== undefined && workflow.queue !== queue) {
+      throw new RangeError(
+        `Worker: workflow "${workflow.name}" runs on queue "${workflow.queue}" but this worker polls "${queue}"; use one Worker per queue`,
+      );
+    }
+  }
+  return queue;
+}
+
+function positiveInteger(name: string, value: number, min: number, max: number): number {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`Worker: ${name} must be an integer between ${min} and ${max}, got ${value}`);
+  }
+  return value;
+}

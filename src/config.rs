@@ -63,7 +63,11 @@ pub struct ServeArgs {
     pub auth_token: Option<String>,
 
     /// Read the auth token from a file (e.g. a systemd credential).
-    #[arg(long, env = "CHIBITEMPO_AUTH_TOKEN_FILE", conflicts_with = "auth_token")]
+    #[arg(
+        long,
+        env = "CHIBITEMPO_AUTH_TOKEN_FILE",
+        conflicts_with = "auth_token"
+    )]
     pub auth_token_file: Option<PathBuf>,
 
     /// SQLite `synchronous` mode: `full` survives power loss, `normal` is faster.
@@ -165,8 +169,14 @@ mod tests {
     #[test]
     fn durations() {
         assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
-        assert_eq!(parse_duration("30d").unwrap(), Duration::from_secs(30 * 86400));
-        assert_eq!(parse_duration("1500ms").unwrap(), Duration::from_millis(1500));
+        assert_eq!(
+            parse_duration("30d").unwrap(),
+            Duration::from_secs(30 * 86400)
+        );
+        assert_eq!(
+            parse_duration("1500ms").unwrap(),
+            Duration::from_millis(1500)
+        );
         assert!(parse_duration("soon").is_err());
     }
 }

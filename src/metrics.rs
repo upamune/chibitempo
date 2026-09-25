@@ -72,40 +72,120 @@ impl Metrics {
             let _ = writeln!(out, "# TYPE chibitempo_{name} counter");
             let _ = writeln!(out, "chibitempo_{name} {v}");
         };
-        counter("runs_created_total", "Runs created.", self.runs_created.get());
-        counter("runs_leased_total", "Runs handed to workers.", self.runs_leased.get());
-        counter("leases_expired_total", "Leases that expired and were re-queued.", self.leases_expired.get());
-        counter("runs_timed_out_total", "Runs failed because of their timeout.", self.runs_timed_out.get());
-        counter("steps_completed_total", "Steps completed.", self.steps_completed.get());
-        counter("steps_failed_total", "Steps failed permanently.", self.steps_failed.get());
-        counter("steps_retried_total", "Step failures scheduled for retry.", self.steps_retried.get());
-        counter("signals_received_total", "Signals received.", self.signals_received.get());
-        counter("schedule_fires_total", "Schedule firings that started a run.", self.schedule_fires.get());
-        counter("schedule_skips_total", "Schedule firings skipped by the overlap policy or catch-up window.", self.schedule_skips.get());
+        counter(
+            "runs_created_total",
+            "Runs created.",
+            self.runs_created.get(),
+        );
+        counter(
+            "runs_leased_total",
+            "Runs handed to workers.",
+            self.runs_leased.get(),
+        );
+        counter(
+            "leases_expired_total",
+            "Leases that expired and were re-queued.",
+            self.leases_expired.get(),
+        );
+        counter(
+            "runs_timed_out_total",
+            "Runs failed because of their timeout.",
+            self.runs_timed_out.get(),
+        );
+        counter(
+            "steps_completed_total",
+            "Steps completed.",
+            self.steps_completed.get(),
+        );
+        counter(
+            "steps_failed_total",
+            "Steps failed permanently.",
+            self.steps_failed.get(),
+        );
+        counter(
+            "steps_retried_total",
+            "Step failures scheduled for retry.",
+            self.steps_retried.get(),
+        );
+        counter(
+            "signals_received_total",
+            "Signals received.",
+            self.signals_received.get(),
+        );
+        counter(
+            "schedule_fires_total",
+            "Schedule firings that started a run.",
+            self.schedule_fires.get(),
+        );
+        counter(
+            "schedule_skips_total",
+            "Schedule firings skipped by the overlap policy or catch-up window.",
+            self.schedule_skips.get(),
+        );
         counter("polls_total", "Worker poll requests.", self.polls.get());
-        counter("runs_purged_total", "Terminal runs deleted by retention.", self.runs_purged.get());
-        counter("db_write_batches_total", "SQLite write transactions (group commits).", self.db_write_batches.get());
-        counter("db_write_jobs_total", "Write operations committed.", self.db_write_jobs.get());
-        counter("http_requests_total", "HTTP requests served.", self.http_requests.get());
+        counter(
+            "runs_purged_total",
+            "Terminal runs deleted by retention.",
+            self.runs_purged.get(),
+        );
+        counter(
+            "db_write_batches_total",
+            "SQLite write transactions (group commits).",
+            self.db_write_batches.get(),
+        );
+        counter(
+            "db_write_jobs_total",
+            "Write operations committed.",
+            self.db_write_jobs.get(),
+        );
+        counter(
+            "http_requests_total",
+            "HTTP requests served.",
+            self.http_requests.get(),
+        );
 
-        let _ = writeln!(out, "# HELP chibitempo_runs_finished_total Runs that reached a terminal state.");
+        let _ = writeln!(
+            out,
+            "# HELP chibitempo_runs_finished_total Runs that reached a terminal state."
+        );
         let _ = writeln!(out, "# TYPE chibitempo_runs_finished_total counter");
         for (status, v) in [
             ("completed", self.runs_completed.get()),
             ("failed", self.runs_failed.get()),
             ("cancelled", self.runs_cancelled.get()),
         ] {
-            let _ = writeln!(out, "chibitempo_runs_finished_total{{status=\"{status}\"}} {v}");
+            let _ = writeln!(
+                out,
+                "chibitempo_runs_finished_total{{status=\"{status}\"}} {v}"
+            );
         }
 
-        let _ = writeln!(out, "# HELP chibitempo_http_errors_total HTTP responses with an error status.");
+        let _ = writeln!(
+            out,
+            "# HELP chibitempo_http_errors_total HTTP responses with an error status."
+        );
         let _ = writeln!(out, "# TYPE chibitempo_http_errors_total counter");
-        let _ = writeln!(out, "chibitempo_http_errors_total{{class=\"4xx\"}} {}", self.http_errors_4xx.get());
-        let _ = writeln!(out, "chibitempo_http_errors_total{{class=\"5xx\"}} {}", self.http_errors_5xx.get());
+        let _ = writeln!(
+            out,
+            "chibitempo_http_errors_total{{class=\"4xx\"}} {}",
+            self.http_errors_4xx.get()
+        );
+        let _ = writeln!(
+            out,
+            "chibitempo_http_errors_total{{class=\"5xx\"}} {}",
+            self.http_errors_5xx.get()
+        );
 
-        let _ = writeln!(out, "# HELP chibitempo_db_write_seconds_total Time spent in write transactions.");
+        let _ = writeln!(
+            out,
+            "# HELP chibitempo_db_write_seconds_total Time spent in write transactions."
+        );
         let _ = writeln!(out, "# TYPE chibitempo_db_write_seconds_total counter");
-        let _ = writeln!(out, "chibitempo_db_write_seconds_total {:.6}", self.db_write_micros.get() as f64 / 1e6);
+        let _ = writeln!(
+            out,
+            "chibitempo_db_write_seconds_total {:.6}",
+            self.db_write_micros.get() as f64 / 1e6
+        );
 
         let _ = writeln!(out, "# HELP chibitempo_runs Runs by current status.");
         let _ = writeln!(out, "# TYPE chibitempo_runs gauge");
@@ -127,11 +207,26 @@ impl Metrics {
             let _ = writeln!(out, "chibitempo_{name} {v}");
         };
         gauge("workers", "Workers seen recently.", g.workers);
-        gauge("poll_waiters", "Long-poll requests currently waiting.", g.poll_waiters);
-        gauge("db_size_bytes", "Size of the SQLite database file.", g.db_size_bytes);
-        gauge("wal_size_bytes", "Size of the SQLite WAL file.", g.wal_size_bytes);
+        gauge(
+            "poll_waiters",
+            "Long-poll requests currently waiting.",
+            g.poll_waiters,
+        );
+        gauge(
+            "db_size_bytes",
+            "Size of the SQLite database file.",
+            g.db_size_bytes,
+        );
+        gauge(
+            "wal_size_bytes",
+            "Size of the SQLite WAL file.",
+            g.wal_size_bytes,
+        );
         if let Some(rss) = resident_memory_bytes() {
-            let _ = writeln!(out, "# HELP process_resident_memory_bytes Resident memory size in bytes.");
+            let _ = writeln!(
+                out,
+                "# HELP process_resident_memory_bytes Resident memory size in bytes."
+            );
             let _ = writeln!(out, "# TYPE process_resident_memory_bytes gauge");
             let _ = writeln!(out, "process_resident_memory_bytes {rss}");
         }

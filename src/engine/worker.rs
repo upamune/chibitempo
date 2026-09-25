@@ -1,0 +1,711 @@
+//! Worker protocol inside write jobs: claiming runs, lease checks and the
+//! lease-authenticated step / run transitions (`docs/DESIGN.md` §4.2).
+
+use rusqlite::{OptionalExtension as _, params};
+use uuid::Uuid;
+
+use super::json::JsonObject;
+use super::reads::{run_status, run_steps};
+use super::rows::{self, run_cols, step_cols, summary_cols, timestamp};
+use super::runs::{Finish, NewRun, StartAt, finish_run, insert_run};
+use super::tx::{Stat, Tx};
+use super::validate::add_ms;
+use crate::error::{EngineError, Result};
+use crate::model::*;
+
+/// A validated poll request.
+#[derive(Debug)]
+pub(crate) struct PollSpec {
+    pub(crate) worker_id: String,
+    pub(crate) queue: String,
+    /// Workflow names with the maximum number of runs to hand out for each.
+    pub(crate) workflows: Vec<(String, u32)>,
+    pub(crate) max_tasks: u32,
+    pub(crate) lease_ms: i64,
+}
+
+/// Result of one claim attempt.
+#[derive(Debug)]
+pub(crate) enum Claim {
+    /// Leased runs (never empty).
+    Tasks(Vec<Task>),
+    /// Nothing claimable; the earliest future `wake_at` of the polled
+    /// workflows, if any.
+    Idle { next_wake_at: Option<i64> },
+}
+
+fn internal(msg: &str) -> EngineError {
+    EngineError::Internal(anyhow::anyhow!("{msg}"))
+}
+
+/// The runs of one workflow on one queue with a `wake_at`, soonest first: a
+/// range scan of the covering `runs_ready` index, already in claim order.
+pub(crate) const READY_SQL: &str = "SELECT wake_at, id FROM runs INDEXED BY runs_ready \
+     WHERE queue = ?1 AND workflow = ?2 AND wake_at IS NOT NULL \
+     ORDER BY wake_at, id LIMIT ?3";
+
+/// Claims up to `max_tasks` claimable runs in `(wake_at, id)` order while
+/// honouring per-workflow limits.
+///
+/// One range scan of the covering `runs_ready` index per workflow returns the
+/// oldest ready runs of that workflow (and, past `now`, the next wake-up), so
+/// the cost does not depend on how many runs are queued.
+pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
+    let now = tx.now;
+    let mut ready: Vec<(i64, String)> = Vec::new();
+    let mut next_wake_at: Option<i64> = None;
+    {
+        let mut stmt = tx.conn.prepare_cached(READY_SQL)?;
+        for (workflow, limit) in &spec.workflows {
+            let mut rows = stmt.query(params![spec.queue, workflow, limit])?;
+            while let Some(row) = rows.next()? {
+                let wake_at: i64 = row.get(0)?;
+                if wake_at > now {
+                    next_wake_at = Some(next_wake_at.map_or(wake_at, |t| t.min(wake_at)));
+                    break;
+                }
+                ready.push((wake_at, row.get(1)?));
+            }
+        }
+    }
+    if ready.is_empty() {
+        return Ok(Claim::Idle { next_wake_at });
+    }
+    ready.sort_unstable();
+    ready.truncate(spec.max_tasks as usize);
+    let mut tasks = Vec::with_capacity(ready.len());
+    for (_, run_id) in &ready {
+        tasks.push(claim_one(tx, run_id, spec)?);
+    }
+    Ok(Claim::Tasks(tasks))
+}
+
+/// Leases one ready run and builds its task.
+fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Task> {
+    let now = tx.now;
+    let lease_id = Uuid::new_v4().to_string();
+    let lease_expires_at = now + spec.lease_ms;
+    let run = tx
+        .conn
+        .prepare_cached(concat!(
+            "UPDATE runs SET status = 'running', wake_at = NULL, wake_pending = 0, \
+             attempt = attempt + 1, lease_id = ?2, lease_ms = ?3, lease_expires_at = ?4, \
+             worker_id = ?5, started_at = COALESCE(started_at, ?6), updated_at = ?6 \
+             WHERE id = ?1 AND wake_at IS NOT NULL RETURNING ",
+            run_cols!()
+        ))?
+        .query_row(
+            params![
+                run_id,
+                lease_id,
+                spec.lease_ms,
+                lease_expires_at,
+                spec.worker_id,
+                now
+            ],
+            rows::run,
+        )?;
+    let data = JsonObject::new()
+        .int("attempt", run.summary.attempt)
+        .str("worker_id", &spec.worker_id)
+        .finish();
+    tx.event(run_id, RunEventType::RunStarted, None, Some(&data))?;
+
+    // Timers of this run that are due resolve now: sleeps complete, signal
+    // waits time out.
+    let resolved = tx
+        .conn
+        .prepare_cached(
+            "UPDATE steps SET status = CASE kind WHEN 'sleep' THEN 'completed' ELSE 'timed_out' END, \
+             completed_at = ?2, updated_at = ?2 \
+             WHERE run_id = ?1 AND status = 'waiting' AND kind IN ('sleep', 'signal') \
+             AND wake_at <= ?2 RETURNING key, kind",
+        )?
+        .query_map(params![run_id, now], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (key, kind) in &resolved {
+        let event = if kind == StepKind::Sleep.as_str() {
+            RunEventType::StepCompleted
+        } else {
+            RunEventType::StepTimedOut
+        };
+        tx.event(run_id, event, Some(key), None)?;
+    }
+
+    let steps = run_steps(tx.conn, run_id)?;
+    tx.count(Stat::RunsLeased);
+    tx.timer_at(lease_expires_at);
+    Ok(Task {
+        run,
+        lease_id,
+        lease_expires_at: timestamp(lease_expires_at)
+            .ok_or_else(|| internal("lease expiry out of range"))?,
+        steps,
+        server_time: timestamp(now).ok_or_else(|| internal("clock out of range"))?,
+    })
+}
+
+/// Puts runs back that were claimed for a poll whose response could not be
+/// delivered (the client went away). Runs whose lease already changed are
+/// left alone.
+pub(crate) fn release_abandoned(tx: &mut Tx<'_>, leases: &[(String, String)]) -> Result<()> {
+    let data = JsonObject::new().str("reason", "poll aborted").finish();
+    for (run_id, lease_id) in leases {
+        let queue: Option<String> = tx
+            .conn
+            .prepare_cached(
+                "UPDATE runs SET status = 'pending', wake_at = ?3, lease_id = NULL, \
+                 lease_ms = NULL, lease_expires_at = NULL, updated_at = ?3 \
+                 WHERE id = ?1 AND status = 'running' AND lease_id = ?2 RETURNING queue",
+            )?
+            .query_row(params![run_id, lease_id, tx.now], |row| row.get(0))
+            .optional()?;
+        if let Some(queue) = queue {
+            tx.event(run_id, RunEventType::RunReleased, None, Some(&data))?;
+            tx.notify_queue(&queue);
+        }
+    }
+    Ok(())
+}
+
+/// A valid lease after it has been extended.
+pub(crate) struct Held {
+    pub(crate) queue: String,
+    pub(crate) wake_pending: bool,
+    pub(crate) lease_expires_at: i64,
+}
+
+/// Outcome of checking a lease.
+pub(crate) enum LeaseCheck {
+    Held(Held),
+    /// The run exists but the lease is not (or no longer) valid.
+    Lost(RunStatus),
+    Missing,
+}
+
+/// Checks `lease_id` against the run and, if it is valid, extends the lease to
+/// `max(lease_expires_at, now + lease_ms)`. An expired lease that has not been
+/// reaped yet is still valid.
+pub(crate) fn check_lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<LeaseCheck> {
+    let held = tx
+        .conn
+        .prepare_cached(
+            "UPDATE runs SET lease_expires_at = MAX(lease_expires_at, ?3 + lease_ms), \
+             updated_at = ?3 \
+             WHERE id = ?1 AND status = 'running' AND lease_id = ?2 \
+             RETURNING queue, wake_pending, lease_expires_at",
+        )?
+        .query_row(params![run_id, lease_id, tx.now], |row| {
+            Ok(Held {
+                queue: row.get(0)?,
+                wake_pending: row.get(1)?,
+                lease_expires_at: row.get(2)?,
+            })
+        })
+        .optional()?;
+    Ok(match held {
+        Some(held) => LeaseCheck::Held(held),
+        None => match run_status(tx.conn, run_id)? {
+            Some(status) => LeaseCheck::Lost(status),
+            None => LeaseCheck::Missing,
+        },
+    })
+}
+
+/// [`check_lease`] as an error: 404 for a missing run, 409 `lease_lost`
+/// otherwise.
+pub(crate) fn lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<Held> {
+    match check_lease(tx, run_id, lease_id)? {
+        LeaseCheck::Held(held) => Ok(held),
+        LeaseCheck::Lost(RunStatus::Running) => Err(EngineError::LeaseLost(format!(
+            "run {run_id} is leased by another worker"
+        ))),
+        LeaseCheck::Lost(status) => Err(EngineError::LeaseLost(format!(
+            "run {run_id} is {}",
+            status.as_str()
+        ))),
+        LeaseCheck::Missing => Err(EngineError::not_found("run", run_id)),
+    }
+}
+
+/// `heartbeat`: checks and extends every lease in one job.
+pub(crate) fn heartbeat(tx: &Tx<'_>, leases: &[LeaseRef]) -> Result<Vec<LeaseStatus>> {
+    leases
+        .iter()
+        .map(|l| {
+            Ok(match check_lease(tx, &l.run_id, &l.lease_id)? {
+                LeaseCheck::Held(held) => LeaseStatus {
+                    run_id: l.run_id.clone(),
+                    ok: true,
+                    lease_expires_at: timestamp(held.lease_expires_at),
+                    run_status: Some(RunStatus::Running),
+                },
+                LeaseCheck::Lost(status) => LeaseStatus {
+                    run_id: l.run_id.clone(),
+                    ok: false,
+                    lease_expires_at: None,
+                    run_status: Some(status),
+                },
+                LeaseCheck::Missing => LeaseStatus {
+                    run_id: l.run_id.clone(),
+                    ok: false,
+                    lease_expires_at: None,
+                    run_status: None,
+                },
+            })
+        })
+        .collect()
+}
+
+fn find_step(tx: &Tx<'_>, run_id: &str, key: &str) -> Result<Option<Step>> {
+    Ok(tx
+        .conn
+        .prepare_cached(concat!(
+            "SELECT ",
+            step_cols!(),
+            " FROM steps WHERE run_id = ?1 AND key = ?2"
+        ))?
+        .query_row([run_id, key], rows::step)
+        .optional()?)
+}
+
+/// Rejects reuse of a step key with a different kind (non-deterministic
+/// workflow code).
+fn expect_kind(step: &Step, kind: StepKind) -> Result<()> {
+    if step.kind == kind {
+        Ok(())
+    } else {
+        Err(EngineError::StepConflict(format!(
+            "step {:?} already exists as a {} step, not a {} step",
+            step.key,
+            step.kind.as_str(),
+            kind.as_str()
+        )))
+    }
+}
+
+/// Columns of a newly inserted step.
+struct NewStep<'a> {
+    key: &'a str,
+    kind: StepKind,
+    status: StepStatus,
+    attempts: i64,
+    output: Option<&'a str>,
+    error: Option<&'a str>,
+    wake_at: Option<i64>,
+    signal: Option<&'a str>,
+    child_run_id: Option<&'a str>,
+}
+
+impl<'a> NewStep<'a> {
+    fn new(key: &'a str, kind: StepKind, status: StepStatus) -> Self {
+        NewStep {
+            key,
+            kind,
+            status,
+            attempts: 0,
+            output: None,
+            error: None,
+            wake_at: None,
+            signal: None,
+            child_run_id: None,
+        }
+    }
+}
+
+fn insert_step(tx: &Tx<'_>, run_id: &str, s: &NewStep<'_>) -> Result<Step> {
+    let finished = matches!(
+        s.status,
+        StepStatus::Completed | StepStatus::Failed | StepStatus::TimedOut
+    );
+    Ok(tx
+        .conn
+        .prepare_cached(concat!(
+            "INSERT INTO steps (run_id, key, kind, status, attempts, output, error, wake_at, \
+             signal, child_run_id, created_at, updated_at, completed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12) RETURNING ",
+            step_cols!()
+        ))?
+        .query_row(
+            params![
+                run_id,
+                s.key,
+                s.kind.as_str(),
+                s.status.as_str(),
+                s.attempts,
+                s.output,
+                s.error,
+                s.wake_at,
+                s.signal,
+                s.child_run_id,
+                tx.now,
+                finished.then_some(tx.now),
+            ],
+            rows::step,
+        )?)
+}
+
+/// `complete_step`: records the result of a `run` step (first write wins).
+pub(crate) fn complete_step(
+    tx: &mut Tx<'_>,
+    run_id: &str,
+    lease_id: &str,
+    key: &str,
+    output: Option<&str>,
+) -> Result<Step> {
+    lease(tx, run_id, lease_id)?;
+    let step = match find_step(tx, run_id, key)? {
+        None => {
+            let mut new = NewStep::new(key, StepKind::Run, StepStatus::Completed);
+            new.attempts = 1;
+            new.output = output;
+            insert_step(tx, run_id, &new)?
+        }
+        Some(existing) => {
+            expect_kind(&existing, StepKind::Run)?;
+            match existing.status {
+                StepStatus::Completed => return Ok(existing),
+                StepStatus::Retrying => tx
+                    .conn
+                    .prepare_cached(concat!(
+                        "UPDATE steps SET status = 'completed', attempts = attempts + 1, \
+                         output = ?3, error = NULL, wake_at = NULL, completed_at = ?4, \
+                         updated_at = ?4 WHERE run_id = ?1 AND key = ?2 RETURNING ",
+                        step_cols!()
+                    ))?
+                    .query_row(params![run_id, key, output, tx.now], rows::step)?,
+                status => {
+                    return Err(EngineError::InvalidState(format!(
+                        "step {key:?} is {}",
+                        status.as_str()
+                    )));
+                }
+            }
+        }
+    };
+    let data = JsonObject::new().int("attempts", step.attempts).finish();
+    tx.event(run_id, RunEventType::StepCompleted, Some(key), Some(&data))?;
+    tx.count(Stat::StepsCompleted);
+    Ok(step)
+}
+
+/// A validated `fail_step` request.
+pub(crate) struct FailStepArgs<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) attempt: i64,
+    pub(crate) error: &'a ErrorInfo,
+    pub(crate) retry_delay_ms: Option<i64>,
+}
+
+/// `fail_step`: records a failed attempt of a `run` step, scheduling a retry or
+/// failing the step permanently. Reports for attempts that were already
+/// recorded return the stored step unchanged.
+pub(crate) fn fail_step(
+    tx: &mut Tx<'_>,
+    run_id: &str,
+    lease_id: &str,
+    args: &FailStepArgs<'_>,
+) -> Result<Step> {
+    lease(tx, run_id, lease_id)?;
+    let key = args.key;
+    let existing = find_step(tx, run_id, key)?;
+    if let Some(existing) = existing {
+        expect_kind(&existing, StepKind::Run)?;
+        // A re-sent report of the attempt that failed the step permanently is
+        // a duplicate, not a conflict.
+        let duplicate = existing.attempts >= args.attempt;
+        match existing.status {
+            StepStatus::Failed if duplicate => return Ok(existing),
+            StepStatus::Completed | StepStatus::Failed => {
+                return Err(EngineError::InvalidState(format!(
+                    "step {key:?} is already {}",
+                    existing.status.as_str()
+                )));
+            }
+            _ if duplicate => return Ok(existing),
+            _ => {}
+        }
+    }
+    let error_json = serde_json::to_string(args.error)?;
+    let now = tx.now;
+    let (status, wake_at) = match args.retry_delay_ms {
+        Some(delay) => (
+            StepStatus::Retrying,
+            Some(add_ms(now, delay, "the retry time")?),
+        ),
+        None => (StepStatus::Failed, None),
+    };
+    let completed_at = (status == StepStatus::Failed).then_some(now);
+    let step = tx
+        .conn
+        .prepare_cached(concat!(
+            "INSERT INTO steps (run_id, key, kind, status, attempts, error, wake_at, created_at, \
+             updated_at, completed_at) VALUES (?1, ?2, 'run', ?3, ?4, ?5, ?6, ?7, ?7, ?8) \
+             ON CONFLICT (run_id, key) DO UPDATE SET status = excluded.status, \
+             attempts = excluded.attempts, error = excluded.error, wake_at = excluded.wake_at, \
+             updated_at = excluded.updated_at, completed_at = excluded.completed_at \
+             RETURNING ",
+            step_cols!()
+        ))?
+        .query_row(
+            params![
+                run_id,
+                key,
+                status.as_str(),
+                args.attempt,
+                error_json,
+                wake_at,
+                now,
+                completed_at
+            ],
+            rows::step,
+        )?;
+    if status == StepStatus::Retrying {
+        let data = JsonObject::new()
+            .int("attempt", args.attempt)
+            .raw("error", &error_json)
+            .time("wake_at", wake_at)
+            .finish();
+        tx.event(
+            run_id,
+            RunEventType::StepRetryScheduled,
+            Some(key),
+            Some(&data),
+        )?;
+        tx.count(Stat::StepsRetried);
+    } else {
+        let data = JsonObject::new()
+            .int("attempt", args.attempt)
+            .raw("error", &error_json)
+            .finish();
+        tx.event(run_id, RunEventType::StepFailed, Some(key), Some(&data))?;
+        tx.count(Stat::StepsFailed);
+    }
+    Ok(step)
+}
+
+/// When a sleep ends.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SleepUntil {
+    Duration(i64),
+    At(i64),
+}
+
+/// `sleep_step`: a durable timer; completes immediately if already due.
+pub(crate) fn sleep_step(
+    tx: &mut Tx<'_>,
+    run_id: &str,
+    lease_id: &str,
+    key: &str,
+    until: SleepUntil,
+) -> Result<Step> {
+    lease(tx, run_id, lease_id)?;
+    if let Some(existing) = find_step(tx, run_id, key)? {
+        expect_kind(&existing, StepKind::Sleep)?;
+        return Ok(existing);
+    }
+    let now = tx.now;
+    let wake_at = match until {
+        SleepUntil::Duration(ms) => add_ms(now, ms, "the wake-up time")?,
+        SleepUntil::At(at) => at,
+    };
+    let mut new = NewStep::new(key, StepKind::Sleep, StepStatus::Waiting);
+    new.wake_at = Some(wake_at);
+    if wake_at <= now {
+        new.status = StepStatus::Completed;
+        let step = insert_step(tx, run_id, &new)?;
+        tx.event(run_id, RunEventType::StepCompleted, Some(key), None)?;
+        return Ok(step);
+    }
+    let step = insert_step(tx, run_id, &new)?;
+    let data = JsonObject::new().time("wake_at", Some(wake_at)).finish();
+    tx.event(run_id, RunEventType::StepSleeping, Some(key), Some(&data))?;
+    Ok(step)
+}
+
+/// `wait_signal_step`: consumes the oldest buffered signal of that name, or
+/// starts waiting for one (with an optional timeout).
+pub(crate) fn wait_signal_step(
+    tx: &mut Tx<'_>,
+    run_id: &str,
+    lease_id: &str,
+    key: &str,
+    signal: &str,
+    timeout_ms: Option<i64>,
+) -> Result<Step> {
+    lease(tx, run_id, lease_id)?;
+    if let Some(existing) = find_step(tx, run_id, key)? {
+        expect_kind(&existing, StepKind::Signal)?;
+        return Ok(existing);
+    }
+    let now = tx.now;
+    let buffered: Option<(i64, Option<String>)> = tx
+        .conn
+        .prepare_cached(
+            "SELECT id, payload FROM signals \
+             WHERE run_id = ?1 AND name = ?2 AND consumed_by_step IS NULL ORDER BY id LIMIT 1",
+        )?
+        .query_row([run_id, signal], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let mut new = NewStep::new(key, StepKind::Signal, StepStatus::Waiting);
+    new.signal = Some(signal);
+    if let Some((signal_id, payload)) = &buffered {
+        tx.conn
+            .prepare_cached(
+                "UPDATE signals SET consumed_by_step = ?2, consumed_at = ?3 WHERE id = ?1",
+            )?
+            .execute(params![signal_id, key, now])?;
+        new.status = StepStatus::Completed;
+        new.output = payload.as_deref();
+        let step = insert_step(tx, run_id, &new)?;
+        let data = JsonObject::new().str("signal", signal).finish();
+        tx.event(run_id, RunEventType::StepCompleted, Some(key), Some(&data))?;
+        return Ok(step);
+    }
+    new.wake_at = timeout_ms
+        .map(|t| add_ms(now, t, "the signal timeout"))
+        .transpose()?;
+    let step = insert_step(tx, run_id, &new)?;
+    let data = JsonObject::new()
+        .str("signal", signal)
+        .time("timeout_at", new.wake_at)
+        .finish();
+    tx.event(
+        run_id,
+        RunEventType::StepWaitingSignal,
+        Some(key),
+        Some(&data),
+    )?;
+    Ok(step)
+}
+
+/// A validated `invoke_step` request.
+pub(crate) struct InvokeArgs<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) workflow: &'a str,
+    pub(crate) queue: &'a str,
+    pub(crate) input: Option<&'a str>,
+    pub(crate) timeout_ms: Option<i64>,
+    pub(crate) metadata: Option<&'a str>,
+}
+
+/// `invoke_step`: starts a child run and waits for it.
+pub(crate) fn invoke_step(
+    tx: &mut Tx<'_>,
+    run_id: &str,
+    lease_id: &str,
+    args: &InvokeArgs<'_>,
+) -> Result<Step> {
+    lease(tx, run_id, lease_id)?;
+    if let Some(existing) = find_step(tx, run_id, args.key)? {
+        expect_kind(&existing, StepKind::Invoke)?;
+        return Ok(existing);
+    }
+    let child = insert_run(
+        tx,
+        &NewRun {
+            workflow: args.workflow,
+            queue: args.queue,
+            input: args.input,
+            metadata: args.metadata,
+            idempotency_key: None,
+            parent: Some((run_id, args.key)),
+            schedule_id: None,
+            start: StartAt::Now,
+            timeout_ms: args.timeout_ms,
+        },
+    )?;
+    let child_id = &child.summary.id;
+    let mut new = NewStep::new(args.key, StepKind::Invoke, StepStatus::Waiting);
+    new.child_run_id = Some(child_id);
+    let step = insert_step(tx, run_id, &new)?;
+    let data = JsonObject::new()
+        .str("child_run_id", child_id)
+        .str("workflow", args.workflow)
+        .finish();
+    tx.event(
+        run_id,
+        RunEventType::StepChildStarted,
+        Some(args.key),
+        Some(&data),
+    )?;
+    Ok(step)
+}
+
+/// `suspend_run`: parks the run until its earliest timer, or until a signal /
+/// child run wakes it.
+pub(crate) fn suspend_run(tx: &mut Tx<'_>, run_id: &str, lease_id: &str) -> Result<RunSummary> {
+    let held = lease(tx, run_id, lease_id)?;
+    let now = tx.now;
+    let wake_at = if held.wake_pending {
+        Some(now)
+    } else {
+        let (earliest, open_waits): (Option<i64>, i64) = tx
+            .conn
+            .prepare_cached(
+                "SELECT MIN(wake_at), COALESCE(SUM(status = 'waiting' AND wake_at IS NULL), 0) \
+                 FROM steps WHERE run_id = ?1 AND status IN ('waiting', 'retrying')",
+            )?
+            .query_row([run_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        if earliest.is_none() && open_waits == 0 {
+            return Err(EngineError::InvalidState(format!(
+                "run {run_id} has nothing to wait for (no waiting or retrying steps)"
+            )));
+        }
+        earliest
+    };
+    let summary = tx
+        .conn
+        .prepare_cached(concat!(
+            "UPDATE runs SET status = 'suspended', wake_at = ?2, wake_pending = 0, \
+             lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, updated_at = ?3 \
+             WHERE id = ?1 RETURNING ",
+            summary_cols!()
+        ))?
+        .query_row(params![run_id, wake_at, now], rows::run_summary)?;
+    let data = JsonObject::new().time("wake_at", wake_at).finish();
+    tx.event(run_id, RunEventType::RunSuspended, None, Some(&data))?;
+    if wake_at.is_some() {
+        tx.notify_queue(&held.queue);
+    }
+    Ok(summary)
+}
+
+/// `complete_run` / `fail_run`: finishes a leased run, cancelling its
+/// non-terminal children.
+pub(crate) fn finish_leased(
+    tx: &mut Tx<'_>,
+    run_id: &str,
+    lease_id: &str,
+    finish: &Finish<'_>,
+) -> Result<RunSummary> {
+    lease(tx, run_id, lease_id)?;
+    finish_run(tx, run_id, finish, Some("parent run finished"))?
+        .ok_or_else(|| internal("leased run was not active"))
+}
+
+/// `release_run`: gives the run back without finishing it.
+pub(crate) fn release_run(
+    tx: &mut Tx<'_>,
+    run_id: &str,
+    lease_id: &str,
+    delay_ms: i64,
+) -> Result<RunSummary> {
+    let held = lease(tx, run_id, lease_id)?;
+    let wake_at = add_ms(tx.now, delay_ms, "the wake-up time")?;
+    let summary = tx
+        .conn
+        .prepare_cached(concat!(
+            "UPDATE runs SET status = 'pending', wake_at = ?2, wake_pending = 0, \
+             lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, updated_at = ?3 \
+             WHERE id = ?1 RETURNING ",
+            summary_cols!()
+        ))?
+        .query_row(params![run_id, wake_at, tx.now], rows::run_summary)?;
+    let data = JsonObject::new().time("wake_at", Some(wake_at)).finish();
+    tx.event(run_id, RunEventType::RunReleased, None, Some(&data))?;
+    tx.notify_queue(&held.queue);
+    Ok(summary)
+}
