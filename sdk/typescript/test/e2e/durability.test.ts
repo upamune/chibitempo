@@ -431,7 +431,8 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     await expect(handle.result({ timeout: '30s' })).resolves.toBe('yes worked');
     expect(lines('busy')).toEqual(['started']);
     // Before the step's result was handed to the workflow, the execution
-    // re-read the blocked signal wait and found it completed: no suspension.
+    // read the steps resolved since (listRunSteps with after_seq) and found
+    // the signal wait completed: no suspension.
     const run = await handle.describe();
     expect(run.attempt).toBe(1);
     const events = await client.runs.events(handle.id);

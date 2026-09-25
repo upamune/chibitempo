@@ -280,14 +280,17 @@ describe('replay delivers results in their recorded order', () => {
     h.startWorker([wf]);
     const handle = await h.client.start(wf);
     await expect(handle.result()).resolves.toBe(15);
-    // Only the call that started the wait: no step resolved behind the executor's back.
+    // Only the call that started the wait, and no read: no step resolved
+    // behind the executor's back.
     expect(h.server.callsOf('waitSignalStep')).toHaveLength(1);
+    expect(h.server.callsOf('listRunSteps')).toHaveLength(0);
   });
 
-  it('does not re-read blocked waits for every result behind a gap they cannot explain', async () => {
+  it('learns about a recorded wait resolved during the lease before the code reaches it', async () => {
     // `signal:go` was recorded as waiting by an earlier execution and is
-    // resolved during this lease, but the code awaits it only at the end: its
-    // seq stays unknown, and re-reading the other signal waits cannot reveal it.
+    // resolved during this lease, but the code awaits it only at the end. The
+    // one read for the first result behind the gap it leaves reveals it: later
+    // results need no read, and the wait resolves without suspending the run.
     const wf = defineWorkflow({
       name: 'unexplained-gap',
       async run(ctx) {
@@ -310,12 +313,15 @@ describe('replay delivers results in their recorded order', () => {
     h.server.addStep(run.id, { key: 'signal:go', kind: 'signal', status: 'waiting', signal: 'go' });
     h.startWorker([wf]);
     await expect(h.client.getHandle(run.id).result()).resolves.toEqual({ sum: 190, go: null });
-    // 10 calls starting the waits, then one re-read of each for the first
-    // result behind the gap; later results behind the same gap need none.
-    expect(h.server.callsOf('waitSignalStep')).toHaveLength(20);
+    // Only the 10 calls starting the waits: blocked waits are read, not re-created.
+    expect(h.server.callsOf('waitSignalStep')).toHaveLength(10);
+    const reads = h.server.callsOf('listRunSteps');
+    expect(reads).toHaveLength(1);
+    expect(h.server.callsOf('suspendRun')).toHaveLength(0);
+    expect(h.server.run(run.id).attempt).toBe(1);
   });
 
-  it('stops re-reading blocked waits once every earlier resolution is known', async () => {
+  it('reads every blocked wait with one request', async () => {
     const wf = defineWorkflow({
       name: 'early-stop',
       async run(ctx) {
@@ -337,12 +343,54 @@ describe('replay delivers results in their recorded order', () => {
     const handle = await h.client.start(wf);
     // The signal resolved first, so it wins, like on a replay.
     await expect(handle.result()).resolves.toBe('signal');
-    // 41 calls starting the waits, then only the first batch of 16 re-reads
-    // (which found `go`, registered first) instead of all 41.
-    expect(h.server.callsOf('waitSignalStep')).toHaveLength(41 + 16);
+    // 41 calls starting the waits, then a single read instead of a
+    // lease-checked write per wait.
+    expect(h.server.callsOf('waitSignalStep')).toHaveLength(41);
+    expect(h.server.callsOf('listRunSteps')).toHaveLength(1);
   });
 
-  it('re-reads only the child waits whose child run has finished', async () => {
+  it('filters the steps itself against servers that ignore after_seq', async () => {
+    // A server without `after_seq` answers with every step in creation order.
+    const ignoring: typeof fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      if (url.searchParams.has('after_seq')) {
+        url.searchParams.delete('after_seq');
+        return h.server.fetch(new Request(url, request));
+      }
+      return h.server.fetch(request);
+    };
+    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: ignoring });
+    const wf = defineWorkflow({
+      name: 'old-server',
+      async run(ctx) {
+        const done = await ctx.step('done', () => 'recorded');
+        // Still waiting when the steps are read: must stay blocked.
+        ctx.waitForSignal('never').catch(() => {});
+        const go = ctx.waitForSignal('go');
+        const first = await Promise.race([
+          go.then(() => 'signal'),
+          ctx.step('work', async () => {
+            await h.client.runs.signal(ctx.runId, 'go');
+            return 'step';
+          }),
+        ]);
+        return { done, first };
+      },
+    });
+    const worker = new Worker({ client, workflows: [wf], logger: silentLogger, handleSignals: false, pollWaitMs: 200 });
+    void worker.run();
+    try {
+      const handle = await client.start(wf);
+      await expect(handle.result()).resolves.toEqual({ done: 'recorded', first: 'signal' });
+      expect(h.server.callsOf('listRunSteps')).toHaveLength(1);
+      expect(h.server.run(handle.id).attempt).toBe(1);
+    } finally {
+      await worker.shutdown();
+    }
+  });
+
+  it('reads child waits resolved by a finished child without re-invoking them', async () => {
     const child = defineWorkflow({ name: 'quick-child', run: () => 'child' });
     const wf = defineWorkflow({
       name: 'child-race',
@@ -368,8 +416,11 @@ describe('replay delivers results in their recorded order', () => {
     const handle = await h.client.start(wf);
     // The child finished before the step, so it wins, like on a replay.
     await expect(handle.result()).resolves.toBe('child');
-    // 21 calls starting the children, then a re-read of the finished one only.
-    expect(h.server.callsOf('invokeStep')).toHaveLength(22);
+    // 21 calls starting the children, then one read (and no waitRuns probe).
+    expect(h.server.callsOf('invokeStep')).toHaveLength(21);
+    expect(h.server.callsOf('listRunSteps')).toHaveLength(1);
+    const probes = h.server.callsOf('waitRuns').filter((c) => (c.body as { timeout_ms?: number }).timeout_ms === 0);
+    expect(probes).toHaveLength(0);
   });
 
   it('orders results by server completion even when responses arrive out of order', async () => {

@@ -388,6 +388,11 @@ export class RunsApi {
     return this.transport.call((signal) => this.transport.api.getRun({ path: { run_id: runId }, signal }));
   }
 
+  /** Fetches a run without its input and output, which can be large: cheap to poll for its state. */
+  summary(runId: string): Promise<RunSummary> {
+    return this.transport.call((signal) => this.transport.api.getRunSummary({ path: { run_id: runId }, signal }));
+  }
+
   /** Fetches one page of runs, newest first. */
   list(options: ListRunsOptions = {}): Promise<RunList> {
     const query: NonNullable<ListRunsData['query']> = {
@@ -449,10 +454,19 @@ export class RunsApi {
     );
   }
 
-  /** All steps of a run in creation order. */
-  async steps(runId: string): Promise<Step[]> {
+  /**
+   * All steps of a run in creation order. With `afterSeq`, only the steps
+   * resolved after the step with that `seq` (`Step.seq`), in `seq` order:
+   * pass the highest `seq` seen so far to read just what completed, failed
+   * or timed out since (open steps have no `seq` and are left out).
+   */
+  async steps(runId: string, options: { afterSeq?: number } = {}): Promise<Step[]> {
     const list = await this.transport.call((signal) =>
-      this.transport.api.listRunSteps({ path: { run_id: runId }, signal }),
+      this.transport.api.listRunSteps({
+        path: { run_id: runId },
+        ...(options.afterSeq === undefined ? {} : { query: { after_seq: options.afterSeq } }),
+        signal,
+      }),
     );
     return list.items;
   }

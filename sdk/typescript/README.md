@@ -163,8 +163,9 @@ await Promise.all(ids.map(async (id) => {
 ただし、これはステップ間のワークフローコードがタイマーやステップ外の I/O を待たない場合に限ります(ルール 6)。
 `seq` には欠番が無いので、SDK はある結果より前に確定したステップをすべて把握しているかどうかが分かります。
 把握していれば結果をすぐに渡します。把握していない場合(応答がまだ届いていない API 呼び出しがある、
-または実行中にシグナルや子 run の完了が届いた場合)は、先に始まった API 呼び出しの完了を待ち、待機中のシグナル・子 run を
-確認してから、先に確定したものから順に渡します。実行中に届いたシグナルや子 run の結果は、suspend せずに同じ実行の中で受け取ります。
+または実行中にシグナルや子 run の完了が届いた場合)は、先に始まった API 呼び出しの完了を待ち、その後に確定したステップを
+1 回の読み取り(`after_seq` 付きの `listRunSteps`)で確認してから、先に確定したものから順に渡します。
+実行中に届いたシグナルや子 run の結果は、suspend せずに同じ実行の中で受け取ります。
 
 ## WorkflowContext API
 
@@ -398,13 +399,15 @@ await handle.signal(name, payload, { idempotencyKey });
 client.getHandle<Out>(runId);
 
 await client.runs.get(runId);
+await client.runs.summary(runId);              // input / output を含まない軽い取得(状態のポーリング向け)
 await client.runs.list({ status, workflow, queue, scheduleId, parentRunId, limit, cursor });
 for await (const run of client.runs.iterate({ status: 'failed' })) { /* 全ページを遅延取得 */ }
 await client.runs.cancel(runId, reason);
 await client.runs.retry(runId);
 await client.runs.signal(runId, name, payload);
 await client.runs.wait(runId, { timeout: '30s' }); // 1 回だけロングポーリング
-await client.runs.steps(runId);
+await client.runs.steps(runId);                // 作成順のすべてのステップ
+await client.runs.steps(runId, { afterSeq: 5 }); // seq が 5 より大きい(後で確定した)ステップだけを seq 順に
 await client.runs.events(runId, { after, limit });
 await client.runs.delete(runId);
 

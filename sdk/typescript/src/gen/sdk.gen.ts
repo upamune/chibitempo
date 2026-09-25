@@ -2,7 +2,7 @@
 
 import { client } from './client.gen.js';
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client/index.js';
-import type { CancelRunData, CancelRunErrors, CancelRunResponses, CompleteRunData, CompleteRunErrors, CompleteRunResponses, CompleteStepData, CompleteStepErrors, CompleteStepResponses, DeleteRunData, DeleteRunErrors, DeleteRunResponses, DeleteScheduleData, DeleteScheduleErrors, DeleteScheduleResponses, DeregisterWorkerData, DeregisterWorkerErrors, DeregisterWorkerResponses, FailRunData, FailRunErrors, FailRunResponses, FailStepData, FailStepErrors, FailStepResponses, GetRunData, GetRunErrors, GetRunResponses, GetScheduleData, GetScheduleErrors, GetScheduleResponses, GetStatsData, GetStatsErrors, GetStatsResponses, HeartbeatData, HeartbeatErrors, HeartbeatResponses, InvokeStepData, InvokeStepErrors, InvokeStepResponses, ListRunEventsData, ListRunEventsErrors, ListRunEventsResponses, ListRunsData, ListRunsErrors, ListRunsResponses, ListRunStepsData, ListRunStepsErrors, ListRunStepsResponses, ListSchedulesData, ListSchedulesErrors, ListSchedulesResponses, ListWorkersData, ListWorkersErrors, ListWorkersResponses, PauseScheduleData, PauseScheduleErrors, PauseScheduleResponses, PollTasksData, PollTasksErrors, PollTasksResponses, ReleaseRunData, ReleaseRunErrors, ReleaseRunResponses, ResumeScheduleData, ResumeScheduleErrors, ResumeScheduleResponses, RetryRunData, RetryRunErrors, RetryRunResponses, SendSignalData, SendSignalErrors, SendSignalResponses, SleepStepData, SleepStepErrors, SleepStepResponses, StartRunData, StartRunErrors, StartRunResponses, SuspendRunData, SuspendRunErrors, SuspendRunResponses, TriggerScheduleData, TriggerScheduleErrors, TriggerScheduleResponses, UpsertScheduleData, UpsertScheduleErrors, UpsertScheduleResponses, WaitRunData, WaitRunErrors, WaitRunResponses, WaitRunsData, WaitRunsErrors, WaitRunsResponses, WaitSignalStepData, WaitSignalStepErrors, WaitSignalStepResponses } from './types.gen.js';
+import type { CancelRunData, CancelRunErrors, CancelRunResponses, CompleteRunData, CompleteRunErrors, CompleteRunResponses, CompleteStepData, CompleteStepErrors, CompleteStepResponses, DeleteRunData, DeleteRunErrors, DeleteRunResponses, DeleteScheduleData, DeleteScheduleErrors, DeleteScheduleResponses, DeregisterWorkerData, DeregisterWorkerErrors, DeregisterWorkerResponses, FailRunData, FailRunErrors, FailRunResponses, FailStepData, FailStepErrors, FailStepResponses, GetRunData, GetRunErrors, GetRunResponses, GetRunSummaryData, GetRunSummaryErrors, GetRunSummaryResponses, GetScheduleData, GetScheduleErrors, GetScheduleResponses, GetStatsData, GetStatsErrors, GetStatsResponses, HeartbeatData, HeartbeatErrors, HeartbeatResponses, InvokeStepData, InvokeStepErrors, InvokeStepResponses, ListRunEventsData, ListRunEventsErrors, ListRunEventsResponses, ListRunsData, ListRunsErrors, ListRunsResponses, ListRunStepsData, ListRunStepsErrors, ListRunStepsResponses, ListSchedulesData, ListSchedulesErrors, ListSchedulesResponses, ListWorkersData, ListWorkersErrors, ListWorkersResponses, PauseScheduleData, PauseScheduleErrors, PauseScheduleResponses, PollTasksData, PollTasksErrors, PollTasksResponses, ReleaseRunData, ReleaseRunErrors, ReleaseRunResponses, ResumeScheduleData, ResumeScheduleErrors, ResumeScheduleResponses, RetryRunData, RetryRunErrors, RetryRunResponses, SendSignalData, SendSignalErrors, SendSignalResponses, SleepStepData, SleepStepErrors, SleepStepResponses, StartRunData, StartRunErrors, StartRunResponses, SuspendRunData, SuspendRunErrors, SuspendRunResponses, TriggerScheduleData, TriggerScheduleErrors, TriggerScheduleResponses, UpsertScheduleData, UpsertScheduleErrors, UpsertScheduleResponses, WaitRunData, WaitRunErrors, WaitRunResponses, WaitRunsData, WaitRunsErrors, WaitRunsResponses, WaitSignalStepData, WaitSignalStepErrors, WaitSignalStepResponses } from './types.gen.js';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -118,7 +118,26 @@ export class ChibitempoApi extends HeyApiClient {
     }
     
     /**
+     * Get a run without its payloads.
+     *
+     * The run's state as in `getRun`, but without `input` and `output` (which
+     * can be large): cheap to poll for progress.
+     */
+    public getRunSummary<ThrowOnError extends boolean = false>(options: Options<GetRunSummaryData, ThrowOnError>): RequestResult<GetRunSummaryResponses, GetRunSummaryErrors, ThrowOnError> {
+        return (options.client ?? this.client).get<GetRunSummaryResponses, GetRunSummaryErrors, ThrowOnError>({
+            security: [{ scheme: 'bearer', type: 'http' }],
+            url: '/v1/runs/{run_id}/summary',
+            ...options
+        });
+    }
+    
+    /**
      * List the steps of a run.
+     *
+     * Returns every step in creation order. With `after_seq`, returns only the
+     * steps resolved after the step with that `seq` (their `seq` is greater),
+     * in `seq` order: poll with the highest `seq` seen so far to read just what
+     * completed, failed or timed out since.
      */
     public listRunSteps<ThrowOnError extends boolean = false>(options: Options<ListRunStepsData, ThrowOnError>): RequestResult<ListRunStepsResponses, ListRunStepsErrors, ThrowOnError> {
         return (options.client ?? this.client).get<ListRunStepsResponses, ListRunStepsErrors, ThrowOnError>({

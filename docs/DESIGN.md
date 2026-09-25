@@ -310,27 +310,30 @@ order — on the first execution and on replays alike:
   not arrived yet, or the server resolved it on its own (a signal was
   delivered, a child run finished) while the run was leased. Then the result
   is held back until every API call that was in flight when it arrived has
-  finished, after which the blocked `signal` / `invoke` waits are re-read
-  (by repeating the idempotent call that created them); waits that resolved
-  earlier are released first, exactly as a replay will order them. Calls
-  started after a result arrived always resolve later than it. As every
-  re-read is a write job, they are kept few: an `invoke` step resolves in the
-  transaction that makes its child terminal, so one read-only `waitRuns`
-  (`timeout_ms: 0`) over the children picks the child waits worth re-reading
-  (all of them if it fails); the others are re-read 16 at a time in
-  registration order, stopping once every `seq` before the result is known;
-  and an unknown `seq` that a re-read of the waits registered at the time did
-  not explain is not a reason to re-read them again for later results.
+  finished, after which the SDK reads the steps resolved since the known
+  prefix of `seq`s with one read-only `list_steps` (`after_seq` = the
+  highest `seq` up to which every step is known). Blocked `signal` /
+  `invoke` waits among them (a signal delivered, a child run finished — an
+  `invoke` step resolves in the transaction that makes its child terminal)
+  get their results, and waits that resolved earlier are released first,
+  exactly as a replay will order them. Calls started after a result arrived
+  always resolve later than it. The read is needed only when a wait is
+  blocked or a recorded wait has not been reached yet (see below), and an
+  unknown `seq` that a read at the time did not explain is not a reason to
+  read again for later results until another wait is registered. Steps
+  that a call of this execution resolved but whose response has not
+  arrived are left alone: only that response releases their results.
+* A recorded `signal` / `invoke` wait that workflow code has not reached
+  yet but that the server resolved during this lease shows up in the same
+  read: its result is kept for when the code reaches it (which no longer
+  blocks), and its `seq` is known from then on, so later results are not
+  held back behind it.
 
 Guarantee: results reach workflow code in the same relative order on every
-execution, independent of network timing and of the server clock. Limits: it
+execution, independent of network timing and of the server clock. Limit: it
 holds only if workflow code between two operations does not wait for timers
 or I/O outside steps (the SDK releases the next result one macrotask after
-the previous one); and a step the server resolved during the lease that the
-workflow code has not reached yet (a recorded wait it only awaits later)
-cannot be seen early; while such a gap exists, results are released after
-the in-flight calls, as if `seq` had a gap (the first of them after a
-re-read of the waits).
+the previous one).
 
 ---------------------------------------------------------------------------
 
@@ -887,7 +890,8 @@ handlers.
     Other runtimes use `globalThis.fetch`.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
-    `client.getHandle(runId)`, `client.runs.{get,list,iterate,cancel,retry,signal,wait,steps,events,delete}`,
+    `client.getHandle(runId)`, `client.runs.{get,summary,list,iterate,cancel,retry,signal,wait,steps,events,delete}`
+    (`summary`: the run without payloads; `steps(runId, { afterSeq? })`),
     `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`,
     `client.workers()`, `client.stats()`, and `client.api` (the raw generated SDK).
     `start` with an `idempotencyKey` that belongs to a run of another workflow
@@ -1009,7 +1013,8 @@ handlers.
     request timeouts and a body cut off mid-read), 408, 429 and 5xx — are
     retried with exponential back-off and jitter by the worker (polls, heartbeats, schedule upserts and pruning)
     and by the executor (every lease-authenticated call of a run: recording
-    steps, sleeps, signal waits, child starts, suspend, complete / fail run),
+    steps, sleeps, signal waits, child starts, suspend, complete / fail run;
+    and its `list_steps` reads of steps resolved during the lease),
     and by `RunHandle.result()`. All other `Client` methods (`start`,
     `runs.*`, `schedules.*`, `workers`, `stats`) make one request and throw
     `ConnectionError` / `ApiError`; callers retry `start` only with an
