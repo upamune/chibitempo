@@ -1,1 +1,1804 @@
-<!doctype html><title>chibitempo</title><p>UI placeholder</p>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>chibitempo</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M22 11a8 8 0 1 0 1.5 7' fill='none' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='22.5' cy='11' r='2.5' fill='white'/%3E%3C/svg%3E">
+<script>
+// Resolve the colour theme before first paint to avoid a flash of the wrong theme.
+(function () {
+  var pref = null;
+  try { pref = localStorage.getItem('chibitempo.theme'); } catch (e) { /* storage unavailable */ }
+  var dark = pref === 'dark' || (pref !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+})();
+</script>
+<style>
+:root {
+  --bg: #f6f6f8; --surface: #fff; --surface-2: #f1f1f4; --border: #e3e3e8; --border-strong: #cfcfd8;
+  --text: #17171c; --muted: #676774; --accent: #4f46e5; --accent-fg: #fff; --accent-soft: #eef0ff;
+  --danger: #dc2626; --shadow: 0 1px 2px rgb(0 0 0 / .04), 0 4px 16px rgb(0 0 0 / .06);
+  --pending-f: #52525b; --pending-b: #ececef;
+  --running-f: #1d4ed8; --running-b: #dbe7fe;
+  --suspended-f: #7e22ce; --suspended-b: #f1e4fe;
+  --completed-f: #15803d; --completed-b: #d9f7e3;
+  --failed-f: #b91c1c; --failed-b: #fde2e2;
+  --cancelled-f: #a16207; --cancelled-b: #fbf0c9;
+  --retrying-f: #c2410c; --retrying-b: #feead7;
+  --j-key: #1d4ed8; --j-str: #15803d; --j-num: #b45309; --j-lit: #9333ea;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius: 10px;
+  color-scheme: light;
+}
+:root[data-theme=dark] {
+  --bg: #0d0d11; --surface: #16161c; --surface-2: #1d1d25; --border: #2a2a34; --border-strong: #3a3a46;
+  --text: #ececf2; --muted: #9d9dab; --accent: #8b93ff; --accent-fg: #0d0d11; --accent-soft: #23244a;
+  --danger: #f87171; --shadow: 0 1px 2px rgb(0 0 0 / .3), 0 8px 24px rgb(0 0 0 / .35);
+  --pending-f: #d4d4dc; --pending-b: #2a2a33;
+  --running-f: #93c5fd; --running-b: rgb(59 130 246 / .2);
+  --suspended-f: #d8b4fe; --suspended-b: rgb(168 85 247 / .2);
+  --completed-f: #86efac; --completed-b: rgb(34 197 94 / .17);
+  --failed-f: #fca5a5; --failed-b: rgb(239 68 68 / .2);
+  --cancelled-f: #fcd34d; --cancelled-b: rgb(234 179 8 / .17);
+  --retrying-f: #fdba74; --retrying-b: rgb(249 115 22 / .2);
+  --j-key: #93c5fd; --j-str: #86efac; --j-num: #fcd34d; --j-lit: #d8b4fe;
+  color-scheme: dark;
+}
+[data-s=pending], [data-s=paused] { --sf: var(--pending-f); --sb: var(--pending-b); }
+[data-s=running] { --sf: var(--running-f); --sb: var(--running-b); }
+[data-s=suspended], [data-s=waiting] { --sf: var(--suspended-f); --sb: var(--suspended-b); }
+[data-s=completed], [data-s=active] { --sf: var(--completed-f); --sb: var(--completed-b); }
+[data-s=failed] { --sf: var(--failed-f); --sb: var(--failed-b); }
+[data-s=cancelled], [data-s=timed_out] { --sf: var(--cancelled-f); --sb: var(--cancelled-b); }
+[data-s=retrying] { --sf: var(--retrying-f); --sb: var(--retrying-b); }
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+h1:focus { outline: none; }
+code, .mono, pre, textarea.code { font-family: var(--mono); font-size: 12.5px; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.skip { position: absolute; left: 8px; top: -40px; z-index: 50; background: var(--surface); padding: 6px 10px; border-radius: 6px; }
+.skip:focus { top: 8px; }
+.ic { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+/* Header */
+.top { background: var(--surface); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
+.bar { max-width: 1240px; margin: 0 auto; padding: 8px 16px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; color: var(--text); letter-spacing: -.01em; }
+.brand:hover { text-decoration: none; }
+.brand svg { width: 26px; height: 26px; }
+.nav { display: flex; gap: 2px; }
+.nav a { padding: 6px 12px; border-radius: 8px; color: var(--muted); font-weight: 500; }
+.nav a:hover { background: var(--surface-2); color: var(--text); text-decoration: none; }
+.nav a[aria-current=page] { background: var(--accent-soft); color: var(--accent); }
+.tools { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.stats { max-width: 1240px; margin: 0 auto; padding: 0 16px 8px; display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+.stats a.badge:hover { text-decoration: none; filter: brightness(.96); }
+.stats .meta { margin-left: auto; white-space: nowrap; padding-left: 8px; }
+#conn { background: var(--failed-b); color: var(--failed-f); padding: 8px 16px; text-align: center; font-weight: 500; }
+#conn button { margin-left: 8px; }
+
+/* Buttons & inputs */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px;
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); border-radius: 8px;
+  font: inherit; font-weight: 500; cursor: pointer; white-space: nowrap;
+}
+.btn:hover:not(:disabled) { background: var(--surface-2); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+.btn.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+.btn.danger { color: var(--danger); }
+.btn.danger.solid { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn.sm { height: 28px; padding: 0 9px; font-size: 13px; }
+.btn.icon { width: 32px; padding: 0; }
+.btn.ghost { border-color: transparent; background: transparent; }
+.btn.ghost:hover:not(:disabled) { background: var(--surface-2); }
+.btn[aria-pressed=true] .live-dot { background: var(--completed-f); animation: pulse 1.6s infinite; }
+.live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--border-strong); }
+.copy { width: 24px; height: 24px; border: 0; background: transparent; color: var(--muted); border-radius: 6px; cursor: pointer; display: inline-grid; place-items: center; vertical-align: middle; }
+.copy:hover { background: var(--surface-2); color: var(--text); }
+.copy .ic { width: 14px; height: 14px; }
+.linkbtn { background: none; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: pointer; text-align: left; }
+input, select, textarea {
+  font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border-strong);
+  border-radius: 8px; padding: 5px 10px; min-height: 32px; width: 100%;
+}
+textarea { resize: vertical; line-height: 1.45; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+[aria-invalid=true] { border-color: var(--danger); }
+input[type=checkbox] { width: 16px; height: 16px; min-height: 0; accent-color: var(--accent); }
+input[readonly] { background: var(--surface-2); }
+
+/* Layout */
+main { max-width: 1240px; margin: 0 auto; padding: 20px 16px 64px; }
+.page-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+.page-head h1 { font-size: 22px; margin: 0; letter-spacing: -.02em; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.ph-main { min-width: 0; }
+.idline { display: flex; align-items: center; gap: 2px; margin-top: 2px; overflow-wrap: anywhere; }
+.page-head .actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
+.crumb { margin-bottom: 6px; font-size: 13px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); margin-bottom: 16px; min-width: 0; }
+.card > h2, .card > summary { font-size: 14px; font-weight: 600; margin: 0; padding: 12px 16px; display: flex; align-items: center; gap: 8px; }
+.card > summary { cursor: pointer; list-style: none; }
+.card > summary::-webkit-details-marker { display: none; }
+.card > summary::before { content: ""; width: 7px; height: 7px; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); transform: rotate(-45deg); transition: transform .15s; margin-right: 2px; }
+.card[open] > summary::before { transform: rotate(45deg); }
+.card[open] > summary, .card > h2 { border-bottom: 1px solid var(--border); }
+.card .body { padding: 12px 16px; }
+.card .foot { padding: 10px 16px; border-top: 1px solid var(--border); display: flex; align-items: center; gap: 12px; }
+.card .foot:empty { display: none; }
+.card h2 .count { font-weight: 500; color: var(--muted); }
+.card h2 .right, .card summary .right { margin-left: auto; font-weight: 400; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 0 16px; align-items: start; }
+.empty { padding: 40px 16px; text-align: center; color: var(--muted); }
+.empty strong { display: block; color: var(--text); font-size: 15px; margin-bottom: 4px; }
+.empty .btn { margin-top: 12px; }
+
+/* Filters */
+.filters { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-end; margin-bottom: 12px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px; border-radius: 999px;
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); font: inherit; font-size: 13px; cursor: pointer;
+}
+.chip:hover { background: var(--surface-2); }
+.chip[aria-pressed=true] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.chip .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--sf); }
+.chip .n { color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 500; }
+.fgroup { display: flex; flex-direction: column; gap: 3px; min-width: 160px; flex: 0 1 220px; }
+.fgroup label { font-size: 12px; color: var(--muted); font-weight: 500; }
+.fgroup.jump { margin-left: auto; flex-basis: 260px; }
+.jump form { display: flex; gap: 6px; }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.tag { display: inline-flex; align-items: center; gap: 4px; padding: 1px 4px 1px 9px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border); font-size: 12.5px; }
+code.tag { padding: 1px 6px; }
+
+/* Badges */
+.badge { display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; line-height: 20px; color: var(--sf); background: var(--sb); white-space: nowrap; }
+.badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.badge[data-s=running]::before { animation: pulse 1.6s infinite; }
+.badge.lg { font-size: 13px; padding: 2px 11px; }
+.badge .n { font-variant-numeric: tabular-nums; }
+@keyframes pulse { 50% { opacity: .3; } }
+
+/* Tables */
+.tw { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 8px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; background: var(--surface); }
+td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+tr:last-child > td, tbody:last-child tr:last-child > td { border-bottom: 0; }
+tbody tr.nav-row { cursor: pointer; }
+tbody tr.nav-row:hover > td, tbody.step:hover > tr > td { background: var(--surface-2); }
+tr.hl > td { background: var(--accent-soft) !important; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 1px; }
+td .sub.err { color: var(--failed-f); }
+.idcell { display: inline-flex; align-items: center; gap: 2px; }
+.idcell a { font-family: var(--mono); font-size: 12.5px; }
+.wfs { display: flex; flex-wrap: wrap; gap: 4px; }
+tr.detail > td { background: var(--surface-2); padding: 12px 16px; }
+.acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.ellipsis { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+
+/* Key/value summary */
+dl.kv { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px 20px; margin: 0; padding: 14px 16px; }
+dl.kv > div { min-width: 0; }
+dl.kv dt { color: var(--muted); font-size: 12px; font-weight: 500; margin-bottom: 1px; }
+dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+
+/* JSON */
+.jsonwrap { position: relative; }
+.jsonwrap > .copy { position: absolute; top: 6px; right: 6px; background: var(--surface); border: 1px solid var(--border); }
+pre.json { margin: 0; padding: 10px 40px 10px 12px; background: var(--surface-2); border-radius: 8px; overflow: auto; max-height: 480px; white-space: pre; tab-size: 2; }
+.jk { color: var(--j-key); } .js { color: var(--j-str); } .jn { color: var(--j-num); } .jb, .jz { color: var(--j-lit); }
+.card .body > .jsonwrap pre.json { max-height: 360px; }
+.errbox { border: 1px solid var(--failed-b); background: color-mix(in srgb, var(--failed-b) 45%, var(--surface)); border-radius: var(--radius); padding: 12px 16px; margin-bottom: 16px; }
+.errbox.cancel { border-color: var(--cancelled-b); background: color-mix(in srgb, var(--cancelled-b) 45%, var(--surface)); }
+.errbox .name { font-weight: 700; color: var(--failed-f); margin-right: 6px; }
+.errbox.cancel .name { color: var(--cancelled-f); }
+.errbox .msg { overflow-wrap: anywhere; white-space: pre-wrap; }
+.errbox details { margin-top: 8px; }
+.errbox summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.errbox pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+
+/* Timeline */
+ol.tl { list-style: none; margin: 0; padding: 12px 16px 12px 36px; position: relative; }
+ol.tl::before { content: ""; position: absolute; left: 21px; top: 20px; bottom: 20px; width: 2px; background: var(--border); }
+.ev { position: relative; padding: 5px 0; }
+.ev-dot { position: absolute; left: -20px; top: 11px; width: 12px; height: 12px; border-radius: 50%; background: var(--sb); border: 2px solid var(--sf); }
+.ev-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.ev-type { font-weight: 600; color: var(--sf); font-family: var(--mono); font-size: 12.5px; }
+.ev-time { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ev-data { margin-top: 3px; }
+.ev-data summary { cursor: pointer; color: var(--muted); font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ev-data code { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.ev-data pre.json { margin-top: 6px; }
+
+/* Dialogs */
+dialog {
+  border: 1px solid var(--border); border-radius: 14px; padding: 0; background: var(--surface); color: var(--text);
+  width: min(560px, calc(100vw - 24px)); max-height: calc(100vh - 32px); box-shadow: 0 24px 64px rgb(0 0 0 / .3);
+}
+dialog.wide { width: min(720px, calc(100vw - 24px)); }
+dialog::backdrop { background: rgb(10 10 20 / .45); }
+dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 34px); }
+dialog header { display: flex; align-items: center; gap: 8px; padding: 14px 16px 12px 20px; border-bottom: 1px solid var(--border); }
+dialog h2 { margin: 0; font-size: 16px; }
+dialog header .btn { margin-left: auto; }
+.dlg-body { padding: 16px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--border); flex-wrap: wrap; }
+dialog footer .left { margin-right: auto; }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field > label, .field .lrow label { font-weight: 500; font-size: 13px; }
+.field .lrow { display: flex; align-items: center; gap: 8px; }
+.field .lrow .btn { margin-left: auto; }
+.req { color: var(--danger); }
+.hint { margin: 0; font-size: 12px; color: var(--muted); }
+.hint.bad { color: var(--danger); }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.check { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.form-err { margin: 0; padding: 8px 12px; border-radius: 8px; background: var(--failed-b); color: var(--failed-f); overflow-wrap: anywhere; }
+details.more > summary { cursor: pointer; font-weight: 500; color: var(--muted); }
+details.more[open] > summary { margin-bottom: 12px; }
+details.more > div { display: flex; flex-direction: column; gap: 14px; }
+
+/* Toasts */
+#toasts { position: fixed; right: 16px; bottom: 16px; z-index: 100; display: flex; flex-direction: column; gap: 8px; width: min(380px, calc(100vw - 32px)); pointer-events: none; }
+.toast {
+  pointer-events: auto; background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent);
+  border-radius: 10px; box-shadow: var(--shadow); padding: 10px 8px 10px 14px; display: flex; gap: 8px; align-items: flex-start;
+  animation: tin .18s ease-out;
+}
+.toast.error { border-left-color: var(--danger); }
+.toast.ok { border-left-color: var(--completed-f); }
+.toast .tb { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.toast .tt { font-weight: 600; }
+.toast .td { color: var(--muted); font-size: 13px; }
+@keyframes tin { from { transform: translateY(8px); opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before { animation: none !important; transition: none !important; }
+}
+@media (max-width: 720px) {
+  .bar { gap: 8px 12px; }
+  .nav { order: 3; width: 100%; }
+  .nav a { flex: 1; text-align: center; }
+  main { padding: 16px 12px 64px; }
+  .fgroup, .fgroup.jump { flex: 1 1 100%; margin-left: 0; }
+  .row2 { grid-template-columns: 1fr; }
+  .grid2 { grid-template-columns: minmax(0, 1fr); }
+  .page-head .actions { margin-left: 0; width: 100%; }
+  table.rt thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  table.rt, table.rt tbody, table.rt tr, table.rt td { display: block; width: 100%; }
+  table.rt tr { padding: 10px 14px; border-bottom: 1px solid var(--border); }
+  table.rt tbody:last-child tr:last-child, table.rt tr:last-child { border-bottom: 0; }
+  table.rt td { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 3px 0; border: 0; text-align: right; }
+  table.rt td > * { min-width: 0; }
+  table.rt td::before { content: attr(data-label); color: var(--muted); font-size: 12px; text-align: left; flex: none; }
+  table.rt td[data-label=""]::before { display: none; }
+  table.rt td.num { text-align: right; }
+  table.rt tr.detail { padding: 0; }
+  table.rt tr.detail > td { display: block; text-align: left; padding: 12px 14px; }
+  table.rt .acts { justify-content: flex-end; }
+  .ellipsis { max-width: 180px; }
+  dl.kv { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 14px; }
+  table.rt tbody tr.nav-row:hover > td, table.rt tbody.step:hover > tr > td { background: transparent; }
+  table.rt tbody tr.nav-row:hover, table.rt tbody.step:hover > tr { background: var(--surface-2); }
+  table.steps td:first-child { display: none; }
+  .ev-time { margin-left: 0; width: 100%; }
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main" id="skip">Skip to content</a>
+<header class="top">
+  <div class="bar">
+    <a class="brand" href="#/runs" aria-label="chibitempo home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#4f46e5"/><path d="M22 11a8 8 0 1 0 1.5 7" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/><circle cx="22.5" cy="11" r="2.5" fill="#fff"/></svg>
+      <span>chibitempo</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="#/runs" data-nav="runs">Runs</a>
+      <a href="#/schedules" data-nav="schedules">Schedules</a>
+      <a href="#/workers" data-nav="workers">Workers</a>
+    </nav>
+    <div class="tools" id="tools"></div>
+  </div>
+  <nav class="stats" id="stats" aria-label="Runs by status"></nav>
+</header>
+<div id="conn" role="status" hidden></div>
+<main id="main" tabindex="-1"><noscript><p class="empty">The chibitempo dashboard needs JavaScript.</p></noscript></main>
+<div id="toasts" aria-live="polite" aria-relevant="additions"></div>
+<script>
+'use strict';
+(() => {
+// ---- Constants & small utilities ----
+
+const STATUSES = ['pending', 'running', 'suspended', 'completed', 'failed', 'cancelled'];
+const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
+const REFRESH_MS = 2000;
+const PAGE = 50;
+const K_TOKEN = 'chibitempo.token', K_THEME = 'chibitempo.theme', K_LIVE = 'chibitempo.live';
+const SVGNS = 'http://www.w3.org/2000/svg';
+
+/** localStorage access that tolerates disabled storage. */
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* ignore */ } },
+};
+
+/**
+ * Creates an element. Strings become text nodes (never parsed as HTML), so all
+ * user data rendered through this helper is escaped by construction.
+ * Props: `on<event>` adds a listener, `value`/`checked` set properties,
+ * `true` sets a boolean attribute, `null`/`undefined`/`false` are skipped.
+ */
+function h(tag, props, ...kids) {
+  const el = tag.startsWith('svg:') ? document.createElementNS(SVGNS, tag.slice(4)) : document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v == null || v === false) continue;
+      if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else if (k === 'value' || k === 'checked') el[k] = v;
+      else el.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  for (const c of kids.flat(Infinity)) {
+    if (c != null && c !== false) el.append(c instanceof Node ? c : String(c));
+  }
+  return el;
+}
+
+const ICONS = {
+  copy: 'M9 9h11v11H9z|M5 15H4V4h11v1',
+  plus: 'M12 5v14|M5 12h14',
+  x: 'M6 6l12 12|M18 6L6 18',
+  refresh: 'M20 11a8 8 0 1 0-2.3 5.7|M20 4v7h-7',
+  key: 'M8 11a4 4 0 1 0 0 8 4 4 0 0 0 0-8z|M10.8 12.2L20 3.5|M16.5 7l3 3|M13.8 9.7l2 2',
+  sun: 'M12 4V2|M12 22v-2|M4 12H2|M22 12h-2|M5 5l1.5 1.5|M17.5 17.5L19 19|M5 19l1.5-1.5|M17.5 6.5L19 5|M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z',
+  moon: 'M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z',
+  auto: 'M4 5h16v11H4z|M9 20h6|M12 16v4',
+};
+
+function icon(name) {
+  const svg = h('svg:svg', { viewBox: '0 0 24 24', class: 'ic', 'aria-hidden': 'true' });
+  for (const d of ICONS[name].split('|')) svg.append(h('svg:path', { d }));
+  return svg;
+}
+
+let uidSeq = 0;
+const uid = (p = 'u') => `${p}${++uidSeq}`;
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+const shortId = (id) => (id && id.length > 12 ? id.slice(-8) : id || '');
+const pad = (n) => String(n).padStart(2, '0');
+
+// ---- Time formatting (server clock aware) ----
+
+/** Offset between the server clock (from /v1/stats) and the local clock. */
+let clockSkew = 0;
+const now = () => Date.now() + clockSkew;
+
+const absFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+const clockFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+const fmtAbs = (t) => absFmt.format(new Date(t));
+
+function fmtClock(iso) {
+  const d = new Date(iso);
+  return `${clockFmt.format(d)}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+}
+
+/** Human duration: 850ms, 4.2s, 12s, 3m 05s, 2h 07m, 3d 4h. */
+function fmtDur(ms) {
+  if (ms == null || !Number.isFinite(ms)) return '—';
+  ms = Math.max(0, ms);
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const s = ms / 1000;
+  if (s < 10) return `${s.toFixed(1)}s`;
+  if (s < 60) return `${Math.floor(s)}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${pad(Math.floor(s % 60))}s`;
+  const hr = Math.floor(m / 60);
+  if (hr < 24) return `${hr}h ${pad(m % 60)}m`;
+  return `${Math.floor(hr / 24)}d ${hr % 24}h`;
+}
+
+/** Relative time: "now", "12s ago", "in 5m". */
+function fmtRel(t) {
+  const d = t - now(), a = Math.abs(d);
+  if (a < 1500) return 'now';
+  let v;
+  if (a < 60e3) v = `${Math.floor(a / 1e3)}s`;
+  else if (a < 3600e3) v = `${Math.floor(a / 60e3)}m`;
+  else if (a < 864e5) v = `${Math.floor(a / 3600e3)}h`;
+  else if (a < 60 * 864e5) v = `${Math.floor(a / 864e5)}d`;
+  else return fmtAbs(t);
+  return d < 0 ? `${v} ago` : `in ${v}`;
+}
+
+/** A self-updating relative `<time>` with the absolute time as tooltip. */
+function timeEl(iso) {
+  if (!iso) return h('span', { class: 'muted' }, '—');
+  const t = Date.parse(iso);
+  return h('time', { datetime: iso, title: fmtAbs(t), 'data-rel': t }, fmtRel(t));
+}
+
+/** Elapsed time from `fromIso` to `toIso`, ticking live while `toIso` is null. */
+function durEl(fromIso, toIso) {
+  if (!fromIso) return h('span', { class: 'muted' }, '—');
+  const from = Date.parse(fromIso);
+  if (toIso) return h('span', null, fmtDur(Date.parse(toIso) - from));
+  return h('span', { 'data-from': from }, fmtDur(now() - from));
+}
+
+/** Refreshes every relative time / live duration on the page. */
+function tickTimes() {
+  for (const el of document.querySelectorAll('[data-rel]')) {
+    const s = fmtRel(+el.dataset.rel);
+    if (el.textContent !== s) el.textContent = s;
+  }
+  for (const el of document.querySelectorAll('[data-from]')) {
+    const s = fmtDur(now() - +el.dataset.from);
+    if (el.textContent !== s) el.textContent = s;
+  }
+}
+
+const DUR_UNITS = { ms: 1, s: 1e3, m: 6e4, h: 36e5, d: 864e5 };
+
+/** Parses "1500", "500ms", "30s", "5m", "1h30m", "2d" into milliseconds. */
+function parseDur(text) {
+  const t = text.trim().toLowerCase().replace(/\s+/g, '');
+  if (/^\d+$/.test(t)) return Number(t);
+  if (!/^(\d+(\.\d+)?(ms|s|m|h|d))+$/.test(t)) throw new Error('Use a duration like 500ms, 30s, 5m, 1h30m or 2d');
+  let ms = 0;
+  for (const [, n, , u] of t.matchAll(/(\d+(\.\d+)?)(ms|s|m|h|d)/g)) ms += Number(n) * DUR_UNITS[u];
+  return Math.round(ms);
+}
+
+/** Exact compact representation of a millisecond count ("1h30m", "250ms"). */
+function durStr(ms) {
+  if (!ms) return '0';
+  let out = '', rest = ms;
+  for (const u of ['d', 'h', 'm', 's', 'ms']) {
+    const n = Math.floor(rest / DUR_UNITS[u]);
+    if (n) { out += n + u; rest -= n * DUR_UNITS[u]; }
+  }
+  return out;
+}
+
+// ---- JSON rendering ----
+
+const JSON_TOKEN = /("(?:[^"\\]|\\.)*")(\s*:)?|\b(?:true|false)\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+
+/** Appends syntax highlighted JSON text to `pre` using text nodes only. */
+function highlight(pre, text) {
+  if (text.length > 200000) { pre.textContent = text; return; }
+  const frag = document.createDocumentFragment();
+  let last = 0;
+  for (const m of text.matchAll(JSON_TOKEN)) {
+    if (m.index > last) frag.append(text.slice(last, m.index));
+    const tok = m[1] && m[2] ? m[1] : m[0];
+    const cls = m[1] ? (m[2] ? 'jk' : 'js') : m[0] === 'null' ? 'jz' : m[0] === 'true' || m[0] === 'false' ? 'jb' : 'jn';
+    frag.append(h('span', { class: cls }, tok));
+    if (m[1] && m[2]) frag.append(m[2]);
+    last = m.index + m[0].length;
+  }
+  frag.append(text.slice(last));
+  pre.append(frag);
+}
+
+const pretty = (v) => JSON.stringify(v, null, 2) ?? 'null';
+
+/** Whether the browser can keep numbers as source text (`JSON.rawJSON`, reviver source access). */
+const LOSSLESS_JSON = typeof JSON.rawJSON === 'function' && typeof JSON.isRawJSON === 'function';
+
+/**
+ * Parses JSON from the API or an editor. Numbers a double would print
+ * differently (e.g. 64-bit ids inside user payloads, `1.0`) are kept as their
+ * exact source text where the browser supports it, so the viewer, the Format
+ * button and the copy buttons never alter them.
+ */
+function parseJson(text) {
+  if (!LOSSLESS_JSON) return JSON.parse(text);
+  return JSON.parse(text, (k, v, ctx) =>
+    (typeof v === 'number' && ctx && typeof ctx.source === 'string' && String(v) !== ctx.source ? JSON.rawJSON(ctx.source) : v));
+}
+
+const byteLen = (s) => new TextEncoder().encode(s).length;
+
+function fmtBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+/** Short description of a JSON value, e.g. "object · 3 keys · 120 B". */
+function jsonSummary(v) {
+  const size = fmtBytes(byteLen(JSON.stringify(v) ?? 'null'));
+  if (v === null) return 'null';
+  if (LOSSLESS_JSON && JSON.isRawJSON(v)) return `number · ${size}`;
+  if (Array.isArray(v)) return `array · ${v.length} item${v.length === 1 ? '' : 's'} · ${size}`;
+  if (typeof v === 'object') { const n = Object.keys(v).length; return `object · ${n} key${n === 1 ? '' : 's'} · ${size}`; }
+  return `${typeof v} · ${size}`;
+}
+
+/** Pretty printed, highlighted JSON with a copy button. */
+function jsonBlock(v) {
+  const text = pretty(v);
+  const pre = h('pre', { class: 'json', tabindex: '0' });
+  highlight(pre, text);
+  return h('div', { class: 'jsonwrap' }, copyBtn(text, 'Copy JSON'), pre);
+}
+
+/** Collapsible card holding a JSON payload. */
+function jsonCard(title, v, open = true) {
+  return h('details', { class: 'card', open },
+    h('summary', null, title, h('span', { class: 'right muted small' }, jsonSummary(v))),
+    h('div', { class: 'body' }, jsonBlock(v)));
+}
+
+/** Compact one-line JSON, expandable to the pretty form when long or nested. */
+function jsonInline(v) {
+  const compact = JSON.stringify(v) ?? 'null';
+  if (compact.length <= 100 && !/[{[].*[{[]/.test(compact)) return h('div', { class: 'ev-data' }, h('code', null, compact));
+  return h('details', { class: 'ev-data' }, h('summary', null, compact.length > 160 ? `${compact.slice(0, 160)}…` : compact), jsonBlock(v));
+}
+
+// ---- Clipboard & toasts ----
+
+async function copyText(text) {
+  try {
+    if (!navigator.clipboard || !window.isSecureContext) throw new Error('clipboard API unavailable');
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Plain-HTTP deployments (common on a home server) have no async clipboard API.
+    const ta = h('textarea', { class: 'sr-only', readonly: true, 'aria-hidden': 'true' });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (!ok) { toast('Copy failed', { kind: 'error', detail: 'The browser blocked clipboard access.' }); return; }
+  }
+  toast('Copied to clipboard', { kind: 'ok', timeout: 1800 });
+}
+
+function copyBtn(text, label = 'Copy') {
+  return h('button', { type: 'button', class: 'copy', title: label, 'aria-label': label, onclick: (e) => { e.stopPropagation(); copyText(text); } }, icon('copy'));
+}
+
+const toasts = document.getElementById('toasts');
+
+/** Shows a transient notification. `detail` may be a string or a node. */
+function toast(title, { kind = 'info', detail, timeout } = {}) {
+  const el = h('div', { class: `toast ${kind}`, role: kind === 'error' ? 'alert' : 'status' },
+    h('div', { class: 'tb' }, h('div', { class: 'tt' }, title), detail && h('div', { class: 'td' }, detail)),
+    h('button', { type: 'button', class: 'copy', 'aria-label': 'Dismiss notification', onclick: () => el.remove() }, icon('x')));
+  toasts.append(el);
+  while (toasts.children.length > 5) toasts.firstChild.remove();
+  setTimeout(() => el.remove(), timeout ?? (kind === 'error' ? 10000 : 4500));
+}
+
+function showError(e, title = 'Request failed') {
+  if (e instanceof ApiError) {
+    const p = e.problem;
+    toast(`${p.title || title}${e.status ? ` (${e.status})` : ''}`, { kind: 'error', detail: p.detail || p.code || '' });
+  } else {
+    toast(title, { kind: 'error', detail: String(e && e.message ? e.message : e) });
+  }
+}
+
+// ---- API client ----
+
+/** An error response (RFC 9457 problem) or a network failure (`status` 0). */
+class ApiError extends Error {
+  constructor(status, problem) {
+    super(problem.detail || problem.title || `HTTP ${status}`);
+    this.status = status;
+    this.problem = problem;
+  }
+}
+
+/** Marks already validated JSON text that is sent verbatim (keeps big numbers exact). */
+class RawJson {
+  constructor(text) { this.text = text; }
+}
+
+function encodeBody(obj) {
+  const parts = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) continue;
+    parts.push(`${JSON.stringify(k)}:${v instanceof RawJson ? v.text : JSON.stringify(v)}`);
+  }
+  return `{${parts.join(',')}}`;
+}
+
+let authPrompt = null;
+/** Set when the user dismissed the token prompt, so background refreshes stop re-opening it. */
+let authDismissed = false;
+
+/**
+ * Calls the API. `query` values that are empty are omitted; `body` is encoded
+ * with `encodeBody`. On 401 the token prompt is shown (once) and the request
+ * retried with the new token. Resolves to the parsed JSON (or null for 204).
+ */
+async function api(method, path, { query, body } = {}) {
+  let url = path;
+  if (query) {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) if (v != null && v !== '') qs.set(k, String(v));
+    const s = qs.toString();
+    if (s) url += `?${s}`;
+  }
+  for (let attempt = 0; ; attempt++) {
+    const headers = { Accept: 'application/json' };
+    const token = store.get(K_TOKEN);
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const init = { method, headers, cache: 'no-store' };
+    if (body !== undefined) { headers['Content-Type'] = 'application/json'; init.body = encodeBody(body); }
+    let res;
+    try {
+      res = await fetch(url, init);
+    } catch (e) {
+      throw new ApiError(0, { title: 'Network error', detail: `Cannot reach the server (${e.message}).` });
+    }
+    if (res.status === 401 && attempt === 0 && !authDismissed && await promptToken(true)) continue;
+    if (res.status === 204) return null;
+    const text = await res.text();
+    let data = null;
+    if (text) { try { data = parseJson(text); } catch { data = null; } }
+    if (!res.ok) {
+      throw new ApiError(res.status, data && typeof data === 'object' ? data : { title: res.statusText || `HTTP ${res.status}`, detail: text.slice(0, 300) });
+    }
+    return data;
+  }
+}
+
+const enc = encodeURIComponent;
+
+// ---- Dialogs & form fields ----
+
+/**
+ * Opens a modal form dialog. `onSubmit(form)` may throw to show an inline
+ * error; its return value resolves the returned promise. Resolves `undefined`
+ * when the dialog is dismissed. Focus returns to the previously focused element.
+ */
+function modal({ title, body, submit = 'Save', danger = false, wide = false, extra, onSubmit }) {
+  return new Promise((resolve) => {
+    const tid = uid('dlg');
+    const err = h('p', { class: 'form-err', role: 'alert', hidden: true });
+    const ok = h('button', { type: 'submit', class: danger ? 'btn danger solid' : 'btn primary' }, submit);
+    const dlg = h('dialog', { 'aria-labelledby': tid, class: wide ? 'wide' : null });
+    const form = h('form', { method: 'dialog', novalidate: true },
+      h('header', null, h('h2', { id: tid }, title),
+        h('button', { type: 'button', class: 'btn ghost icon', 'aria-label': 'Close dialog', onclick: () => dlg.close() }, icon('x'))),
+      h('div', { class: 'dlg-body' }, body, err),
+      h('footer', null, extra && h('div', { class: 'left' }, extra),
+        h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, 'Cancel'), ok));
+    dlg.append(form);
+    const opener = document.activeElement;
+    let result;
+    form.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); }
+    });
+    // An error describes the last submission; editing the form makes it stale.
+    form.addEventListener('input', () => { err.hidden = true; });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!form.checkValidity()) {
+        const bad = form.querySelector(':invalid');
+        err.textContent = bad ? `${fieldName(bad)}: ${bad.validationMessage}` : 'Please fix the highlighted fields.';
+        err.hidden = false;
+        bad?.focus();
+        return;
+      }
+      ok.disabled = true;
+      err.hidden = true;
+      try {
+        result = await onSubmit(form);
+        dlg.close();
+      } catch (ex) {
+        err.textContent = ex instanceof ApiError ? `${ex.problem.title || 'Error'}: ${ex.problem.detail || ex.message}` : ex.message;
+        err.hidden = false;
+      } finally {
+        ok.disabled = false;
+      }
+    });
+    dlg.addEventListener('close', () => {
+      dlg.remove();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+      resolve(result);
+    });
+    document.body.append(dlg);
+    dlg.showModal();
+    (form.querySelector('[autofocus]') || form.querySelector('.dlg-body :is(input:not([readonly]),select,textarea)') || ok).focus();
+  });
+}
+
+function fieldName(input) {
+  const l = input.id && document.querySelector(`label[for="${input.id}"]`);
+  return l ? l.firstChild.textContent : input.name || 'Field';
+}
+
+/** Labelled form field; `input` gets a generated id when it has none. */
+function field(label, input, hint, { required = false } = {}) {
+  input.id ||= uid('f');
+  if (required) input.required = true;
+  const kids = [h('label', { for: input.id }, label, required && h('span', { class: 'req', 'aria-hidden': 'true' }, ' *')), input];
+  if (hint) {
+    const hid = uid('h');
+    input.setAttribute('aria-describedby', hid);
+    kids.push(h('p', { class: 'hint', id: hid }, hint));
+  }
+  return h('div', { class: 'field' }, kids);
+}
+
+/** Text input for an optional duration (validated, exposes `.ms`). */
+function durationField(label, { value = '', hint, min = 0 } = {}) {
+  const input = h('input', { type: 'text', inputmode: 'text', autocomplete: 'off', placeholder: 'e.g. 30s, 5m, 1h30m', value });
+  const check = () => {
+    input.setCustomValidity('');
+    if (input.value.trim()) {
+      try {
+        if (parseDur(input.value) < min) input.setCustomValidity(`Must be at least ${min} ms`);
+      } catch (e) { input.setCustomValidity(e.message); }
+    }
+    input.setAttribute('aria-invalid', String(!input.validity.valid));
+  };
+  input.addEventListener('input', check);
+  check();
+  const el = field(label, input, hint);
+  return { el, input, get ms() { return input.value.trim() ? parseDur(input.value) : undefined; } };
+}
+
+/** JSON editor with live validation and a Format button. Exposes `.raw` (RawJson | undefined). */
+function jsonField(label, { value, hint = 'Any JSON value. Leave empty for none.', rows = 6 } = {}) {
+  const id = uid('j'), mid = uid('m');
+  const ta = h('textarea', { id, class: 'code', rows, spellcheck: 'false', autocomplete: 'off', autocapitalize: 'off', placeholder: '{ "key": "value" }', 'aria-describedby': mid });
+  ta.value = value === undefined || value === null ? '' : pretty(value);
+  const msg = h('p', { class: 'hint', id: mid }, hint);
+  const validate = () => {
+    const t = ta.value.trim();
+    let problem = '';
+    if (t) { try { JSON.parse(t); } catch (e) { problem = `Invalid JSON: ${e.message}`; } }
+    ta.setCustomValidity(problem);
+    ta.setAttribute('aria-invalid', String(!!problem));
+    msg.textContent = problem || hint;
+    msg.classList.toggle('bad', !!problem);
+    return !problem;
+  };
+  ta.addEventListener('input', validate);
+  const fmt = h('button', { type: 'button', class: 'btn sm ghost', onclick: () => {
+    if (validate() && ta.value.trim()) ta.value = pretty(parseJson(ta.value));
+  } }, 'Format');
+  const el = h('div', { class: 'field' }, h('div', { class: 'lrow' }, h('label', { for: id }, label), fmt), ta, msg);
+  return { el, get raw() { const t = ta.value.trim(); return t ? new RawJson(t) : undefined; } };
+}
+
+function confirmDialog({ title, message, confirm, danger = true, body = [] }) {
+  return modal({ title, submit: confirm, danger, body: [h('p', { style: 'margin:0' }, message), ...body], onSubmit: () => true });
+}
+
+/** Runs an action from a button, disabling it meanwhile and reporting errors. */
+async function act(btn, fn) {
+  if (btn) btn.disabled = true;
+  try { await fn(); } catch (e) { showError(e); } finally { if (btn && btn.isConnected) btn.disabled = false; }
+}
+
+// ---- Shared state: header, stats, theme, live refresh, token ----
+
+const state = { stats: null, live: store.get(K_LIVE) !== 'off' };
+const $stats = document.getElementById('stats');
+const $conn = document.getElementById('conn');
+const $main = document.getElementById('main');
+const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+
+const themeBtn = h('button', { type: 'button', class: 'btn ghost icon', onclick: () => {
+  const order = ['auto', 'light', 'dark'];
+  const cur = store.get(K_THEME) || 'auto';
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  store.set(K_THEME, next === 'auto' ? null : next);
+  applyTheme();
+} });
+const liveBtn = h('button', { type: 'button', class: 'btn ghost', title: 'Refresh automatically every 2 seconds', onclick: () => {
+  state.live = !state.live;
+  store.set(K_LIVE, state.live ? null : 'off');
+  liveBtn.setAttribute('aria-pressed', String(state.live));
+  if (state.live) refreshNow();
+} }, h('span', { class: 'live-dot', 'aria-hidden': 'true' }), 'Live');
+liveBtn.setAttribute('aria-pressed', String(state.live));
+const refreshBtn = h('button', { type: 'button', class: 'btn ghost icon', title: 'Refresh now', 'aria-label': 'Refresh now', onclick: () => refreshNow() }, icon('refresh'));
+const tokenBtn = h('button', { type: 'button', class: 'btn ghost icon', onclick: () => { authDismissed = false; promptToken(false); } }, icon('key'));
+document.getElementById('tools').append(liveBtn, refreshBtn, tokenBtn, themeBtn);
+
+function applyTheme() {
+  const pref = store.get(K_THEME) || 'auto';
+  const dark = pref === 'dark' || (pref === 'auto' && darkQuery.matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const label = { auto: 'Theme: system', light: 'Theme: light', dark: 'Theme: dark' }[pref];
+  themeBtn.replaceChildren(icon(pref === 'auto' ? 'auto' : pref === 'dark' ? 'moon' : 'sun'));
+  themeBtn.title = `${label} (click to change)`;
+  themeBtn.setAttribute('aria-label', `${label}. Change theme`);
+}
+darkQuery.addEventListener('change', applyTheme);
+applyTheme();
+
+function updateTokenBtn() {
+  const has = !!store.get(K_TOKEN);
+  const label = has ? 'API token (set)' : 'API token (not set)';
+  tokenBtn.title = label;
+  tokenBtn.setAttribute('aria-label', label);
+  tokenBtn.style.color = has ? 'var(--accent)' : '';
+}
+updateTokenBtn();
+
+/**
+ * Asks for the bearer token. Concurrent callers share one dialog. Resolves
+ * true when a token was saved.
+ */
+function promptToken(required) {
+  if (authPrompt) return authPrompt;
+  const has = !!store.get(K_TOKEN);
+  const input = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', autofocus: true, placeholder: has ? '••••••••' : 'token' });
+  const clear = has && h('button', { type: 'button', class: 'btn danger', onclick: () => {
+    store.set(K_TOKEN, null);
+    updateTokenBtn();
+    input.closest('dialog').close();
+    toast('Token cleared', { kind: 'ok' });
+    refreshNow();
+  } }, 'Clear token');
+  authPrompt = modal({
+    title: required ? 'Authentication required' : 'API token',
+    submit: 'Save token',
+    extra: clear,
+    body: [
+      h('p', { class: 'hint', style: 'margin:0;font-size:13px' }, required
+        ? ['The server rejected the request (401). Enter the bearer token the server was started with (', h('code', { style: 'white-space:nowrap' }, '--auth-token'), ').']
+        : 'Bearer token sent with every API request. It is stored in this browser only (localStorage).'),
+      field('Token', input, null, { required: true }),
+    ],
+    onSubmit: async () => {
+      const t = input.value.trim();
+      // Check the token first, so a typo is reported here rather than by the next 401.
+      const res = await fetch('/v1/stats', { headers: { Accept: 'application/json', Authorization: `Bearer ${t}` }, cache: 'no-store' }).catch(() => null);
+      if (res && res.status === 401) throw new Error('The server rejected this token.');
+      store.set(K_TOKEN, t);
+      updateTokenBtn();
+      return true;
+    },
+  }).then((saved) => {
+    authPrompt = null;
+    if (saved) { authDismissed = false; if (!required) refreshNow(); return true; }
+    if (required) authDismissed = true;
+    return false;
+  });
+  return authPrompt;
+}
+
+/** Shows (or hides with `null`) the connection problem banner. */
+function setConn(err) {
+  if (!err) { $conn.hidden = true; return; }
+  const kids = [];
+  if (err.status === 401) {
+    kids.push('Authentication required.', h('button', { type: 'button', class: 'btn sm', onclick: () => { authDismissed = false; promptToken(true).then((ok) => ok && refreshNow()); } }, 'Enter token'));
+  } else if (err.status === 0) {
+    kids.push('Cannot reach the server — retrying…');
+  } else if (err.status >= 502 && err.status <= 504) {
+    // Shutting down, or a reverse proxy in front of a server that is down.
+    kids.push(`Server unavailable (${err.status}${err.problem?.title ? ` ${err.problem.title}` : ''}) — retrying…`);
+  } else {
+    const p = err.problem || {};
+    kids.push(p.detail && p.detail !== p.title ? `${p.title || 'Error'}: ${p.detail}` : p.title || err.message);
+  }
+  $conn.replaceChildren(...kids);
+  $conn.hidden = false;
+}
+
+let statsSig = '';
+const uptimeEl = h('span');
+const statsMeta = h('span', { class: 'meta muted small' });
+
+async function refreshStats() {
+  const s = await api('GET', '/v1/stats');
+  state.stats = s;
+  clockSkew = Date.parse(s.server_time) - Date.now();
+  uptimeEl.textContent = fmtDur(s.uptime_ms);
+  const sig = JSON.stringify([s.runs, s.workers, s.schedules, s.version]);
+  if (sig === statsSig) return;
+  statsSig = sig;
+  statsMeta.replaceChildren(
+    h('a', { href: '#/workers' }, `${s.workers} worker${s.workers === 1 ? '' : 's'}`), ' · ',
+    h('a', { href: '#/schedules' }, `${s.schedules} schedule${s.schedules === 1 ? '' : 's'}`), ' · ',
+    `v${s.version} · up `, uptimeEl);
+  $stats.replaceChildren(...STATUSES.map((st) => h('a', {
+    class: 'badge', 'data-s': st, href: `#/runs?status=${st}`, title: `Show ${st} runs`,
+  }, `${st} `, h('span', { class: 'n' }, s.runs[st].toLocaleString()))), statsMeta);
+}
+
+// ---- Refresh loop ----
+
+let refreshing = false, refreshAgain = false;
+
+/** Refreshes header stats and the current view. `force` ignores the live toggle. */
+async function refresh(force) {
+  if (!force && (!state.live || document.hidden || document.querySelector('dialog[open]'))) return;
+  if (refreshing) { refreshAgain = refreshAgain || force; return; }
+  refreshing = true;
+  const view = current && current.view;
+  try {
+    const [st, vw] = await Promise.allSettled([refreshStats(), view && view.refresh ? view.refresh() : null]);
+    if (view && current && view === current.view && view.onStats && st.status === 'fulfilled') view.onStats();
+    const failed = [st, vw].find((r) => r.status === 'rejected');
+    setConn(failed ? failed.reason : null);
+    for (const el of $main.querySelectorAll('.loading-msg')) {
+      el.textContent = vw.status === 'rejected' ? 'Not loaded yet — see the message above.' : el.dataset.text;
+    }
+    if (failed && !(failed.reason instanceof ApiError)) console.warn(failed.reason);
+  } finally {
+    refreshing = false;
+    tickTimes();
+    if (refreshAgain) { refreshAgain = false; refresh(true); }
+  }
+}
+const refreshNow = () => refresh(true);
+
+setInterval(() => refresh(false), REFRESH_MS);
+setInterval(tickTimes, 1000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && state.live) refreshNow(); });
+
+// ---- List rendering helpers ----
+
+/**
+ * Keyed DOM reconciliation: re-renders only items whose JSON changed and keeps
+ * existing nodes (and their focus / expanded state) otherwise. Children of
+ * `parent` without `data-key` (e.g. `<thead>`) are left alone; keyed children
+ * are placed after `anchor` (or at the start).
+ */
+function reconcile(parent, list, key, render, anchor = null) {
+  const old = new Map();
+  for (const el of parent.children) if (el.dataset.key) old.set(el.dataset.key, el);
+  let prev = anchor;
+  for (const item of list) {
+    const k = key(item), sig = JSON.stringify(item);
+    let el = old.get(k);
+    if (!el || el.$sig !== sig) {
+      const n = render(item);
+      n.dataset.key = k;
+      n.$sig = sig;
+      if (el) el.replaceWith(n);
+      el = n;
+    }
+    old.delete(k);
+    const want = prev ? prev.nextSibling : parent.firstChild;
+    if (want !== el) parent.insertBefore(el, want);
+    prev = el;
+  }
+  for (const el of old.values()) el.remove();
+}
+
+const badge = (status, cls = '') => h('span', { class: `badge ${cls}`, 'data-s': status }, status.replace('_', ' '));
+
+function td(label, ...kids) { return h('td', { 'data-label': label }, kids); }
+
+/** Short run id linking to the run, with a copy button for the full id. */
+function runLink(id) {
+  return h('span', { class: 'idcell' },
+    h('a', { href: `#/runs/${enc(id)}`, title: id }, shortId(id)),
+    copyBtn(id, 'Copy run id'));
+}
+
+function table(caption, cols, cls = '') {
+  const thead = h('thead', null, h('tr', null, cols.map((c) => h('th', { scope: 'col', class: c.num ? 'num' : null }, c.num ? c.label : c))));
+  const t = h('table', { class: `rt ${cls}` }, h('caption', { class: 'sr-only' }, caption), thead);
+  return { table: t, thead };
+}
+
+/** Makes a table row navigate to `href` on click (links and buttons keep working). */
+function navRow(tr, href) {
+  tr.classList.add('nav-row');
+  tr.addEventListener('click', (e) => {
+    if (e.target.closest('a,button,input,summary') || String(getSelection())) return;
+    location.hash = href;
+  });
+  return tr;
+}
+
+function errorBox(err, cancelled) {
+  if (!err) return null;
+  const kids = [h('span', { class: 'name' }, err.name), h('span', { class: 'msg' }, err.message)];
+  if (err.stack) kids.push(h('details', null, h('summary', null, 'Stack trace'), h('pre', null, err.stack)));
+  if (err.data !== undefined && err.data !== null) kids.push(h('details', null, h('summary', null, 'Error data'), jsonBlock(err.data)));
+  return h('div', { class: `errbox${cancelled ? ' cancel' : ''}`, role: 'group', 'aria-label': 'Error' }, kids);
+}
+
+/** Header row shared by the views: title with optional crumb / sub line, and actions. */
+function pageHead(title, actions = [], { crumb, sub } = {}) {
+  const h1 = h('h1', { tabindex: '-1' }, title);
+  return {
+    h1,
+    el: h('div', null, crumb && h('div', { class: 'crumb' }, crumb),
+      h('div', { class: 'page-head' }, h('div', { class: 'ph-main' }, h1, sub), h('div', { class: 'actions' }, actions))),
+  };
+}
+
+/**
+ * "Loading …" placeholder text. While refreshes fail it says so instead (see
+ * `refresh`); views replace or hide it once their data arrived.
+ */
+const loadingMsg = (text) => h('span', { class: 'loading-msg', 'data-text': text }, text);
+
+/** Datalist of the workflow names known from stats (input suggestions). */
+function workflowList() {
+  const id = uid('dl');
+  const names = new Set((state.stats?.workflows || []).map((w) => w.workflow));
+  return { id, el: h('datalist', { id }, [...names].sort().map((n) => h('option', { value: n }))) };
+}
+
+// ---- Start run dialog ----
+
+function startRunDialog(defaults = {}) {
+  const wl = workflowList();
+  const wf = h('input', { type: 'text', list: wl.id, maxlength: 256, autocomplete: 'off', value: defaults.workflow || '', autofocus: true });
+  const queue = h('input', { type: 'text', maxlength: 256, autocomplete: 'off', placeholder: 'default', value: defaults.queue || '' });
+  const input = jsonField('Input', { rows: 8 });
+  const idem = h('input', { type: 'text', maxlength: 512, autocomplete: 'off', placeholder: 'optional' });
+  const delay = durationField('Delay', { hint: 'Start no earlier than this from now.' });
+  const timeout = durationField('Timeout', { min: 1, hint: 'Fail the run with RunTimedOut if it has not finished in time.' });
+  const meta = jsonField('Metadata', { rows: 4 });
+  return modal({
+    title: 'Start run',
+    submit: 'Start run',
+    wide: true,
+    body: [
+      wl.el,
+      h('div', { class: 'row2' }, field('Workflow', wf, null, { required: true }), field('Queue', queue)),
+      input.el,
+      h('div', { class: 'row2' }, field('Idempotency key', idem, 'Starting the same key twice returns the existing run.'), delay.el),
+      h('details', { class: 'more' }, h('summary', null, 'More options'), h('div', null, timeout.el, meta.el)),
+    ],
+    onSubmit: async () => {
+      const res = await api('POST', '/v1/runs', { body: {
+        workflow: wf.value.trim(),
+        queue: queue.value.trim() || undefined,
+        input: input.raw,
+        idempotency_key: idem.value.trim() || undefined,
+        delay_ms: delay.ms,
+        timeout_ms: timeout.ms,
+        metadata: meta.raw,
+      } });
+      toast(res.created ? 'Run started' : 'Existing run returned', {
+        kind: 'ok',
+        detail: res.created ? `${res.run.workflow} · ${shortId(res.run.id)}` : 'A run with this idempotency key already exists.',
+      });
+      location.hash = `#/runs/${enc(res.run.id)}`;
+      return res;
+    },
+  });
+}
+
+// ---- View: runs list ----
+
+const FILTER_KEYS = ['status', 'workflow', 'queue', 'schedule_id', 'parent_run_id'];
+
+function RunsView(q) {
+  const f = Object.fromEntries(FILTER_KEYS.map((k) => [k, q.get(k) || '']));
+  let items = [], next = null, loaded = false, gen = 0, chain = Promise.resolve();
+
+  const head = pageHead('Runs', [h('button', { type: 'button', class: 'btn primary', onclick: () => startRunDialog({ workflow: f.workflow, queue: f.queue }) }, icon('plus'), 'Start run')]);
+
+  // Status chips: created once and updated in place so focus survives refreshes.
+  const chipEls = new Map();
+  const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Filter by status' },
+    ['', ...STATUSES].map((st) => {
+      const n = h('span', { class: 'n' });
+      const b = h('button', { type: 'button', class: 'chip', 'data-s': st || null, onclick: () => setFilter('status', st) },
+        st && h('span', { class: 'dot', 'aria-hidden': 'true' }), st || 'All', n);
+      chipEls.set(st, { b, n });
+      return b;
+    }));
+
+  const wfSel = h('select', { onchange: () => setFilter('workflow', wfSel.value) });
+  let wfSig = null;
+  const queueIn = h('input', { type: 'search', placeholder: 'any queue', value: f.queue, autocomplete: 'off', spellcheck: 'false' });
+  queueIn.addEventListener('input', debounce(() => setFilter('queue', queueIn.value.trim()), 350));
+  const jumpIn = h('input', { type: 'search', placeholder: 'Paste a run id', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Run id' });
+  const jump = h('form', { role: 'search', onsubmit: (e) => { e.preventDefault(); const v = jumpIn.value.trim(); if (v) location.hash = `#/runs/${enc(v)}`; } },
+    jumpIn, h('button', { type: 'submit', class: 'btn' }, 'Open'));
+
+  const tags = h('div', { class: 'tags' });
+  const cols = ['Run', 'Workflow', 'Status', { label: 'Attempt', num: true }, 'Created', 'Duration'];
+  const { table: tbl } = table('Runs', cols, 'runs');
+  const tbody = h('tbody');
+  tbl.append(tbody);
+  const empty = h('div', { class: 'empty', hidden: true });
+  const count = h('span', { class: 'muted small', 'aria-live': 'polite' });
+  const more = h('button', { type: 'button', class: 'btn', hidden: true, onclick: () => loadMore() }, 'Load more');
+  const loading = h('div', { class: 'empty' }, loadingMsg('Loading runs…'));
+  const foot = h('div', { class: 'foot', hidden: true }, count, h('span', { style: 'margin-left:auto' }), more);
+
+  const el = h('section', null, head.el,
+    h('div', { class: 'filters' }, chips,
+      h('div', { class: 'fgroup' }, h('label', { for: wfSel.id = uid('f') }, 'Workflow'), wfSel),
+      h('div', { class: 'fgroup' }, h('label', { for: queueIn.id = uid('f') }, 'Queue'), queueIn),
+      h('div', { class: 'fgroup jump' }, h('label', { for: jumpIn.id = uid('f') }, 'Go to run'), jump)),
+    tags,
+    h('div', { class: 'card' }, loading, h('div', { class: 'tw' }, tbl), empty, foot));
+  tbl.hidden = true;
+
+  function hasExtraFilter() { return !!(f.queue || f.schedule_id || f.parent_run_id); }
+
+  function syncHash() {
+    const qs = new URLSearchParams();
+    for (const k of FILTER_KEYS) if (f[k]) qs.set(k, f[k]);
+    const s = qs.toString();
+    history.replaceState(null, '', `#/runs${s ? `?${s}` : ''}`);
+  }
+
+  const setFilter = (k, v) => setFilters({ [k]: v });
+
+  function setFilters(changes) {
+    const changed = Object.entries(changes).filter(([k, v]) => f[k] !== v);
+    if (!changed.length) return;
+    for (const [k, v] of changed) f[k] = v;
+    if (queueIn.value.trim() !== f.queue) queueIn.value = f.queue;
+    syncHash();
+    renderFilters();
+    items = []; next = null; loaded = false;
+    gen++;
+    loading.hidden = false; tbl.hidden = true; empty.hidden = true;
+    enqueue(() => fetchPage(true)).catch(showError);
+  }
+
+  function renderFilters() {
+    const s = state.stats;
+    const wfStats = s && f.workflow ? s.workflows.find((w) => w.workflow === f.workflow) : null;
+    const counts = s ? (f.workflow ? (wfStats ? wfStats.counts : null) : s.runs) : null;
+    for (const [st, { b, n }] of chipEls) {
+      b.setAttribute('aria-pressed', String(f.status === st));
+      // Counts are exact only for the status / workflow filters that stats cover.
+      let c = '';
+      if (!hasExtraFilter()) {
+        if (counts) c = st ? counts[st] : STATUSES.reduce((a, x) => a + counts[x], 0);
+        else if (s && f.workflow) c = 0;
+      }
+      n.textContent = c === '' ? '' : c.toLocaleString();
+    }
+    const names = (s ? s.workflows.map((w) => w.workflow) : []).sort();
+    if (f.workflow && !names.includes(f.workflow)) names.unshift(f.workflow);
+    const sig = names.join('\n');
+    if (sig !== wfSig) {
+      wfSig = sig;
+      wfSel.replaceChildren(h('option', { value: '' }, 'All workflows'), ...names.map((n) => h('option', { value: n }, n)));
+    }
+    wfSel.value = f.workflow;
+    const extra = [['schedule_id', 'Schedule'], ['parent_run_id', 'Parent run']].filter(([k]) => f[k]);
+    tags.hidden = !extra.length;
+    tags.replaceChildren(...extra.map(([k, label]) => h('span', { class: 'tag' }, `${label}: `, h('code', null, k === 'parent_run_id' ? shortId(f[k]) : f[k]),
+      h('button', { type: 'button', class: 'copy', 'aria-label': `Remove ${label.toLowerCase()} filter`, onclick: () => setFilter(k, '') }, icon('x')))));
+  }
+
+  function statusSub(r) {
+    const wake = r.wake_at && Date.parse(r.wake_at);
+    if (r.status === 'pending') return wake && wake > now() ? h('span', { class: 'sub' }, 'starts ', timeEl(r.wake_at)) : h('span', { class: 'sub' }, 'queued');
+    if (r.status === 'suspended') return h('span', { class: 'sub' }, r.wake_at ? ['wakes ', timeEl(r.wake_at)] : 'awaiting signal / child');
+    if (r.status === 'running' && r.worker_id) return h('span', { class: 'sub ellipsis', title: r.worker_id }, r.worker_id);
+    if (r.error) return h('span', { class: 'sub err ellipsis', title: `${r.error.name}: ${r.error.message}` }, r.error.name);
+    return null;
+  }
+
+  function row(r) {
+    const done = TERMINAL.has(r.status);
+    const tr = h('tr', null,
+      td('Run', runLink(r.id)),
+      td('Workflow', h('span', null, h('span', null, r.workflow), r.queue !== 'default' && h('span', { class: 'sub' }, r.queue))),
+      td('Status', h('span', null, badge(r.status), statusSub(r))),
+      h('td', { class: 'num', 'data-label': 'Attempt' }, r.attempt),
+      td('Created', timeEl(r.created_at)),
+      td('Duration', h('span', null, r.started_at ? durEl(r.started_at, done ? r.completed_at : null) : h('span', { class: 'muted' }, 'not started'),
+        h('span', { class: 'sub' }, 'updated ', timeEl(r.updated_at)))));
+    return navRow(tr, `#/runs/${enc(r.id)}`);
+  }
+
+  function render() {
+    loading.hidden = true;
+    reconcile(tbody, items, (r) => r.id, row);
+    tbl.hidden = !items.length;
+    empty.hidden = !!items.length;
+    const filtered = FILTER_KEYS.some((k) => f[k]);
+    empty.replaceChildren(filtered
+      ? h('div', null, h('strong', null, 'No runs match these filters'), h('button', { type: 'button', class: 'btn', onclick: clearFilters }, 'Clear filters'))
+      : h('div', null, h('strong', null, 'No runs yet'), 'Start one here or from a client with the SDK.', h('br'),
+        h('button', { type: 'button', class: 'btn primary', onclick: () => startRunDialog() }, icon('plus'), 'Start run')));
+    more.hidden = !next;
+    foot.hidden = !items.length;
+    count.textContent = items.length ? `${items.length.toLocaleString()} run${items.length === 1 ? '' : 's'} shown${next ? ' · more available' : ''}` : '';
+  }
+
+  const clearFilters = () => setFilters(Object.fromEntries(FILTER_KEYS.map((k) => [k, ''])));
+
+  const query = (extra) => ({ status: f.status, workflow: f.workflow, queue: f.queue, schedule_id: f.schedule_id, parent_run_id: f.parent_run_id, ...extra });
+  // Loads are serialized so a refresh never interleaves with "load more".
+  const enqueue = (fn) => (chain = chain.then(fn, fn));
+
+  /** (Re)loads the head of the list, covering as many rows as are shown (max 500). */
+  async function fetchPage(reset) {
+    const g = gen;
+    const limit = reset ? PAGE : Math.min(500, Math.max(PAGE, items.length));
+    const res = await api('GET', '/v1/runs', { query: query({ limit }) });
+    if (g !== gen) return;
+    if (!reset && items.length > 500 && res.items.length) {
+      // Keep the tail beyond the refreshed window (ids sort by creation time).
+      const last = res.items[res.items.length - 1].id;
+      const fresh = new Set(res.items.map((r) => r.id));
+      items = res.items.concat(items.filter((r) => r.id < last && !fresh.has(r.id)));
+    } else {
+      items = res.items;
+      next = res.next_cursor;
+    }
+    loaded = true;
+    render();
+  }
+
+  function loadMore() {
+    if (!next) return;
+    act(more, () => enqueue(async () => {
+      const g = gen;
+      const res = await api('GET', '/v1/runs', { query: query({ limit: PAGE, cursor: next }) });
+      if (g !== gen) return;
+      const seen = new Set(items.map((r) => r.id));
+      items = items.concat(res.items.filter((r) => !seen.has(r.id)));
+      next = res.next_cursor;
+      render();
+    }));
+  }
+
+  renderFilters();
+  return {
+    el, h1: head.h1, title: 'Runs', nav: 'runs',
+    refresh: () => enqueue(() => fetchPage(!loaded)),
+    onStats: renderFilters,
+  };
+}
+
+// ---- View: run detail ----
+
+const EVENT_COLORS = {
+  'run.created': 'pending', 'run.started': 'running', 'run.suspended': 'suspended', 'run.released': 'pending',
+  'run.lease_expired': 'retrying', 'run.completed': 'completed', 'run.failed': 'failed', 'run.cancelled': 'cancelled',
+  'run.timed_out': 'failed', 'run.retried': 'running', 'step.completed': 'completed', 'step.failed': 'failed',
+  'step.retry_scheduled': 'retrying', 'step.sleeping': 'suspended', 'step.waiting_signal': 'suspended',
+  'step.timed_out': 'timed_out', 'step.child_started': 'suspended', 'signal.received': 'running',
+};
+
+function RunView(id) {
+  let run = null, notFound = false, events = [], nextAfter = null, eventsDone = false;
+  let children = [], childNext = null, lastSteps = [];
+  const expanded = new Set();
+  const sigs = {};
+
+  const titleText = h('span', null, 'Run');
+  const statusSlot = h('span');
+  const btn = (label, onclick, cls = '') => h('button', { type: 'button', class: `btn ${cls}`, onclick: (e) => onclick(e.currentTarget) }, label);
+  const bSignal = btn('Send signal', signalDialog);
+  const bCancel = btn('Cancel', cancelDialog, 'danger');
+  const bRetry = btn('Retry', (b) => act(b, async () => {
+    await api('POST', `/v1/runs/${enc(id)}/retry`);
+    toast('Run re-queued', { kind: 'ok', detail: 'It resumes from its last completed step.' });
+    refreshNow();
+  }));
+  const bDelete = btn('Delete', deleteDialog, 'danger');
+  const head = pageHead([titleText, statusSlot], [bSignal, bRetry, bCancel, bDelete], {
+    crumb: h('a', { href: '#/runs' }, '← Runs'),
+    sub: h('div', { class: 'muted idline' }, h('span', { class: 'mono' }, id), copyBtn(id, 'Copy run id')),
+  });
+
+  const errSlot = h('div');
+  const summary = h('dl', { class: 'kv' });
+  const payloads = h('div', { class: 'grid2' });
+  const stepsBody = h('div');
+  const stepsCount = h('span', { class: 'count' });
+  const childrenCard = h('div', { class: 'card', hidden: true });
+  const tl = h('ol', { class: 'tl' });
+  const eventsMore = h('button', { type: 'button', class: 'btn', onclick: () => act(eventsMore, async () => { await loadEvents(); tickTimes(); }) }, 'Load more events');
+  const eventsEmpty = h('div', { class: 'empty' }, 'No events yet.');
+  const eventsFoot = h('div', { class: 'foot', hidden: true }, eventsMore);
+  const content = h('div', { hidden: true }, head.el, errSlot,
+    h('div', { class: 'card' }, h('h2', null, 'Summary'), summary),
+    payloads,
+    h('div', { class: 'card' }, h('h2', null, 'Steps ', stepsCount), stepsBody),
+    childrenCard,
+    h('div', { class: 'card' }, h('h2', null, 'History'), eventsEmpty, tl, eventsFoot));
+  const placeholder = h('div', { class: 'empty' }, loadingMsg('Loading run…'));
+  const el = h('section', null, placeholder, content);
+
+  function setActions() {
+    const s = run.status, terminal = TERMINAL.has(s);
+    const why = (ok, msg) => (ok ? null : msg);
+    const set = (b, ok, msg) => { b.disabled = !ok; b.title = why(ok, msg) || ''; };
+    set(bSignal, !terminal, 'Signals can only be sent to runs that have not finished');
+    set(bCancel, !terminal, 'Only pending, running or suspended runs can be cancelled');
+    set(bRetry, s === 'failed' || s === 'cancelled', 'Only failed or cancelled runs can be retried');
+    set(bDelete, terminal, 'Only finished runs can be deleted; cancel it first');
+  }
+
+  /** Replaces `node`'s content via `render` only when `data` changed. */
+  function section(name, node, data, render) {
+    const sig = JSON.stringify(data);
+    if (sigs[name] === sig) return;
+    sigs[name] = sig;
+    node.replaceChildren(...[render()].flat().filter(Boolean));
+  }
+
+  function renderSummary() {
+    const r = run, rows = [];
+    const add = (k, ...v) => rows.push(h('div', null, h('dt', null, k), h('dd', null, v)));
+    add('Workflow', h('a', { href: `#/runs?workflow=${enc(r.workflow)}` }, r.workflow));
+    add('Queue', h('code', null, r.queue));
+    add('Attempt', String(r.attempt));
+    // Relative time plus the absolute time underneath.
+    const full = (iso) => [timeEl(iso), iso && h('div', { class: 'muted small' }, fmtAbs(Date.parse(iso)))];
+    add('Created', full(r.created_at));
+    add('Started', full(r.started_at));
+    if (r.completed_at) add('Completed', full(r.completed_at));
+    else add('Updated', full(r.updated_at));
+    add('Duration', durEl(r.started_at, r.completed_at));
+    if (r.status === 'pending' || r.status === 'suspended') add('Wakes', r.wake_at ? timeEl(r.wake_at) : awaited());
+    if (r.timeout_ms != null) add('Timeout', fmtDur(r.timeout_ms), r.deadline_at && h('div', { class: 'muted small' }, 'deadline ', timeEl(r.deadline_at)));
+    add(r.status === 'running' ? 'Worker' : 'Last worker', r.worker_id ? h('code', null, r.worker_id) : h('span', { class: 'muted' }, '—'));
+    if (r.status === 'running') add('Lease expires', timeEl(r.lease_expires_at));
+    if (r.idempotency_key) add('Idempotency key', h('code', null, r.idempotency_key), ' ', copyBtn(r.idempotency_key, 'Copy idempotency key'));
+    if (r.parent_run_id) add('Parent run', runLink(r.parent_run_id), r.parent_step_key && h('div', { class: 'muted small' }, 'via step ', h('code', null, r.parent_step_key)));
+    if (r.schedule_id) add('Schedule', h('a', { href: `#/schedules?id=${enc(r.schedule_id)}` }, r.schedule_id), h('div', { class: 'small' }, h('a', { href: `#/runs?schedule_id=${enc(r.schedule_id)}` }, 'all runs from this schedule')));
+    return rows;
+  }
+
+  /** Open signal / invoke waits without a timeout: what a timer-less suspended run waits for. */
+  const openWaits = () => lastSteps.filter((s) => s.status === 'waiting' && !s.wake_at && (s.kind === 'signal' || s.kind === 'invoke'));
+
+  function awaited() {
+    const waits = openWaits();
+    if (!waits.length) return h('span', { class: 'muted' }, 'on signal or child completion');
+    return waits.map((s) => h('div', null, s.kind === 'signal'
+      ? ['on signal ', h('code', null, s.signal)]
+      : ['after child ', runLink(s.child_run_id)]));
+  }
+
+  function renderPayloads() {
+    const r = run, cards = [jsonCard('Input', r.input)];
+    if (r.status === 'completed' || r.output !== null) cards.push(jsonCard('Output', r.output));
+    if (r.metadata !== null) cards.push(jsonCard('Metadata', r.metadata, false));
+    return cards;
+  }
+
+  function stepDetailLine(s) {
+    const w = s.wake_at;
+    if (s.kind === 'sleep') return s.status === 'waiting' ? ['wakes ', timeEl(w)] : 'slept';
+    if (s.kind === 'signal') {
+      const kids = [h('code', null, s.signal || '?')];
+      if (s.status === 'waiting') kids.push(w ? [' · times out ', timeEl(w)] : ' · no timeout');
+      return kids;
+    }
+    if (s.kind === 'invoke') return s.child_run_id ? ['child ', runLink(s.child_run_id)] : '—';
+    if (s.status === 'retrying') return ['retry ', timeEl(w)];
+    return h('span', { class: 'muted' }, '—');
+  }
+
+  function stepRow(s, i) {
+    const did = uid('sd');
+    const open = expanded.has(s.key);
+    const detail = h('tr', { class: 'detail', id: did, hidden: !open }, h('td', { colspan: 7 }, stepDetail(s)));
+    const toggle = h('button', { type: 'button', class: 'linkbtn mono', 'aria-expanded': String(open), 'aria-controls': did, title: 'Show output / error' }, s.key);
+    toggle.addEventListener('click', () => {
+      const o = toggle.getAttribute('aria-expanded') !== 'true';
+      toggle.setAttribute('aria-expanded', String(o));
+      detail.hidden = !o;
+      if (o) expanded.add(s.key); else expanded.delete(s.key);
+    });
+    const tr = h('tr', null,
+      h('td', { class: 'num muted', 'data-label': '#' }, i + 1),
+      td('Key', toggle),
+      td('Kind', h('code', null, s.kind)),
+      td('Status', h('span', null, badge(s.status), s.error && s.status !== 'completed' && h('span', { class: 'sub err ellipsis', title: s.error.message }, s.error.name))),
+      h('td', { class: 'num', 'data-label': 'Attempts' }, s.kind === 'run' ? s.attempts : '—'),
+      td('Details', h('span', null, stepDetailLine(s))),
+      // `run` steps are only recorded once they finish, so only waits have a meaningful duration.
+      td('Updated', s.completed_at && s.kind !== 'run'
+        ? h('span', null, timeEl(s.completed_at), h('span', { class: 'sub' }, 'waited ', fmtDur(Date.parse(s.completed_at) - Date.parse(s.created_at))))
+        : timeEl(s.completed_at || s.updated_at)));
+    tr.addEventListener('click', (e) => { if (!e.target.closest('a,button') && !String(getSelection())) toggle.click(); });
+    tr.classList.add('nav-row');
+    return h('tbody', { class: 'step' }, tr, detail);
+  }
+
+  function stepDetail(s) {
+    const kids = [];
+    if (s.error) kids.push(errorBox(s.error, s.status === 'timed_out'));
+    // Sleep steps always complete with `null`; there is nothing to show for them.
+    if (s.output !== null || (s.status === 'completed' && s.kind !== 'sleep')) kids.push(h('div', { class: 'small muted', style: 'margin-bottom:4px' }, 'Output'), jsonBlock(s.output));
+    kids.push(h('p', { class: 'small muted', style: 'margin:8px 0 0' },
+      `created ${fmtAbs(Date.parse(s.created_at))}`,
+      s.completed_at ? ` · completed ${fmtAbs(Date.parse(s.completed_at))}` : '',
+      s.wake_at ? ` · wake ${fmtAbs(Date.parse(s.wake_at))}` : ''));
+    return kids;
+  }
+
+  let stepsTable = null;
+  function renderSteps(steps) {
+    stepsCount.textContent = String(steps.length);
+    if (!steps.length) {
+      stepsTable = null;
+      stepsBody.replaceChildren(h('div', { class: 'empty' }, TERMINAL.has(run.status) ? 'This run recorded no steps.' : 'No steps recorded yet.'));
+      return;
+    }
+    if (!stepsTable) {
+      stepsTable = table('Steps', [{ label: '#', num: true }, 'Key', 'Kind', 'Status', { label: 'Attempts', num: true }, 'Details', 'Updated'], 'steps');
+      stepsBody.replaceChildren(h('div', { class: 'tw' }, stepsTable.table));
+    }
+    const indexed = steps.map((s, i) => ({ ...s, $i: i }));
+    reconcile(stepsTable.table, indexed, (s) => s.key, (s) => stepRow(s, s.$i), stepsTable.thead);
+  }
+
+  function renderChildren() {
+    childrenCard.hidden = !children.length;
+    if (!children.length) return;
+    const { table: t } = table('Child runs', ['Run', 'Workflow', 'Step', 'Status', 'Created']);
+    t.append(h('tbody', null, children.map((r) => navRow(h('tr', null,
+      td('Run', runLink(r.id)), td('Workflow', r.workflow), td('Step', r.parent_step_key ? h('code', null, r.parent_step_key) : '—'),
+      td('Status', badge(r.status)), td('Created', timeEl(r.created_at))), `#/runs/${enc(r.id)}`))));
+    const moreBtn = childNext && h('button', { type: 'button', class: 'btn', onclick: () => act(moreBtn, loadMoreChildren) }, 'Load more');
+    childrenCard.replaceChildren(h('h2', null, 'Child runs ', h('span', { class: 'count' }, `${children.length}${childNext ? '+' : ''}`),
+      h('a', { class: 'right small', href: `#/runs?parent_run_id=${enc(id)}` }, 'Open as list')),
+    h('div', { class: 'tw' }, t), h('div', { class: 'foot' }, moreBtn));
+  }
+
+  async function loadMoreChildren() {
+    const res = await api('GET', '/v1/runs', { query: { parent_run_id: id, limit: 100, cursor: childNext } });
+    const seen = new Set(children.map((c) => c.id));
+    children = children.concat(res.items.filter((c) => !seen.has(c.id)));
+    childNext = res.next_cursor;
+    sigs.children = null;
+    renderChildren();
+  }
+
+  function eventItem(ev, t0) {
+    const at = Date.parse(ev.at);
+    return h('li', { class: 'ev', 'data-s': EVENT_COLORS[ev.type] || 'pending' },
+      h('span', { class: 'ev-dot', 'aria-hidden': 'true' }),
+      h('div', { class: 'ev-head' },
+        h('span', { class: 'ev-type' }, ev.type),
+        ev.step_key && h('code', { class: 'tag' }, ev.step_key),
+        h('span', { class: 'ev-time', title: fmtAbs(at) }, `+${fmtDur(at - t0)} · ${fmtClock(ev.at)}`)),
+      ev.data !== null && ev.data !== undefined && jsonInline(ev.data));
+  }
+
+  async function loadEvents() {
+    const after = events.length ? events[events.length - 1].id : undefined;
+    const res = await api('GET', `/v1/runs/${enc(id)}/events`, { query: { after, limit: 200 } });
+    const t0 = Date.parse(run.created_at);
+    const seen = events.length ? events[events.length - 1].id : -Infinity;
+    const fresh = res.items.filter((e) => e.id > seen);
+    events = events.concat(fresh);
+    tl.append(...fresh.map((e) => eventItem(e, t0)));
+    nextAfter = res.next_after;
+    eventsDone = nextAfter == null;
+    eventsFoot.hidden = eventsDone;
+    eventsEmpty.hidden = events.length > 0;
+  }
+
+  async function refreshAll() {
+    let r;
+    try {
+      r = await api('GET', `/v1/runs/${enc(id)}`);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) { showNotFound(); return; }
+      throw e;
+    }
+    run = r;
+    const [steps, kids] = await Promise.all([
+      api('GET', `/v1/runs/${enc(id)}/steps`),
+      api('GET', '/v1/runs', { query: { parent_run_id: id, limit: Math.max(100, Math.min(500, children.length)) } }),
+      // Only follow the tail automatically; older pages are loaded on demand.
+      eventsDone || !events.length ? loadEvents() : null,
+    ]);
+    notFound = false;
+    placeholder.hidden = true;
+    content.hidden = false;
+    titleText.textContent = r.workflow;
+    section('status', statusSlot, r.status, () => badge(r.status, 'lg'));
+    section('err', errSlot, r.error, () => errorBox(r.error, r.status === 'cancelled'));
+    lastSteps = steps.items;
+    section('summary', summary, [r, openWaits()], renderSummary);
+    section('payloads', payloads, [r.input, r.output, r.metadata, r.status], renderPayloads);
+    if (sigs.steps !== JSON.stringify(lastSteps)) { sigs.steps = JSON.stringify(lastSteps); renderSteps(lastSteps); }
+    // The children request covers every row loaded so far (up to 500), so it replaces them.
+    children = kids.items;
+    childNext = kids.next_cursor;
+    if (sigs.children !== JSON.stringify(children)) { sigs.children = JSON.stringify(children); renderChildren(); }
+    setActions();
+    document.title = `${r.workflow} ${shortId(id)} · chibitempo`;
+  }
+
+  function showNotFound() {
+    if (notFound) return;
+    notFound = true;
+    content.hidden = true;
+    placeholder.hidden = false;
+    placeholder.replaceChildren(h('strong', null, 'Run not found'), h('span', { class: 'mono' }, id), h('br'),
+      h('a', { class: 'btn', href: '#/runs', style: 'margin-top:12px' }, 'Back to runs'));
+  }
+
+  function signalDialog() {
+    const name = h('input', { type: 'text', maxlength: 256, autocomplete: 'off', autofocus: true });
+    const waiting = [...new Set(lastSteps.filter((s) => s.kind === 'signal' && s.status === 'waiting').map((s) => s.signal))];
+    if (waiting.length === 1) name.value = waiting[0];
+    const payload = jsonField('Payload', { rows: 6 });
+    const idem = h('input', { type: 'text', maxlength: 512, autocomplete: 'off', placeholder: 'optional' });
+    modal({
+      title: 'Send signal',
+      submit: 'Send',
+      body: [
+        field('Signal name', name, waiting.length ? `Currently awaited: ${waiting.join(', ')}` : 'Buffered until the workflow waits for it.', { required: true }),
+        payload.el,
+        field('Idempotency key', idem, 'Sending the same key again to this run is ignored.'),
+      ],
+      onSubmit: async () => {
+        const res = await api('POST', `/v1/runs/${enc(id)}/signals`, { body: { name: name.value.trim(), payload: payload.raw, idempotency_key: idem.value.trim() || undefined } });
+        toast(res.duplicate ? 'Duplicate signal ignored' : 'Signal sent', {
+          kind: 'ok',
+          detail: res.delivered_to_step ? `Delivered to step ${res.delivered_to_step}` : 'Buffered until the workflow waits for it.',
+        });
+        refreshNow();
+      },
+    });
+  }
+
+  function cancelDialog() {
+    const reason = h('textarea', { rows: 3, maxlength: 2000, placeholder: 'optional' });
+    modal({
+      title: 'Cancel run?',
+      submit: 'Cancel run',
+      danger: true,
+      body: [
+        h('p', { style: 'margin:0' }, 'The run and all of its unfinished child runs will be cancelled. A worker executing it is told to stop.'),
+        field('Reason', reason, 'Stored as the run’s error message.'),
+      ],
+      onSubmit: async () => {
+        const r = reason.value.trim();
+        await api('POST', `/v1/runs/${enc(id)}/cancel`, { body: r ? { reason: r } : {} });
+        toast('Run cancelled', { kind: 'ok' });
+        refreshNow();
+      },
+    });
+  }
+
+  async function deleteDialog() {
+    const ok = await confirmDialog({ title: 'Delete run?', message: 'This permanently deletes the run with its steps, signals and history.', confirm: 'Delete run' });
+    if (!ok) return;
+    await act(bDelete, async () => {
+      await api('DELETE', `/v1/runs/${enc(id)}`);
+      toast('Run deleted', { kind: 'ok' });
+      location.hash = '#/runs';
+    });
+  }
+
+  return { el, h1: head.h1, title: `Run ${shortId(id)}`, nav: 'runs', refresh: refreshAll };
+}
+
+// ---- View: schedules ----
+
+function scheduleDialog(existing) {
+  const s = existing || {};
+  const wl = workflowList();
+  const tzId = uid('dl');
+  let zones = [];
+  try { zones = Intl.supportedValuesOf('timeZone'); } catch { /* older browsers */ }
+  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const idIn = h('input', { type: 'text', pattern: '[A-Za-z0-9._:\\-]{1,128}', maxlength: 128, autocomplete: 'off', value: s.id || '', readonly: !!existing, autofocus: !existing });
+  const cron = h('input', { type: 'text', class: 'mono', autocomplete: 'off', spellcheck: 'false', value: s.cron || '', placeholder: '0 3 * * *', autofocus: !!existing });
+  const tz = h('input', { type: 'text', list: tzId, autocomplete: 'off', value: s.timezone || 'UTC' });
+  const wf = h('input', { type: 'text', list: wl.id, maxlength: 256, autocomplete: 'off', value: s.workflow || '' });
+  const queue = h('input', { type: 'text', maxlength: 256, autocomplete: 'off', placeholder: 'default', value: s.queue && s.queue !== 'default' ? s.queue : '' });
+  const input = jsonField('Input', { value: s.input, rows: 5 });
+  const meta = jsonField('Metadata', { value: s.metadata, rows: 3 });
+  const timeout = durationField('Run timeout', { min: 1, value: s.timeout_ms ? durStr(s.timeout_ms) : '' });
+  const catchup = durationField('Catch-up window', { value: durStr(s.catchup_window_ms ?? 864e5), hint: 'Fire once after downtime if the missed time is at most this old.' });
+  const overlap = h('select', null,
+    h('option', { value: 'skip' }, 'skip — if the last run is unfinished'),
+    h('option', { value: 'allow' }, 'allow — always start a run'));
+  overlap.value = s.overlap_policy || 'skip';
+  const paused = h('input', { type: 'checkbox', checked: !!s.paused });
+  return modal({
+    title: existing ? `Edit schedule ${s.id}` : 'New schedule',
+    submit: existing ? 'Save' : 'Create',
+    wide: true,
+    body: [
+      wl.el, h('datalist', { id: tzId }, [...new Set(['UTC', localTz, ...zones])].map((z) => h('option', { value: z }))),
+      h('div', { class: 'row2' },
+        field('Schedule id', idIn, existing ? null : 'Letters, digits and . _ : -', { required: true }),
+        field('Workflow', wf, null, { required: true })),
+      h('div', { class: 'row2' },
+        field('Cron', cron, '5 fields (min hour day month weekday), 6 with seconds, or @hourly, @daily, @weekly…', { required: true }),
+        field('Time zone', tz, 'IANA name, e.g. Asia/Tokyo')),
+      input.el,
+      h('div', { class: 'row2' }, field('Queue', queue), field('Overlap policy', overlap)),
+      h('details', { class: 'more', open: !!(s.timeout_ms || (s.metadata !== undefined && s.metadata !== null)) }, h('summary', null, 'More options'),
+        h('div', null, h('div', { class: 'row2' }, timeout.el, catchup.el), meta.el)),
+      h('label', { class: 'check' }, paused, 'Paused'),
+    ],
+    onSubmit: async () => {
+      const id = idIn.value.trim();
+      const res = await api('PUT', `/v1/schedules/${enc(id)}`, { body: {
+        cron: cron.value.trim(),
+        timezone: tz.value.trim() || undefined,
+        workflow: wf.value.trim(),
+        queue: queue.value.trim() || undefined,
+        input: input.raw,
+        timeout_ms: timeout.ms,
+        metadata: meta.raw,
+        overlap_policy: overlap.value,
+        catchup_window_ms: catchup.ms ?? undefined,
+        paused: paused.checked,
+      } });
+      toast(existing ? 'Schedule saved' : 'Schedule created', { kind: 'ok', detail: res.next_fire_at ? `Next fire ${fmtAbs(Date.parse(res.next_fire_at))}` : 'Paused' });
+      refreshNow();
+      return res;
+    },
+  });
+}
+
+function SchedulesView(q) {
+  const focusId = q.get('id');
+  let scrolled = false, list = null;
+  const head = pageHead('Schedules', [h('button', { type: 'button', class: 'btn primary', onclick: () => scheduleDialog() }, icon('plus'), 'New schedule')]);
+  const cols = ['Schedule', 'Cron', 'State', 'Next fire', 'Last fire', 'Last run', 'Overlap', 'Actions'];
+  const { table: tbl } = table('Schedules', cols, 'schedules');
+  const tbody = h('tbody');
+  tbl.append(tbody);
+  const empty = h('div', { class: 'empty' }, loadingMsg('Loading schedules…'));
+  const el = h('section', null, head.el, h('div', { class: 'card' }, h('div', { class: 'tw' }, tbl), empty));
+  tbl.hidden = true;
+
+  const post = (b, s, what, msg) => act(b, async () => {
+    const res = await api('POST', `/v1/schedules/${enc(s.id)}/${what}`);
+    if (what === 'trigger') {
+      toast('Run started', { kind: 'ok', detail: h('a', { href: `#/runs/${enc(res.run.id)}` }, `View ${res.run.workflow} ${shortId(res.run.id)}`) });
+    } else {
+      toast(msg, { kind: 'ok' });
+    }
+    refreshNow();
+  });
+
+  async function remove(b, s) {
+    if (!await confirmDialog({ title: 'Delete schedule?', message: `Schedule “${s.id}” will stop firing. Runs it already started are kept.`, confirm: 'Delete schedule' })) return;
+    await act(b, async () => {
+      await api('DELETE', `/v1/schedules/${enc(s.id)}`);
+      toast('Schedule deleted', { kind: 'ok' });
+      refreshNow();
+    });
+  }
+
+  function row(s) {
+    const b = (label, fn, cls = '') => h('button', { type: 'button', class: `btn sm ${cls}`, onclick: (e) => fn(e.currentTarget) }, label);
+    const tr = h('tr', { id: `sched-${s.id}`, class: s.id === focusId ? 'hl' : null },
+      td('Schedule', h('span', null, h('strong', null, s.id), h('span', { class: 'sub' }, s.workflow, s.queue !== 'default' ? ` · ${s.queue}` : '', ' · ',
+        h('a', { href: `#/runs?schedule_id=${enc(s.id)}` }, 'runs')))),
+      td('Cron', h('span', null, h('code', null, s.cron), h('span', { class: 'sub' }, s.timezone))),
+      td('State', badge(s.paused ? 'paused' : 'active')),
+      td('Next fire', s.paused ? h('span', { class: 'muted' }, '—') : timeEl(s.next_fire_at)),
+      td('Last fire', timeEl(s.last_fire_at)),
+      td('Last run', s.last_run_id ? runLink(s.last_run_id) : h('span', { class: 'muted' }, '—')),
+      td('Overlap', h('span', null, s.overlap_policy, h('span', { class: 'sub' }, `catch-up ${durStr(s.catchup_window_ms)}`))),
+      td('', h('div', { class: 'acts' },
+        s.paused ? b('Resume', (x) => post(x, s, 'resume', 'Schedule resumed')) : b('Pause', (x) => post(x, s, 'pause', 'Schedule paused')),
+        b('Trigger', (x) => post(x, s, 'trigger')),
+        b('Edit', () => scheduleDialog(s)),
+        b('Delete', (x) => remove(x, s), 'danger'))));
+    return tr;
+  }
+
+  async function refreshList() {
+    const res = await api('GET', '/v1/schedules');
+    list = res.items;
+    reconcile(tbody, list, (s) => s.id, row);
+    tbl.hidden = !list.length;
+    empty.hidden = !!list.length;
+    empty.replaceChildren(h('strong', null, 'No schedules'), 'Create one here or declare it in a worker with defineWorkflow({ schedules }).', h('br'),
+      h('button', { type: 'button', class: 'btn primary', onclick: () => scheduleDialog() }, icon('plus'), 'New schedule'));
+    if (focusId && !scrolled) {
+      scrolled = true;
+      const tr = document.getElementById(`sched-${focusId}`);
+      if (tr) tr.scrollIntoView({ block: 'center' });
+      else toast('Schedule not found', { kind: 'error', detail: focusId });
+    }
+  }
+
+  return { el, h1: head.h1, title: 'Schedules', nav: 'schedules', refresh: refreshList };
+}
+
+// ---- View: workers ----
+
+function WorkersView() {
+  const head = pageHead('Workers');
+  const cols = ['Worker', 'Queue', 'Workflows', { label: 'Active leases', num: true }, 'First seen', 'Last seen'];
+  const { table: tbl } = table('Workers', cols, 'workers');
+  const tbody = h('tbody');
+  tbl.append(tbody);
+  const empty = h('div', { class: 'empty' }, loadingMsg('Loading workers…'));
+  const note = h('p', { class: 'muted small' }, 'Workers are tracked in memory and listed while they polled or heartbeated within the last 5 minutes.');
+  const el = h('section', null, head.el, h('div', { class: 'card' }, h('div', { class: 'tw' }, tbl), empty), note);
+  tbl.hidden = true;
+
+  function row(w) {
+    const stale = now() - Date.parse(w.last_seen_at) > 60e3;
+    return h('tr', null,
+      td('Worker', h('span', null, h('code', null, w.worker_id), stale && h('span', { class: 'sub' }, 'not seen for over a minute'))),
+      td('Queue', h('code', null, w.queue)),
+      td('Workflows', h('span', { class: 'wfs' }, w.workflows.map((n) => h('a', { class: 'tag', href: `#/runs?workflow=${enc(n)}` }, n)))),
+      h('td', { class: 'num', 'data-label': 'Active leases' }, w.active_leases),
+      td('First seen', timeEl(w.first_seen_at)),
+      td('Last seen', timeEl(w.last_seen_at)));
+  }
+
+  async function refreshList() {
+    const res = await api('GET', '/v1/workers');
+    reconcile(tbody, res.items, (w) => w.worker_id, row);
+    tbl.hidden = !res.items.length;
+    empty.hidden = !!res.items.length;
+    empty.replaceChildren(h('strong', null, 'No active workers'), 'Start a worker with the TypeScript SDK: new Worker({ client, workflows }).run()');
+  }
+
+  return { el, h1: head.h1, title: 'Workers', nav: 'workers', refresh: refreshList };
+}
+
+// ---- Router ----
+
+const ROUTES = [
+  [/^\/runs\/([^/]+)$/, (m) => RunView(decodeURIComponent(m[1]))],
+  [/^\/runs$/, (m, q) => RunsView(q)],
+  [/^\/schedules$/, (m, q) => SchedulesView(q)],
+  [/^\/workers$/, () => WorkersView()],
+];
+
+let current = null;
+
+function route() {
+  const raw = location.hash.slice(1);
+  if (raw && !raw.startsWith('/')) return; // in-page anchors
+  const [path, qs = ''] = (raw || '/runs').split('?');
+  for (const [re, make] of ROUTES) {
+    const m = path.match(re);
+    if (!m) continue;
+    const view = make(m, new URLSearchParams(qs));
+    const first = !current;
+    current = { view };
+    $main.replaceChildren(view.el);
+    document.title = `${view.title} · chibitempo`;
+    for (const a of document.querySelectorAll('[data-nav]')) {
+      if (a.dataset.nav === view.nav) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    }
+    if (!first) { view.h1.focus({ preventScroll: true }); scrollTo(0, 0); }
+    refreshNow();
+    return;
+  }
+  location.replace('#/runs');
+}
+
+document.getElementById('skip').addEventListener('click', (e) => { e.preventDefault(); $main.focus(); });
+addEventListener('hashchange', route);
+route();
+})();
+</script>
+</body>
+</html>
