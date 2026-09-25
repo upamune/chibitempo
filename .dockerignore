@@ -1,7 +1,7 @@
-target
-sdk
-**/node_modules
-*.db
-*.db-wal
-*.db-shm
-.git
+# Allow-list: the image is built from these paths only. Keeps the build context
+# small and secrets / local databases out of it.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!ui/

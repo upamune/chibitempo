@@ -2,9 +2,11 @@
 
 CARGO ?= cargo
 SDK_DIR := sdk/typescript
-MUSL_TARGET := x86_64-unknown-linux-musl
+STATIC_TARGET := x86_64-unknown-linux-gnu
+IMAGE ?= chibitempo:dev
+VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 
-.PHONY: help build release static test lint fmt openapi sdk sdk-test e2e check run clean
+.PHONY: help build release static docker docker-run test lint fmt openapi sdk sdk-test e2e check run clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-10s %s\n", $$1, $$2}'
@@ -15,10 +17,23 @@ build: ## Debug build of the server
 release: ## Optimized build (target/release/chibitempo)
 	$(CARGO) build --release
 
-static: ## Fully static musl build (needs musl-tools and `rustup target add x86_64-unknown-linux-musl`)
-	@! command -v rustup >/dev/null || rustup target list --installed | grep -qx '$(MUSL_TARGET)' || { echo "missing Rust target: run 'rustup target add $(MUSL_TARGET)'" >&2; exit 1; }
-	$(CARGO) build --release --target $(MUSL_TARGET)
-	@ls -l target/$(MUSL_TARGET)/release/chibitempo
+static: ## Fully static binary (static glibc; runs on any x86_64 Linux)
+	RUSTFLAGS='-C target-feature=+crt-static' $(CARGO) build --release --target $(STATIC_TARGET)
+	@ls -l target/$(STATIC_TARGET)/release/chibitempo
+
+docker: ## Build the Docker image (IMAGE=chibitempo:dev)
+	docker build \
+	  --build-arg VERSION=$(VERSION) \
+	  --build-arg REVISION=$$(git rev-parse HEAD 2>/dev/null || echo unknown) \
+	  --build-arg CREATED=$$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+	  -t $(IMAGE) .
+
+docker-run: ## Run the image hardened on 127.0.0.1:7777 (needs CHIBITEMPO_AUTH_TOKEN)
+	@test -n "$$CHIBITEMPO_AUTH_TOKEN" || { echo "set CHIBITEMPO_AUTH_TOKEN" >&2; exit 1; }
+	docker run --rm -it --name chibitempo \
+	  --read-only --cap-drop ALL --security-opt no-new-privileges \
+	  -p 127.0.0.1:7777:7777 -v chibitempo:/data \
+	  -e CHIBITEMPO_AUTH_TOKEN $(IMAGE)
 
 test: ## Rust tests
 	$(CARGO) test

@@ -21,14 +21,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
         with:
           toolchain: stable
-          targets: x86_64-unknown-linux-musl
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      # Embeds the dependency list so scanners can audit the released binary.
+      - run: cargo install --locked cargo-auditable --version 0.7.6
+      - name: Build (static glibc, see Dockerfile)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo auditable build --release --locked --target x86_64-unknown-linux-gnu
+          bin=target/x86_64-unknown-linux-gnu/release/chibitempo
+          if readelf --program-headers "$bin" | grep -q INTERP || readelf --dynamic "$bin" | grep -q NEEDED; then
+            echo "not statically linked" >&2
+            exit 1
+          fi
       - name: Package
         run: |
-          name="chibitempo-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl"
+          name="chibitempo-${GITHUB_REF_NAME}-x86_64-linux-static"
           mkdir -p "dist/$name"
-          cp target/x86_64-unknown-linux-musl/release/chibitempo README.md openapi.json "dist/$name/"
+          cp target/x86_64-unknown-linux-gnu/release/chibitempo README.md openapi.json "dist/$name/"
           cp -r deploy "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

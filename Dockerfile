@@ -1,39 +1,111 @@
 # syntax=docker/dockerfile:1
-# Fully static (musl) build of the server in a scratch-sized image.
+#
+# chibitempo server image: one statically linked binary on an empty base.
+#
+#   docker build -t chibitempo .
+#   docker run -d --name chibitempo -p 127.0.0.1:7777:7777 -v chibitempo:/data \
+#     --read-only --cap-drop ALL --security-opt no-new-privileges \
+#     -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo
+#
+# Runtime contents: /usr/local/bin/chibitempo, /etc/passwd + /etc/group (for
+# the unprivileged user 65532), an empty /data volume. No shell, no libc files,
+# no package manager. The time zone database used by cron schedules is
+# compiled into the binary. The only writable path is /data, so the container
+# runs fine with --read-only.
 #
 # The image listens on 0.0.0.0 and therefore refuses to start without an auth
-# token (anyone who can reach the port would control the server):
+# token (anyone who can reach the port would control the server). Pass
+# CHIBITEMPO_AUTH_TOKEN, or mount a token file and set
+# CHIBITEMPO_AUTH_TOKEN_FILE. CHIBITEMPO_INSECURE_NO_AUTH=true runs it without
+# one; only do that on a network nobody else can reach.
 #
-#   docker run -p 127.0.0.1:7777:7777 -v chibitempo:/data \
-#     -e CHIBITEMPO_AUTH_TOKEN=... chibitempo
-#
-# or mount a token file and set CHIBITEMPO_AUTH_TOKEN_FILE. Setting
-# CHIBITEMPO_INSECURE_NO_AUTH=true runs it without one; only do that on a
-# network nobody else can reach.
-#
-# Restore a backup with the container stopped (never copy it over the file):
-#
+# Back up while running:
+#   docker exec chibitempo chibitempo backup --db /data/chibitempo.db /data/backup.db
+# Restore with the container stopped (never copy a file over the database):
 #   docker run --rm -v chibitempo:/data -v "$PWD":/backup chibitempo \
-#     restore /backup/chibitempo-backup.db
+#     restore --db /data/chibitempo.db /backup/backup.db
 
-# The builder is pinned by digest (tag kept for readability) so that a
-# re-pushed tag cannot change what gets built; bump both together.
-FROM rust:1-alpine@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f AS build
-RUN apk add --no-cache musl-dev
+# Builder: Debian + Rust, pinned by digest so that a re-pushed tag cannot
+# change what gets built (bump tag and digest together; Renovate/Dependabot
+# can do it). Override with --build-arg RUST_IMAGE=... (e.g. a registry mirror).
+ARG RUST_IMAGE=docker.io/library/rust:1.94-slim-trixie@sha256:cf09adf8c3ebaba10779e5c23ff7fe4df4cccdab8a91f199b0c142c53fef3e1a
+
+FROM ${RUST_IMAGE} AS build
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+# cargo-auditable embeds the dependency list into the binary, so image
+# scanners (Trivy, Grype, Syft) can report vulnerable crates in it.
+ARG CARGO_AUDITABLE_VERSION=0.7.6
+RUN cargo install --locked --quiet cargo-auditable --version "${CARGO_AUDITABLE_VERSION}"
+
+# Static glibc rather than musl: the program never needs NSS (no DNS lookups,
+# no user database), which is the one thing a static glibc cannot do, and
+# glibc's allocator and string routines give about 1.8x the throughput of musl
+# in tests/bench.rs. RUSTFLAGS only reach the target artifacts because
+# --target is given explicitly (proc macros stay dynamic).
+ARG TARGETARCH
+ENV CARGO_TERM_COLOR=never \
+    CARGO_NET_RETRY=10 \
+    RUSTFLAGS="-C target-feature=+crt-static"
 WORKDIR /src
+RUN case "${TARGETARCH:-amd64}" in \
+      amd64) echo x86_64-unknown-linux-gnu ;; \
+      arm64) echo aarch64-unknown-linux-gnu ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac > /rust-target
+
+# Dependencies first, in their own layer: rebuilt only when Cargo.toml or
+# Cargo.lock change, not on every source edit.
 COPY Cargo.toml Cargo.lock ./
+RUN mkdir src \
+ && echo 'fn main() {}' > src/main.rs \
+ && : > src/lib.rs \
+ && cargo auditable build --release --locked --target "$(cat /rust-target)" \
+ && rm -rf src
+
 COPY src ./src
 COPY ui ./ui
-RUN cargo build --release --locked && mkdir -p /data
+RUN target="$(cat /rust-target)" \
+ # The placeholder crate above left fresh-looking artifacts behind.
+ && cargo clean --release --target "${target}" --package chibitempo \
+ && cargo auditable build --release --locked --target "${target}" \
+ && bin="target/${target}/release/chibitempo" \
+ # Refuse to ship a binary that needs a dynamic loader or shared libraries.
+ && if readelf --program-headers "${bin}" | grep -q INTERP \
+       || readelf --dynamic "${bin}" | grep -q NEEDED; then \
+      echo "chibitempo is not statically linked" >&2; exit 1; \
+    fi \
+ && "${bin}" --version \
+ && install -D -m 0755 "${bin}" /rootfs/usr/local/bin/chibitempo \
+ && install -d -m 0700 -o 65532 -g 65532 /rootfs/data \
+ && install -d -m 0755 /rootfs/etc \
+ && echo 'chibitempo:x:65532:65532:chibitempo:/data:/sbin/nologin' > /rootfs/etc/passwd \
+ && echo 'chibitempo:x:65532:' > /rootfs/etc/group
 
 FROM scratch
-COPY --from=build /src/target/release/chibitempo /chibitempo
-COPY --from=build --chown=65532:65532 /data /data
+
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG CREATED
+LABEL org.opencontainers.image.title="chibitempo" \
+      org.opencontainers.image.description="A tiny, single-node durable execution engine backed by SQLite" \
+      org.opencontainers.image.source="https://github.com/upamune/chibitempo" \
+      org.opencontainers.image.documentation="https://github.com/upamune/chibitempo#readme" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"
+
+COPY --from=build /rootfs/ /
+
 ENV CHIBITEMPO_LISTEN=0.0.0.0:7777 \
     CHIBITEMPO_DB=/data/chibitempo.db
+USER 65532:65532
+WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 7777
-USER 65532:65532
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s CMD ["/chibitempo", "healthcheck"]
-ENTRYPOINT ["/chibitempo"]
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/chibitempo", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/chibitempo"]
 CMD ["serve"]

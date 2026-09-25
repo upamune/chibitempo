@@ -71,9 +71,8 @@ export const nightlyBackup = defineWorkflow({
 ```sh
 # ビルド(Rust 1.89 以降)
 cargo build --release
-# あるいは完全静的リンク版(どの Linux でも動く単一バイナリ)
-rustup target add x86_64-unknown-linux-musl && sudo apt install musl-tools
-make static   # => target/x86_64-unknown-linux-musl/release/chibitempo
+# あるいは完全静的リンク版(どの x86_64 Linux でも動く単一バイナリ。追加のツールは不要)
+make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
 
 ./target/release/chibitempo serve --db ./chibitempo.db
 # => listening on 127.0.0.1:7777
@@ -251,13 +250,56 @@ TypeScript のワーカーを systemd で動かすためのテンプレートは
 ### Docker
 
 ```sh
-docker build -t chibitempo .
-docker run -d --name chibitempo -p 127.0.0.1:7777:7777 -v chibitempo-data:/data \
-  -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo
+make docker   # または docker build -t chibitempo:dev .
+
+docker run -d --name chibitempo --restart unless-stopped \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -p 127.0.0.1:7777:7777 -v chibitempo:/data \
+  -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo:dev
 ```
 
-`scratch` ベースの静的バイナリだけのイメージで、非 root で動き、`HEALTHCHECK` 付きです。コンテナ内では `0.0.0.0` で待ち受けるため、
-トークン(`CHIBITEMPO_AUTH_TOKEN`)の指定が必須です(意図的に認証無しで動かす場合は `CHIBITEMPO_INSECURE_NO_AUTH=true`)。
+Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compose.yaml) にあります(トークンは secret ファイルで渡し、
+読み取り専用のルートファイルシステム、全 capability の削除、`no-new-privileges`、メモリと PID の上限を設定済み)。
+
+イメージの中身は静的リンクされたバイナリ 1 つだけです。
+
+| | |
+|---|---|
+| ベース | `scratch`(シェル、libc、パッケージマネージャー無し) |
+| サイズ | 圧縮 約 4 MB / 展開 約 14 MB |
+| メモリ | アイドル時 約 4 MiB |
+| ユーザー | 非 root(UID/GID 65532)。書き込めるのは `/data` だけなので `--read-only` で動く |
+| ヘルスチェック | `HEALTHCHECK`(`chibitempo healthcheck` が `/readyz` を確認) |
+| 脆弱性スキャン | バイナリに [cargo-auditable](https://github.com/rust-secure-code/cargo-auditable) で依存 crate の一覧を埋め込んでいるので、Trivy / Grype / Syft が中身の crate を検査できる |
+| 再現性 | ビルド用イメージはダイジェストで固定、`Cargo.lock` を使う `--locked` ビルド |
+
+- バイナリは musl ではなく **glibc の静的リンク**です。このプログラムは NSS(DNS や /etc/passwd の参照)を使わないので静的 glibc でも問題が無く、
+  musl より約 1.8 倍のスループットが出ます(`tests/bench.rs` で計測)。
+- コンテナ内では `0.0.0.0` で待ち受けるため、トークン(`CHIBITEMPO_AUTH_TOKEN` または `CHIBITEMPO_AUTH_TOKEN_FILE`)の指定が必須です。
+  指定しないと起動を拒否します(意図的に認証無しで動かす場合は `CHIBITEMPO_INSECURE_NO_AUTH=true`)。
+- バックアップ: `docker exec chibitempo chibitempo backup --db /data/chibitempo.db /data/backup.db`
+- リストア(コンテナを止めてから): `docker run --rm -v chibitempo:/data -v "$PWD":/backup chibitempo:dev restore --db /data/chibitempo.db /backup/backup.db`
+- SQLite の WAL は共有メモリとファイルロックを使うので、`/data` はローカルのボリュームにしてください(NFS / SMB は不可)。
+
+#### CI でのビルドと公開
+
+[deploy/github-workflows/docker.yml](deploy/github-workflows/docker.yml) は、イメージをビルドして次の順に処理します。
+
+1. 起動テスト: 読み取り専用・capability 無しで起動して API を叩き、graceful stop の終了コードと、トークン無しでは起動を拒否することを確認
+2. Trivy でスキャン: 結果を GitHub の Code scanning に送り、修正版のある HIGH / CRITICAL があれば失敗させる
+3. `main` と `v*` タグでは GHCR(`ghcr.io/<owner>/<repo>`)に push: `edge` / `1.2.3` / `1.2` / `sha-<commit>` の各タグ、SBOM と SLSA provenance 付き
+4. cosign によるキーレス署名と、GitHub の artifact attestation
+
+公開されたイメージは次のように検証できます。
+
+```sh
+cosign verify ghcr.io/upamune/chibitempo:edge \
+  --certificate-identity-regexp 'https://github.com/upamune/chibitempo/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/upamune/chibitempo:edge --owner upamune
+```
+
+ベースイメージのダイジェスト、Actions のコミット SHA、crate、npm パッケージは [.github/dependabot.yml](.github/dependabot.yml) で自動更新されます。
 
 ### バックアップとリストア
 
@@ -326,7 +368,7 @@ make check     # CI と同じ一式
 | `tests/` | HTTP 経由の適合テスト、クラッシュ耐性テスト、ストレステスト、ベンチマーク |
 | `sdk/typescript/` | TypeScript SDK(生成クライアント + ワーカーランタイム) |
 | `ui/index.html` | Web UI(サーバーに埋め込まれる単一ファイル) |
-| `deploy/` | systemd ユニット、GitHub Actions のワークフロー |
+| `deploy/` | systemd ユニット、Docker Compose の設定、GitHub Actions のワークフロー |
 | `docs/DESIGN.md` | 設計とセマンティクスの仕様 |
 
-CI と リリースの GitHub Actions ワークフローは `deploy/github-workflows/` にあります。有効にするには `.github/workflows/` に移動してください。
+CI、リリース、Docker イメージの GitHub Actions ワークフローは `deploy/github-workflows/` にあります。有効にするには `.github/workflows/` に移動してください。
