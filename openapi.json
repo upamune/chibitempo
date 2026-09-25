@@ -651,6 +651,56 @@
         }
       }
     },
+    "/v1/runs/wait": {
+      "post": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Wait for any of several runs to finish.",
+        "description": "Long-polls until at least one of the listed runs is terminal, `timeout_ms`\nelapses or the server begins to shut down, then returns every listed run\nthat is terminal at that moment (with its output or error) and every\nlisted id that does not exist. Returns at once if any listed run is\nalready terminal or missing; after a timeout both lists may be empty.\nWaiting for many runs this way needs a single connection instead of one\n`waitRun` long-poll each: remove the reported ids and call again with the\nrest. A response carries at most about 16 MiB of run payloads; further\nterminal runs are reported by the next call, which then returns at once.",
+        "operationId": "waitRuns",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WaitRunsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The terminal and the missing runs among `run_ids` (both empty if the wait timed out)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WaitRunsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
     "/v1/schedules": {
       "get": {
         "tags": [
@@ -1076,6 +1126,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HeartbeatResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/worker/deregister": {
+      "post": {
+        "tags": [
+          "worker"
+        ],
+        "summary": "Deregister a worker that is shutting down.",
+        "description": "Every run still leased to `worker_id` becomes `pending` again at once\n(event `run.released` with reason `worker deregistered`), polls of this\nworker still in flight lease nothing more, and the worker disappears from\nthe worker list. Workers call this at the end of a graceful shutdown so\nthat runs leased to a poll they abandoned do not wait for their lease to\nexpire. Worker ids must therefore be unique per worker process.",
+        "operationId": "deregisterWorker",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeregisterWorkerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The runs that were released",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeregisterWorkerResponse"
                 }
               }
             }
@@ -1824,6 +1924,38 @@
           }
         },
         "additionalProperties": false
+      },
+      "DeregisterWorkerRequest": {
+        "type": "object",
+        "description": "Request body of `deregisterWorker`.",
+        "required": [
+          "worker_id"
+        ],
+        "properties": {
+          "worker_id": {
+            "type": "string",
+            "description": "The worker that is going away (as sent in its polls).",
+            "maxLength": 256,
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "DeregisterWorkerResponse": {
+        "type": "object",
+        "description": "Response of `deregisterWorker`.",
+        "required": [
+          "released"
+        ],
+        "properties": {
+          "released": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids of the runs that were still leased to the worker and are claimable\nagain."
+          }
+        }
       },
       "ErrorCode": {
         "type": "string",
@@ -3171,6 +3303,59 @@
           }
         },
         "additionalProperties": false
+      },
+      "WaitRunsRequest": {
+        "type": "object",
+        "description": "Request body of `waitRuns`.",
+        "required": [
+          "run_ids"
+        ],
+        "properties": {
+          "run_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Runs to wait for (1-1000 ids of 1-128 characters without control\ncharacters; duplicates are ignored).",
+            "maxItems": 1000,
+            "minItems": 1
+          },
+          "timeout_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Maximum time to wait for one of the runs to reach a terminal state\n(0-60000, default 30000).",
+            "maximum": 60000,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "WaitRunsResponse": {
+        "type": "object",
+        "description": "Response of `waitRuns`.",
+        "required": [
+          "runs",
+          "missing"
+        ],
+        "properties": {
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            },
+            "description": "Listed runs that are terminal, with their output / error. Empty when\nthe wait timed out (or the server is shutting down)."
+          },
+          "missing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Listed ids of runs that do not exist (never did, or were deleted)."
+          }
+        }
       },
       "WaitSignalStepRequest": {
         "type": "object",

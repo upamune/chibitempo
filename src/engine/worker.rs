@@ -275,6 +275,42 @@ pub(crate) fn release_abandoned(tx: &mut Tx<'_>, leases: &[(String, String)]) ->
     Ok(())
 }
 
+/// Puts back up to `?3` runs leased to worker `?1` (claimable at `?2`,
+/// `worker_id` kept). Scans the small `runs_lease` index, which holds exactly
+/// the running runs.
+pub(crate) const RELEASE_WORKER_SQL: &str = "UPDATE runs SET status = 'pending', wake_at = ?2, \
+     wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, updated_at = ?2 \
+     WHERE id IN (SELECT id FROM runs INDEXED BY runs_lease \
+                  WHERE status = 'running' AND worker_id = ?1 LIMIT ?3) \
+     RETURNING id, queue";
+
+/// `deregister_worker`: puts back up to `limit` runs leased to `worker_id`
+/// and returns their ids.
+pub(crate) fn release_worker(
+    tx: &mut Tx<'_>,
+    worker_id: &str,
+    limit: usize,
+) -> Result<Vec<String>> {
+    let released = tx
+        .conn
+        .prepare_cached(RELEASE_WORKER_SQL)?
+        .query_map(
+            params![worker_id, tx.now, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let data = JsonObject::new()
+        .str("reason", "worker deregistered")
+        .finish();
+    let mut ids = Vec::with_capacity(released.len());
+    for (run_id, queue) in released {
+        tx.event(&run_id, RunEventType::RunReleased, None, Some(&data))?;
+        tx.notify_queue(&queue);
+        ids.push(run_id);
+    }
+    Ok(ids)
+}
+
 /// A valid lease after it has been extended.
 pub(crate) struct Held {
     pub(crate) queue: String,

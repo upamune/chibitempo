@@ -105,8 +105,15 @@ pub struct ServeArgs {
     pub allowed_hosts: Vec<String>,
 
     /// Maximum number of simultaneously open HTTP connections; further
-    /// connections wait until one closes.
-    #[arg(long, env = "CHIBITEMPO_MAX_CONNECTIONS", default_value_t = 512,
+    /// connections wait until one closes. Each costs a task, buffers and a
+    /// file descriptor (and kernel socket buffers), about 30 KiB. Clients
+    /// wait for any number of runs over one `POST /v1/runs/wait` long-poll
+    /// and a worker needs about one connection per concurrently executing
+    /// run plus its polls, so 256 serves several busy workers and clients
+    /// while bounding memory on a small host. Lowered automatically to the
+    /// open file limit minus 64 (the server raises its soft limit to the
+    /// hard limit at startup).
+    #[arg(long, env = "CHIBITEMPO_MAX_CONNECTIONS", default_value_t = 256,
           value_parser = clap::value_parser!(u32).range(1..=65_536))]
     pub max_connections: u32,
 

@@ -353,6 +353,32 @@ reading the run; return immediately if terminal; otherwise wait until notified
 that it became terminal or the timeout / shutdown elapses, then return the
 current run (re-read). 404 if missing.
 
+**wait_runs** (`POST /v1/runs/wait`) — one long-poll for many runs, so that a
+client awaiting N runs holds one connection instead of N (each connection
+costs server memory and counts against `--max-connections`).
+* Validate: `run_ids` 1–1000 ids of 1–128 chars without control characters
+  (duplicates are ignored); `timeout_ms` 0–60000, default 30000.
+* Response `{runs, missing}`: every listed run that is terminal (full `Run`,
+  with `output` / `error`) and every listed id that does not exist. Returns
+  immediately when either list is non-empty; otherwise waits until at least
+  one listed run becomes terminal or is deleted, the timeout elapses or
+  shutdown begins, and returns the lists as they are then (possibly both
+  empty).
+* Wake-ups: after every commit, the ids in the job's `finished_runs` effect
+  (runs that became terminal or were deleted — the same effect that wakes
+  `wait_run`) are sent as one message on a `tokio::sync::broadcast` channel
+  (capacity 1024 messages, sent only while a receiver exists). A waiter
+  subscribes *before* its first read, so nothing is lost; it looks each id of
+  a message up in its sorted id list (O(log n), no per-waiter map) and
+  re-reads only the ids that finished. A receiver that falls behind
+  (`Lagged`) re-reads all of its ids. Per finished run an idle waiter does
+  one lookup, never a database read.
+* Reads go through the reader pool in jobs of at most 128 ids (a status point
+  lookup per id, the full row only for terminal ones). A response carries at
+  most ~16 MiB of run payloads (input, output, error, metadata; at least one
+  run); terminal runs beyond that are left for the next call, which returns
+  at once.
+
 ### 4.2 Worker operations
 
 **poll** (`POST /v1/worker/poll`)
@@ -396,7 +422,29 @@ current run (re-read). 404 if missing.
    task that hands the result to the request through a oneshot and releases
    the leases if the receiver is gone.
 4. During shutdown: return an empty task list immediately.
+5. A poll that was in flight when its worker deregistered (see
+   `deregister_worker`) returns an empty task list and leases nothing: the
+   check runs before every probe and again inside the claim job, which the
+   writer orders against the deregistration's release job (a claim
+   committed first is released by it, one committed later sees the
+   deregistration). Polls started after the deregistration are unaffected.
 Metric `polls`.
+
+**deregister_worker** (`POST /v1/worker/deregister`, `{worker_id}` →
+`{released}`) — a worker that shuts down gracefully first releases the runs
+it knows about, then aborts its polls and calls this. A poll it aborted may
+already have leased runs whose response it never read; without this they
+would stay `running` until their leases expire.
+* Validate `worker_id`. Remember the deregistration (in memory, 2 minutes,
+  at most 1024 workers) for step 5 of `poll`.
+* Every run with `status = 'running' AND worker_id = ?` (scan of the
+  `runs_lease` partial index, write jobs of 500 runs): `status=pending`,
+  `wake_at=now`, `wake_pending=0`, lease fields cleared, `worker_id` kept.
+  Event `run.released` `{reason:"worker deregistered"}`, notify the queue.
+* Drop the worker from the registry. Return the released run ids.
+* Worker ids must be unique per worker process: a second process using the
+  same id would lose its leases. The SDK's default id
+  (`<hostname>:<pid>:<random>`) is.
 
 **Lease check** (all following operations take a `lease_id`): the run must exist
 (else 404 `not_found`), be `running` and have the same `lease_id`
@@ -560,7 +608,8 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
 ### 4.6 System
 
 * **Worker registry** (in memory): updated by `poll` and `heartbeat`; entries
-  not seen for 5 minutes are dropped. `list_workers` sorted by `worker_id`.
+  not seen for 5 minutes are dropped, and `deregister_worker` drops its
+  worker at once. `list_workers` sorted by `worker_id`.
   Bounded to 4096 entries and ~4 MiB of ids, queues and workflow names; the
   least recently seen workers are forgotten first.
 * **stats**: counts per status overall and per workflow (from `run_counts`,
@@ -626,9 +675,24 @@ cannot drift from the handlers.
   arrive within 15 s of the connection becoming ready for one (this also
   closes idle keep-alive connections; handler time, e.g. long-polls, does not
   count), a request body may not stall for more than 30 s between chunks, and
-  at most `--max-connections` (default 512) connections are served at once.
-  Shutdown stops accepting, drains in-flight requests for up to 10 s, then
-  closes the engine.
+  at most `--max-connections` (default 256) connections are served at once;
+  further ones wait in the listen backlog. Shutdown stops accepting, drains
+  in-flight requests for up to 10 s, then closes the engine.
+* **Connections and file descriptors** (operator notes). An open connection
+  costs a task, hyper's buffers and a file descriptor, plus kernel socket
+  buffers — measured about 20 KiB of server RSS per idle keep-alive
+  connection. Clients should therefore not hold one long-poll per awaited
+  run: the SDK multiplexes all awaited runs of a `Client` onto a few
+  `wait_runs` requests, and a worker needs roughly one connection per
+  concurrently executing run plus its polls and heartbeats. The default of
+  256 serves several busy workers and clients on a small host; when the
+  limit is reached, new connections queue in the backlog (and requests on
+  them wait), so size it for the sum of all workers' concurrency plus a
+  margin. At startup the server raises its soft `RLIMIT_NOFILE` to the hard
+  limit (Linux; the effective limit is logged at debug level) and lowers
+  `--max-connections` to the soft limit minus 64 (descriptors for SQLite,
+  the listener and the runtime), with a warning if it had to. Under
+  systemd, raise the hard limit with `LimitNOFILE=` if needed.
 * Without an auth token the server refuses to listen on a non-loopback
   address unless `--insecure-no-auth` is given, and a guard middleware
   rejects (403 `forbidden`) requests whose `Host` is a DNS name other than

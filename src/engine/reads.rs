@@ -46,6 +46,52 @@ pub(crate) fn run_status(conn: &Connection, run_id: &str) -> Result<Option<RunSt
         .transpose()
 }
 
+/// Sorts the runs among `ids` into terminal ones (`runs`, full) and missing
+/// ones (`missing`); others are skipped. A terminal run is taken only while
+/// its payloads fit into `budget` bytes (which it reduces), except that the
+/// first one is always taken when `take_one` is set; the rest is left for
+/// the caller's next request.
+pub(crate) fn finished_runs(
+    conn: &Connection,
+    ids: &[String],
+    budget: &mut usize,
+    mut take_one: bool,
+    runs: &mut Vec<Run>,
+    missing: &mut Vec<String>,
+) -> Result<()> {
+    for id in ids {
+        match run_status(conn, id)? {
+            None => missing.push(id.clone()),
+            Some(status) if status.is_terminal() && (*budget > 0 || take_one) => {
+                // Gone between the two statements: the next request reports it.
+                let Some(run) = load_run(conn, id)? else {
+                    continue;
+                };
+                let size = run_payload_bytes(&run);
+                if size > *budget && !take_one {
+                    *budget = 0;
+                    continue;
+                }
+                *budget = budget.saturating_sub(size);
+                take_one = false;
+                runs.push(run);
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Approximate size of a run in a response: its payloads plus a fixed
+/// allowance for the other fields.
+fn run_payload_bytes(run: &Run) -> usize {
+    let json = |v: &Option<JsonValue>| v.as_ref().map_or(0, |v| v.get().len());
+    let error = run.summary.error.as_ref().map_or(0, |e| {
+        e.name.len() + e.message.len() + e.stack.as_ref().map_or(0, String::len) + json(&e.data)
+    });
+    512 + json(&run.input) + json(&run.output) + json(&run.summary.metadata) + error
+}
+
 fn ensure_run_exists(conn: &Connection, run_id: &str) -> Result<()> {
     let exists = conn
         .prepare_cached("SELECT 1 FROM runs WHERE id = ?1")?

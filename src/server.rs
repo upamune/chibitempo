@@ -112,8 +112,18 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         // Release long-polls so graceful shutdown does not wait for them.
         shutdown_engine.initiate_shutdown();
     };
+    let fd_limit = raise_fd_limit();
+    let max_connections = effective_max_connections(args.max_connections as usize, fd_limit);
+    if max_connections < args.max_connections as usize {
+        warn!(
+            requested = args.max_connections,
+            max_connections,
+            open_file_limit = fd_limit,
+            "--max-connections exceeds what the open file limit allows; lowered"
+        );
+    }
     let options = http::serve::ServeOptions {
-        max_connections: args.max_connections as usize,
+        max_connections,
         header_read_timeout: HEADER_READ_TIMEOUT,
         drain_timeout: HTTP_DRAIN_TIMEOUT,
     };
@@ -124,6 +134,61 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     engine.shutdown().await;
     info!("shutdown complete");
     Ok(())
+}
+
+/// File descriptors kept free for the database files, the listener and the
+/// runtime when `--max-connections` is limited by the open file limit.
+const RESERVED_FDS: u64 = 64;
+
+/// Raises the soft open file limit (`RLIMIT_NOFILE`) to the hard limit, so
+/// that the connection limit, not the often small default soft limit, bounds
+/// the sockets. Returns the effective soft limit, `None` if it is unknown.
+#[cfg(target_os = "linux")]
+fn raise_fd_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` only writes to the valid `rlimit` it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        warn!(error = %std::io::Error::last_os_error(), "reading the open file limit failed");
+        return None;
+    }
+    if limit.rlim_cur < limit.rlim_max {
+        let raised = libc::rlimit {
+            rlim_cur: limit.rlim_max,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: `setrlimit` only reads the valid `rlimit` it is given.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            limit.rlim_cur = limit.rlim_max;
+        } else {
+            warn!(error = %std::io::Error::last_os_error(), "raising the open file limit failed");
+        }
+    }
+    tracing::debug!(
+        soft = limit.rlim_cur,
+        hard = limit.rlim_max,
+        "open file limit"
+    );
+    Some(limit.rlim_cur)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_fd_limit() -> Option<u64> {
+    None
+}
+
+/// `--max-connections`, lowered to leave [`RESERVED_FDS`] of the open file
+/// limit for everything else (at least one connection).
+fn effective_max_connections(requested: usize, fd_limit: Option<u64>) -> usize {
+    match fd_limit {
+        Some(limit) => {
+            let cap = usize::try_from(limit.saturating_sub(RESERVED_FDS)).unwrap_or(usize::MAX);
+            requested.min(cap.max(1))
+        }
+        None => requested,
+    }
 }
 
 /// Refuses to expose an unauthenticated server beyond loopback unless the
@@ -347,6 +412,32 @@ mod tests {
         assert!(warning.is_some_and(|w| w.contains("RUST_LOG")));
         let (filter, _) = log_filter(None, None).expect("default");
         assert_eq!(filter.to_string(), "info");
+    }
+
+    #[test]
+    fn connections_fit_into_the_open_file_limit() {
+        assert_eq!(effective_max_connections(256, None), 256);
+        assert_eq!(effective_max_connections(256, Some(1024)), 256);
+        assert_eq!(effective_max_connections(2048, Some(1024)), 960);
+        assert_eq!(effective_max_connections(256, Some(64)), 1);
+        assert_eq!(effective_max_connections(256, Some(u64::MAX)), 256);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raises_the_soft_open_file_limit_to_the_hard_limit() {
+        let soft = raise_fd_limit().expect("limit");
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: as in `raise_fd_limit`.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        assert_eq!(soft, limit.rlim_cur);
+        assert_eq!(limit.rlim_cur, limit.rlim_max);
     }
 
     #[test]

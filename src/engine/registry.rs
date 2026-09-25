@@ -8,7 +8,9 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::engine::rows::timestamp;
 use crate::model::{DEFAULT_QUEUE, WorkerInfo};
@@ -164,6 +166,14 @@ impl Registry {
         });
     }
 
+    /// Forgets a worker (it deregistered).
+    pub(crate) fn remove(&self, worker_id: &str) {
+        let mut workers = self.lock();
+        if let Some(entry) = workers.map.remove(worker_id) {
+            workers.bytes -= entry.bytes;
+        }
+    }
+
     /// Drops workers not seen within [`WORKER_TTL_MS`].
     pub(crate) fn prune(&self, now: i64) {
         self.lock().retain_live(now);
@@ -208,9 +218,97 @@ impl Registry {
     }
 }
 
+/// How long a deregistration is remembered: longer than any poll that was in
+/// flight at the time can still take (its long-poll plus a claim).
+const DEPARTURE_TTL: Duration = Duration::from_secs(120);
+
+/// Remembered deregistrations beyond this many forget the oldest first.
+const MAX_DEPARTURES: usize = 1024;
+
+/// Recent worker deregistrations, so that polls a worker still had in flight
+/// when it deregistered lease nothing: the worker is gone and would never
+/// execute or release those runs. Polls it starts afterwards (the same id
+/// may come back, e.g. a restarted process) are unaffected.
+#[derive(Default)]
+pub(crate) struct Departures {
+    /// Number of deregistrations so far; the sequence number of the latest.
+    seq: AtomicU64,
+    /// Worker id → sequence number and time of its latest deregistration.
+    map: Mutex<HashMap<String, (u64, Instant)>>,
+}
+
+impl Departures {
+    /// The current sequence number; polls take it when they start.
+    pub(crate) fn current(&self) -> u64 {
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    /// Records that `worker_id` deregistered.
+    pub(crate) fn record(&self, worker_id: &str) {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        map.retain(|_, (_, at)| now.duration_since(*at) < DEPARTURE_TTL);
+        if map.len() >= MAX_DEPARTURES
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(id, _)| id.clone())
+        {
+            map.remove(&oldest);
+        }
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        map.insert(worker_id.to_owned(), (seq, now));
+    }
+
+    /// Whether `worker_id` deregistered after [`Departures::current`]
+    /// returned `since`.
+    pub(crate) fn departed_since(&self, worker_id: &str, since: u64) -> bool {
+        if self.seq.load(Ordering::SeqCst) == since {
+            return false;
+        }
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(worker_id)
+            .is_some_and(|(seq, _)| *seq > since)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn departures_end_only_polls_started_before() {
+        let d = Departures::default();
+        let before = d.current();
+        assert!(!d.departed_since("w", before));
+        d.record("other");
+        assert!(!d.departed_since("w", before));
+        d.record("w");
+        assert!(d.departed_since("w", before));
+        // A poll started after the deregistration (the worker came back).
+        let after = d.current();
+        assert!(!d.departed_since("w", after));
+        for i in 0..MAX_DEPARTURES + 10 {
+            d.record(&format!("w{i}"));
+        }
+        assert!(d.map.lock().unwrap().len() <= MAX_DEPARTURES);
+    }
+
+    #[test]
+    fn removes_workers() {
+        let r = Registry::default();
+        r.record_poll("a", "q", ["x"].into_iter(), 1);
+        r.record_heartbeat("b", 0, 1);
+        r.remove("a");
+        r.remove("unknown");
+        let list = r.list(2);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].worker_id, "b");
+        r.remove("b");
+        assert_eq!(r.bytes(), 0);
+    }
 
     #[test]
     fn tracks_and_expires_workers() {

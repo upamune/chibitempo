@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 use serde_json::value::RawValue;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -50,7 +50,7 @@ use crate::model::*;
 
 use clock::Clock;
 use notify::KeyedNotify;
-use registry::Registry;
+use registry::{Departures, Registry};
 use runs::{Finish, NewRun, StartAt};
 use tx::{Effects, Tx};
 use worker::{Claim, PollSpec, Probe};
@@ -121,6 +121,23 @@ const MAX_POLL_WORKFLOWS: usize = 1_000;
 const MAX_HEARTBEAT_LEASES: usize = 10_000;
 /// Default catch-up window of schedules (24 h).
 const DEFAULT_CATCHUP_WINDOW_MS: i64 = 86_400_000;
+/// Default and maximum long-poll duration of `wait_runs`.
+const DEFAULT_WAIT_MS: u64 = 30_000;
+const MAX_WAIT_MS: u64 = 60_000;
+/// Upper bound on the number of runs in one `wait_runs` request.
+const MAX_WAIT_RUN_IDS: usize = 1_000;
+/// `wait_runs` reads its runs in read jobs of at most this many ids, so one
+/// request never holds a read connection for long.
+const WAIT_READ_CHUNK: usize = 128;
+/// A `wait_runs` response stops taking terminal runs once their payloads
+/// reach this many bytes (it always takes at least one); the rest is
+/// returned by the next call, which answers at once.
+const MAX_WAIT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Batches of finished run ids that `wait_runs` callers may fall behind by
+/// before they re-read all of their runs instead (see [`Inner::finished`]).
+const FINISHED_CHANNEL_CAPACITY: usize = 1_024;
+/// `deregister_worker` releases the worker's runs in write jobs of this size.
+const RELEASE_BATCH: usize = 500;
 
 /// State shared by the engine, its background tasks and detached claim tasks.
 struct Inner {
@@ -136,7 +153,14 @@ struct Inner {
     queues: KeyedNotify,
     /// `wait_run` callers per run id.
     run_waiters: KeyedNotify,
+    /// The ids of the runs each committed write job finished or deleted, for
+    /// `wait_runs` callers (one message per job, sent only while somebody
+    /// listens). A caller subscribes before it reads its runs, and one that
+    /// falls behind (`Lagged`) re-reads all of them: no wake-up is lost.
+    finished: broadcast::Sender<Arc<Vec<String>>>,
     registry: Registry,
+    /// Recently deregistered workers; their polls still in flight lease nothing.
+    departures: Departures,
     /// Number of polls currently waiting (gauge).
     poll_waiters: AtomicU64,
     /// Set by `initiate_shutdown`: long-polls return immediately.
@@ -201,12 +225,18 @@ impl Inner {
         self.readers.run(query).await
     }
 
-    fn apply(&self, effects: Effects) {
+    fn apply(&self, mut effects: Effects) {
         for queue in &effects.queues {
             self.queues.notify(queue);
         }
         for run_id in &effects.finished_runs {
             self.run_waiters.notify(run_id);
+        }
+        if !effects.finished_runs.is_empty() && self.finished.receiver_count() > 0 {
+            // Fails only if the last receiver went away in the meantime.
+            let _ = self
+                .finished
+                .send(Arc::new(std::mem::take(&mut effects.finished_runs)));
         }
         if let Some(at) = effects.timer_at
             && at < self.timer_next.load(Ordering::Acquire)
@@ -295,6 +325,8 @@ impl Inner {
             self.clock.now_ms(),
         );
         let spec = Arc::new(spec);
+        // A deregistration of this worker from now on ends the poll.
+        let since = self.departures.current();
         let deadline = Instant::now() + wait;
         let mut shutdown = self.shutting_down.subscribe();
         let subscription = self.queues.subscribe(&spec.queue);
@@ -304,7 +336,7 @@ impl Inner {
             let notified = subscription.notify().notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if *shutdown.borrow() {
+            if *shutdown.borrow() || self.departures.departed_since(&spec.worker_id, since) {
                 return Ok(PollResponse { tasks: Vec::new() });
             }
             let probe_spec = spec.clone();
@@ -314,7 +346,7 @@ impl Inner {
                 .await?;
             let next_wake_at = match probe {
                 Probe::Idle { next_wake_at } => next_wake_at,
-                Probe::Ready => match self.claim_detached(spec.clone()).await? {
+                Probe::Ready => match self.claim_detached(spec.clone(), since).await? {
                     // No await point follows: once taken out of the guard,
                     // the tasks are part of the response.
                     Claimed::Tasks(claimed) => {
@@ -351,12 +383,23 @@ impl Inner {
     /// interrupted half-way by the poll request being dropped. If the request
     /// is gone before it takes the tasks out of [`ClaimedTasks`], the guard
     /// puts the runs back instead of leaving them leased until expiry.
-    async fn claim_detached(self: &Arc<Self>, spec: Arc<PollSpec>) -> Result<Claimed> {
+    ///
+    /// Leases nothing if the worker deregistered after `since`. That is
+    /// checked inside the write job, which the writer orders against the job
+    /// releasing the worker's runs: a claim committed before that job is
+    /// released by it, one committed after it sees the deregistration.
+    async fn claim_detached(self: &Arc<Self>, spec: Arc<PollSpec>, since: u64) -> Result<Claimed> {
         let (reply, result) = oneshot::channel();
         let inner = Arc::clone(self);
         tokio::spawn(async move {
+            let job_inner = Arc::clone(&inner);
             let claimed = inner
-                .write(move |tx| worker::claim(tx, &spec))
+                .write(move |tx| {
+                    if job_inner.departures.departed_since(&spec.worker_id, since) {
+                        return Ok(Claim::Idle { next_wake_at: None });
+                    }
+                    worker::claim(tx, &spec)
+                })
                 .await
                 .map(|claim| match claim {
                     Claim::Tasks(tasks) => Claimed::Tasks(ClaimedTasks {
@@ -379,6 +422,72 @@ impl Inner {
             reads::load_run(conn, &run_id)?.ok_or_else(|| EngineError::not_found("run", run_id))
         })
         .await
+    }
+
+    /// The terminal and the missing runs among `ids` (`wait_runs`), read in
+    /// chunks of [`WAIT_READ_CHUNK`] ids.
+    async fn read_finished(&self, ids: &Arc<[String]>) -> Result<WaitRunsResponse> {
+        let mut out = WaitRunsResponse {
+            runs: Vec::new(),
+            missing: Vec::new(),
+        };
+        let mut budget = MAX_WAIT_RESPONSE_BYTES;
+        let mut start = 0;
+        while start < ids.len() && budget > 0 {
+            let end = ids.len().min(start + WAIT_READ_CHUNK);
+            let chunk = Arc::clone(ids);
+            let taken = out.runs.len();
+            let (runs, missing, left) = self
+                .read(move |conn| {
+                    let (mut runs, mut missing) = (Vec::new(), Vec::new());
+                    reads::finished_runs(
+                        conn,
+                        &chunk[start..end],
+                        &mut budget,
+                        taken == 0,
+                        &mut runs,
+                        &mut missing,
+                    )?;
+                    Ok((runs, missing, budget))
+                })
+                .await?;
+            out.runs.extend(runs);
+            out.missing.extend(missing);
+            budget = left;
+            start = end;
+        }
+        Ok(out)
+    }
+}
+
+/// What woke a waiting `wait_runs` call.
+enum Woken {
+    /// Some of its runs finished or were deleted.
+    Runs,
+    /// It fell behind the finished-runs channel: any of its runs may have finished.
+    Lagged,
+    /// The deadline passed or shutdown began.
+    Stop,
+}
+
+/// Collects the indices of `ids` (sorted) listed in `batch` into `hits`
+/// (possibly more than once).
+fn finished_among(ids: &[String], batch: &[String], hits: &mut Vec<usize>) {
+    hits.extend(batch.iter().filter_map(|id| ids.binary_search(id).ok()));
+}
+
+/// Adds everything already queued on `rx` to `hits`; `false` if `rx` lagged.
+fn drain_finished(
+    rx: &mut broadcast::Receiver<Arc<Vec<String>>>,
+    ids: &[String],
+    hits: &mut Vec<usize>,
+) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(batch) => finished_among(ids, &batch, hits),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => return false,
+            Err(_) => return true,
+        }
     }
 }
 
@@ -511,7 +620,9 @@ impl Engine {
             max_history_bytes: i64::try_from(config.max_history_bytes).unwrap_or(i64::MAX),
             queues: KeyedNotify::default(),
             run_waiters: KeyedNotify::default(),
+            finished: broadcast::Sender::new(FINISHED_CHANNEL_CAPACITY),
             registry: Registry::default(),
+            departures: Departures::default(),
             poll_waiters: AtomicU64::new(0),
             shutting_down: watch::Sender::new(false),
             closed: AtomicBool::new(false),
@@ -730,6 +841,93 @@ impl Engine {
         }
     }
 
+    /// Long-poll until at least one of several runs is terminal (or gone),
+    /// `timeout_ms` elapses or shutdown begins (§4.1 `wait_runs`). Returns
+    /// the listed runs that are terminal and the listed ids that do not exist
+    /// at that moment (both possibly empty).
+    pub async fn wait_runs(&self, req: WaitRunsRequest) -> Result<WaitRunsResponse> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        if req.run_ids.is_empty() || req.run_ids.len() > MAX_WAIT_RUN_IDS {
+            return Err(EngineError::invalid(format!(
+                "run_ids must list 1-{MAX_WAIT_RUN_IDS} runs"
+            )));
+        }
+        let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_WAIT_MS);
+        if timeout_ms > MAX_WAIT_MS {
+            return Err(EngineError::invalid(format!(
+                "timeout_ms must be between 0 and {MAX_WAIT_MS}"
+            )));
+        }
+        for id in &req.run_ids {
+            validate::run_id(id)?;
+        }
+        // Sorted: de-duplicates, and finished ids are looked up by binary
+        // search (no extra set per waiter).
+        let mut ids = req.run_ids;
+        ids.sort_unstable();
+        ids.dedup();
+        let ids: Arc<[String]> = ids.into();
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        // Subscribe before reading so that a run finishing in between is
+        // not missed.
+        let mut finished = inner.finished.subscribe();
+        let mut shutdown = inner.shutting_down.subscribe();
+        let mut found = inner.read_finished(&ids).await?;
+        let stop = tokio::time::sleep_until(deadline);
+        tokio::pin!(stop);
+        loop {
+            if !found.runs.is_empty()
+                || !found.missing.is_empty()
+                || inner.is_shutting_down()
+                || Instant::now() >= deadline
+            {
+                return Ok(found);
+            }
+            let mut hits = Vec::new();
+            let woken = loop {
+                tokio::select! {
+                    batch = finished.recv() => match batch {
+                        Ok(batch) => {
+                            finished_among(&ids, &batch, &mut hits);
+                            if !hits.is_empty() {
+                                // Answer with everything that finished so far.
+                                break if drain_finished(&mut finished, &ids, &mut hits) {
+                                    Woken::Runs
+                                } else {
+                                    Woken::Lagged
+                                };
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => break Woken::Lagged,
+                        Err(broadcast::error::RecvError::Closed) => break Woken::Stop,
+                    },
+                    () = &mut stop => break Woken::Stop,
+                    _ = shutdown.wait_for(|stopping| *stopping) => break Woken::Stop,
+                }
+            };
+            let last = matches!(woken, Woken::Stop);
+            // On the way out, whatever finished in the last moment is
+            // reported too.
+            let lagged = match woken {
+                Woken::Runs => false,
+                Woken::Lagged => true,
+                Woken::Stop => !drain_finished(&mut finished, &ids, &mut hits),
+            };
+            if lagged {
+                found = inner.read_finished(&ids).await?;
+            } else if !hits.is_empty() {
+                hits.sort_unstable();
+                hits.dedup();
+                let subset: Arc<[String]> = hits.iter().map(|&i| ids[i].clone()).collect();
+                found = inner.read_finished(&subset).await?;
+            }
+            if last {
+                return Ok(found);
+            }
+        }
+    }
+
     // ----- worker protocol ---------------------------------------------------
 
     pub async fn poll(&self, req: PollRequest) -> Result<PollResponse> {
@@ -757,6 +955,37 @@ impl Engine {
             .write(move |tx| worker::heartbeat(tx, &leases))
             .await?;
         Ok(HeartbeatResponse { leases })
+    }
+
+    /// A worker is going away (§4.2 `deregister_worker`): its running runs
+    /// become claimable again at once, polls it still has in flight lease
+    /// nothing more, and it is dropped from the worker registry.
+    pub async fn deregister_worker(
+        &self,
+        req: DeregisterWorkerRequest,
+    ) -> Result<DeregisterWorkerResponse> {
+        validate::worker_id(&req.worker_id)?;
+        self.inner.ensure_open()?;
+        // Before the release jobs are queued (see `claim_detached`).
+        self.inner.departures.record(&req.worker_id);
+        let mut released = Vec::new();
+        loop {
+            let worker_id = req.worker_id.clone();
+            let batch = self
+                .inner
+                .write(move |tx| worker::release_worker(tx, &worker_id, RELEASE_BATCH))
+                .await?;
+            let done = batch.len() < RELEASE_BATCH;
+            released.extend(batch);
+            if done {
+                break;
+            }
+        }
+        self.inner.registry.remove(&req.worker_id);
+        if !released.is_empty() {
+            tracing::info!(worker_id = %req.worker_id, runs = released.len(), "released the runs of a deregistered worker");
+        }
+        Ok(DeregisterWorkerResponse { released })
     }
 
     pub async fn complete_step(&self, run_id: &str, req: CompleteStepRequest) -> Result<Step> {

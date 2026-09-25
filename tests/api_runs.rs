@@ -1159,3 +1159,87 @@ async fn many_concurrent_waiters_are_all_woken() {
         assert_eq!(run["output"], 7);
     }
 }
+
+#[tokio::test]
+async fn wait_runs_long_polls_for_any_of_several_runs() {
+    let app = std::sync::Arc::new(TestApp::new().await);
+    let a = app.start_simple("w").await;
+    let b = app.start_simple("w").await;
+
+    // Nothing finished yet: timeout 0 answers at once with empty lists.
+    let r = app
+        .post(
+            "/v1/runs/wait",
+            json!({ "run_ids": [a, b, a], "timeout_ms": 0 }),
+        )
+        .await;
+    r.assert_status(StatusCode::OK);
+    assert_eq!(r.json(), json!({ "runs": [], "missing": [] }));
+
+    // Missing ids are reported at once.
+    let missing = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let started = Instant::now();
+    let r = app
+        .post("/v1/runs/wait", json!({ "run_ids": [a, missing] }))
+        .await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(r.json(), json!({ "runs": [], "missing": [missing] }));
+
+    // One request waits for both; the first to finish wakes it.
+    let waiter = {
+        let app = app.clone();
+        let (a, b) = (a.clone(), b.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let r = app
+                .post(
+                    "/v1/runs/wait",
+                    json!({ "run_ids": [a, b], "timeout_ms": 10000 }),
+                )
+                .await;
+            (r.json(), started.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t = app.poll_one("w").await.expect("task");
+    let first = task_run_id(&t);
+    app.complete_run(&first, &lease_of(&t), json!({ "answer": 42 }))
+        .await
+        .assert_status(StatusCode::OK);
+    let (body, elapsed) = waiter.await.expect("waiter");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    let runs = body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["id"], first.as_str());
+    assert_eq!(runs[0]["status"], "completed");
+    assert_eq!(runs[0]["output"], json!({ "answer": 42 }));
+    assert_eq!(body["missing"], json!([]));
+
+    // A timeout returns empty lists after roughly that long.
+    let rest = if first == a { &b } else { &a };
+    let started = Instant::now();
+    let r = app
+        .post(
+            "/v1/runs/wait",
+            json!({ "run_ids": [rest], "timeout_ms": 150 }),
+        )
+        .await;
+    assert!(started.elapsed() >= Duration::from_millis(140));
+    assert_eq!(r.json(), json!({ "runs": [], "missing": [] }));
+
+    // Bad requests.
+    let too_many: Vec<String> = (0..1001).map(|i| format!("r{i}")).collect();
+    for bad in [
+        json!({ "run_ids": [] }),
+        json!({ "run_ids": too_many }),
+        json!({ "run_ids": [""] }),
+        json!({ "run_ids": ["a"], "timeout_ms": 60001 }),
+        json!({ "run_ids": ["a"], "timeout_ms": -1 }),
+        json!({ "run_ids": ["a"], "unknown": 1 }),
+        json!({ "timeout_ms": 5 }),
+    ] {
+        app.post("/v1/runs/wait", bad.clone())
+            .await
+            .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+}
