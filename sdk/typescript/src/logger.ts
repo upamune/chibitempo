@@ -89,6 +89,25 @@ export function withFields(logger: Logger, bound: LogFields): Logger {
   };
 }
 
+/**
+ * Control characters other than tab: C0, DEL and C1. Messages and values
+ * often carry text nobody controls (a command's output lines, error
+ * messages), and a raw `\r`, `\n` or escape sequence could forge log lines
+ * or drive the terminal (e.g. set its title or clipboard).
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching them is the point
+const CONTROL_CHARS = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/g;
+
+/** `text` with control characters (except tab) written as `\xNN`. */
+function escapeControlChars(text: string): string {
+  return text.replace(CONTROL_CHARS, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
+}
+
+/**
+ * A human-readable line. Control characters in it are escaped (the stack
+ * trace keeps its line breaks), so that each entry stays one line (plus its
+ * indented stack) and cannot drive the terminal.
+ */
 function textLine(level: LogLevel, message: string, fields: LogFields | undefined): string {
   let line = `${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} ${message}`;
   let stack: string | undefined;
@@ -107,7 +126,8 @@ function textLine(level: LogLevel, message: string, fields: LogFields | undefine
     }
     line += ` ${key}=${formatValue(value)}`;
   }
-  return stack ? `${line}\n${indent(stack)}` : line;
+  line = escapeControlChars(line);
+  return stack ? `${line}\n${indent(stack.split('\n').map(escapeControlChars).join('\n'))}` : line;
 }
 
 function jsonLine(level: LogLevel, message: string, fields: LogFields | undefined): string {

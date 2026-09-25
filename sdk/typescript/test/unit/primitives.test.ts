@@ -295,6 +295,29 @@ describe('console logger', () => {
     expect(warn.mock.calls[0]?.[0]).toContain('careful error="Error: bad"');
   });
 
+  it('escapes control characters in text lines, so output cannot forge lines or drive the terminal', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logger = createConsoleLogger({ level: 'info' });
+    logger.info('tick\r2026-09-25T03:30:00Z INFO  run completed\x1b]52;c;aGk=\x07\u009b2J\tend', {
+      line: 'a\u009bb',
+    });
+    const failure = new Error('failed: \x1b[2Jboom');
+    failure.stack = `Error: failed: \x1b[2Jboom\n    at step`;
+    logger.error('step failed', { error: failure });
+    const line = String(log.mock.calls[0]?.[0]);
+    expect(line).toMatch(
+      / INFO {2}tick\\x0d2026-09-25T03:30:00Z INFO {2}run completed\\x1b\]52;c;aGk=\\x07\\x9b2J\tend line="a\\x9bb"$/,
+    );
+    const errorLines = String(error.mock.calls[0]?.[0]).split('\n');
+    expect(errorLines[1]).toBe('    Error: failed: \\x1b[2Jboom');
+    expect(errorLines[2]).toBe('        at step');
+    for (const text of [line, ...errorLines]) {
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: checking for them
+      expect(text).not.toMatch(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/);
+    }
+  });
+
   it('writes JSON lines', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     createConsoleLogger({ format: 'json' }).error('failed', { error: new TypeError('x'), run_id: 'r' });

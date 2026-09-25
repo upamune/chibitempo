@@ -1020,7 +1020,9 @@ handlers.
       command in a new session and process group (`setsid`), with stdin
       `/dev/null` and stdout / stderr piped; their lines are logged at
       `info` with `step` and `stream` fields (lines longer than 8192
-      characters are split), and the last `outputTailBytes` (4096) bytes of
+      characters are split; the console logger's text format writes control
+      characters other than tab as `\xNN`, so output cannot forge log lines
+      or send escape sequences to a terminal), and the last `outputTailBytes` (4096) bytes of
       each, cut at a UTF-8 character boundary, are kept. Exit code 0: the
       step output is `{ exitCode, durationMs, stdoutTail, stderrTail }`.
       Otherwise the attempt fails with `ShellCommandFailed` (name
