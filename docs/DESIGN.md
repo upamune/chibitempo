@@ -802,6 +802,14 @@ cannot drift from the handlers.
   like the server's JSON); its methods resolve to `{ data, error, response }`
   instead of throwing on HTTP errors.
 * Hand-written layer on top (entry point `chibitempo`):
+  * Transport: on Node.js, unless a `fetch` is passed, requests go through a
+    small `fetch` adapter over `node:http` / `node:https` (keep-alive agents,
+    at most 128 connections per client, idle connections closed after 5 s,
+    i.e. before the server's 15 s idle timeout, and unref'd so they never
+    keep the process alive; bodies are read completely before the response
+    is handed on). The built-in `fetch` (undici) costs several times the CPU
+    and short-lived memory per request, which dominated a worker's cost.
+    Other runtimes use `globalThis.fetch`.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
     `client.getHandle(runId)`, `client.runs.{get,list,iterate,cancel,retry,signal,wait,steps,events,delete}`,

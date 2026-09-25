@@ -383,6 +383,8 @@ await worker.run();
 
 ```ts
 const client = new Client({ baseUrl, token, fetch, headers, requestTimeout });
+// Node.js では fetch を渡さない限り node:http(keep-alive、1 Client あたり最大 128 接続)で通信します。
+// 組み込みの fetch より CPU とメモリの消費がずっと少なく、ワーカーの負荷の大半を占めていたためです。
 
 const handle = await client.start(workflowOrName, input, {
   queue, idempotencyKey, startAt, delay, timeout, metadata,

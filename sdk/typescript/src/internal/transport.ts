@@ -5,6 +5,7 @@ import type { Problem } from '../gen/types.gen.js';
 import type { Logger } from '../logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from '../retry.js';
 import { linkSignals, setLongTimeout, sleep } from './async.js';
+import { createNodeFetch, DEFAULT_IDLE_SOCKET_MS, DEFAULT_MAX_SOCKETS, isNode } from './node-fetch.js';
 
 /** Options of {@link Transport}. */
 export interface TransportOptions {
@@ -43,10 +44,17 @@ export class Transport {
   private readonly requestTimeoutMs: number;
 
   constructor(options: TransportOptions) {
+    // On Node.js, requests go through `node:http` keep-alive agents rather
+    // than the built-in `fetch` (see createNodeFetch).
+    const fetchImpl =
+      options.fetch ??
+      (isNode()
+        ? createNodeFetch({ maxSockets: DEFAULT_MAX_SOCKETS, idleSocketMs: DEFAULT_IDLE_SOCKET_MS })
+        : undefined);
     const client = createClient(
       createConfig({
         baseUrl: options.baseUrl,
-        ...(options.fetch ? { fetch: options.fetch } : {}),
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
         ...(options.headers ? { headers: options.headers } : {}),
         ...(options.token ? { auth: options.token } : {}),
       }),
