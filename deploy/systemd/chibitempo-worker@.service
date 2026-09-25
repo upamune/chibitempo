@@ -1,0 +1,27 @@
+# Template for running a TypeScript worker next to the server.
+# One instance per worker project, e.g. /opt/jobs/worker.ts:
+#
+#   sudo systemctl enable --now chibitempo-worker@jobs
+#
+# The SDK worker handles SIGTERM gracefully: it stops polling, lets running
+# steps finish (shutdownGraceMs, default 30s) and hands the rest back to the
+# server, where they resume from their last checkpoint on the next start.
+
+[Unit]
+Description=chibitempo worker (%i)
+After=network.target chibitempo.service
+Wants=chibitempo.service
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/%i
+ExecStart=/usr/bin/env node --enable-source-maps worker.js
+Environment=CHIBITEMPO_URL=http://127.0.0.1:7777
+#Environment=CHIBITEMPO_TOKEN=...
+Restart=always
+RestartSec=2s
+TimeoutStopSec=45s
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
