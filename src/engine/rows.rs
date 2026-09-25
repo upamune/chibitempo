@@ -19,10 +19,27 @@ macro_rules! summary_cols {
     };
 }
 
-/// Columns of [`Run`], in the order read by [`run`].
+/// Columns of [`Run`] stored in `runs`, in the order read by
+/// [`run_without_input`]. Used in `RETURNING` clauses, which cannot join.
+macro_rules! run_row_cols {
+    () => {
+        concat!(summary_cols!(), ", output")
+    };
+}
+
+/// Columns of [`Run`] including the input, in the order read by [`run`].
+/// Select them [`FROM run_from!()`](run_from).
 macro_rules! run_cols {
     () => {
-        concat!(summary_cols!(), ", input, output")
+        concat!(run_row_cols!(), ", input")
+    };
+}
+
+/// `runs` with their inputs, which live in `run_inputs` so that the hot
+/// `runs` rows stay small.
+macro_rules! run_from {
+    () => {
+        "runs LEFT JOIN run_inputs ON run_inputs.run_id = runs.id"
     };
 }
 
@@ -49,7 +66,23 @@ macro_rules! schedule_cols {
     };
 }
 
-pub(crate) use {event_cols, run_cols, schedule_cols, step_cols, summary_cols};
+/// Bytes a step adds to its run's `history_bytes`: a fixed overhead (the
+/// step's other fields and their JSON encoding) plus its key, output and
+/// error. Must match the triggers of migration 6.
+macro_rules! step_size_sql {
+    () => {
+        "256 + octet_length(key) + COALESCE(octet_length(output), 0) \
+         + COALESCE(octet_length(error), 0)"
+    };
+}
+
+/// The fixed part of [`step_size_sql!`].
+pub(crate) const STEP_OVERHEAD_BYTES: i64 = 256;
+
+pub(crate) use {
+    event_cols, run_cols, run_from, run_row_cols, schedule_cols, step_cols, step_size_sql,
+    summary_cols,
+};
 
 fn conversion_error(
     idx: usize,
@@ -125,9 +158,23 @@ pub(crate) fn run_summary(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
 pub(crate) fn run(row: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
         summary: run_summary(row)?,
-        input: json(row, 20)?,
-        output: json(row, 21)?,
+        output: json(row, 20)?,
+        input: json(row, 21)?,
     })
+}
+
+/// Maps a row selected with [`run_row_cols!`]; `input` is left empty.
+pub(crate) fn run_without_input(row: &Row<'_>) -> rusqlite::Result<Run> {
+    Ok(Run {
+        summary: run_summary(row)?,
+        output: json(row, 20)?,
+        input: None,
+    })
+}
+
+/// Parses stored JSON text as an opaque [`RawValue`].
+pub(crate) fn json_text(text: String) -> rusqlite::Result<JsonValue> {
+    RawValue::from_string(text).map_err(|e| conversion_error(0, e))
 }
 
 /// Maps a row selected with [`step_cols!`].

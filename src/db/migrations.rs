@@ -124,6 +124,66 @@ CREATE INDEX runs_queue ON runs(queue, id);
 CREATE INDEX runs_schedule_active ON runs(schedule_id, status)
   WHERE schedule_id IS NOT NULL AND status IN ('pending', 'running', 'suspended');
 "#,
+    // 4: run inputs move out of the hot `runs` row. SQLite rewrites a whole
+    // record (overflow pages included) whenever its size changes, which every
+    // claim and suspend does; with the input inline, each wait / resume cycle
+    // wrote the complete input to the WAL twice.
+    r#"
+CREATE TABLE run_inputs (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  input  TEXT NOT NULL
+) STRICT;
+INSERT INTO run_inputs (run_id, input) SELECT id, input FROM runs WHERE input IS NOT NULL;
+ALTER TABLE runs DROP COLUMN input;
+"#,
+    // 5: run counts per workflow and status, maintained by triggers in the
+    // same transaction as every status change, so statistics and gauges do
+    // not scan every retained run.
+    r#"
+CREATE TABLE run_counts (
+  workflow TEXT NOT NULL,
+  status   TEXT NOT NULL,
+  n        INTEGER NOT NULL,
+  PRIMARY KEY (workflow, status)
+) STRICT, WITHOUT ROWID;
+INSERT INTO run_counts (workflow, status, n)
+  SELECT workflow, status, COUNT(*) FROM runs GROUP BY workflow, status;
+CREATE TRIGGER run_counts_insert AFTER INSERT ON runs BEGIN
+  INSERT INTO run_counts (workflow, status, n) VALUES (NEW.workflow, NEW.status, 1)
+    ON CONFLICT (workflow, status) DO UPDATE SET n = n + 1;
+END;
+CREATE TRIGGER run_counts_update AFTER UPDATE OF status ON runs
+  WHEN OLD.status IS NOT NEW.status BEGIN
+  UPDATE run_counts SET n = n - 1 WHERE workflow = OLD.workflow AND status = OLD.status;
+  INSERT INTO run_counts (workflow, status, n) VALUES (NEW.workflow, NEW.status, 1)
+    ON CONFLICT (workflow, status) DO UPDATE SET n = n + 1;
+END;
+CREATE TRIGGER run_counts_delete AFTER DELETE ON runs BEGIN
+  UPDATE run_counts SET n = n - 1 WHERE workflow = OLD.workflow AND status = OLD.status;
+END;
+"#,
+    // 6: the size of each run's step history (what a claim loads and sends
+    // to the worker), maintained by triggers: 256 bytes per step plus its
+    // key, output and error. `retry_run` recomputes it after deleting steps.
+    r#"
+ALTER TABLE runs ADD COLUMN history_bytes INTEGER NOT NULL DEFAULT 0;
+UPDATE runs SET history_bytes = (
+  SELECT SUM(256 + octet_length(key) + COALESCE(octet_length(output), 0)
+             + COALESCE(octet_length(error), 0))
+  FROM steps WHERE run_id = runs.id)
+WHERE id IN (SELECT run_id FROM steps);
+CREATE TRIGGER steps_history_insert AFTER INSERT ON steps BEGIN
+  UPDATE runs SET history_bytes = history_bytes + 256 + octet_length(NEW.key)
+    + COALESCE(octet_length(NEW.output), 0) + COALESCE(octet_length(NEW.error), 0)
+  WHERE id = NEW.run_id;
+END;
+CREATE TRIGGER steps_history_update AFTER UPDATE OF output, error ON steps BEGIN
+  UPDATE runs SET history_bytes = history_bytes
+    - COALESCE(octet_length(OLD.output), 0) - COALESCE(octet_length(OLD.error), 0)
+    + COALESCE(octet_length(NEW.output), 0) + COALESCE(octet_length(NEW.error), 0)
+  WHERE id = NEW.run_id;
+END;
+"#,
 ];
 
 /// Schema version of a fully migrated database.
@@ -147,4 +207,85 @@ pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
         tracing::info!(version, "applied database migration");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Data written by schema version 3 survives the upgrade, with the
+    /// derived tables (`run_inputs`, `run_counts`, `history_bytes`) filled in.
+    #[test]
+    fn upgrading_from_version_3_backfills_derived_state() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.pragma_update(None, "foreign_keys", "ON").expect("fk");
+        for sql in &MIGRATIONS[..3] {
+            conn.execute_batch(sql).expect("old migration");
+        }
+        conn.pragma_update(None, "user_version", 3)
+            .expect("version");
+        conn.execute_batch(
+            "INSERT INTO runs (id, workflow, queue, status, input, created_at, updated_at) VALUES \
+               ('r1', 'a', 'default', 'pending', '{\"n\":1}', 0, 0), \
+               ('r2', 'a', 'default', 'completed', NULL, 0, 0), \
+               ('r3', 'b', 'default', 'completed', '[1,2]', 0, 0); \
+             INSERT INTO steps (run_id, key, kind, status, output, error, created_at, updated_at) \
+               VALUES ('r1', 'k1', 'run', 'completed', '\"abc\"', NULL, 0, 0), \
+                      ('r1', 'k22', 'run', 'failed', NULL, '{\"name\":\"E\"}', 0, 0);",
+        )
+        .expect("seed");
+
+        migrate(&conn).expect("migrate");
+
+        let inputs: Vec<(String, String)> = conn
+            .prepare("SELECT run_id, input FROM run_inputs ORDER BY run_id")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .expect("inputs");
+        assert_eq!(
+            inputs,
+            [
+                ("r1".to_owned(), "{\"n\":1}".to_owned()),
+                ("r3".to_owned(), "[1,2]".to_owned())
+            ]
+        );
+        let has_input_column: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('runs') WHERE name = 'input'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("table info");
+        assert!(!has_input_column);
+        let counts: Vec<(String, String, i64)> = conn
+            .prepare("SELECT workflow, status, n FROM run_counts ORDER BY 1, 2")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .expect("counts");
+        assert_eq!(
+            counts,
+            [
+                ("a".to_owned(), "completed".to_owned(), 1),
+                ("a".to_owned(), "pending".to_owned(), 1),
+                ("b".to_owned(), "completed".to_owned(), 1)
+            ]
+        );
+        let history: i64 = conn
+            .query_row("SELECT history_bytes FROM runs WHERE id = 'r1'", [], |r| {
+                r.get(0)
+            })
+            .expect("history");
+        assert_eq!(history, (256 + 2 + 5) + (256 + 3 + 12));
+        // Deleting a run cascades to its input.
+        conn.execute("DELETE FROM runs WHERE id = 'r3'", [])
+            .expect("delete");
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM run_inputs", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(left, 1);
+    }
 }

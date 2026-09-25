@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::engine::{EngineConfig, SyncMode};
+use crate::engine::{DEFAULT_MAX_HISTORY_BYTES, EngineConfig, SyncMode};
 use crate::http::HttpConfig;
 
 #[derive(Debug, Parser)]
@@ -112,6 +112,14 @@ pub struct ServeArgs {
     #[arg(long, env = "CHIBITEMPO_MAX_BODY_BYTES", default_value_t = 4 * 1024 * 1024)]
     pub max_body_bytes: usize,
 
+    /// Maximum size in bytes of a run's step history (step outputs, errors and
+    /// keys plus 256 bytes per step). Every claim loads and ships the whole
+    /// history, so this bounds the memory one run can take. Step results
+    /// beyond it are rejected (413); a run exceeding it by other means fails.
+    #[arg(long, env = "CHIBITEMPO_MAX_HISTORY_BYTES", default_value_t = DEFAULT_MAX_HISTORY_BYTES,
+          value_parser = clap::value_parser!(u64).range(65_536..))]
+    pub max_history_bytes: u64,
+
     /// Disable the embedded web UI.
     #[arg(long, env = "CHIBITEMPO_NO_UI")]
     pub no_ui: bool,
@@ -142,6 +150,7 @@ impl ServeArgs {
             read_connections: self.read_connections as usize,
             default_lease: self.lease_timeout.max(Duration::from_secs(1)),
             retention: (!self.retention.is_zero()).then_some(self.retention),
+            max_history_bytes: self.max_history_bytes,
         }
     }
 

@@ -6,8 +6,8 @@ use rusqlite::{OptionalExtension as _, params};
 use uuid::Uuid;
 
 use super::json::JsonObject;
-use super::reads::{load_run, run_status};
-use super::rows::{self, run_cols, summary_cols};
+use super::reads::{load_input, load_run, run_status};
+use super::rows::{self, run_cols, run_from, run_row_cols, step_size_sql, summary_cols};
 use super::tx::{Stat, Tx};
 use super::validate::add_ms;
 use crate::error::{EngineError, Result};
@@ -46,7 +46,9 @@ pub(crate) fn start_run(tx: &mut Tx<'_>, new: &NewRun<'_>) -> Result<StartRunRes
             .prepare_cached(concat!(
                 "SELECT ",
                 run_cols!(),
-                " FROM runs WHERE idempotency_key = ?1"
+                " FROM ",
+                run_from!(),
+                " WHERE idempotency_key = ?1"
             ))?
             .query_row([key], rows::run)
             .optional()?;
@@ -86,22 +88,21 @@ pub(crate) fn insert_run(tx: &mut Tx<'_>, new: &NewRun<'_>) -> Result<Run> {
         .transpose()?;
     let id = Uuid::now_v7().to_string();
     let (parent_run_id, parent_step_key) = new.parent.unzip();
-    let run = tx
+    let mut run = tx
         .conn
         .prepare_cached(concat!(
-            "INSERT INTO runs (id, workflow, queue, status, input, metadata, idempotency_key, \
+            "INSERT INTO runs (id, workflow, queue, status, metadata, idempotency_key, \
              parent_run_id, parent_step_key, schedule_id, wake_at, timeout_ms, deadline_at, \
              created_at, updated_at) \
-             VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13) \
+             VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12) \
              RETURNING ",
-            run_cols!()
+            run_row_cols!()
         ))?
         .query_row(
             params![
                 id,
                 new.workflow,
                 new.queue,
-                new.input,
                 new.metadata,
                 new.idempotency_key,
                 parent_run_id,
@@ -112,8 +113,14 @@ pub(crate) fn insert_run(tx: &mut Tx<'_>, new: &NewRun<'_>) -> Result<Run> {
                 deadline_at,
                 now,
             ],
-            rows::run,
+            rows::run_without_input,
         )?;
+    if let Some(input) = new.input {
+        tx.conn
+            .prepare_cached("INSERT INTO run_inputs (run_id, input) VALUES (?1, ?2)")?
+            .execute((&id, input))?;
+        run.input = Some(rows::json_text(input.to_owned())?);
+    }
     let data = JsonObject::new()
         .str("workflow", new.workflow)
         .str("queue", new.queue)
@@ -409,15 +416,19 @@ pub(crate) fn retry_run(tx: &mut Tx<'_>, run_id: &str) -> Result<Run> {
     tx.conn
         .prepare_cached("DELETE FROM steps WHERE run_id = ?1 AND status = 'failed'")?
         .execute([run_id])?;
-    let run = tx
+    let mut run = tx
         .conn
         .prepare_cached(concat!(
             "UPDATE runs SET status = 'pending', wake_at = ?2, wake_pending = 0, output = NULL, \
-             error = NULL, completed_at = NULL, deadline_at = ?3, updated_at = ?2 \
+             error = NULL, completed_at = NULL, deadline_at = ?3, updated_at = ?2, \
+             history_bytes = (SELECT COALESCE(SUM(",
+            step_size_sql!(),
+            "), 0) FROM steps WHERE run_id = ?1) \
              WHERE id = ?1 RETURNING ",
-            run_cols!()
+            run_row_cols!()
         ))?
-        .query_row(params![run_id, now, deadline_at], rows::run)?;
+        .query_row(params![run_id, now, deadline_at], rows::run_without_input)?;
+    run.input = load_input(tx.conn, run_id)?;
     tx.event(run_id, RunEventType::RunRetried, None, None)?;
     tx.notify_queue(&run.summary.queue);
     if let Some(deadline) = deadline_at {

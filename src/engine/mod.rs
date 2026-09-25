@@ -53,7 +53,7 @@ use notify::KeyedNotify;
 use registry::Registry;
 use runs::{Finish, NewRun, StartAt};
 use tx::{Effects, Tx};
-use worker::{Claim, PollSpec};
+use worker::{Claim, PollSpec, Probe};
 
 /// `PRAGMA synchronous` setting for the write connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -81,7 +81,15 @@ pub struct EngineConfig {
     pub default_lease: Duration,
     /// Terminal runs older than this are deleted. `None` keeps them forever.
     pub retention: Option<Duration>,
+    /// Limit on a run's step history (outputs, errors and keys of its steps
+    /// plus a fixed overhead per step), which every claim loads and sends to
+    /// the worker. Step results beyond it are rejected with 413; a run that
+    /// exceeds it otherwise (signals, child results) fails when next claimed.
+    pub max_history_bytes: u64,
 }
+
+/// Default of [`EngineConfig::max_history_bytes`] (32 MiB).
+pub const DEFAULT_MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024;
 
 impl EngineConfig {
     /// Defaults suitable for tests: given db path, everything else default.
@@ -94,6 +102,7 @@ impl EngineConfig {
             read_connections: 2,
             default_lease: Duration::from_secs(30),
             retention: Some(Duration::from_secs(30 * 24 * 3600)),
+            max_history_bytes: DEFAULT_MAX_HISTORY_BYTES,
         }
     }
 }
@@ -122,6 +131,7 @@ struct Inner {
     db_path: PathBuf,
     default_lease_ms: i64,
     retention_ms: Option<i64>,
+    max_history_bytes: i64,
     /// Long-polls per queue.
     queues: KeyedNotify,
     /// `wait_run` callers per run id.
@@ -268,6 +278,7 @@ impl Inner {
             workflows,
             max_tasks,
             lease_ms,
+            max_history_bytes: self.max_history_bytes,
         };
         Ok((spec, Duration::from_millis(wait_ms)))
     }
@@ -296,15 +307,23 @@ impl Inner {
             if *shutdown.borrow() {
                 return Ok(PollResponse { tasks: Vec::new() });
             }
-            let next_wake_at = match self.claim_detached(spec.clone()).await? {
-                // No await point follows: once taken out of the guard, the
-                // tasks are part of the response.
-                Claimed::Tasks(claimed) => {
-                    return Ok(PollResponse {
-                        tasks: claimed.into_tasks(),
-                    });
-                }
-                Claimed::Idle { next_wake_at } => next_wake_at,
+            let probe_spec = spec.clone();
+            let now_ms = self.clock.now_ms();
+            let probe = self
+                .read(move |conn| worker::probe(conn, &probe_spec, now_ms))
+                .await?;
+            let next_wake_at = match probe {
+                Probe::Idle { next_wake_at } => next_wake_at,
+                Probe::Ready => match self.claim_detached(spec.clone()).await? {
+                    // No await point follows: once taken out of the guard,
+                    // the tasks are part of the response.
+                    Claimed::Tasks(claimed) => {
+                        return Ok(PollResponse {
+                            tasks: claimed.into_tasks(),
+                        });
+                    }
+                    Claimed::Idle { next_wake_at } => next_wake_at,
+                },
             };
             let now = Instant::now();
             if now >= deadline {
@@ -484,6 +503,7 @@ impl Engine {
             db_path: config.db_path,
             default_lease_ms,
             retention_ms,
+            max_history_bytes: i64::try_from(config.max_history_bytes).unwrap_or(i64::MAX),
             queues: KeyedNotify::default(),
             run_waiters: KeyedNotify::default(),
             registry: Registry::default(),
@@ -732,9 +752,17 @@ impl Engine {
     pub async fn complete_step(&self, run_id: &str, req: CompleteStepRequest) -> Result<Step> {
         validate::step_key(&req.key)?;
         let run_id = run_id.to_owned();
+        let limit = self.inner.max_history_bytes;
         self.inner
             .write(move |tx| {
-                worker::complete_step(tx, &run_id, &req.lease_id, &req.key, raw(&req.output))
+                worker::complete_step(
+                    tx,
+                    &run_id,
+                    &req.lease_id,
+                    &req.key,
+                    raw(&req.output),
+                    limit,
+                )
             })
             .await
     }

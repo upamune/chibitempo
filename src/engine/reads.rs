@@ -4,15 +4,31 @@
 use rusqlite::types::ToSql;
 use rusqlite::{Connection, OptionalExtension as _, params, params_from_iter};
 
-use super::rows::{self, event_cols, run_cols, schedule_cols, step_cols, summary_cols};
+use super::rows::{
+    self, event_cols, run_cols, run_from, run_row_cols, schedule_cols, step_cols, summary_cols,
+};
 use crate::error::{EngineError, Result};
 use crate::model::*;
 
 /// Loads a full run (with payloads).
 pub(crate) fn load_run(conn: &Connection, run_id: &str) -> Result<Option<Run>> {
     Ok(conn
-        .prepare_cached(concat!("SELECT ", run_cols!(), " FROM runs WHERE id = ?1"))?
+        .prepare_cached(concat!(
+            "SELECT ",
+            run_cols!(),
+            " FROM ",
+            run_from!(),
+            " WHERE id = ?1"
+        ))?
         .query_row([run_id], rows::run)
+        .optional()?)
+}
+
+/// The input of a run (kept in `run_inputs`), `None` if it has none.
+pub(crate) fn load_input(conn: &Connection, run_id: &str) -> Result<Option<JsonValue>> {
+    Ok(conn
+        .prepare_cached("SELECT input FROM run_inputs WHERE run_id = ?1")?
+        .query_row([run_id], |row| rows::json_text(row.get(0)?))
         .optional()?)
 }
 
@@ -197,17 +213,14 @@ fn add_count(counts: &mut RunCounts, status: &str, n: i64) {
     *slot += n;
 }
 
-/// Runs per status; an index-only scan of `runs_status`.
-pub(crate) const RUN_COUNTS_SQL: &str = "SELECT status, COUNT(*) FROM runs GROUP BY status";
+/// Runs per status, from the trigger-maintained `run_counts` table (one row
+/// per workflow and status) instead of a scan of every retained run.
+pub(crate) const RUN_COUNTS_SQL: &str =
+    "SELECT status, SUM(n) FROM run_counts WHERE n > 0 GROUP BY status";
 
-/// Runs per workflow and status. Grouping by `workflow` alone (with one sum
-/// per status) is a streaming aggregate over the covering `runs_workflow`
-/// index; grouping by `(workflow, status)` would sort every run in a
-/// temporary B-tree, which costs memory proportional to the table.
-pub(crate) const WORKFLOW_COUNTS_SQL: &str = "SELECT workflow, \
-     SUM(status = 'pending'), SUM(status = 'running'), SUM(status = 'suspended'), \
-     SUM(status = 'completed'), SUM(status = 'failed'), SUM(status = 'cancelled') \
-     FROM runs GROUP BY workflow ORDER BY workflow";
+/// Runs per workflow and status (`run_counts`, in primary key order).
+pub(crate) const WORKFLOW_COUNTS_SQL: &str =
+    "SELECT workflow, status, n FROM run_counts WHERE n > 0 ORDER BY workflow, status";
 
 /// Number of runs per status.
 pub(crate) fn run_counts(conn: &Connection) -> Result<RunCounts> {
@@ -223,31 +236,25 @@ pub(crate) fn run_counts(conn: &Connection) -> Result<RunCounts> {
 /// Overall and per-workflow run counts plus the number of schedules.
 pub(crate) fn stats(conn: &Connection) -> Result<(RunCounts, Vec<WorkflowStats>, i64)> {
     let mut total = RunCounts::default();
-    let workflows = conn
-        .prepare_cached(WORKFLOW_COUNTS_SQL)?
-        .query_map([], |row| {
-            Ok(WorkflowStats {
-                workflow: row.get(0)?,
-                counts: RunCounts {
-                    pending: row.get(1)?,
-                    running: row.get(2)?,
-                    suspended: row.get(3)?,
-                    completed: row.get(4)?,
-                    failed: row.get(5)?,
-                    cancelled: row.get(6)?,
-                },
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for w in &workflows {
-        let c = &w.counts;
-        total.pending += c.pending;
-        total.running += c.running;
-        total.suspended += c.suspended;
-        total.completed += c.completed;
-        total.failed += c.failed;
-        total.cancelled += c.cancelled;
+    let mut workflows: Vec<WorkflowStats> = Vec::new();
+    let mut stmt = conn.prepare_cached(WORKFLOW_COUNTS_SQL)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let workflow: String = row.get(0)?;
+        let status: String = row.get(1)?;
+        let n: i64 = row.get(2)?;
+        if workflows.last().is_none_or(|w| w.workflow != workflow) {
+            workflows.push(WorkflowStats {
+                workflow,
+                counts: RunCounts::default(),
+            });
+        }
+        let last = workflows.last_mut().expect("pushed above");
+        add_count(&mut last.counts, &status, n);
+        add_count(&mut total, &status, n);
     }
+    drop(rows);
+    drop(stmt);
     let schedules = conn
         .prepare_cached("SELECT COUNT(*) FROM schedules")?
         .query_row([], |row| row.get(0))?;

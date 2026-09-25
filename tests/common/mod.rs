@@ -596,6 +596,25 @@ const INVARIANTS: &[(&str, &str)] = &[
          WHERE c.status IN ('pending', 'running', 'suspended') \
          AND p.status IN ('completed', 'failed', 'cancelled')",
     ),
+    (
+        "run_counts matches the runs table",
+        "SELECT workflow || '/' || status FROM ( \
+           SELECT workflow, status, n FROM run_counts WHERE n <> 0 \
+           EXCEPT SELECT workflow, status, COUNT(*) FROM runs GROUP BY 1, 2) \
+         UNION ALL SELECT workflow || '/' || status FROM ( \
+           SELECT workflow, status, COUNT(*) FROM runs GROUP BY 1, 2 \
+           EXCEPT SELECT workflow, status, n FROM run_counts WHERE n <> 0)",
+    ),
+    (
+        "history_bytes matches the steps of the run",
+        "SELECT r.id FROM runs r WHERE r.history_bytes <> COALESCE((SELECT SUM(256 \
+           + octet_length(key) + COALESCE(octet_length(output), 0) \
+           + COALESCE(octet_length(error), 0)) FROM steps WHERE run_id = r.id), 0)",
+    ),
+    (
+        "inputs belong to existing runs",
+        "SELECT run_id FROM run_inputs WHERE run_id NOT IN (SELECT id FROM runs)",
+    ),
 ];
 
 /// Checks the invariants of DESIGN §2 directly in the database file through a

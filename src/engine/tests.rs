@@ -82,11 +82,30 @@ struct Harness {
 }
 
 async fn open_at(dir: TempDir, clock: Clock) -> Harness {
-    let config = EngineConfig::with_db_path(dir.path().join("test.db"));
+    open_configured(dir, clock, |_| {}).await
+}
+
+async fn open_configured(
+    dir: TempDir,
+    clock: Clock,
+    configure: impl FnOnce(&mut EngineConfig),
+) -> Harness {
+    let mut config = EngineConfig::with_db_path(dir.path().join("test.db"));
+    configure(&mut config);
     let engine = Engine::start(config, Arc::new(Metrics::default()), clock.clone(), false)
         .await
         .expect("open engine");
     Harness { engine, clock, dir }
+}
+
+/// [`manual`] with a custom configuration.
+async fn manual_with(configure: impl FnOnce(&mut EngineConfig)) -> Harness {
+    open_configured(
+        tempfile::tempdir().expect("tempdir"),
+        Clock::manual(t0()),
+        configure,
+    )
+    .await
 }
 
 /// Engine with a manual clock at [`t0`] and no background timer loop.
@@ -657,6 +676,41 @@ async fn long_poll_is_woken_by_a_new_run() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].run.summary.id, run.summary.id);
     assert_eq!(h.engine.gauges().await.expect("gauges").poll_waiters, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_long_polls_do_not_occupy_the_writer() {
+    let h = system().await;
+    let pollers: Vec<_> = (0..8)
+        .map(|_| {
+            let engine = h.engine.clone();
+            tokio::spawn(async move { engine.poll(poll_req(&["a"], 1, 3_000)).await })
+        })
+        .collect();
+    for _ in 0..100 {
+        if h.engine.gauges().await.expect("gauges").poll_waiters == 8 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.engine.gauges().await.expect("gauges").poll_waiters, 8);
+    // Runs of another workflow on the same queue wake every poller, but
+    // only a read tells them there is nothing for them: the writer runs the
+    // five starts and nothing else.
+    let jobs = h.metrics().db_write_jobs.get();
+    for _ in 0..5 {
+        h.start("b").await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.metrics().db_write_jobs.get() - jobs, 5);
+    // A matching run is still handed out promptly.
+    let run = h.start("a").await;
+    let mut claimed = Vec::new();
+    for poller in pollers {
+        claimed.extend(poller.await.expect("join").expect("poll").tasks);
+    }
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].run.summary.id, run.summary.id);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2209,10 +2263,15 @@ async fn retention_backlog_is_purged_over_several_passes() {
         .write(move |tx| {
             tx.conn.execute(
                 "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ?1) \
-                 INSERT INTO runs (id, workflow, queue, status, input, created_at, updated_at, \
+                 INSERT INTO runs (id, workflow, queue, status, created_at, updated_at, \
                  completed_at) SELECT printf('old-%06d', x), 'wf', 'default', 'completed', \
-                 json_quote(hex(randomblob(2000))), ?2, ?2, ?2 FROM n",
+                 ?2, ?2, ?2 FROM n",
                 rusqlite::params![old, expired_at],
+            )?;
+            tx.conn.execute(
+                "INSERT INTO run_inputs (run_id, input) \
+                 SELECT id, json_quote(hex(randomblob(2000))) FROM runs WHERE id LIKE 'old-%'",
+                [],
             )?;
             Ok(())
         })
@@ -2271,6 +2330,230 @@ async fn retention_backlog_is_purged_over_several_passes() {
         "free {free} of {total} pages"
     );
     assert!(total < 1_000, "file still holds {total} pages");
+}
+
+/// Asserts that the trigger-maintained tables agree with a full recount:
+/// `run_counts` with the runs per workflow and status, `history_bytes` with
+/// the steps of each run.
+async fn assert_derived_counters(h: &Harness) {
+    let (counts, recount, history, recomputed) = h
+        .engine
+        .inner
+        .read(|conn| {
+            let rows = |sql: &str| -> Result<Vec<(String, String, i64)>> {
+                Ok(conn
+                    .prepare(sql)?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            };
+            let sizes = |sql: &str| -> Result<Vec<(String, i64)>> {
+                Ok(conn
+                    .prepare(sql)?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            };
+            Ok((
+                rows("SELECT workflow, status, n FROM run_counts WHERE n > 0 ORDER BY 1, 2")?,
+                rows("SELECT workflow, status, COUNT(*) FROM runs GROUP BY 1, 2 ORDER BY 1, 2")?,
+                sizes("SELECT id, history_bytes FROM runs ORDER BY id")?,
+                sizes(concat!(
+                    "SELECT r.id, COALESCE((SELECT SUM(",
+                    rows::step_size_sql!(),
+                    ") FROM steps WHERE run_id = r.id), 0) FROM runs r ORDER BY r.id"
+                ))?,
+            ))
+        })
+        .await
+        .expect("recount");
+    assert_eq!(counts, recount, "run_counts");
+    assert_eq!(history, recomputed, "history_bytes");
+}
+
+#[tokio::test]
+async fn derived_counters_follow_every_transition() {
+    let h = manual().await;
+    // Parent with a child, a signal wait, a sleep and a retried step.
+    h.start("parent").await;
+    let parent = h.claim("parent").await;
+    let pid = parent.run.summary.id.clone();
+    h.complete_step(&parent, "a", r#"{"big":"xxxxxxxxxxxxxxxx"}"#)
+        .await
+        .expect("step");
+    h.fail_step(&parent, "b", 1, Some(1_000))
+        .await
+        .expect("retry");
+    h.complete_step(&parent, "b", "2")
+        .await
+        .expect("retried ok");
+    h.fail_step(&parent, "c", 1, None).await.expect("failed");
+    h.sleep(&parent, "nap", 60_000).await.expect("sleep");
+    h.wait_signal(&parent, "sig", "go", None)
+        .await
+        .expect("wait");
+    h.invoke(&parent, "kid", "child").await.expect("invoke");
+    h.suspend(&parent).await.expect("suspend");
+    assert_derived_counters(&h).await;
+    h.signal(&pid, "go", r#"{"payload":[1,2,3]}"#, None)
+        .await
+        .expect("signal");
+    h.signal(&pid, "buffered", "42", None)
+        .await
+        .expect("buffer");
+    let child = h.claim("child").await;
+    h.complete_run(&child, r#"{"child":"output"}"#)
+        .await
+        .expect("child done");
+    assert_derived_counters(&h).await;
+
+    // Terminal transitions, retry (drops the failed step) and deletion.
+    let parent = h.claim("parent").await;
+    h.wait_signal(&parent, "sig2", "buffered", None)
+        .await
+        .expect("consume");
+    h.fail_run(&parent).await.expect("fail");
+    assert_derived_counters(&h).await;
+    h.engine.retry_run(&pid).await.expect("retry");
+    assert_derived_counters(&h).await;
+    h.cancel(&pid, None).await.expect("cancel");
+    for _ in 0..3 {
+        h.start("other").await;
+    }
+    h.claim("other").await;
+    h.advance(31_000);
+    h.tick().await; // lease expiry
+    let released = h.claim("other").await;
+    h.engine
+        .release_run(
+            &released.run.summary.id,
+            ReleaseRunRequest {
+                lease_id: released.lease_id.clone(),
+                delay_ms: None,
+            },
+        )
+        .await
+        .expect("release");
+    h.engine.delete_run(&pid).await.expect("delete");
+    assert_derived_counters(&h).await;
+    h.advance(40 * DAY);
+    h.tick().await; // retention
+    assert_derived_counters(&h).await;
+    let stats = h.engine.stats().await.expect("stats");
+    assert_eq!(stats.runs.pending, 3);
+    assert_eq!(stats.runs.completed, 0, "the child was purged");
+    let names: Vec<_> = stats
+        .workflows
+        .iter()
+        .map(|w| w.workflow.as_str())
+        .collect();
+    assert_eq!(names, ["other"]);
+}
+
+#[tokio::test]
+async fn step_results_beyond_the_history_limit_are_rejected() {
+    let h = manual_with(|c| c.max_history_bytes = 10_000).await;
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    let big = format!("\"{}\"", "x".repeat(6_000));
+    h.complete_step(&task, "first", &big).await.expect("fits");
+    let err = h
+        .complete_step(&task, "second", &big)
+        .await
+        .expect_err("over the limit");
+    assert_eq!(err.code(), ErrorCode::PayloadTooLarge);
+    assert!(err.to_string().contains("--max-history-bytes"), "{err}");
+    // Nothing was stored; the run carries on (the SDK fails the step).
+    assert_eq!(
+        h.engine
+            .list_steps(&task.run.summary.id)
+            .await
+            .expect("steps")
+            .items
+            .len(),
+        1
+    );
+    h.fail_step(&task, "second", 1, None)
+        .await
+        .expect("fail step");
+    // Re-sending a result that is already stored is still fine.
+    h.complete_step(&task, "first", &big)
+        .await
+        .expect("idempotent");
+    h.complete_run(&task, "1").await.expect("complete");
+}
+
+#[tokio::test]
+async fn runs_over_the_history_limit_fail_instead_of_being_claimed() {
+    let h = manual_with(|c| c.max_history_bytes = 10_000).await;
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    let id = task.run.summary.id.clone();
+    h.wait_signal(&task, "s", "blob", None).await.expect("wait");
+    h.suspend(&task).await.expect("suspend");
+    // A signal pushes the history over the limit (signals are not rejected).
+    let blob = format!("\"{}\"", "y".repeat(20_000));
+    h.signal(&id, "blob", &blob, None).await.expect("signal");
+    let other = h.start("wf").await;
+
+    let tasks = h.poll(&["wf"], 10).await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].run.summary.id, other.summary.id);
+    let failed = h.run(&id).await;
+    assert_eq!(failed.summary.status, RunStatus::Failed);
+    let error = failed.summary.error.expect("error");
+    assert_eq!(error.name, "HistoryLimitExceeded");
+    assert!(h.events(&id).await.contains(&RunEventType::RunFailed));
+}
+
+#[tokio::test]
+async fn a_poll_stops_leasing_once_its_response_is_large() {
+    let h = manual().await;
+    let input = format!("\"{}\"", "z".repeat(4 * 1024 * 1024));
+    for _ in 0..5 {
+        let mut req = start_req("big");
+        req.input = Some(json(&input));
+        h.engine.start_run(req).await.expect("start");
+    }
+    let limit = worker::MAX_POLL_BYTES as usize;
+    let tasks = h.poll(&["big"], 5).await;
+    assert_eq!(tasks.len(), limit.div_ceil(input.len()));
+    // The rest is left for the next poll.
+    assert_eq!(h.poll(&["big"], 5).await.len(), 5 - tasks.len());
+}
+
+/// Frames in the write-ahead log (pages written since it was last reset).
+async fn wal_frames(h: &Harness, reset: bool) -> i64 {
+    let path = h.dir.path().join("test.db");
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        let mode = if reset { "TRUNCATE" } else { "PASSIVE" };
+        conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| r.get(1))
+            .expect("checkpoint")
+    })
+    .await
+    .expect("join")
+}
+
+#[tokio::test]
+async fn resuming_a_run_does_not_rewrite_its_input() {
+    let h = manual().await;
+    let mut req = start_req("wf");
+    req.input = Some(json(&format!("\"{}\"", "i".repeat(256 * 1024))));
+    h.engine.start_run(req).await.expect("start");
+    wal_frames(&h, true).await;
+    for i in 0..5 {
+        let task = h.claim("wf").await;
+        h.sleep(&task, &format!("nap-{i}"), 1_000)
+            .await
+            .expect("sleep");
+        h.suspend(&task).await.expect("suspend");
+        h.advance(1_000);
+    }
+    // 15 small commits. With the input stored in the row, every claim and
+    // suspend rewrote its 64 overflow pages: 640+ frames.
+    let frames = wal_frames(&h, false).await;
+    assert!(frames < 200, "{frames} WAL frames");
+    let task = h.claim("wf").await;
+    assert_eq!(text(&task.run.input).map(str::len), Some(256 * 1024 + 2));
 }
 
 #[tokio::test]
@@ -2588,11 +2871,8 @@ async fn hot_queries_use_their_indexes() {
             reads::NEXT_DUE_SQL,
             &["runs_lease", "runs_deadline", "schedules_due"],
         ),
-        (reads::RUN_COUNTS_SQL, &["COVERING INDEX runs_status"]),
-        (
-            reads::WORKFLOW_COUNTS_SQL,
-            &["COVERING INDEX runs_workflow"],
-        ),
+        (reads::RUN_COUNTS_SQL, &["SCAN run_counts"]),
+        (reads::WORKFLOW_COUNTS_SQL, &["SCAN run_counts"]),
         (timers::EXPIRE_LEASES_SQL, &["runs_lease"]),
         (timers::DUE_DEADLINES_SQL, &["runs_deadline"]),
         (timers::DUE_SCHEDULES_SQL, &["schedules_due"]),
@@ -2604,17 +2884,17 @@ async fn hot_queries_use_their_indexes() {
         for index in expected {
             assert!(plan.contains(index), "{sql}\n{plan}");
         }
-        // Only the per-status statistics may walk the status index.
-        assert!(
-            sql == reads::RUN_COUNTS_SQL || !plan.contains("runs_status"),
-            "{sql}\n{plan}"
-        );
+        assert!(!plan.contains("runs_status"), "{sql}\n{plan}");
         assert!(
             !plan.lines().any(|l| l.trim() == "SCAN runs"),
             "full table scan: {sql}\n{plan}"
         );
-        // The statistics scan every run: they must stream, not sort.
+        // The statistics never look at `runs` (its size is unbounded) and
+        // come out of the primary key in order.
         if sql == reads::RUN_COUNTS_SQL || sql == reads::WORKFLOW_COUNTS_SQL {
+            assert!(!plan.contains(" runs"), "{sql}\n{plan}");
+        }
+        if sql == reads::WORKFLOW_COUNTS_SQL {
             assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
         }
     }

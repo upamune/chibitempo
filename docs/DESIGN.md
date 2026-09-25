@@ -82,8 +82,7 @@ CREATE TABLE runs (
   workflow         TEXT NOT NULL,
   queue            TEXT NOT NULL,
   status           TEXT NOT NULL,          -- pending|running|suspended|completed|failed|cancelled
-  input            TEXT,                   -- JSON or NULL
-  output           TEXT,                   -- JSON or NULL
+  output           TEXT,                   -- JSON or NULL (input: see run_inputs)
   error            TEXT,                   -- ErrorInfo JSON or NULL
   metadata         TEXT,                   -- JSON or NULL
   idempotency_key  TEXT,
@@ -102,7 +101,8 @@ CREATE TABLE runs (
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
   started_at       INTEGER,
-  completed_at     INTEGER
+  completed_at     INTEGER,
+  history_bytes    INTEGER NOT NULL DEFAULT 0  -- size of the step history, see below
 );
 CREATE UNIQUE INDEX runs_idempotency ON runs(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX runs_ready     ON runs(queue, wake_at)          WHERE wake_at IS NOT NULL;
@@ -115,6 +115,23 @@ CREATE INDEX runs_schedule  ON runs(schedule_id, id)         WHERE schedule_id I
 CREATE INDEX runs_schedule_active ON runs(schedule_id, status)
   WHERE schedule_id IS NOT NULL AND status IN ('pending', 'running', 'suspended');
 CREATE INDEX runs_finished  ON runs(completed_at)            WHERE completed_at IS NOT NULL;
+
+-- The input is written once and read only with the full run. Keeping it out
+-- of `runs` keeps the rows that every claim / suspend / lease extension
+-- rewrites small: SQLite rewrites a whole record, overflow pages included,
+-- whenever its size changes.
+CREATE TABLE run_inputs (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  input  TEXT NOT NULL
+);
+
+-- Runs per workflow and status, maintained by triggers on `runs` (insert,
+-- status update, delete) in the same transaction, so statistics and gauges
+-- never scan the runs table.
+CREATE TABLE run_counts (
+  workflow TEXT NOT NULL, status TEXT NOT NULL, n INTEGER NOT NULL,
+  PRIMARY KEY (workflow, status)
+) WITHOUT ROWID;
 
 CREATE TABLE steps (
   id            INTEGER PRIMARY KEY,       -- creation order
@@ -133,6 +150,9 @@ CREATE TABLE steps (
   completed_at  INTEGER,
   UNIQUE (run_id, key)
 );
+-- runs.history_bytes = SUM(256 + len(key) + len(output) + len(error)) over the
+-- run's steps, maintained by triggers on insert and on updates of output /
+-- error; retry_run recomputes it after deleting steps.
 
 CREATE TABLE signals (
   id               INTEGER PRIMARY KEY,
@@ -255,6 +275,11 @@ Validation common to all operations (→ `400 invalid_request`):
   negative `delay_ms` / `timeout_ms` are invalid.
 * JSON payloads must be valid JSON (guaranteed by `RawValue`); size is limited
   by the HTTP body limit (`--max-body-bytes`, default 4 MiB).
+* A run's step history (`history_bytes`) is limited by `--max-history-bytes`
+  (default 32 MiB): every claim loads the whole history and sends it to the
+  worker, so without a limit one run could exhaust the server's memory — and
+  do so again after every restart, since its lease expires and it is claimed
+  again. See `complete_step` and `poll`.
 
 Every successful mutation writes the listed history events (table `events`)
 in the same transaction and bumps the relevant `Metrics` counters.
@@ -336,7 +361,12 @@ current run (re-read). 404 if missing.
 2. Loop until `deadline = now + wait_ms`:
    a. Register interest in the queue's notifier (`Notify::notified()` +
       `enable()`) **before** querying, so no wake-up is lost.
-   b. Claim job (writer): select up to `max_tasks` runs
+   b. Probe (reader): one `runs_ready` lookup per polled workflow. If nothing
+      is claimable now, skip the claim and use the earliest future `wake_at`
+      found. Every commit on a queue wakes all of its pollers, including
+      those polling other workflows; the probe makes that a cheap read
+      instead of a write transaction on the single writer each.
+   c. Claim job (writer): select up to `max_tasks` runs
       `WHERE queue=? AND wake_at IS NOT NULL AND wake_at <= now AND workflow IN (...)`
       `ORDER BY wake_at, id`, honouring per-workflow `max_tasks`. For each:
       * `status=running`, `wake_at=NULL`, `wake_pending=0`, `attempt=attempt+1`,
@@ -347,9 +377,16 @@ current run (re-read). 404 if missing.
         `wake_at <= now` → `timed_out` (events `step.completed` / `step.timed_out`).
       * Event `run.started` `{attempt, worker_id}`. Metric `runs_leased`.
       * Load the full run and all its steps → `Task` with `server_time = now`.
+      * Before leasing a run: if its `history_bytes` exceeds
+        `--max-history-bytes` it is failed instead (`error.name =
+        "HistoryLimitExceeded"`, event `run.failed`, children cancelled) and
+        the queue is notified.
+      * Stop leasing further runs once the tasks gathered so far carry 16 MiB
+        of input and history (at least one task is always returned); the
+        rest stays claimable for the next poll.
       If nothing was claimable, the job instead returns the earliest future
       `wake_at` for this queue + workflows (or none).
-   c. Tasks found → return them. Otherwise wait for: the queue notification,
+   d. Tasks found → return them. Otherwise wait for: the queue notification,
       the earliest `wake_at`, the deadline, or shutdown — whichever is first — and loop.
 3. **Lost responses**: if the HTTP request is dropped (client disconnected)
    after runs were claimed but before the response is produced, those runs
@@ -372,6 +409,9 @@ still valid. A successful lease-authenticated call extends the lease to
 leases in the request). Batched in a single write job.
 
 **complete_step** — lease check. Look up `(run_id, key)`:
+* unless the step is already `completed`: if `history_bytes + 256 + len(key) +
+  len(output)` exceeds `--max-history-bytes` → `413 payload_too_large` (the
+  SDK then fails the step permanently with that error).
 * none → insert `kind=run, status=completed, attempts=1, output`.
 * exists, kind ≠ `run` → `409 step_conflict`.
 * `completed` → return it unchanged (idempotent; caller must use the stored output).
@@ -520,9 +560,11 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
 
 * **Worker registry** (in memory): updated by `poll` and `heartbeat`; entries
   not seen for 5 minutes are dropped. `list_workers` sorted by `worker_id`.
-* **stats**: counts per status overall and per workflow
-  (`SELECT workflow, status, COUNT(*) … GROUP BY 1, 2`), schedule count,
-  worker count, version (`CARGO_PKG_VERSION`), uptime.
+  Bounded to 4096 entries and ~4 MiB of ids, queues and workflow names; the
+  least recently seen workers are forgotten first.
+* **stats**: counts per status overall and per workflow (from `run_counts`,
+  never a scan of `runs`), schedule count, worker count, version
+  (`CARGO_PKG_VERSION`), uptime.
 * **gauges**: run counts per status, workers, current number of waiting
   long-polls, DB and WAL file sizes.
 * **ready**: `SELECT 1` on a reader.

@@ -30,6 +30,11 @@ pub enum EngineError {
     #[error("{0}")]
     StepConflict(String),
 
+    /// Storing the payload would exceed a size limit (for example the run's
+    /// history limit). HTTP 413.
+    #[error("{0}")]
+    PayloadTooLarge(String),
+
     /// The server is shutting down. HTTP 503.
     #[error("server is shutting down")]
     Unavailable,
@@ -58,6 +63,7 @@ impl EngineError {
             EngineError::LeaseLost(_) => ErrorCode::LeaseLost,
             EngineError::InvalidState(_) => ErrorCode::InvalidState,
             EngineError::StepConflict(_) => ErrorCode::StepConflict,
+            EngineError::PayloadTooLarge(_) => ErrorCode::PayloadTooLarge,
             EngineError::Unavailable => ErrorCode::Unavailable,
             EngineError::Internal(_) => ErrorCode::Internal,
         }

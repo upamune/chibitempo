@@ -1,13 +1,13 @@
 //! Worker protocol inside write jobs: claiming runs, lease checks and the
 //! lease-authenticated step / run transitions (`docs/DESIGN.md` §4.2).
 
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use uuid::Uuid;
 
 use super::json::JsonObject;
-use super::reads::{run_status, run_steps};
-use super::rows::{self, run_cols, step_cols, summary_cols, timestamp};
-use super::runs::{Finish, NewRun, StartAt, finish_run, insert_run};
+use super::reads::{load_input, run_status, run_steps};
+use super::rows::{self, STEP_OVERHEAD_BYTES, run_row_cols, step_cols, summary_cols, timestamp};
+use super::runs::{Finish, NewRun, StartAt, error_json, finish_run, insert_run};
 use super::tx::{Stat, Tx};
 use super::validate::add_ms;
 use crate::error::{EngineError, Result};
@@ -22,7 +22,15 @@ pub(crate) struct PollSpec {
     pub(crate) workflows: Vec<(String, u32)>,
     pub(crate) max_tasks: u32,
     pub(crate) lease_ms: i64,
+    /// Server limit on a run's step history (`history_bytes`).
+    pub(crate) max_history_bytes: i64,
 }
+
+/// A poll stops leasing further runs once the tasks gathered so far carry
+/// this many bytes of input and step history (it always returns at least
+/// one). Bounds the memory of building and sending one response; the rest
+/// stays claimable for the next poll.
+pub(crate) const MAX_POLL_BYTES: i64 = 16 * 1024 * 1024;
 
 /// Result of one claim attempt.
 #[derive(Debug)]
@@ -43,6 +51,37 @@ fn internal(msg: &str) -> EngineError {
 pub(crate) const READY_SQL: &str = "SELECT wake_at, id FROM runs INDEXED BY runs_ready \
      WHERE queue = ?1 AND workflow = ?2 AND wake_at IS NOT NULL \
      ORDER BY wake_at, id LIMIT ?3";
+
+/// Outcome of [`probe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Probe {
+    /// Some polled workflow has a run that is claimable now.
+    Ready,
+    /// Nothing is claimable; the earliest future `wake_at`, if any.
+    Idle { next_wake_at: Option<i64> },
+}
+
+/// Checks on a read connection whether a claim could lease anything.
+///
+/// Long-polls call this before [`claim`], so that the pollers woken by a
+/// commit on their queue (all of them, including those polling other
+/// workflows) cost a read each instead of a write transaction on the single
+/// writer. The claim itself re-checks everything.
+pub(crate) fn probe(conn: &Connection, spec: &PollSpec, now: i64) -> Result<Probe> {
+    let mut next_wake_at: Option<i64> = None;
+    let mut stmt = conn.prepare_cached(READY_SQL)?;
+    for (workflow, _) in &spec.workflows {
+        let first: Option<i64> = stmt
+            .query_row(params![spec.queue, workflow, 1], |row| row.get(0))
+            .optional()?;
+        match first {
+            Some(wake_at) if wake_at <= now => return Ok(Probe::Ready),
+            Some(wake_at) => next_wake_at = Some(next_wake_at.map_or(wake_at, |t| t.min(wake_at))),
+            None => {}
+        }
+    }
+    Ok(Probe::Idle { next_wake_at })
+}
 
 /// Claims up to `max_tasks` claimable runs in `(wake_at, id)` order while
 /// honouring per-workflow limits.
@@ -74,10 +113,75 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
     ready.sort_unstable();
     ready.truncate(spec.max_tasks as usize);
     let mut tasks = Vec::with_capacity(ready.len());
+    let mut bytes = 0;
     for (_, run_id) in &ready {
+        if bytes >= MAX_POLL_BYTES {
+            break;
+        }
+        let (history_bytes, input_bytes, queue): (i64, i64, String) = tx
+            .conn
+            .prepare_cached(
+                "SELECT history_bytes, \
+                 (SELECT octet_length(input) FROM run_inputs WHERE run_id = ?1), queue \
+                 FROM runs WHERE id = ?1",
+            )?
+            .query_row([run_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    row.get(2)?,
+                ))
+            })?;
+        if history_bytes > spec.max_history_bytes {
+            fail_oversized(tx, run_id, &queue, history_bytes, spec.max_history_bytes)?;
+            continue;
+        }
         tasks.push(claim_one(tx, run_id, spec)?);
+        bytes += history_bytes + input_bytes;
     }
-    Ok(Claim::Tasks(tasks))
+    Ok(if tasks.is_empty() {
+        // Only oversized runs, now failed; the notification sent for them
+        // makes the poll look again right away.
+        Claim::Idle { next_wake_at }
+    } else {
+        Claim::Tasks(tasks)
+    })
+}
+
+/// Fails a run whose step history grew beyond the limit instead of handing
+/// it out: loading and shipping it could exhaust the server's (and the
+/// worker's) memory, and it would be claimed again after every crash.
+fn fail_oversized(
+    tx: &mut Tx<'_>,
+    run_id: &str,
+    queue: &str,
+    bytes: i64,
+    limit: i64,
+) -> Result<()> {
+    let error = error_json(
+        "HistoryLimitExceeded",
+        &format!(
+            "the run's step history ({bytes} bytes) exceeds the server limit of {limit} bytes \
+             (--max-history-bytes)"
+        ),
+    );
+    let data = JsonObject::new().raw("error", &error).finish();
+    let finish = Finish {
+        status: RunStatus::Failed,
+        output: None,
+        error: Some(&error),
+        event: RunEventType::RunFailed,
+        event_data: Some(&data),
+    };
+    tracing::warn!(
+        run_id,
+        bytes,
+        limit,
+        "run failed: step history exceeds the limit"
+    );
+    finish_run(tx, run_id, &finish, Some("parent run finished"))?;
+    tx.notify_queue(queue);
+    Ok(())
 }
 
 /// Leases one ready run and builds its task.
@@ -85,14 +189,14 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Task> {
     let now = tx.now;
     let lease_id = Uuid::new_v4().to_string();
     let lease_expires_at = now + spec.lease_ms;
-    let run = tx
+    let mut run = tx
         .conn
         .prepare_cached(concat!(
             "UPDATE runs SET status = 'running', wake_at = NULL, wake_pending = 0, \
              attempt = attempt + 1, lease_id = ?2, lease_ms = ?3, lease_expires_at = ?4, \
              worker_id = ?5, started_at = COALESCE(started_at, ?6), updated_at = ?6 \
              WHERE id = ?1 AND wake_at IS NOT NULL RETURNING ",
-            run_cols!()
+            run_row_cols!()
         ))?
         .query_row(
             params![
@@ -103,8 +207,9 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Task> {
                 spec.worker_id,
                 now
             ],
-            rows::run,
+            rows::run_without_input,
         )?;
+    run.input = load_input(tx.conn, run_id)?;
     let data = JsonObject::new()
         .int("attempt", run.summary.attempt)
         .str("worker_id", &spec.worker_id)
@@ -175,6 +280,8 @@ pub(crate) struct Held {
     pub(crate) queue: String,
     pub(crate) wake_pending: bool,
     pub(crate) lease_expires_at: i64,
+    /// Current size of the run's step history.
+    pub(crate) history_bytes: i64,
 }
 
 /// Outcome of checking a lease.
@@ -195,13 +302,14 @@ pub(crate) fn check_lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<L
             "UPDATE runs SET lease_expires_at = MAX(lease_expires_at, ?3 + lease_ms), \
              updated_at = ?3 \
              WHERE id = ?1 AND status = 'running' AND lease_id = ?2 \
-             RETURNING queue, wake_pending, lease_expires_at",
+             RETURNING queue, wake_pending, lease_expires_at, history_bytes",
         )?
         .query_row(params![run_id, lease_id, tx.now], |row| {
             Ok(Held {
                 queue: row.get(0)?,
                 wake_pending: row.get(1)?,
                 lease_expires_at: row.get(2)?,
+                history_bytes: row.get(3)?,
             })
         })
         .optional()?;
@@ -348,15 +456,33 @@ fn insert_step(tx: &Tx<'_>, run_id: &str, s: &NewStep<'_>) -> Result<Step> {
 }
 
 /// `complete_step`: records the result of a `run` step (first write wins).
+/// A result that would grow the run's step history beyond
+/// `max_history_bytes` is rejected with `413 payload_too_large`.
 pub(crate) fn complete_step(
     tx: &mut Tx<'_>,
     run_id: &str,
     lease_id: &str,
     key: &str,
     output: Option<&str>,
+    max_history_bytes: i64,
 ) -> Result<Step> {
-    lease(tx, run_id, lease_id)?;
-    let step = match find_step(tx, run_id, key)? {
+    let held = lease(tx, run_id, lease_id)?;
+    let existing = find_step(tx, run_id, key)?;
+    if existing
+        .as_ref()
+        .is_none_or(|s| s.status != StepStatus::Completed)
+    {
+        let added = STEP_OVERHEAD_BYTES + key.len() as i64 + output.map_or(0, |o| o.len() as i64);
+        if held.history_bytes + added > max_history_bytes {
+            return Err(EngineError::PayloadTooLarge(format!(
+                "step {key:?}: storing this output would grow the run's step history to {} \
+                 bytes, beyond the server limit of {max_history_bytes} bytes \
+                 (--max-history-bytes)",
+                held.history_bytes + added
+            )));
+        }
+    }
+    let step = match existing {
         None => {
             let mut new = NewStep::new(key, StepKind::Run, StepStatus::Completed);
             new.attempts = 1;

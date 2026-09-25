@@ -1,7 +1,14 @@
 //! In-memory registry of recently active workers (`docs/DESIGN.md` §4.6).
+//!
+//! Memory is bounded twice: by the number of entries and by the bytes they
+//! hold. Workers are identified by client-chosen ids and each poll may list up
+//! to 1000 workflow names of up to 256 characters, so an entry count alone
+//! would still let a client pin gigabytes (4096 entries of ~1 MiB each) and
+//! make every `GET /v1/workers` copy all of it.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::mem::size_of;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::engine::rows::timestamp;
 use crate::model::{DEFAULT_QUEUE, WorkerInfo};
@@ -13,11 +20,14 @@ pub(crate) const WORKER_TTL_MS: i64 = 5 * 60 * 1000;
 /// cannot grow without bound between timer-loop prunes.
 const PRUNE_THRESHOLD: usize = 1024;
 
-/// Hard cap on tracked workers. A client inventing a new worker id on every
-/// request must not be able to grow the registry (each entry may hold up to
-/// 1000 workflow names) until the process runs out of memory; beyond the cap
-/// the least recently seen worker is forgotten.
+/// Hard cap on tracked workers; beyond it the least recently seen worker is
+/// forgotten.
 const MAX_WORKERS: usize = 4 * PRUNE_THRESHOLD;
+
+/// Hard cap on the estimated heap usage of all entries (ids, queues and
+/// workflow names). A real deployment uses a few KiB; beyond the cap the
+/// least recently seen workers are forgotten.
+pub(crate) const MAX_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
 
 struct Entry {
     queue: String,
@@ -25,6 +35,8 @@ struct Entry {
     active_leases: u32,
     first_seen: i64,
     last_seen: i64,
+    /// Estimated memory held by this entry, see [`Entry::estimate`].
+    bytes: usize,
 }
 
 impl Entry {
@@ -35,6 +47,57 @@ impl Entry {
             active_leases: 0,
             first_seen: now,
             last_seen: now,
+            bytes: 0,
+        }
+    }
+
+    /// Estimated memory of the entry including its map key.
+    fn estimate(&self, worker_id: &str) -> usize {
+        size_of::<(String, Entry)>()
+            + worker_id.len()
+            + self.queue.len()
+            + self
+                .workflows
+                .iter()
+                .map(|w| size_of::<String>() + w.len())
+                .sum::<usize>()
+    }
+}
+
+#[derive(Default)]
+struct Workers {
+    map: HashMap<String, Entry>,
+    /// Sum of all `Entry::bytes`.
+    bytes: usize,
+}
+
+impl Workers {
+    fn retain_live(&mut self, now: i64) {
+        let mut freed = 0;
+        self.map.retain(|_, e| {
+            let live = now - e.last_seen <= WORKER_TTL_MS;
+            if !live {
+                freed += e.bytes;
+            }
+            live
+        });
+        self.bytes -= freed;
+    }
+
+    /// Forgets the least recently seen worker other than `keep`.
+    fn evict_oldest(&mut self, keep: &str) -> bool {
+        let oldest = self
+            .map
+            .iter()
+            .filter(|(id, _)| id.as_str() != keep)
+            .min_by_key(|(_, e)| e.last_seen)
+            .map(|(id, _)| id.clone());
+        match oldest.and_then(|id| self.map.remove(&id)) {
+            Some(entry) => {
+                self.bytes -= entry.bytes;
+                true
+            }
+            None => false,
         }
     }
 }
@@ -42,33 +105,35 @@ impl Entry {
 /// Workers seen through `poll` / `heartbeat`.
 #[derive(Default)]
 pub(crate) struct Registry {
-    workers: Mutex<HashMap<String, Entry>>,
+    workers: Mutex<Workers>,
 }
 
 impl Registry {
+    fn lock(&self) -> MutexGuard<'_, Workers> {
+        self.workers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn with_entry(&self, worker_id: &str, queue: &str, now: i64, update: impl FnOnce(&mut Entry)) {
-        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
-        // Known workers (the common case) are updated without allocating.
-        if let Some(entry) = workers.get_mut(worker_id) {
-            entry.last_seen = now;
-            update(entry);
-            return;
-        }
-        if workers.len() >= PRUNE_THRESHOLD {
-            workers.retain(|_, e| now - e.last_seen <= WORKER_TTL_MS);
-        }
-        if workers.len() >= MAX_WORKERS {
-            let oldest = workers
-                .iter()
-                .min_by_key(|(_, e)| e.last_seen)
-                .map(|(id, _)| id.clone());
-            if let Some(oldest) = oldest {
-                workers.remove(&oldest);
+        let mut workers = self.lock();
+        let workers = &mut *workers;
+        if !workers.map.contains_key(worker_id) {
+            if workers.map.len() >= PRUNE_THRESHOLD {
+                workers.retain_live(now);
             }
+            if workers.map.len() >= MAX_WORKERS {
+                workers.evict_oldest(worker_id);
+            }
+            workers
+                .map
+                .insert(worker_id.to_owned(), Entry::new(queue, now));
         }
-        let mut entry = Entry::new(queue, now);
-        update(&mut entry);
-        workers.insert(worker_id.to_owned(), entry);
+        let entry = workers.map.get_mut(worker_id).expect("inserted above");
+        entry.last_seen = now;
+        update(entry);
+        let bytes = entry.estimate(worker_id);
+        workers.bytes = workers.bytes - entry.bytes + bytes;
+        entry.bytes = bytes;
+        while workers.bytes > MAX_REGISTRY_BYTES && workers.evict_oldest(worker_id) {}
     }
 
     /// Records a poll: the worker's queue and workflow names.
@@ -101,17 +166,13 @@ impl Registry {
 
     /// Drops workers not seen within [`WORKER_TTL_MS`].
     pub(crate) fn prune(&self, now: i64) {
-        self.workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, e| now - e.last_seen <= WORKER_TTL_MS);
+        self.lock().retain_live(now);
     }
 
     /// Number of live workers.
     pub(crate) fn count(&self, now: i64) -> usize {
-        self.workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.lock()
+            .map
             .values()
             .filter(|e| now - e.last_seen <= WORKER_TTL_MS)
             .count()
@@ -119,8 +180,9 @@ impl Registry {
 
     /// Live workers sorted by id.
     pub(crate) fn list(&self, now: i64) -> Vec<WorkerInfo> {
-        let workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        let workers = self.lock();
         let mut items: Vec<WorkerInfo> = workers
+            .map
             .iter()
             .filter(|(_, e)| now - e.last_seen <= WORKER_TTL_MS)
             .filter_map(|(id, e)| {
@@ -137,6 +199,12 @@ impl Registry {
         drop(workers);
         items.sort_unstable_by(|a, b| a.worker_id.cmp(&b.worker_id));
         items
+    }
+
+    /// Estimated bytes held by all entries.
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.lock().bytes
     }
 }
 
@@ -160,6 +228,7 @@ mod tests {
         assert_eq!(r.count(2_000 + WORKER_TTL_MS + 1), 1);
         r.prune(3_000 + WORKER_TTL_MS + 1);
         assert_eq!(r.count(0), 0);
+        assert_eq!(r.bytes(), 0);
     }
 
     #[test]
@@ -176,5 +245,51 @@ mod tests {
         // Known workers are still updated in place at the cap.
         r.record_heartbeat("w00010", 5, MAX_WORKERS as i64 + 20);
         assert_eq!(r.list(MAX_WORKERS as i64 + 20).len(), MAX_WORKERS);
+    }
+
+    #[test]
+    fn registry_memory_is_capped() {
+        let r = Registry::default();
+        // The largest poll the API accepts: 1000 names of 256 characters,
+        // each up to 4 bytes in UTF-8.
+        let names: Vec<String> = (0..1_000)
+            .map(|i| format!("{i:04}{}", "é".repeat(252)))
+            .collect();
+        for i in 0..200 {
+            r.record_poll(
+                &format!("worker-{i:04}"),
+                "default",
+                names.iter().map(String::as_str),
+                i,
+            );
+            assert!(r.bytes() <= MAX_REGISTRY_BYTES, "{} bytes", r.bytes());
+        }
+        let list = r.list(200);
+        assert!(
+            !list.is_empty() && list.len() < 10,
+            "{} workers",
+            list.len()
+        );
+        // The most recent poller is always kept, with its full list.
+        let last = list.last().expect("newest");
+        assert_eq!(last.worker_id, "worker-0199");
+        assert_eq!(last.workflows.len(), 1_000);
+        let held: usize = list
+            .iter()
+            .map(|w| w.workflows.iter().map(String::len).sum::<usize>())
+            .sum();
+        assert!(held <= MAX_REGISTRY_BYTES);
+
+        // Small workers are unaffected by the budget.
+        let r = Registry::default();
+        for i in 0..1_000 {
+            r.record_poll(
+                &format!("small-{i}"),
+                "default",
+                ["send-email", "nightly-backup"].into_iter(),
+                i,
+            );
+        }
+        assert_eq!(r.list(1_000).len(), 1_000);
     }
 }
