@@ -344,7 +344,7 @@ const worker = new Worker({
   workflows: [a, b],
   queue: 'default',          // ワークフローの queue 宣言から推論。1 つの Worker は 1 つのキューを担当(下記)
   concurrency: 10,           // 同時に実行する run の最大数
-  leaseMs: 30_000,           // リース期間。heartbeat は leaseMs / 3 ごと
+  leaseMs: 30_000,           // リース期間。heartbeat は leaseMs / 3 ごと。サーバーの --lease-timeout ではなくこの値が使われる
   pollWaitMs: 30_000,        // ロングポーリングの待ち時間
   shutdownGraceMs: 30_000,   // 停止時に実行中の run を待つ時間
   workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>。Worker ごとに一意にすること(下記)

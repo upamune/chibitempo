@@ -28,7 +28,11 @@ export interface WorkerOptions {
   queue?: string;
   /** Maximum number of runs executing at once. Default `10`. */
   concurrency?: number;
-  /** Lease duration requested from the server (1000-3600000). Default `30000`. */
+  /**
+   * Lease duration requested from the server (1000-3600000). Default `30000`.
+   * Always sent, so the server's `--lease-timeout` (the lease of workers that
+   * request none) does not apply to this worker; set this instead.
+   */
   leaseMs?: number;
   /** Long-poll duration when no work is available (100-60000). Default `30000`. */
   pollWaitMs?: number;

@@ -868,7 +868,9 @@ cannot drift from the handlers.
     have leased runs to it; see 4.2 "Lost responses"): when a workflow excluded
     from it becomes eligible, an additional poll is sent for the capacity not
     reserved by polls in flight. Polls are aborted only on shutdown. One heartbeat
-    loop every `leaseMs / 3` for all active leases; graceful shutdown on
+    loop every `leaseMs / 3` for all active leases (`leaseMs`, default 30 s,
+    is always sent as `lease_ms`, so the server's `--lease-timeout` default
+    does not apply to SDK workers); graceful shutdown on
     SIGINT/SIGTERM (stop polling, wait up to `shutdownGraceMs` for runs, then
     abort their `AbortSignal`s and `releaseRun` whatever is left; finally,
     with the polls aborted, `deregisterWorker` with a 2 s timeout, best
