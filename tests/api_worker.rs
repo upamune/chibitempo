@@ -64,6 +64,7 @@ async fn poll_leases_a_run() {
     assert_eq!(started["data"]["worker_id"], "worker-a");
     assert_eq!(app.metrics.runs_leased.get(), 1);
     assert!(app.metrics.polls.get() >= 2);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -251,6 +252,7 @@ async fn many_long_polls_share_new_runs_without_duplicates() {
     let unique: std::collections::HashSet<_> = got.iter().cloned().collect();
     assert_eq!(got.len(), unique.len(), "a run was leased twice: {got:?}");
     assert_eq!(unique, ids);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -276,6 +278,7 @@ async fn aborted_polls_never_leak_leases() {
     // No run is left leased.
     let running = app.get("/v1/runs?status=running").await.json();
     assert_eq!(running["items"], json!([]));
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -442,6 +445,7 @@ async fn heartbeat_reports_every_lease() {
             .await
             .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
     }
+    assert_invariants(&app.db_path);
 }
 
 // ----- complete_step -----------------------------------------------------------------
@@ -496,6 +500,7 @@ async fn complete_step_records_once() {
     app.complete_step(&id, &lease, &"k".repeat(512), json!(1))
         .await
         .assert_status(StatusCode::OK);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -530,6 +535,7 @@ async fn step_kind_conflicts() {
             .assert_problem(StatusCode::CONFLICT, "step_conflict");
     }
     assert_eq!(app.steps(&id).await.len(), 4);
+    assert_invariants(&app.db_path);
 }
 
 // ----- fail_step ---------------------------------------------------------------------
@@ -607,6 +613,7 @@ async fn fail_step_retry_then_complete() {
         .await
         .assert_problem(StatusCode::CONFLICT, "invalid_state");
     app.complete_run(&id, &lease, json!(null)).await.assert_status(StatusCode::OK);
+    assert_invariants(&app.db_path);
 }
 
 fn step_of<'a>(task: &'a Value, key: &str) -> &'a Value {
@@ -670,6 +677,7 @@ async fn fail_step_permanently() {
             .await
             .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
     }
+    assert_invariants(&app.db_path);
 }
 
 // ----- sleep_step ----------------------------------------------------------------------
@@ -739,6 +747,7 @@ async fn sleep_step_variants() {
             .await
             .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
     }
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -788,6 +797,7 @@ async fn durable_sleep_lifecycle() {
             "run.completed"
         ]
     );
+    assert_invariants(&app.db_path);
 }
 
 // ----- suspend -----------------------------------------------------------------------
@@ -828,6 +838,7 @@ async fn suspend_picks_the_earliest_timer() {
     let run = app.suspend(&id, &lease).await.json();
     assert_eq!(ms(&run["wake_at"]), ms(&s2["wake_at"]));
     assert!(ms(&s1["wake_at"]) > ms(&s2["wake_at"]));
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -880,6 +891,7 @@ async fn suspend_waiting_forever_for_signal() {
         .await
         .json();
     assert_eq!(r["delivered_to_step"], Value::Null);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -922,6 +934,7 @@ async fn signal_waits_are_served_oldest_first() {
             .await
             .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
     }
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -954,6 +967,7 @@ async fn signal_wait_times_out() {
     // A late signal is buffered, not delivered to the timed out step.
     let r = app.post(&format!("/v1/runs/{id}/signals"), json!({ "name": "s" })).await.json();
     assert_eq!(r["delivered_to_step"], Value::Null);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -990,6 +1004,7 @@ async fn signal_while_running_sets_wake_pending() {
         .json();
     let run = app.suspend(&id, &lease).await.json();
     assert_eq!(run["wake_at"], s["wake_at"]);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -1025,6 +1040,7 @@ async fn release_run_returns_the_run_to_the_queue() {
     app.post(&format!("/v1/runs/{id2}/release"), json!({ "lease_id": lease_of(&t), "delay_ms": -1 }))
         .await
         .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
+    assert_invariants(&app.db_path);
 }
 
 // ----- complete / fail run -----------------------------------------------------------
@@ -1074,6 +1090,7 @@ async fn complete_and_fail_run() {
     app.post(&format!("/v1/runs/{id}/fail"), json!({ "lease_id": lease }))
         .await
         .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
+    assert_invariants(&app.db_path);
 }
 
 // ----- children ----------------------------------------------------------------------
@@ -1171,6 +1188,7 @@ async fn child_run_lifecycle() {
     let c = app.run(s["child_run_id"].as_str().expect("child")).await;
     assert_eq!(c["queue"], "default");
     assert_eq!(c["input"], Value::Null);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -1191,6 +1209,7 @@ async fn child_completes_while_parent_is_running() {
     assert!(!run["wake_at"].is_null());
     let t = app.poll_one("parent").await.expect("claimable");
     assert_eq!(step_of(&t, "c")["output"], 5);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -1234,6 +1253,7 @@ async fn child_failure_and_cancellation_fail_the_parent_step() {
 
     let t = app.poll_one("parent").await.expect("parent woken");
     assert_eq!(step_of(&t, "failing")["status"], "failed");
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -1287,6 +1307,7 @@ async fn cancel_cascades_to_descendants() {
     assert_eq!(step(&app.steps(&root).await, "d")["status"], "completed");
     assert_eq!(step(&app.steps(&child).await, "g")["error"]["name"], "ChildRunCancelled");
     assert_eq!(app.metrics.runs_cancelled.get(), 3);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -1327,6 +1348,7 @@ async fn finishing_a_parent_cancels_its_children_and_retry_reinvokes() {
         .to_owned();
     assert_ne!(new_child, child);
     assert_eq!(app.children(&parent).await.len(), 2);
+    assert_invariants(&app.db_path);
 }
 
 // ----- timeouts & lease expiry ---------------------------------------------------------
@@ -1393,6 +1415,7 @@ async fn run_timeout_fails_the_run() {
     assert_eq!(st["error"]["name"], "ChildRunFailed");
     assert_eq!(st["error"]["data"]["error"]["name"], "RunTimedOut");
     assert!(!app.run(&parent).await["wake_at"].is_null());
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -1403,6 +1426,7 @@ async fn pending_run_timeout_counts_from_the_scheduled_start() {
     assert_eq!(run["status"], "failed");
     assert_eq!(run["error"]["name"], "RunTimedOut");
     assert!(app.poll_one("w").await.is_none());
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -1434,6 +1458,7 @@ async fn expired_leases_are_requeued() {
         .await
         .assert_problem(StatusCode::CONFLICT, "lease_lost");
     app.complete_run(&id, &lease_of(&t2), json!(1)).await.assert_status(StatusCode::OK);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]

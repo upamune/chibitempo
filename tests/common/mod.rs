@@ -486,3 +486,126 @@ pub fn event<'a>(events: &'a [Value], ty: &str) -> &'a Value {
 pub fn count_events(events: &[Value], ty: &str) -> usize {
     events.iter().filter(|e| e["type"] == ty).count()
 }
+
+// ----- database invariants ------------------------------------------------------
+
+/// Invariants of DESIGN §2 as queries returning the violating rows.
+const INVARIANTS: &[(&str, &str)] = &[
+    (
+        "pending runs are claimable and not leased",
+        "SELECT id FROM runs WHERE status = 'pending' AND (wake_at IS NULL \
+         OR lease_id IS NOT NULL OR lease_ms IS NOT NULL OR lease_expires_at IS NOT NULL \
+         OR completed_at IS NOT NULL)",
+    ),
+    (
+        "running runs hold a lease and are not claimable",
+        "SELECT id FROM runs WHERE status = 'running' AND (wake_at IS NOT NULL \
+         OR lease_id IS NULL OR lease_ms IS NULL OR lease_expires_at IS NULL \
+         OR worker_id IS NULL OR started_at IS NULL OR completed_at IS NOT NULL OR attempt < 1)",
+    ),
+    (
+        "suspended runs are not leased",
+        "SELECT id FROM runs WHERE status = 'suspended' AND (lease_id IS NOT NULL \
+         OR lease_ms IS NOT NULL OR lease_expires_at IS NOT NULL OR completed_at IS NOT NULL)",
+    ),
+    (
+        "terminal runs have no timers or leases",
+        "SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled') AND \
+         (wake_at IS NOT NULL OR lease_id IS NOT NULL OR lease_expires_at IS NOT NULL \
+         OR completed_at IS NULL OR deadline_at IS NOT NULL OR wake_pending <> 0)",
+    ),
+    (
+        "failed and cancelled runs carry an error, completed ones do not",
+        "SELECT id FROM runs WHERE (status IN ('failed', 'cancelled') AND error IS NULL) \
+         OR (status = 'completed' AND error IS NOT NULL)",
+    ),
+    (
+        "only running runs have a pending wake-up",
+        "SELECT id FROM runs WHERE wake_pending <> 0 AND status <> 'running'",
+    ),
+    (
+        "known statuses only",
+        "SELECT id FROM runs WHERE status NOT IN \
+         ('pending', 'running', 'suspended', 'completed', 'failed', 'cancelled')",
+    ),
+    (
+        "a deadline exists only with a timeout",
+        "SELECT id FROM runs WHERE deadline_at IS NOT NULL AND timeout_ms IS NULL",
+    ),
+    (
+        "steps have a valid kind / status combination",
+        "SELECT run_id || '/' || key FROM steps WHERE NOT ( \
+           (kind = 'run' AND status IN ('completed', 'failed', 'retrying')) OR \
+           (kind = 'sleep' AND status IN ('waiting', 'completed') AND wake_at IS NOT NULL) OR \
+           (kind = 'signal' AND status IN ('waiting', 'completed', 'timed_out') \
+              AND signal IS NOT NULL) OR \
+           (kind = 'invoke' AND status IN ('waiting', 'completed', 'failed') \
+              AND child_run_id IS NOT NULL))",
+    ),
+    (
+        "finished steps have completed_at, open ones do not",
+        "SELECT run_id || '/' || key FROM steps WHERE \
+         (status IN ('completed', 'failed', 'timed_out') AND completed_at IS NULL) OR \
+         (status IN ('waiting', 'retrying') AND completed_at IS NOT NULL) OR \
+         (status = 'retrying' AND wake_at IS NULL)",
+    ),
+    (
+        "failed and retrying steps carry an error",
+        "SELECT run_id || '/' || key FROM steps \
+         WHERE status IN ('failed', 'retrying') AND error IS NULL",
+    ),
+    (
+        "invoke steps point at a child of their run",
+        "SELECT s.run_id || '/' || s.key FROM steps s JOIN runs c ON c.id = s.child_run_id \
+         WHERE s.kind = 'invoke' \
+         AND (c.parent_run_id IS NOT s.run_id OR c.parent_step_key IS NOT s.key)",
+    ),
+    (
+        "waiting invoke steps wait for a non-terminal child",
+        "SELECT s.run_id || '/' || s.key FROM steps s JOIN runs c ON c.id = s.child_run_id \
+         WHERE s.kind = 'invoke' AND s.status = 'waiting' \
+         AND c.status IN ('completed', 'failed', 'cancelled')",
+    ),
+    (
+        "consumed signals belong to a completed signal step of the same name",
+        "SELECT CAST(g.id AS TEXT) FROM signals g WHERE g.consumed_by_step IS NOT NULL \
+         AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.run_id = g.run_id \
+           AND s.key = g.consumed_by_step AND s.kind = 'signal' AND s.status = 'completed' \
+           AND s.signal = g.name)",
+    ),
+    (
+        "active runs have no terminal parent",
+        "SELECT c.id FROM runs c JOIN runs p ON p.id = c.parent_run_id \
+         WHERE c.status IN ('pending', 'running', 'suspended') \
+         AND p.status IN ('completed', 'failed', 'cancelled')",
+    ),
+];
+
+/// Checks the invariants of DESIGN §2 directly in the database file through a
+/// separate read-only connection (WAL gives it a consistent snapshot).
+#[track_caller]
+pub fn assert_invariants(db_path: &Path) {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("open the database read-only");
+    let mut violations = Vec::new();
+    for (what, sql) in INVARIANTS {
+        let bad: Vec<String> = conn
+            .prepare(sql)
+            .expect("prepare invariant check")
+            .query_map([], |row| row.get(0))
+            .expect("run invariant check")
+            .collect::<Result<_, _>>()
+            .expect("read invariant check");
+        if !bad.is_empty() {
+            violations.push(format!("{what}: {bad:?}"));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "invariant violations:\n{}",
+        violations.join("\n")
+    );
+}

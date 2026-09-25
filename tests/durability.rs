@@ -77,6 +77,7 @@ async fn verify_after_restart(app: &TestApp, s: &Seeded) {
     let id = app.start_simple("fresh").await;
     let t = app.poll_one("fresh").await.expect("task");
     app.complete_run(&id, &lease_of(&t), json!(1)).await.assert_status(StatusCode::OK);
+    assert_invariants(&app.db_path);
 }
 
 /// Creates the seeded state through any "HTTP-ish" caller.
@@ -205,6 +206,22 @@ fn state_survives_an_engine_dropped_without_shutdown() {
         verify_after_restart(&app, &seeded).await;
         app.engine.shutdown().await;
     });
+}
+
+/// The invariant checker used throughout the tests is not vacuous.
+#[tokio::test]
+async fn invariant_checker_detects_a_corrupted_run() {
+    let app = TestApp::new().await;
+    let id = app.start_simple("w").await;
+    assert_invariants(&app.db_path);
+    let conn = rusqlite::Connection::open(&app.db_path).expect("open");
+    conn.busy_timeout(Duration::from_secs(5)).expect("busy timeout");
+    // A pending run that is not claimable breaks the runs table invariant.
+    conn.execute("UPDATE runs SET wake_at = NULL WHERE id = ?1", [&id])
+        .expect("corrupt");
+    let db = app.db_path.clone();
+    let result = std::panic::catch_unwind(move || assert_invariants(&db));
+    assert!(result.is_err(), "the corruption was not detected");
 }
 
 /// Graceful shutdown followed by a reopen keeps everything, and the online

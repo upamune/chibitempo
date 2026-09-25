@@ -329,6 +329,7 @@ async fn trigger_starts_a_run_now() {
     let r = app.run(&id_of(run)).await;
     assert_eq!(r["schedule_id"], "t");
     assert_eq!(app.get("/v1/runs?schedule_id=t").await.json()["items"].as_array().expect("items").len(), 2);
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -380,6 +381,7 @@ async fn schedules_fire_with_overlap_skip() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let m = app.get("/v1/runs?schedule_id=tick").await.json()["items"].as_array().map_or(0, Vec::len);
     assert_eq!(n, m, "paused schedules do not fire");
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]

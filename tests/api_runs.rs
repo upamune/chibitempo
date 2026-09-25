@@ -508,6 +508,7 @@ async fn list_events_paginates_in_ascending_order() {
     app.get(&format!("/v1/runs/{id}/events?limit=1000"))
         .await
         .assert_status(StatusCode::OK);
+    assert_invariants(&app.db_path);
 }
 
 // ----- cancel ---------------------------------------------------------------------
@@ -550,6 +551,7 @@ async fn cancel_pending_run() {
 
     // It is no longer claimable.
     assert!(app.poll_one("w").await.is_none());
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -632,6 +634,7 @@ async fn cancel_running_run_revokes_the_lease() {
     app.complete_run(&id, &lease, json!(1))
         .await
         .assert_problem(StatusCode::CONFLICT, "lease_lost");
+    assert_invariants(&app.db_path);
 }
 
 // ----- retry ---------------------------------------------------------------------
@@ -701,6 +704,7 @@ async fn retry_run_requeues_failed_runs_and_clears_failed_steps() {
     app.post_empty(&format!("/v1/runs/{id}/retry"))
         .await
         .assert_problem(StatusCode::CONFLICT, "invalid_state");
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
@@ -712,6 +716,7 @@ async fn retry_cancelled_run() {
     assert_eq!(run["status"], "pending");
     assert_eq!(run["deadline_at"], Value::Null, "no timeout configured");
     assert!(app.poll_one("w").await.is_some());
+    assert_invariants(&app.db_path);
 }
 
 // ----- delete ---------------------------------------------------------------------
@@ -762,6 +767,7 @@ async fn delete_run_only_when_terminal() {
         .await
         .json();
     assert_eq!(hb["leases"][0], json!({ "run_id": id, "ok": false, "lease_expires_at": null, "run_status": null }));
+    assert_invariants(&app.db_path);
 }
 
 // ----- signals ---------------------------------------------------------------------
@@ -819,6 +825,7 @@ async fn send_signal_buffers_and_deduplicates() {
         .json();
     assert_eq!(step["status"], "completed");
     assert_eq!(step["output"], json!({"by": "me"}));
+    assert_invariants(&app.db_path);
 }
 
 #[tokio::test]

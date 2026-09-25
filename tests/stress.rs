@@ -239,6 +239,7 @@ async fn concurrent_workers_complete_every_run_exactly_once() {
         let eids: Vec<i64> = events.iter().map(|e| e["id"].as_i64().expect("id")).collect();
         assert!(eids.windows(2).all(|w| w[0] < w[1]));
     }
+    assert_invariants(&shared.app.db_path);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -297,4 +298,5 @@ async fn concurrent_heartbeats_cancels_and_completions_stay_consistent() {
     let total = stats["runs"]["completed"].as_i64().expect("n") + stats["runs"]["cancelled"].as_i64().expect("n");
     assert_eq!(total, n as i64);
     assert_eq!(stats["runs"]["running"], 0);
+    assert_invariants(&app.db_path);
 }
