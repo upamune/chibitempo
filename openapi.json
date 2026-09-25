@@ -331,7 +331,7 @@
           "runs"
         ],
         "summary": "List the steps of a run.",
-        "description": "Returns every step in creation order. With `after_seq`, returns only the\nsteps resolved after the step with that `seq` (their `seq` is greater),\nin `seq` order: poll with the highest `seq` seen so far to read just what\ncompleted, failed or timed out since.",
+        "description": "Returns every step in creation order. With `after_seq`, returns only the\nsteps resolved after the step with that `seq` (their `seq` is greater),\nin `seq` order: poll with the highest `seq` seen so far to read just what\ncompleted, failed or timed out since. A step history can be as large as\nthe server's `--max-history-bytes`; the server holds only so many large\nresponses in memory at once, so while it is busy handing out tasks and\nfinished runs, a listing waits for room.",
         "operationId": "listRunSteps",
         "parameters": [
           {
@@ -729,7 +729,7 @@
           "runs"
         ],
         "summary": "Wait for any of several runs to finish.",
-        "description": "Long-polls until at least one of the listed runs is terminal, `timeout_ms`\nelapses, the server begins to shut down or needs the connection for\nanother client, then returns every listed run\nthat is terminal at that moment (with its output or error) and every\nlisted id that does not exist. Returns at once if any listed run is\nalready terminal or missing; after a timeout both lists may be empty.\nWaiting for many runs this way needs a single connection instead of one\n`waitRun` long-poll each: remove the reported ids and call again with the\nrest. A response carries at most about 16 MiB of run payloads; further\nterminal runs are reported by the next call, which then returns at once.",
+        "description": "Long-polls until at least one of the listed runs is terminal, `timeout_ms`\nelapses, the server begins to shut down or needs the connection for\nanother client, then returns every listed run\nthat is terminal at that moment (with its output or error) and every\nlisted id that does not exist. Returns at once if any listed run is\nalready terminal or missing; after a timeout both lists may be empty.\nWaiting for many runs this way needs a single connection instead of one\n`waitRun` long-poll each: remove the reported ids and call again with the\nrest. A response carries at most about 16 MiB of run payloads; further\nterminal runs are reported by the next call, which then returns at once.\nThe server also holds only so many large responses in memory at once:\nwhile it is busy handing out tasks and other finished runs, terminal runs\nare held back until it has room (missing ids are still reported at once).",
         "operationId": "waitRuns",
         "requestBody": {
           "content": {

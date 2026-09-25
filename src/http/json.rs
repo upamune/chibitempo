@@ -5,7 +5,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
 use super::error::ApiError;
-use crate::model::{ErrorCode, PollResponse, WaitRunsResponse};
+use crate::model::{ErrorCode, PollResponse, StepList, WaitRunsResponse};
 
 /// A response body whose encoded size can be estimated before encoding it.
 pub trait SizeHint {
@@ -62,6 +62,14 @@ impl SizeHint for PollResponse {
         // fixed allowance per step for the step's other fields.
         let reserved = self.reservation.as_ref().map_or(0, |r| r.bytes());
         with_margin(reserved.saturating_add(self.tasks.len().saturating_mul(TASK_OVERHEAD_BYTES)))
+    }
+}
+
+impl SizeHint for StepList {
+    fn size_hint(&self) -> usize {
+        // The reservation counts each step's key, output and error plus a
+        // fixed allowance for its other fields.
+        with_margin(self.reservation.as_ref().map_or(0, |r| r.bytes()))
     }
 }
 

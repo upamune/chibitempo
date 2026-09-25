@@ -82,7 +82,7 @@ CREATE TABLE runs (
   workflow         TEXT NOT NULL,
   queue            TEXT NOT NULL,
   status           TEXT NOT NULL,          -- pending|running|suspended|completed|failed|cancelled
-  output           TEXT,                   -- JSON or NULL (input: see run_inputs)
+                                           -- (input / output: see run_inputs / run_outputs)
   error            TEXT,                   -- ErrorInfo JSON or NULL
   metadata         TEXT,                   -- JSON or NULL
   idempotency_key  TEXT,
@@ -124,6 +124,17 @@ CREATE INDEX runs_finished  ON runs(completed_at)            WHERE completed_at 
 CREATE TABLE run_inputs (
   run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
   input  TEXT NOT NULL
+);
+
+-- The output of a terminal run (a row only if it has one), for the same
+-- reason and one more: reading any column stored after a large value walks
+-- that value's overflow pages, so with `output` inside `runs` every summary
+-- (`list_runs`, `get_run_summary`) of a run with a 4 MiB output read about
+-- 1000 pages it does not return. No payload column other than the summary's
+-- own `error` and `metadata` may live in `runs`.
+CREATE TABLE run_outputs (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  output TEXT NOT NULL
 );
 
 -- Runs per workflow and status, maintained by triggers on `runs` (insert,
@@ -355,7 +366,8 @@ Validation common to all operations (→ `400 invalid_request`):
   worker, so without a limit one run could exhaust the server's memory — and
   do so again after every restart, since its lease expires and it is claimed
   again. See `complete_step` and `poll`. How many such histories are in
-  memory at once is bounded server-wide by the task budget (`poll`).
+  memory at once is bounded server-wide by the task budget (`poll`, which
+  also covers `list_steps` and `wait_runs`).
 
 Every successful mutation writes the listed history events (table `events`)
 in the same transaction and bumps the relevant `Metrics` counters. Every step
@@ -393,6 +405,13 @@ resolution order); with `after_seq` (≥ 0, else 400) only the steps with
 `seq > after_seq`, ordered by `seq` (a range scan of `steps_seq`; open steps
 have no `seq` and are left out), so a client that has seen the steps up to
 some `seq` reads only what resolved since. 404 if the run does not exist.
+A step history can be as large as `--max-history-bytes`, so `list_steps`
+reserves its size in the task budget (see `poll`) before loading anything:
+the size is `history_bytes` (all steps) or the same sum over the `after_seq`
+range, both computed from record headers without reading payloads. If the
+budget has no room, the call waits for a release and tries again (503 once
+shutdown begins); an empty list reserves nothing and never waits. The
+reservation is held until the response has been serialized.
 `list_events` ascending by id, `after` exclusive, `limit` default 100 (1–1000),
 `next_after` = last id when more rows exist; 404 if the run does not exist.
 
@@ -418,7 +437,7 @@ some `seq` reads only what resolved since. 404 if the run does not exist.
 * Delete steps with `status='failed'` (any kind) so they run again. Keep everything else;
   renumber the kept resolved steps' `seq` to `1..n` in their existing order and
   set `step_seq = n` (and recompute `history_bytes`).
-* `status=pending`, `wake_at=now`, clear `output`, `error`, `completed_at`;
+* `status=pending`, `wake_at=now`, clear `output` (its `run_outputs` row), `error`, `completed_at`;
   `deadline_at = now + timeout_ms` if `timeout_ms`. Event `run.retried`. Notify queue.
 
 **delete_run** — only terminal runs (`409 invalid_state` otherwise). Deletes
@@ -468,18 +487,23 @@ costs server memory and counts against `--max-connections`).
   one lookup, never a database read.
 * Reads go through the reader pool in jobs of at most 128 ids: one
   statement finds the missing and the terminal ones among them (`json_each`
-  over the ids joined to `runs` by primary key), then the full row is read
-  for each terminal one. A response carries at most ~16 MiB of run payloads
+  over the ids joined to `runs` by primary key) together with each terminal
+  run's size (`octet_length` of its payloads, read from the record headers
+  without reading the payloads), then the full run is loaded for each
+  terminal one only after its size has been reserved (below): a run that
+  does not fit is never loaded. A response carries at most ~16 MiB of run payloads
   (input, output, error, metadata; at least one run); terminal runs beyond
   that are left for the next call, which returns at once.
 * **Budget**: the payloads (plus a fixed allowance per run) are reserved in
   the server-wide task budget (see `poll`) until the response has been
-  serialized. A run that does not fit is left out; a response that could
-  take none because of that (and has no missing ids) is not sent: the
-  call waits for the budget to release memory and reads those runs again
-  (or answers empty at its timeout). So polls and `wait_runs` together hold
-  about `task_budget_bytes` of payloads at once.
-* Poll and `wait_runs` responses are serialized into a buffer sized from
+  serialized. A run that does not fit is left out, and so is every later
+  terminal run of the call; the remaining chunks are still read for missing
+  ids, which are reported at once. A response that could take no run
+  because of that (and has no missing ids) is not sent: the call waits for
+  the budget to release memory and reads those runs again (or answers
+  empty at its timeout). So polls, `wait_runs` and `list_steps` together
+  hold about `task_budget_bytes` of payloads at once.
+* Poll, `wait_runs` and `list_steps` responses are serialized into a buffer sized from
   their reservation (+1/16) instead of one that starts small and doubles,
   which briefly holds both the old and the new buffer and can end up with
   twice the needed capacity until the response is sent.
@@ -522,7 +546,7 @@ costs server memory and counts against `--max-connections`).
         rest stays claimable for the next poll.
       * **Task budget**: before leasing a run, reserve its input and history
         bytes in a server-wide budget (`EngineConfig::task_budget_bytes`,
-        32 MiB, shared with `wait_runs` responses), released when the poll
+        32 MiB, shared with `wait_runs` and `list_steps` responses), released when the poll
         response has been serialized (or the claim is dropped). A run that does not fit is not leased and
         ends the claim; a run larger than the whole budget is leased only
         while nothing else is reserved. So after a restart, when every

@@ -137,7 +137,10 @@ export class ChibitempoApi extends HeyApiClient {
      * Returns every step in creation order. With `after_seq`, returns only the
      * steps resolved after the step with that `seq` (their `seq` is greater),
      * in `seq` order: poll with the highest `seq` seen so far to read just what
-     * completed, failed or timed out since.
+     * completed, failed or timed out since. A step history can be as large as
+     * the server's `--max-history-bytes`; the server holds only so many large
+     * responses in memory at once, so while it is busy handing out tasks and
+     * finished runs, a listing waits for room.
      */
     public listRunSteps<ThrowOnError extends boolean = false>(options: Options<ListRunStepsData, ThrowOnError>): RequestResult<ListRunStepsResponses, ListRunStepsErrors, ThrowOnError> {
         return (options.client ?? this.client).get<ListRunStepsResponses, ListRunStepsErrors, ThrowOnError>({
@@ -241,6 +244,9 @@ export class ChibitempoApi extends HeyApiClient {
      * `waitRun` long-poll each: remove the reported ids and call again with the
      * rest. A response carries at most about 16 MiB of run payloads; further
      * terminal runs are reported by the next call, which then returns at once.
+     * The server also holds only so many large responses in memory at once:
+     * while it is busy handing out tasks and other finished runs, terminal runs
+     * are held back until it has room (missing ids are still reported at once).
      */
     public waitRuns<ThrowOnError extends boolean = false>(options: Options<WaitRunsData, ThrowOnError>): RequestResult<WaitRunsResponses, WaitRunsErrors, ThrowOnError> {
         return (options.client ?? this.client).post<WaitRunsResponses, WaitRunsErrors, ThrowOnError>({

@@ -512,6 +512,11 @@ pub struct Step {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct StepList {
     pub items: Vec<Step>,
+    /// Server memory reserved for `items` until the response is dropped
+    /// (once serialized); not part of the wire format.
+    #[serde(skip)]
+    #[allow(dead_code)] // Held for its `Drop`.
+    pub(crate) reservation: Option<crate::engine::Reservation>,
 }
 
 // ---------------------------------------------------------------------------

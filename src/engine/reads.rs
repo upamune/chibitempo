@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension as _, params, params_from_iter};
 
 use super::budget::Reservation;
 use super::rows::{
-    self, event_cols, run_cols, run_from, run_row_cols, schedule_cols, step_cols, summary_cols,
+    self, event_cols, run_cols, run_from, schedule_cols, step_cols, step_size_sql, summary_cols,
 };
 use crate::error::{EngineError, Result};
 use crate::model::*;
@@ -60,9 +60,18 @@ pub(crate) fn load_summary(conn: &Connection, run_id: &str) -> Result<Option<Run
 }
 
 /// The missing and the terminal runs among the ids in the JSON array `?1`
-/// (one index lookup each): their id and status (`NULL` if missing), in
-/// array order. Other runs are left out.
-pub(crate) const FINISHED_STATUS_SQL: &str = "SELECT j.value, r.status FROM json_each(?1) AS j \
+/// (one index lookup each): their id, status (`NULL` if missing) and size
+/// in a response, in array order. Other runs are left out.
+///
+/// The size is the run's payloads (input, output, error, metadata) plus a
+/// fixed allowance for its other fields. `octet_length` of a column is read
+/// from the record header, so the payloads themselves are not read: a run
+/// is loaded only once its size has been reserved.
+pub(crate) const FINISHED_STATUS_SQL: &str = "SELECT j.value, r.status, \
+       512 + COALESCE(octet_length(r.error), 0) + COALESCE(octet_length(r.metadata), 0) \
+       + COALESCE((SELECT octet_length(output) FROM run_outputs WHERE run_id = r.id), 0) \
+       + COALESCE((SELECT octet_length(input) FROM run_inputs WHERE run_id = r.id), 0) \
+     FROM json_each(?1) AS j \
      LEFT JOIN runs AS r ON r.id = j.value \
      WHERE r.id IS NULL OR r.status IN ('completed', 'failed', 'cancelled')";
 
@@ -73,7 +82,9 @@ pub(crate) struct Finished {
     pub(crate) runs: Vec<Run>,
     /// Ids of runs that do not exist.
     pub(crate) missing: Vec<String>,
-    /// A terminal run was left out because the server-wide budget had no room.
+    /// A terminal run was left out because the server-wide budget had no
+    /// room. Once set, terminal runs are skipped without trying the budget
+    /// again (missing ids are still collected).
     pub(crate) budget_exhausted: bool,
 }
 
@@ -82,6 +93,8 @@ pub(crate) struct Finished {
 /// into `limit` bytes (which it reduces) and into `reservation` (the
 /// server-wide budget), except that `limit` always admits the first one
 /// when `take_one` is set; the rest is left for the caller's next request.
+/// Runs are sized in SQL and loaded only once reserved: one that does not
+/// fit costs no allocation.
 pub(crate) fn finished_runs(
     conn: &Connection,
     ids: &[String],
@@ -94,10 +107,14 @@ pub(crate) fn finished_runs(
     let found = conn
         .prepare_cached(FINISHED_STATUS_SQL)?
         .query_map([list], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, status) in found {
+    for (id, status, size) in found {
         if status.is_none() {
             out.missing.push(id);
             continue;
@@ -105,34 +122,25 @@ pub(crate) fn finished_runs(
         if out.budget_exhausted || (*limit == 0 && !take_one) {
             continue;
         }
-        // Gone between the two statements: the next request reports it.
-        let Some(run) = load_run(conn, &id)? else {
-            continue;
-        };
-        let size = run_payload_bytes(&run);
-        if size > *limit && !take_one {
+        let bytes = usize::try_from(size).unwrap_or(usize::MAX);
+        if bytes > *limit && !take_one {
             *limit = 0;
             continue;
         }
-        if !reservation.try_add(i64::try_from(size).unwrap_or(i64::MAX)) {
+        if !reservation.try_add(size) {
             out.budget_exhausted = true;
             continue;
         }
-        *limit = limit.saturating_sub(size);
+        // Gone between the two statements: the next request reports it.
+        let Some(run) = load_run(conn, &id)? else {
+            reservation.give_back(size);
+            continue;
+        };
+        *limit = limit.saturating_sub(bytes);
         take_one = false;
         out.runs.push(run);
     }
     Ok(())
-}
-
-/// Approximate size of a run in a response: its payloads plus a fixed
-/// allowance for the other fields.
-fn run_payload_bytes(run: &Run) -> usize {
-    let json = |v: &Option<JsonValue>| v.as_ref().map_or(0, |v| v.get().len());
-    let error = run.summary.error.as_ref().map_or(0, |e| {
-        e.name.len() + e.message.len() + e.stack.as_ref().map_or(0, String::len) + json(&e.data)
-    });
-    512 + json(&run.input) + json(&run.output) + json(&run.summary.metadata) + error
 }
 
 fn ensure_run_exists(conn: &Connection, run_id: &str) -> Result<()> {
@@ -236,13 +244,41 @@ pub(crate) const STEPS_AFTER_SEQ_SQL: &str = concat!(
     " FROM steps WHERE run_id = ?1 AND seq > ?2 ORDER BY seq"
 );
 
+/// Size of what [`STEPS_AFTER_SEQ_SQL`] returns, counted like
+/// `runs.history_bytes` (from the record headers: no payload is read).
+pub(crate) const STEPS_AFTER_SEQ_SIZE_SQL: &str = concat!(
+    "SELECT COALESCE(SUM(",
+    step_size_sql!(),
+    "), 0) FROM steps WHERE run_id = ?1 AND seq > ?2"
+);
+
 /// All steps of a run in creation order or, with `after_seq`, those
 /// resolved after that one in `seq` order; 404 if the run does not exist.
+///
+/// The steps are sized first and loaded only once `reservation` (in the
+/// server-wide task budget) holds their size: `None`, with nothing loaded,
+/// if the budget has no room. A step history can be as large as
+/// `--max-history-bytes`.
 pub(crate) fn list_steps(
     conn: &Connection,
     run_id: &str,
     after_seq: Option<i64>,
-) -> Result<StepList> {
+    mut reservation: Reservation,
+) -> Result<Option<StepList>> {
+    let size: i64 = match after_seq {
+        None => conn
+            .prepare_cached("SELECT history_bytes FROM runs WHERE id = ?1")?
+            .query_row([run_id], |row| row.get(0))
+            .optional()?
+            .ok_or_else(|| EngineError::not_found("run", run_id))?,
+        Some(after) => conn
+            .prepare_cached(STEPS_AFTER_SEQ_SIZE_SQL)?
+            .query_row(params![run_id, after], |row| row.get(0))?,
+    };
+    // Nothing to reserve for an empty list (which must not wait either).
+    if size > 0 && !reservation.try_add(size) {
+        return Ok(None);
+    }
     let items = match after_seq {
         None => run_steps(conn, run_id)?,
         Some(after) => conn
@@ -253,7 +289,10 @@ pub(crate) fn list_steps(
     if items.is_empty() {
         ensure_run_exists(conn, run_id)?;
     }
-    Ok(StepList { items })
+    Ok(Some(StepList {
+        items,
+        reservation: (reservation.bytes() > 0).then_some(reservation),
+    }))
 }
 
 /// History of a run, oldest first; 404 if the run does not exist.

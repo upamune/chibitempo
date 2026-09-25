@@ -474,13 +474,19 @@ impl Inner {
         let mut limit = MAX_WAIT_RESPONSE_BYTES;
         let mut exhausted = false;
         let mut start = 0;
-        while start < ids.len() && limit > 0 && !exhausted {
+        // A response with runs goes out once it is full or the budget ran
+        // out; one without runs reads on, as missing ids (which it reports
+        // at once) may follow in later chunks.
+        while start < ids.len() && (out.runs.is_empty() || (limit > 0 && !exhausted)) {
             let end = ids.len().min(start + WAIT_READ_CHUNK);
             let chunk = Arc::clone(ids);
             let take_one = out.runs.is_empty();
             let (found, left, returned) = self
                 .read(move |conn| {
-                    let mut found = reads::Finished::default();
+                    let mut found = reads::Finished {
+                        budget_exhausted: exhausted,
+                        ..reads::Finished::default()
+                    };
                     reads::finished_runs(
                         conn,
                         &chunk[start..end],
@@ -827,14 +833,38 @@ impl Engine {
 
     /// `list_steps` with its query parameters: with `after_seq`, only the
     /// steps resolved after that one, in `seq` order.
+    ///
+    /// The steps' size is reserved in the task budget (like a poll's tasks)
+    /// until the list is dropped, after it has been serialized: while the
+    /// budget has no room, the call waits for a release.
     pub async fn list_steps_with(&self, run_id: &str, params: ListStepsParams) -> Result<StepList> {
-        if params.after_seq.is_some_and(|seq| seq < 0) {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        let after_seq = params.after_seq;
+        if after_seq.is_some_and(|seq| seq < 0) {
             return Err(EngineError::invalid("after_seq must not be negative"));
         }
-        let run_id = run_id.to_owned();
-        self.inner
-            .read(move |conn| reads::list_steps(conn, &run_id, params.after_seq))
-            .await
+        let run_id: Arc<str> = run_id.into();
+        let mut shutdown = inner.shutting_down.subscribe();
+        loop {
+            // Before the attempt: a release while it runs is not missed.
+            let released = inner.task_budget.released();
+            tokio::pin!(released);
+            let reservation = Reservation::new(&inner.task_budget);
+            let id = Arc::clone(&run_id);
+            let listed = inner
+                .read(move |conn| reads::list_steps(conn, &id, after_seq, reservation))
+                .await?;
+            if let Some(list) = listed {
+                return Ok(list);
+            }
+            tokio::select! {
+                () = &mut released => {}
+                _ = shutdown.wait_for(|stopping| *stopping) => {
+                    return Err(EngineError::Unavailable);
+                }
+            }
+        }
     }
 
     pub async fn list_events(&self, run_id: &str, params: ListEventsParams) -> Result<EventList> {

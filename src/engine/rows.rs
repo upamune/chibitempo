@@ -19,27 +19,23 @@ macro_rules! summary_cols {
     };
 }
 
-/// Columns of [`Run`] stored in `runs`, in the order read by
-/// [`run_without_input`]. Used in `RETURNING` clauses, which cannot join.
-macro_rules! run_row_cols {
-    () => {
-        concat!(summary_cols!(), ", output")
-    };
-}
-
-/// Columns of [`Run`] including the input, in the order read by [`run`].
-/// Select them [`FROM run_from!()`](run_from).
+/// Columns of [`Run`], in the order read by [`run`]. Select them
+/// [`FROM run_from!()`](run_from). `RETURNING` clauses, which cannot join,
+/// return [`summary_cols!`] and map them with [`run_without_payloads`].
 macro_rules! run_cols {
     () => {
-        concat!(run_row_cols!(), ", input")
+        concat!(summary_cols!(), ", output, input")
     };
 }
 
-/// `runs` with their inputs, which live in `run_inputs` so that the hot
-/// `runs` rows stay small.
+/// `runs` with their outputs and inputs, which live in `run_outputs` and
+/// `run_inputs`: the hot `runs` rows stay small, and no summary column is
+/// stored behind a large value (reading it would walk that value's overflow
+/// pages).
 macro_rules! run_from {
     () => {
-        "runs LEFT JOIN run_inputs ON run_inputs.run_id = runs.id"
+        "runs LEFT JOIN run_outputs ON run_outputs.run_id = runs.id \
+         LEFT JOIN run_inputs ON run_inputs.run_id = runs.id"
     };
 }
 
@@ -80,8 +76,7 @@ macro_rules! step_size_sql {
 pub(crate) const STEP_OVERHEAD_BYTES: i64 = 256;
 
 pub(crate) use {
-    event_cols, run_cols, run_from, run_row_cols, schedule_cols, step_cols, step_size_sql,
-    summary_cols,
+    event_cols, run_cols, run_from, schedule_cols, step_cols, step_size_sql, summary_cols,
 };
 
 fn conversion_error(
@@ -163,11 +158,12 @@ pub(crate) fn run(row: &Row<'_>) -> rusqlite::Result<Run> {
     })
 }
 
-/// Maps a row selected with [`run_row_cols!`]; `input` is left empty.
-pub(crate) fn run_without_input(row: &Row<'_>) -> rusqlite::Result<Run> {
+/// Maps a row selected with [`summary_cols!`] to a run whose `output` and
+/// `input` are left empty (for the caller to fill in where they may exist).
+pub(crate) fn run_without_payloads(row: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
         summary: run_summary(row)?,
-        output: json(row, 20)?,
+        output: None,
         input: None,
     })
 }

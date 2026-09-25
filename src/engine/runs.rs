@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::json::JsonObject;
 use super::reads::{load_input, load_run, run_status};
-use super::rows::{self, run_cols, run_from, run_row_cols, step_size_sql, summary_cols};
+use super::rows::{self, run_cols, run_from, step_size_sql, summary_cols};
 use super::tx::{Stat, Tx};
 use super::validate::add_ms;
 use crate::error::{EngineError, Result};
@@ -97,7 +97,7 @@ pub(crate) fn insert_run(tx: &mut Tx<'_>, new: &NewRun<'_>) -> Result<Run> {
              created_at, updated_at) \
              VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12) \
              RETURNING ",
-            run_row_cols!()
+            summary_cols!()
         ))?
         .query_row(
             params![
@@ -114,7 +114,7 @@ pub(crate) fn insert_run(tx: &mut Tx<'_>, new: &NewRun<'_>) -> Result<Run> {
                 deadline_at,
                 now,
             ],
-            rows::run_without_input,
+            rows::run_without_payloads,
         )?;
     if let Some(input) = new.input {
         tx.conn
@@ -178,27 +178,27 @@ pub(crate) fn finish_run(
     let summary = tx
         .conn
         .prepare_cached(concat!(
-            "UPDATE runs SET status = ?2, output = ?3, error = ?4, completed_at = ?5, \
-             updated_at = ?5, wake_at = NULL, wake_pending = 0, lease_id = NULL, \
+            "UPDATE runs SET status = ?2, error = ?3, completed_at = ?4, \
+             updated_at = ?4, wake_at = NULL, wake_pending = 0, lease_id = NULL, \
              lease_ms = NULL, lease_expires_at = NULL, deadline_at = NULL \
              WHERE id = ?1 AND status IN ('pending', 'running', 'suspended') \
              RETURNING ",
             summary_cols!()
         ))?
         .query_row(
-            params![
-                run_id,
-                finish.status.as_str(),
-                finish.output,
-                finish.error,
-                tx.now
-            ],
+            params![run_id, finish.status.as_str(), finish.error, tx.now],
             rows::run_summary,
         )
         .optional()?;
     let Some(summary) = summary else {
         return Ok(None);
     };
+    if let Some(output) = finish.output {
+        // A run that is not terminal has no output (`retry_run` removes it).
+        tx.conn
+            .prepare_cached("INSERT INTO run_outputs (run_id, output) VALUES (?1, ?2)")?
+            .execute((run_id, output))?;
+    }
     tx.event(run_id, finish.event, None, finish.event_data)?;
     tx.count(match finish.status {
         RunStatus::Completed => Stat::RunsCompleted,
@@ -429,6 +429,9 @@ pub(crate) fn retry_run(tx: &mut Tx<'_>, run_id: &str) -> Result<Run> {
     let deadline_at = timeout_ms
         .map(|t| add_ms(now, t, "the run deadline"))
         .transpose()?;
+    tx.conn
+        .prepare_cached("DELETE FROM run_outputs WHERE run_id = ?1")?
+        .execute([run_id])?;
     let deleted = tx
         .conn
         .prepare_cached("DELETE FROM steps WHERE run_id = ?1 AND status = 'failed'")?
@@ -447,16 +450,19 @@ pub(crate) fn retry_run(tx: &mut Tx<'_>, run_id: &str) -> Result<Run> {
     let mut run = tx
         .conn
         .prepare_cached(concat!(
-            "UPDATE runs SET status = 'pending', wake_at = ?2, wake_pending = 0, output = NULL, \
+            "UPDATE runs SET status = 'pending', wake_at = ?2, wake_pending = 0, \
              error = NULL, completed_at = NULL, deadline_at = ?3, updated_at = ?2, \
              history_bytes = (SELECT COALESCE(SUM(",
             step_size_sql!(),
             "), 0) FROM steps WHERE run_id = ?1), \
              step_seq = (SELECT COUNT(seq) FROM steps WHERE run_id = ?1) \
              WHERE id = ?1 RETURNING ",
-            run_row_cols!()
+            summary_cols!()
         ))?
-        .query_row(params![run_id, now, deadline_at], rows::run_without_input)?;
+        .query_row(
+            params![run_id, now, deadline_at],
+            rows::run_without_payloads,
+        )?;
     run.input = load_input(tx.conn, run_id)?;
     tx.event(run_id, RunEventType::RunRetried, None, None)?;
     tx.notify_queue(&run.summary.queue);

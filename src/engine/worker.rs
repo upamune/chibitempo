@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::budget::{ByteBudget, Reservation};
 use super::json::JsonObject;
 use super::reads::{load_input, run_status, run_steps};
-use super::rows::{self, STEP_OVERHEAD_BYTES, run_row_cols, step_cols, summary_cols, timestamp};
+use super::rows::{self, STEP_OVERHEAD_BYTES, step_cols, summary_cols, timestamp};
 use super::runs::{Finish, NewRun, StartAt, error_json, finish_run, insert_run, next_step_seq};
 use super::tx::{Stat, Tx};
 use super::validate::add_ms;
@@ -246,7 +246,7 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Ta
              worker_id = ?5, started_at = COALESCE(started_at, ?6), updated_at = ?6 \
              WHERE id = ?1 AND wake_at IS NOT NULL AND status IN ('pending', 'suspended') \
              RETURNING ",
-            run_row_cols!()
+            summary_cols!()
         ))?
         .query_row(
             params![
@@ -257,7 +257,7 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Ta
                 spec.worker_id,
                 now
             ],
-            rows::run_without_input,
+            rows::run_without_payloads,
         )
         .optional()?;
     let Some(mut run) = run else {

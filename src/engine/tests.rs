@@ -2165,6 +2165,136 @@ async fn wait_runs_payloads_count_against_the_task_budget() {
     assert_eq!(budget.used(), 0);
 }
 
+/// A finished run the budget has no room for is not loaded at all: its
+/// size comes from SQL, and only a reserved run is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_runs_does_not_load_runs_the_budget_has_no_room_for() {
+    const BUDGET: u64 = 1024 * 1024;
+    let h = open_configured(tempfile::tempdir().expect("tempdir"), Clock::System, |c| {
+        c.task_budget_bytes = BUDGET
+    })
+    .await;
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    h.complete_run(&task, "1").await.expect("complete");
+    let id = task.run.summary.id.clone();
+    // Loading this run fails, so any attempt to load it shows.
+    let corrupt = id.clone();
+    h.engine
+        .inner
+        .write(move |tx| {
+            tx.conn
+                .execute("UPDATE runs SET metadata = '{' WHERE id = ?1", [&corrupt])?;
+            Ok(())
+        })
+        .await
+        .expect("corrupt the run");
+    let budget = Arc::clone(&h.engine.inner.task_budget);
+    let mut held = Reservation::new(&budget);
+    assert!(held.try_add(BUDGET as i64));
+    let got = h
+        .engine
+        .wait_runs(wait_req(&[&id], 300))
+        .await
+        .expect("the run was loaded although the budget had no room for it");
+    assert!(got.is_empty());
+    assert_eq!(budget.used(), BUDGET as i64);
+    drop(held);
+}
+
+/// While the budget has no room for a finished run, missing ids in later
+/// read chunks are still reported at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_runs_reports_missing_ids_at_once_while_the_budget_is_full() {
+    const BUDGET: u64 = 1024 * 1024;
+    let h = open_configured(tempfile::tempdir().expect("tempdir"), Clock::System, |c| {
+        c.task_budget_bytes = BUDGET
+    })
+    .await;
+    // The finished run sorts first (ids sort in creation order), in the
+    // first read chunk; the pending runs fill two more chunks and the
+    // missing id sorts last.
+    h.start("done").await;
+    let task = h.claim("done").await;
+    h.complete_run(&task, "1").await.expect("complete");
+    let mut ids = vec![task.run.summary.id.clone()];
+    for _ in 0..2 * WAIT_READ_CHUNK {
+        ids.push(h.start("wf").await.summary.id);
+    }
+    let missing = "zzzz-not-a-run".to_owned();
+    ids.push(missing.clone());
+    let budget = Arc::clone(&h.engine.inner.task_budget);
+    let mut held = Reservation::new(&budget);
+    assert!(held.try_add(BUDGET as i64));
+    let wait: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let started = std::time::Instant::now();
+    let got = h
+        .engine
+        .wait_runs(wait_req(&wait, 5_000))
+        .await
+        .expect("wait");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the missing id waited for the budget"
+    );
+    assert!(got.runs.is_empty());
+    assert_eq!(got.missing, [missing]);
+    drop(held);
+}
+
+/// Listing a run's steps reserves their size in the task budget: while
+/// other responses hold all of it, the listing waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_steps_counts_against_the_task_budget() {
+    const BUDGET: u64 = 1024 * 1024;
+    let h = open_configured(tempfile::tempdir().expect("tempdir"), Clock::System, |c| {
+        c.task_budget_bytes = BUDGET
+    })
+    .await;
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    let big = format!("\"{}\"", "x".repeat(200_000));
+    h.complete_step(&task, "a", &big).await.expect("step");
+    let id = task.run.summary.id.clone();
+    // Empty listings never wait.
+    let budget = Arc::clone(&h.engine.inner.task_budget);
+    let mut held = Reservation::new(&budget);
+    assert!(held.try_add(BUDGET as i64));
+    let after = h
+        .engine
+        .list_steps_with(&id, ListStepsParams { after_seq: Some(1) })
+        .await
+        .expect("empty listing");
+    assert!(after.items.is_empty());
+    assert_eq!(
+        code(h.engine.list_steps("no-such-run").await),
+        ErrorCode::NotFound
+    );
+    for params in [
+        ListStepsParams::default(),
+        ListStepsParams { after_seq: Some(0) },
+    ] {
+        let engine = h.engine.clone();
+        let list_id = id.clone();
+        let lister = tokio::spawn(async move { engine.list_steps_with(&list_id, params).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!lister.is_finished(), "listed while the budget had no room");
+        drop(held);
+        let got = tokio::time::timeout(Duration::from_secs(5), lister)
+            .await
+            .expect("listed once the budget had room")
+            .expect("join")
+            .expect("list");
+        assert_eq!(got.items.len(), 1);
+        // Reserved until the list is dropped (after it has been encoded).
+        assert!(budget.used() >= 200_000, "used {}", budget.used());
+        drop(got);
+        assert_eq!(budget.used(), 0);
+        held = Reservation::new(&budget);
+        assert!(held.try_add(BUDGET as i64));
+    }
+}
+
 /// Poll and `wait_runs` responses are encoded into buffers sized from
 /// their reservations: large enough, without much to spare.
 #[tokio::test]
@@ -2222,6 +2352,24 @@ async fn response_size_hints_cover_the_encoded_responses() {
         hint <= encoded + encoded / 5 + 2048,
         "hint {hint} for {encoded}"
     );
+    drop(waited);
+
+    for params in [
+        ListStepsParams::default(),
+        ListStepsParams { after_seq: Some(0) },
+        ListStepsParams {
+            after_seq: Some(150),
+        },
+    ] {
+        let steps = h.engine.list_steps_with(&id, params).await.expect("steps");
+        let encoded = serde_json::to_vec(&steps).expect("encode").len();
+        let hint = steps.size_hint();
+        assert!(hint >= encoded, "hint {hint} < {encoded}");
+        assert!(
+            hint <= encoded + encoded / 5 + 2048,
+            "hint {hint} for {encoded}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3771,10 +3919,14 @@ async fn list_runs_queries_use_their_indexes() {
 #[tokio::test]
 async fn hot_queries_use_their_indexes() {
     let h = manual().await;
-    let cases: [(&str, &[&str]); 14] = [
+    let cases: [(&str, &[&str]); 15] = [
         (worker::READY_SQL, &["COVERING INDEX runs_ready"]),
         (
             reads::STEPS_AFTER_SEQ_SQL,
+            &["SEARCH steps USING INDEX steps_seq (run_id=? AND seq>?)"],
+        ),
+        (
+            reads::STEPS_AFTER_SEQ_SIZE_SQL,
             &["SEARCH steps USING INDEX steps_seq (run_id=? AND seq>?)"],
         ),
         (

@@ -206,6 +206,19 @@ WHERE id IN (SELECT run_id FROM steps WHERE seq IS NOT NULL);
     r#"
 CREATE INDEX steps_seq ON steps(run_id, seq) WHERE seq IS NOT NULL;
 "#,
+    // 9: run outputs move out of `runs`, as the inputs did in 4. Reading any
+    // column stored after a large value walks that value's overflow pages,
+    // and `output` came before every column but the first four: each run
+    // summary (`list_runs`, `getRunSummary`) of a run with a 4 MiB output
+    // read about 1000 pages it did not return.
+    r#"
+CREATE TABLE run_outputs (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  output TEXT NOT NULL
+) STRICT;
+INSERT INTO run_outputs (run_id, output) SELECT id, output FROM runs WHERE output IS NOT NULL;
+ALTER TABLE runs DROP COLUMN output;
+"#,
 ];
 
 /// Schema version of a fully migrated database.
@@ -309,6 +322,60 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM run_inputs", [], |r| r.get(0))
             .expect("count");
         assert_eq!(left, 1);
+    }
+
+    /// Upgrading from version 8 moves every stored output into
+    /// `run_outputs`: no large value is left in `runs` ahead of the summary
+    /// columns.
+    #[test]
+    fn upgrading_from_version_8_moves_outputs_out_of_runs() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.pragma_update(None, "foreign_keys", "ON").expect("fk");
+        for sql in &MIGRATIONS[..8] {
+            conn.execute_batch(sql).expect("old migration");
+        }
+        conn.pragma_update(None, "user_version", 8)
+            .expect("version");
+        conn.execute_batch(
+            r#"INSERT INTO runs (id, workflow, queue, status, output, error, created_at,
+                 updated_at, completed_at) VALUES
+                 ('r1', 'a', 'default', 'completed', '{"n":1}', NULL, 0, 0, 7),
+                 ('r2', 'a', 'default', 'failed', NULL, '{"name":"E","message":"m"}', 0, 0, 8),
+                 ('r3', 'a', 'default', 'pending', NULL, NULL, 0, 0, NULL);"#,
+        )
+        .expect("seed");
+
+        migrate(&conn).expect("migrate");
+
+        let outputs: Vec<(String, String)> = conn
+            .prepare("SELECT run_id, output FROM run_outputs ORDER BY run_id")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .expect("outputs");
+        assert_eq!(outputs, [("r1".to_owned(), r#"{"n":1}"#.to_owned())]);
+        let has_output_column: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('runs') WHERE name = 'output'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("table info");
+        assert!(!has_output_column);
+        let completed_at: i64 = conn
+            .query_row("SELECT completed_at FROM runs WHERE id = 'r1'", [], |r| {
+                r.get(0)
+            })
+            .expect("row");
+        assert_eq!(completed_at, 7);
+        // Deleting a run cascades to its output.
+        conn.execute("DELETE FROM runs WHERE id = 'r1'", [])
+            .expect("delete");
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM run_outputs", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(left, 0);
     }
 
     /// Upgrading from version 6 numbers the resolved steps of every run in

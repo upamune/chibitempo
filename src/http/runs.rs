@@ -143,7 +143,10 @@ pub async fn delete_run(
 /// Returns every step in creation order. With `after_seq`, returns only the
 /// steps resolved after the step with that `seq` (their `seq` is greater),
 /// in `seq` order: poll with the highest `seq` seen so far to read just what
-/// completed, failed or timed out since.
+/// completed, failed or timed out since. A step history can be as large as
+/// the server's `--max-history-bytes`; the server holds only so many large
+/// responses in memory at once, so while it is busy handing out tasks and
+/// finished runs, a listing waits for room.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/steps",
@@ -161,8 +164,8 @@ pub async fn list_steps(
     State(s): State<AppState>,
     ApiPath(run_id): ApiPath<String>,
     ApiQuery(params): ApiQuery<ListStepsParams>,
-) -> ApiResult<Json<StepList>> {
-    Ok(Json(s.engine.list_steps_with(&run_id, params).await?))
+) -> ApiResult<SizedJson<StepList>> {
+    Ok(SizedJson(s.engine.list_steps_with(&run_id, params).await?))
 }
 
 /// List the history events of a run.
@@ -313,6 +316,9 @@ pub async fn wait_run(
 /// `waitRun` long-poll each: remove the reported ids and call again with the
 /// rest. A response carries at most about 16 MiB of run payloads; further
 /// terminal runs are reported by the next call, which then returns at once.
+/// The server also holds only so many large responses in memory at once:
+/// while it is busy handing out tasks and other finished runs, terminal runs
+/// are held back until it has room (missing ids are still reported at once).
 #[utoipa::path(
     post,
     path = "/v1/runs/wait",

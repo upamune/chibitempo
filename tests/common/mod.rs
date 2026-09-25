@@ -631,6 +631,11 @@ const INVARIANTS: &[(&str, &str)] = &[
         "inputs belong to existing runs",
         "SELECT run_id FROM run_inputs WHERE run_id NOT IN (SELECT id FROM runs)",
     ),
+    (
+        "outputs belong to terminal runs",
+        "SELECT o.run_id FROM run_outputs o LEFT JOIN runs r ON r.id = o.run_id \
+         WHERE r.id IS NULL OR r.status NOT IN ('completed', 'failed', 'cancelled')",
+    ),
 ];
 
 /// Checks the invariants of DESIGN §2 directly in the database file through a
