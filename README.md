@@ -254,7 +254,8 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
 - **タイムアウト**(`timeout_ms`)を超えた run は `RunTimedOut` で失敗し、子 run はキャンセルされます。
 - **冪等性。** `idempotency_key` 付きの run 開始とシグナル送信は重複しません(run のキーはサーバー全体で一意。別のワークフローの run が
   使っているキーで開始しようとすると `409 idempotency_conflict`。シグナルのキーは run ごとで、同じキーで送り直すと、
-  そのシグナルで run が終わった後でも最初の送信結果が `duplicate: true` で返ります)。スケジュールの発火は
+  そのシグナルで run が終わった後でも最初の送信結果が `duplicate: true` で返ります。キーは 1 つのシグナルを表すので、
+  ペイロードが違っても同じ名前なら最初のペイロードのまま、別の名前のシグナルに使うと `409 idempotency_conflict` です)。スケジュールの発火は
   `schedule:<id>:<発火時刻>` をキーにするので、クラッシュしても二重に発火しません。
 
 ## HTTP API

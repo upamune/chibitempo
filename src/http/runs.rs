@@ -251,7 +251,9 @@ pub async fn retry_run(
 /// `idempotency_key`, sending the same key to the run again returns the
 /// original delivery (`200`, `duplicate: true`) without changes, even after
 /// the run has finished, so a request whose response was lost is safe to
-/// retry.
+/// retry. The key identifies the signal: with the same `name` the first
+/// delivery stands whatever the payload; a key already used for a signal of
+/// another name is a `409 idempotency_conflict`.
 #[utoipa::path(
     post,
     path = "/v1/runs/{run_id}/signals",

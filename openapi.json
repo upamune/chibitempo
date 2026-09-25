@@ -601,7 +601,7 @@
           "runs"
         ],
         "summary": "Send a signal to a run.",
-        "description": "If the run is waiting for a signal with this name it is resumed immediately;\notherwise the signal is buffered until the workflow waits for it. With\n`idempotency_key`, sending the same key to the run again returns the\noriginal delivery (`200`, `duplicate: true`) without changes, even after\nthe run has finished, so a request whose response was lost is safe to\nretry.",
+        "description": "If the run is waiting for a signal with this name it is resumed immediately;\notherwise the signal is buffered until the workflow waits for it. With\n`idempotency_key`, sending the same key to the run again returns the\noriginal delivery (`200`, `duplicate: true`) without changes, even after\nthe run has finished, so a request whose response was lost is safe to\nretry. The key identifies the signal: with the same `name` the first\ndelivery stands whatever the payload; a key already used for a signal of\nanother name is a `409 idempotency_conflict`.",
         "operationId": "sendSignal",
         "parameters": [
           {
@@ -3044,7 +3044,7 @@
               "string",
               "null"
             ],
-            "description": "De-duplication key, unique per run: sending it again returns the\noriginal signal (`duplicate: true`), also once the run has finished.",
+            "description": "De-duplication key, unique per run: sending it again returns the\noriginal signal (`duplicate: true`), also once the run has finished.\nThe key identifies that signal: sent again with the same `name`, the\nfirst delivery stands whatever the payload (the first payload wins);\nwith another `name` it is a `409 idempotency_conflict`.",
             "maxLength": 512,
             "minLength": 1
           }

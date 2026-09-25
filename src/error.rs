@@ -38,6 +38,20 @@ pub enum EngineError {
         workflow: String,
     },
 
+    /// A signal idempotency key is already used on the run by a signal of
+    /// another name. HTTP 409 (`idempotency_conflict`).
+    #[error(
+        "idempotency key {key:?} was already used on this run for signal {name:?}, not \
+         {requested:?}; use another key for another signal"
+    )]
+    SignalIdempotencyConflict {
+        key: String,
+        /// The signal the key was first used for.
+        name: String,
+        /// The signal this request tried to send with it.
+        requested: String,
+    },
+
     /// Storing the payload would exceed a size limit (for example the run's
     /// history limit). HTTP 413.
     #[error("{0}")]
@@ -71,7 +85,8 @@ impl EngineError {
             EngineError::LeaseLost(_) => ErrorCode::LeaseLost,
             EngineError::InvalidState(_) => ErrorCode::InvalidState,
             EngineError::StepConflict(_) => ErrorCode::StepConflict,
-            EngineError::IdempotencyConflict { .. } => ErrorCode::IdempotencyConflict,
+            EngineError::IdempotencyConflict { .. }
+            | EngineError::SignalIdempotencyConflict { .. } => ErrorCode::IdempotencyConflict,
             EngineError::PayloadTooLarge(_) => ErrorCode::PayloadTooLarge,
             EngineError::Unavailable => ErrorCode::Unavailable,
             EngineError::Internal(_) => ErrorCode::Internal,

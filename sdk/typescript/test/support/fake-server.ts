@@ -622,6 +622,13 @@ export class FakeServer {
     // A delivered key answers before the state check (also on a finished run).
     const key = (body['idempotency_key'] as string | undefined) ?? null;
     const dup = key === null ? undefined : this.signals.find((s) => s.run_id === runId && s.idempotency_key === key);
+    if (dup && dup.name !== body['name']) {
+      throw new HttpError(
+        409,
+        'idempotency_conflict',
+        `idempotency key "${key}" was already used for signal "${dup.name}"`,
+      );
+    }
     if (dup) {
       return { status: 200, body: { signal_id: dup.id, delivered_to_step: dup.consumed_by_step, duplicate: true } };
     }

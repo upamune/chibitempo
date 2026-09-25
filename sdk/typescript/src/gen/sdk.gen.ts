@@ -206,7 +206,9 @@ export class ChibitempoApi extends HeyApiClient {
      * `idempotency_key`, sending the same key to the run again returns the
      * original delivery (`200`, `duplicate: true`) without changes, even after
      * the run has finished, so a request whose response was lost is safe to
-     * retry.
+     * retry. The key identifies the signal: with the same `name` the first
+     * delivery stands whatever the payload; a key already used for a signal of
+     * another name is a `409 idempotency_conflict`.
      */
     public sendSignal<ThrowOnError extends boolean = false>(options: Options<SendSignalData, ThrowOnError>): RequestResult<SendSignalResponses, SendSignalErrors, ThrowOnError> {
         return (options.client ?? this.client).post<SendSignalResponses, SendSignalErrors, ThrowOnError>({

@@ -695,6 +695,9 @@ pub struct SendSignalRequest {
     pub payload: Option<JsonValue>,
     /// De-duplication key, unique per run: sending it again returns the
     /// original signal (`duplicate: true`), also once the run has finished.
+    /// The key identifies that signal: sent again with the same `name`, the
+    /// first delivery stands whatever the payload (the first payload wins);
+    /// with another `name` it is a `409 idempotency_conflict`.
     #[serde(default)]
     #[schema(min_length = 1, max_length = 512)]
     pub idempotency_key: Option<String>,

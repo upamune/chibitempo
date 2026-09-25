@@ -1375,6 +1375,19 @@ async fn signal_idempotency_and_errors() {
         code(h.signal(&id, "s", "1", None).await),
         ErrorCode::InvalidState
     );
+    // The key identifies the signal: reused for another name it is a
+    // conflict (nothing is stored), not a duplicate.
+    let err = h
+        .signal(&id, "other", "1", Some("k1"))
+        .await
+        .expect_err("another signal under the same key");
+    assert_eq!(err.code(), ErrorCode::IdempotencyConflict);
+    let message = err.to_string();
+    assert!(
+        message.contains("\"k1\"") && message.contains("\"s\"") && message.contains("\"other\""),
+        "{message}"
+    );
+    assert_eq!(h.metrics().signals_received.get(), 1);
     // A key that was delivered still answers once the run is terminal.
     let late = h.signal(&id, "s", "3", Some("k1")).await.expect("retry");
     assert!(late.duplicate);
@@ -1382,6 +1395,11 @@ async fn signal_idempotency_and_errors() {
     assert_eq!(
         code(h.signal(&id, "s", "1", Some("k2")).await),
         ErrorCode::InvalidState
+    );
+    // Also after the run finished: another name under the key conflicts.
+    assert_eq!(
+        code(h.signal(&id, "other", "1", Some("k1")).await),
+        ErrorCode::IdempotencyConflict
     );
 }
 

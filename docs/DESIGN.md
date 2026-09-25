@@ -490,7 +490,12 @@ steps, signals and events (FK cascade).
   `{signal_id, delivered_to_step, duplicate: true}` (HTTP 200) without
   changes. This check comes before the state check below: a retry whose
   first attempt delivered the signal and let the run finish (the response
-  was lost) must see that delivery, not a conflict.
+  was lost) must see that delivery, not a conflict. The key identifies that
+  signal: if the stored one has another `name`, the request is not a retry
+  but a different signal under a reused key → `409 idempotency_conflict`
+  (the problem's detail names the key and both names; nothing is stored),
+  as a run's key reused for another workflow is. With the same name and
+  another payload it is a duplicate: the first payload wins.
 * `409 invalid_state` if the run is terminal.
 * Otherwise the signal is new (HTTP 202). Find the oldest step with
   `kind='signal' AND status='waiting' AND signal=name`.
@@ -869,7 +874,7 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
 | LeaseLost        | 409  | `lease_lost`      |
 | InvalidState     | 409  | `invalid_state`   |
 | StepConflict     | 409  | `step_conflict`   |
-| IdempotencyConflict | 409 | `idempotency_conflict` |
+| IdempotencyConflict, SignalIdempotencyConflict | 409 | `idempotency_conflict` |
 | (request body stalled, 30 s) | 408 | `request_timeout` |
 | PayloadTooLarge / (body too large) | 413 | `payload_too_large` |
 | Internal         | 500  | `internal`        |

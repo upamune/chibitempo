@@ -272,6 +272,8 @@ await client.getHandle(runId).signal('decision', { approved: true }, { idempoten
 - ステップキーの既定値は `signal:<name>` です。同じ名前を複数回待つと `signal:<name>#2` ... になります。
 - `idempotencyKey` を付けると同じシグナルの二重送信を防げます。同じキーで送り直すと何も届けずに最初の送信結果
   (`duplicate: true`)が返ります。そのシグナルで run が終わった後でも同じなので、応答が失われた送信は安全にリトライできます。
+  キーは 1 つのシグナルを表します。同じ名前ならペイロードが違っても重複扱いで最初のペイロードが有効なままですが、
+  別の名前のシグナルに同じキーを使うと `ApiError`(409 `idempotency_conflict`)になります。
 
 ## スケジュール (cron)
 

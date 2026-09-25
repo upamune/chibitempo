@@ -1114,6 +1114,26 @@ async fn send_signal_buffers_and_deduplicates() {
     assert_eq!(dup["duplicate"], true);
     assert_eq!(dup["delivered_to_step"], Value::Null);
 
+    // The key identifies the signal: another name under it is a conflict
+    // that names the key, and nothing is stored.
+    let conflict = app
+        .post(
+            &format!("/v1/runs/{id}/signals"),
+            json!({ "name": "reject", "idempotency_key": "k1" }),
+        )
+        .await;
+    conflict.assert_problem(StatusCode::CONFLICT, "idempotency_conflict");
+    let detail = conflict.json()["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        detail.contains("\"k1\"")
+            && detail.contains("\"approve\"")
+            && detail.contains("\"reject\""),
+        "{detail}"
+    );
+
     // The same idempotency key on another run is independent.
     let other = app.start_simple("w").await;
     let r = app

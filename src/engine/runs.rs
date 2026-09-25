@@ -498,7 +498,10 @@ pub(crate) struct SignalArgs<'a> {
 }
 
 /// `send_signal` (§4.1): delivers to the oldest step waiting for this signal
-/// name (waking the run) or buffers it.
+/// name (waking the run) or buffers it. An idempotency key identifies one
+/// signal of the run: sent again with the same name, whatever the payload,
+/// the first delivery is returned (`duplicate`); with another name it is a
+/// conflict, as a run's key reused for another workflow is.
 pub(crate) fn send_signal(
     tx: &mut Tx<'_>,
     run_id: &str,
@@ -511,11 +514,23 @@ pub(crate) fn send_signal(
         let duplicate = tx
             .conn
             .prepare_cached(
-                "SELECT id, consumed_by_step FROM signals WHERE run_id = ?1 AND idempotency_key = ?2",
+                "SELECT id, consumed_by_step, name FROM signals \
+                 WHERE run_id = ?1 AND idempotency_key = ?2",
             )?
-            .query_row([run_id, key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row([run_id, key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
+            })
             .optional()?;
-        if let Some((signal_id, delivered_to_step)) = duplicate {
+        if let Some((signal_id, delivered_to_step, name)) = duplicate {
+            // Not a retry of that signal but a different one under a reused
+            // key: answering `duplicate` would silently drop it.
+            if name != signal.name {
+                return Err(EngineError::SignalIdempotencyConflict {
+                    key: key.to_owned(),
+                    name,
+                    requested: signal.name.to_owned(),
+                });
+            }
             return Ok(SendSignalResponse {
                 signal_id,
                 delivered_to_step,
