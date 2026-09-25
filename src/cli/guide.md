@@ -83,7 +83,8 @@ Options go after the command noun: `chibitempo run list -o json`, or
   a bare number is an error. Timestamps: RFC 3339 (`2026-09-25T09:00:00Z`).
 * Reads, waits and idempotent writes are retried on transient failures
   (connection refused, timeouts, 408, 429, 502-504) with back-off. Starting runs and
-  sending signals are retried only with an idempotency key.
+  sending signals without an idempotency key are retried only when the connection
+  was refused (the request cannot have arrived).
 
 ### Exit codes
 

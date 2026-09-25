@@ -5,7 +5,8 @@ sized for a hobby server: one static-ish binary, one SQLite file, a few MB of
 RAM. Clients start **runs** of named **workflows**; **workers** (usually the
 TypeScript SDK) long-poll for runs, execute the workflow function and
 checkpoint every **step** through the HTTP API. A run interrupted by a crash,
-deploy or reboot resumes from its last completed step.
+deploy or reboot resumes from its last completed step. The same binary is
+also a command line client and an MCP server for that API (§7).
 
 This document is the implementation contract. `src/model.rs` (wire types) and
 `openapi.json` (generated from `src/http/*`) are normative for shapes; this
@@ -1202,3 +1203,157 @@ handlers.
     it; 400 / 413 on `completeStep` fail the step (§3); 400 / 413 on
     `failStep` / `failRun` are retried once with the error cut down to its
     name and a shortened message. `releaseRun` on shutdown is best-effort.
+
+---------------------------------------------------------------------------
+
+## 7. Command line client and MCP server (`src/cli/`, `src/mcp.rs`)
+
+The server binary is also a client of a running server, so that a person, a
+script or an AI agent on the machine operates chibitempo with one tool. The
+commands follow the Temporal CLI (`temporal workflow ...` / `temporal
+schedule ...`), adapted to chibitempo's API: there are no namespaces, a
+Temporal workflow id becomes a server-assigned run id plus an idempotency
+key, and filter flags replace the query language.
+
+* **Command tree.** `run start | execute | describe (get) | list (ls) |
+  count | show (events) | result | wait | cancel | retry | delete | signal |
+  steps | trace`; `schedule create | update | upsert | describe (get) | list
+  | delete | toggle | trigger`; `worker list`; `server status | start-dev`;
+  `api <METHOD> <PATH>`; `env list | get | set | delete`; `mcp`; `guide`;
+  `commands`. The nouns also answer to their plurals (`runs`, `schedules`,
+  `workers`). Connection and output options are global within each noun
+  (`run list -o json` and `run -o json list`) and never accepted by `serve`
+  or the maintenance commands, so `serve --token` cannot silently start a
+  server without authentication.
+* **Layers.** `cli::ops` has one function per API operation that returns the
+  server's JSON (`serde_json::Value`; the model types stay Serialize-only),
+  or a documented wrapper where the API answers 204 or several calls are
+  combined. It is shared by the commands (`cli::commands`, which add waiting,
+  following, batches and rendering) and by the MCP tools. Request bodies
+  carry user JSON (`input`, `metadata`, payloads) as `RawValue`s, validated
+  locally and sent as the user wrote them. serde_json's `preserve_order`
+  keeps the API's key order in printed JSON.
+* **HTTP client.** ureq 3, blocking, default features off: plain HTTP adds
+  about 0.3 MB to the binary. The `tls` cargo feature adds HTTPS (rustls,
+  ring, Mozilla roots via webpki-roots; about 1.4 MB more, which is why it
+  is not on by default for a server usually reached over loopback); it
+  works with the static glibc build. Proxy variables are ignored, like the
+  SDK. Connect timeout 5 s; a request may take 30 s plus the time the server
+  may hold it (long-polls); `--command-timeout` bounds the whole command
+  (exit 124). Retries (5 attempts, 250 ms doubling to 2 s, ±20 % jitter):
+  requests that are safe to repeat (GET, PUT, `POST /v1/runs/wait`, cancel,
+  pause / resume, start and signal with an idempotency key) on connection
+  errors, timeouts, 408, 429, 502, 503 and 504; other writes only when the
+  connection was refused (the request cannot have arrived).
+* **Connection.** `--address` (`--url`), `--token`, `--token-file` given on
+  the command line win; else the named environment of `--env` /
+  `CHIBITEMPO_ENV`, which replaces the variables as a unit (so a token
+  exported for one server is never sent to another); else
+  `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`, `CHIBITEMPO_AUTH_TOKEN_FILE`
+  (the SDK's variables); else `http://127.0.0.1:7777` without a token.
+  Named environments live in `CHIBITEMPO_CONFIG_FILE`, else
+  `$XDG_CONFIG_HOME/chibitempo/cli.json`, else `~/.config/chibitempo/cli.json`
+  (`{"environments": {name: {url, token_file, token}}}`), written
+  atomically with mode 0600 in a 0700 directory; a token is stored only when
+  given explicitly to `env set --token`. The token is sent only to the base
+  URL (no redirects are followed) and appears in no output, error or
+  `Debug`; URLs with credentials are refused.
+* **Output.** `-o auto | text | json | jsonl | none` (`auto`: text on a
+  terminal, JSON otherwise). JSON is the API's body or a wrapper:
+  `{run, created, dashboard_url}` (start, trigger), `{runs, missing,
+  pending}` (wait), `{deleted, run_id | schedule_id}`, the batch report
+  `{action, dry_run, matched, succeeded, failed, truncated, results}`,
+  `{total, counts, workflow?, workflows?}` (count), the status probe; `run
+  result` prints the run's output value itself. Lists are `{items,
+  next_cursor}`; `--limit` pages through 500-run pages, `--all` goes up to
+  10000 runs. `jsonl` prints list items and stream events one per line.
+  Text uses aligned tables and key/value cards with `--time-format relative
+  | iso | raw` and `--color auto | always | never` (`NO_COLOR`), and links
+  runs to the dashboard (`<base>/#/runs/<id>`). Results go to stdout, notes
+  and errors to stderr. A closed stdout ends the command like SIGPIPE does.
+* **Errors and exit codes.** In the JSON formats an error is one line
+  `{"error": {"code", "status", "message", ...}}` on stderr: server errors
+  pass the RFC 9457 problem through (`type`, `title`, `detail`, `run_id`),
+  client errors have `status: null` and a client code (`usage`, `config`,
+  `connection_failed`, `timeout`, `transport_error`, `invalid_response`,
+  `http_error`, `run_failed`, `run_cancelled`, `wait_timeout`,
+  `command_timeout`, `already_exists`). Command line parse errors of client
+  commands are reported the same way when the output is JSON. Exit codes:
+  0 ok; 1 an awaited run failed or was cancelled; 2 usage, 400, 405, 413;
+  3 404; 4 409, or `schedule create` of an existing id; 5 401 / 403; 6 5xx,
+  408, 429, transport errors; 124 a wait or `--command-timeout` ended first.
+  `run wait` reports missing runs (3) before unfinished ones (124) before
+  failed ones (1).
+* **Waiting and following.** `run result` and `run wait` loop over
+  `POST /v1/runs/wait` long-polls of at most 60 s until every run is
+  terminal or missing, or the wait's `--timeout` elapses; an early empty
+  answer (a yielding or shutting-down server) is followed by a short
+  growing pause. `run execute` and `run show --follow` print the events
+  after the last one seen, then wait for the run with a short `waitRuns`
+  timeout (250 ms, doubling to 2 s while nothing happens), which returns at
+  once when the run finishes; the remaining events are printed before the
+  result. `run trace --follow` re-reads the tree of child runs
+  (`parent_run_id` filter, at most 1000 runs) every second the same way,
+  redrawing it in place on a terminal.
+* **Batches.** `run cancel | retry | delete` take run ids, or filters
+  (`--status`, `--workflow`, `--queue`, `--schedule`, `--parent`) that select
+  the runs the action applies to (unfinished for cancel, failed / cancelled
+  for retry, finished for delete; at most 10000). Filter mode never prompts:
+  without `--yes` it fails with exit 2 and the number of matching runs;
+  `--dry-run` lists them. Runs are processed one request each; one failure
+  does not stop the others, and the command exits with the first failure's
+  code. One run id prints the API's answer; several print the batch report.
+* **`schedule create / update`.** `create` reads the schedule first and
+  fails with exit 4 if it exists; `update` reads it (exit 3 if missing),
+  overlays the given options and writes the whole definition back (keeping
+  its paused state); both are a read followed by `upsertSchedule`, not
+  atomic. `upsert` replaces the definition. `toggle --reason` is only
+  echoed: the API has no field for it.
+* **`server start-dev`.** `serve` with a loopback address, the dashboard,
+  `--log warn`, and a database in a new 0700 temporary directory that is
+  removed on exit (unless `--db`); other settings, e.g. an auth token, come
+  from the `CHIBITEMPO_*` variables. It prints the URLs once it listens
+  (`--port 0` picks a free port).
+* **`guide` and `commands`.** `guide` prints `src/cli/guide.md`, written for
+  agents; `guide --skill` prints `skills/chibitempo/SKILL.md` (a Claude Code
+  skill), both embedded at build time. `commands --json` walks the clap
+  definitions: every command with its aliases, arguments and options (type,
+  value name, default, environment variable, possible values, help), the
+  shared options, output formats and exit codes. Types come from value names
+  (`DURATION`, `JSON`, `TIMESTAMP`, `N`, `PATH`, `URL`, `IP`); a test fails
+  for an unknown value name, and another for a command the guide does not
+  mention.
+
+### MCP server
+
+`chibitempo mcp [--read-only]` serves the Model Context Protocol over stdio:
+newline-delimited JSON-RPC 2.0, diagnostics on stderr, serde_json only.
+
+* `initialize` answers with the client's protocol version if it is one of
+  2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05, else the newest;
+  capabilities `{tools: {listChanged: false}}`, `serverInfo`, and
+  `instructions` (the concepts in one paragraph). `ping` answers `{}`.
+  `notifications/initialized` is accepted; `notifications/cancelled` drops
+  the response of the named call if it is still running. Other methods are
+  `-32601`, malformed JSON `-32700`, a message that is not a request object
+  `-32600`. Arrays (2025-03-26 batches) are handled in order and answered
+  with one array.
+* `tools/list` returns the tools with a JSON Schema per input
+  (`additionalProperties: false`; durations are strings like `"30s"` or
+  integer milliseconds) and the annotations `readOnlyHint`,
+  `destructiveHint`, `idempotentHint` and `openWorldHint: false`:
+  `list_runs`, `get_run`, `wait_runs`, `list_steps`, `list_events`,
+  `list_schedules`, `get_schedule`, `list_workers`, `get_stats` (read-only);
+  `start_run` (with `wait` / `wait_timeout`, default 30 s, at most 1 h),
+  `retry_run`, `send_signal`, `trigger_schedule` (not idempotent);
+  `pause_schedule`, `resume_schedule` (idempotent); `cancel_run`,
+  `delete_run`, `delete_schedule`, `upsert_schedule` (destructive; their
+  descriptions say what cannot be undone). `--read-only` lists and accepts
+  only the read-only ones.
+* `tools/call` runs the tool on its own thread (so a long wait does not hold
+  up `ping` or other calls) through the same `cli::ops` functions. The
+  result carries the API's JSON as `structuredContent` and the same JSON as
+  text content; failures, including invalid or unknown arguments, are
+  results with `isError: true` and the CLI's `{"error": {...}}`. An unknown
+  tool name is a JSON-RPC error (`-32602`). The connection (URL, token,
+  `--env`) is resolved once at start.

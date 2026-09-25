@@ -24,6 +24,8 @@ export const nightlyBackup = defineWorkflow({
 - **シェルジョブ。** シェルスクリプトのジョブを JSON で定義するだけで durable に(`chibitempo-shell`、TypeScript 不要)。コマンド単位のリトライ・タイムアウト・cron・キャンセル・中断したステップからの再開・ダッシュボード
 - **cron スケジュール**(タイムゾーン、重複実行ポリシー、停止中に逃した発火のキャッチアップ)
 - **HTTP API + OpenAPI 3.1。** 型付き TypeScript SDK をそこから自動生成(ランタイム依存ゼロ)
+- **CLI と MCP サーバー。** 同じバイナリが Temporal CLI 風のクライアント(`chibitempo run start` / `run execute` / `run list` ...)と
+  MCP サーバー(`chibitempo mcp`)を兼ねるので、AI エージェントやスクリプトからそのまま操作できる(JSON 出力、安定した終了コード、非対話)
 - **Web UI 組み込み。** run の一覧・詳細・履歴、キャンセル / リトライ / シグナル送信、スケジュール管理。ライフサイクルを流れるパーティクル、
   ステップの路線図、状態に反応するマスコット「Chibi」など、見ていて楽しいダッシュボード
 - **運用しやすい。** Prometheus メトリクス、ヘルスチェック、オンラインバックアップ、保持期間での自動削除、systemd ユニット、Docker イメージ
@@ -39,6 +41,7 @@ export const nightlyBackup = defineWorkflow({
 - [概念](#概念)
 - [保証とセマンティクス](#保証とセマンティクス)
 - [HTTP API](#http-api)
+- [AI エージェントから使う (CLI / MCP)](#ai-エージェントから使う-cli--mcp)
 - [運用](#運用)
 - [パフォーマンス](#パフォーマンス)
 - [制限事項](#制限事項)
@@ -83,6 +86,8 @@ make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
 ```
 
 ブラウザで <http://127.0.0.1:7777/> を開くと Web UI が表示されます。API リファレンスは <http://127.0.0.1:7777/docs> にあります。
+
+試すだけなら `chibitempo server start-dev` が便利です(ループバックで待ち受け、一時的な DB を使い、終了時に削除。`--db` で残せます)。
 
 ### Web UI
 
@@ -141,9 +146,12 @@ const handle = await client.start(sendReport, { userId: 'u-1' }, { idempotencyKe
 console.log(await handle.result()); // { rows: number } 型
 ```
 
-HTTP から直接投入することもできます。
+CLI や HTTP から直接投入することもできます。
 
 ```sh
+chibitempo run start -w send-report -i '{"userId":"u-1"}' --idempotency-key report:u-1
+chibitempo run execute -w send-report -i '{"userId":"u-1"}'   # 完了まで履歴を表示し、結果を終了コードで返す
+
 curl -sS -X POST http://127.0.0.1:7777/v1/runs \
   -H 'content-type: application/json' \
   -d '{"workflow":"send-report","input":{"userId":"u-1"}}'
@@ -274,11 +282,144 @@ OpenAPI 3.1 仕様から任意のジェネレーターでクライアントを�
 [`@hey-api/openapi-ts`](https://heyapi.dev/) で生成しています(`sdk/typescript/src/gen/`)。
 ワーカーを別の言語で書く場合は、[docs/DESIGN.md](docs/DESIGN.md) の §3(実行モデル)と §4.2(ワーカープロトコル)に従ってください。
 
+## AI エージェントから使う (CLI / MCP)
+
+`chibitempo` バイナリはサーバーであると同時に、動いているサーバーを操作するクライアントでもあります。
+コマンド体系は Temporal CLI(`temporal workflow ...` / `temporal schedule ...`)にならっています。
+AI エージェントやスクリプトから使うことを前提に、次のように作ってあります。
+
+- **非対話。** プロンプトもページャーもありません。まとめて操作するバッチモードは `--yes` が必須です(無ければ終了コード 2)。
+- **JSON 出力。** `-o, --output auto|text|json|jsonl|none`(`CHIBITEMPO_OUTPUT`)。既定の `auto` は端末なら表、それ以外(パイプ、エージェント)なら JSON です。
+  JSON は HTTP API のレスポンスそのもの(snake_case、キーの順序も API のまま)か、下で説明するラッパーです。`jsonl` は一覧とストリームを 1 行 1 値で出力します。
+- **エラーは stderr に。** JSON モードでは 1 行の `{"error":{"code":"not_found","status":404,"message":"...", ...}}`。
+  サーバーのエラー(RFC 9457 の problem)は `type` / `title` / `detail` / `run_id` などもそのまま含みます。
+- **安定した終了コード**(下表)。`run execute` / `run result` / `run wait` は run の結果も終了コードで返します。
+- JSON の引数(`--input`, `--metadata`, `--data`)はインライン、`@ファイル`、`-`(標準入力)のどれでもよく、送る前に検証します。
+  期間は `30s` / `5m` / `1h30m`(単位の無い数値はエラー)、時刻は RFC 3339 です。
+- 読み取り・待機・冪等な書き込みは、一時的な失敗(接続拒否、タイムアウト、408 / 429 / 502〜504)をバックオフ付きで再試行します。
+  run の開始とシグナル送信は、冪等キーが無ければ、リクエストが届いていないことが確実なとき(接続拒否)だけ再試行します。
+  `--command-timeout` でコマンド全体の時間を制限できます。
+- `chibitempo guide` はエージェント向けのガイド(概念、全コマンドの例、JSON の形、落とし穴)を、
+  `chibitempo commands --json` は clap の定義から生成したコマンド・オプションの一覧を出力します。
+
+```sh
+chibitempo server status                                   # 到達できるか、準備できているか、トークンが通るか、バージョン、件数
+chibitempo run start -w send-report -i '{"userId":"u-1"}' --idempotency-key report:u-1
+chibitempo run execute -w nightly-backup --command-timeout 30m   # 開始して履歴を流し、結果を表示(失敗なら終了コード 1)
+chibitempo run list --status failed -o json                # {"items": [...], "next_cursor": ...}
+chibitempo run describe <run-id>                           # --summary で input / output を省く
+chibitempo run steps <run-id>                              # どのステップが何回失敗したか
+chibitempo run show <run-id> --follow                      # 履歴(イベント)。--follow で完了まで追う
+chibitempo run trace <run-id>                              # 子 run を含む木
+chibitempo run result <run-id> --timeout 5m                # 出力を表示。失敗 / キャンセルなら 1、時間切れなら 124
+chibitempo run wait <id1> <id2> --timeout 10m              # 複数の run を 1 本の接続で待つ
+chibitempo run signal <run-id> --name approve -i '{"ok":true}'
+chibitempo run cancel <run-id> --reason 'wrong input'
+chibitempo run retry <run-id>                              # 失敗 / キャンセルした run を最後に完了したステップから再開
+chibitempo run cancel --workflow import --status pending --dry-run   # バッチ: 対象を確認してから --yes
+chibitempo schedule create nightly --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
+chibitempo schedule toggle nightly --pause --reason 'ディスク移行'
+chibitempo worker list
+chibitempo api GET '/v1/runs?status=failed&limit=5'       # 任意のエンドポイントを叩く抜け道
+```
+
+`runs` / `schedules` / `workers` のような複数形も使えます。オプションは名詞の後に置きます(`chibitempo run list -o json`)。
+
+| 終了コード | 意味 |
+|---|---|
+| 0 | 成功 |
+| 1 | 待っていた run が失敗した / キャンセルされた |
+| 2 | 引数・入力が不正、またはサーバーが拒否した(400、405、413) |
+| 3 | 見つからない(404) |
+| 4 | 競合(409: `invalid_state` / `lease_lost` / `step_conflict` / `idempotency_conflict`、`schedule create` で既に存在する) |
+| 5 | 認証エラー(401 / 403) |
+| 6 | サーバー・通信のエラー(5xx、408、429、接続拒否、タイムアウト) |
+| 124 | 待機または `--command-timeout` が先に終わった(run は動き続けている) |
+
+JSON のラッパー: `run start` / `schedule trigger` は `{run, created, dashboard_url}`、`run wait` は `{runs, missing, pending}`、
+`run delete` は `{deleted, run_id}`、複数の run やバッチの操作は `{action, matched, succeeded, failed, results}`、
+`run result` は run の出力そのもの、`run count` は `{total, counts}`、`server status` は `{url, reachable, ready, auth, version, runs, ...}` です。
+一覧は `{items, next_cursor}` で、`--all` はカーソルをたどって最大 10000 件まで取得します(超えたら `next_cursor` と stderr の注記で続きを示します)。
+
+### 接続先とトークン
+
+| フラグ | 環境変数 | 既定値 |
+|---|---|---|
+| `--address`(`--url`) | `CHIBITEMPO_URL` | `http://127.0.0.1:7777` |
+| `--token` | `CHIBITEMPO_AUTH_TOKEN` | なし |
+| `--token-file` | `CHIBITEMPO_AUTH_TOKEN_FILE` | なし |
+| `--env` | `CHIBITEMPO_ENV` | なし |
+| `--command-timeout` | `CHIBITEMPO_COMMAND_TIMEOUT` | なし |
+| `-o, --output` | `CHIBITEMPO_OUTPUT` | `auto` |
+| `--time-format` | `CHIBITEMPO_TIME_FORMAT` | `relative`(`iso` / `raw`) |
+| `--color` | `CHIBITEMPO_COLOR` | `auto`(`NO_COLOR` を尊重) |
+
+環境変数は SDK や `chibitempo-shell` と共通です。トークンは出力にもエラーにも表示しません(`--token` はプロセス一覧から見えるので `--token-file` を推奨)。
+接続先を名前で切り替えるには `chibitempo env set prod --url https://jobs.example.com --token-file /etc/chibitempo/token` のように登録し、
+`--env prod`(または `CHIBITEMPO_ENV=prod`)で使います。設定は `~/.config/chibitempo/cli.json`(`CHIBITEMPO_CONFIG_FILE` で変更可、モード 0600)に保存され、
+トークンそのものは `--token` を明示したときだけ保存します。優先順位はフラグ、`--env`、環境変数の順です。
+
+HTTPS(TLS 終端のリバースプロキシの後ろのサーバー)に接続するには `cargo build --release --features tls` でビルドしてください。
+既定のビルドは平文の HTTP だけです(TLS を入れるとバイナリが約 1.4 MB 増えるため。静的リンクのビルドでも使えます)。
+
+### Temporal CLI との対応
+
+| Temporal CLI | chibitempo |
+|---|---|
+| `temporal server start-dev` | `chibitempo server start-dev` |
+| `temporal workflow start --type T --task-queue Q --workflow-id ID --input '{...}'` | `chibitempo run start -w T -q Q --idempotency-key ID -i '{...}'`(`--id` でも可) |
+| `temporal workflow execute ...` | `chibitempo run execute ...` |
+| `temporal workflow describe -w ID` | `chibitempo run describe <run-id>` |
+| `temporal workflow list --query '...'` | `chibitempo run list --status ... --workflow ... --queue ...` |
+| `temporal workflow count` | `chibitempo run count [--by-workflow]` |
+| `temporal workflow show -w ID --follow` | `chibitempo run show <run-id> --follow` |
+| `temporal workflow result -w ID` | `chibitempo run result <run-id>` |
+| `temporal workflow trace -w ID` | `chibitempo run trace <run-id>` |
+| `temporal workflow signal -w ID --name N --input '{...}'` | `chibitempo run signal <run-id> --name N -i '{...}'` |
+| `temporal workflow cancel` / `terminate` | `chibitempo run cancel`(即座に止まる。terminate に相当) |
+| `temporal workflow reset` | `chibitempo run retry`(失敗したステップから再開) |
+| `temporal workflow delete` | `chibitempo run delete` |
+| `temporal workflow cancel --query '...' --yes`(バッチ) | `chibitempo run cancel --status ... --workflow ... --yes`(`retry` / `delete` も同様) |
+| `temporal schedule create / update / describe / list / delete / toggle / trigger` | `chibitempo schedule ...`(同名。`upsert` もある) |
+| `temporal task-queue describe`(ポーラー) | `chibitempo worker list` |
+| `temporal operator cluster health` | `chibitempo server status` |
+| `temporal env set / get / list / delete` | `chibitempo env set / get / list / delete` |
+
+名前空間はありません。Temporal の workflow ID は run ID(サーバーが採番)と冪等キーに分かれています。クエリ言語の代わりにフィルタのフラグを使います。
+
+### MCP サーバー
+
+`chibitempo mcp` は Model Context Protocol のサーバーを標準入出力で動かします(JSON-RPC 2.0、依存追加なし)。
+ツールは CLI と同じ処理を使い、結果を `structuredContent`(API の JSON)で返します。`list_runs`, `get_run`, `start_run`(`wait` で完了まで待てる),
+`wait_runs`, `cancel_run`, `retry_run`, `delete_run`, `send_signal`, `list_steps`, `list_events`, `list_schedules`, `get_schedule`,
+`upsert_schedule`, `pause_schedule`, `resume_schedule`, `trigger_schedule`, `delete_schedule`, `list_workers`, `get_stats` があり、
+それぞれ JSON Schema と `readOnlyHint` / `destructiveHint` / `idempotentHint` を持ちます。`--read-only` を付けると読み取り専用のツールだけを公開します。
+
+```sh
+claude mcp add chibitempo -- chibitempo mcp                     # Claude Code
+claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 \
+  -e CHIBITEMPO_AUTH_TOKEN_FILE=/etc/chibitempo/token -- chibitempo mcp --read-only
+```
+
+他の MCP クライアントでは、stdio のサーバーとして `{"command": "chibitempo", "args": ["mcp"], "env": {"CHIBITEMPO_URL": "http://127.0.0.1:7777"}}` を登録してください。
+
+### Claude Code のスキル
+
+[skills/chibitempo/SKILL.md](skills/chibitempo/SKILL.md) は、エージェントがいつ・どう CLI を使うか(安全な使い方、よく使う手順、終了コード)をまとめた
+Claude Code のスキルです。バイナリにも埋め込んであるので、リポジトリが無くてもインストールできます。
+
+```sh
+mkdir -p ~/.claude/skills/chibitempo                                  # すべてのプロジェクトで使う
+chibitempo guide --skill > ~/.claude/skills/chibitempo/SKILL.md
+mkdir -p .claude/skills/chibitempo && cp skills/chibitempo/SKILL.md .claude/skills/chibitempo/   # 1 つのプロジェクトだけ
+```
+
 ## 運用
 
 ### 設定
 
-すべてのフラグは環境変数でも指定できます。
+`chibitempo serve` のすべてのフラグは環境変数でも指定できます(クライアントのコマンドの接続先と出力の設定は
+[接続先とトークン](#接続先とトークン)を参照してください)。
 
 | フラグ | 環境変数 | 既定値 | 説明 |
 |---|---|---|---|
@@ -430,7 +571,8 @@ sudo systemctl start chibitempo
   `chibitempo_steps_completed_total`, `chibitempo_steps_retried_total`, `chibitempo_leases_expired_total`,
   `chibitempo_schedule_fires_total`, `chibitempo_db_write_batches_total`, `chibitempo_db_write_jobs_total`,
   `chibitempo_db_size_bytes`, `chibitempo_wal_size_bytes`, `process_resident_memory_bytes` など
-- `GET /healthz`(プロセスが生きている)、`GET /readyz`(DB に問い合わせられる)、`chibitempo healthcheck`(コンテナ用)
+- `GET /healthz`(プロセスが生きている)、`GET /readyz`(DB に問い合わせられる)、`chibitempo healthcheck`(コンテナ用)、
+  `chibitempo server status`(準備状態に加えて、トークンが通るか、バージョン、run の件数)
 
 ### データの保持とアップグレード
 
@@ -493,7 +635,10 @@ make check     # CI と同じ一式
 | `src/db/` | SQLite 接続、マイグレーション、グループコミットのライタースレッド、読み取りプール |
 | `src/http/` | HTTP ハンドラと OpenAPI 定義 |
 | `src/model.rs` | API の型(OpenAPI の元) |
-| `tests/` | HTTP 経由の適合テスト、クラッシュ耐性テスト、ストレステスト、ベンチマーク |
+| `src/cli/` | クライアントのコマンド(clap の定義、HTTP クライアント、CLI と MCP で共有する操作、出力と終了コード、エージェント向けガイド `guide.md`) |
+| `src/mcp.rs` | MCP サーバー(`chibitempo mcp`) |
+| `skills/chibitempo/` | Claude Code のスキル(バイナリにも埋め込まれる) |
+| `tests/` | HTTP 経由の適合テスト、CLI と MCP の E2E テスト、クラッシュ耐性テスト、ストレステスト、ベンチマーク |
 | `sdk/typescript/` | TypeScript SDK(生成クライアント + ワーカーランタイム) |
 | `ui/index.html` | Web UI(サーバーに埋め込まれる単一ファイル。`build.rs` がビルド時に gzip 圧縮) |
 | `build.rs` | Web UI をビルド時に gzip 圧縮し、内容のハッシュから ETag を作る |
