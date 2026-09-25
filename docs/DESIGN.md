@@ -873,7 +873,10 @@ cannot drift from the handlers.
     abort their `AbortSignal`s and `releaseRun` whatever is left; finally,
     with the polls aborted, `deregisterWorker` with a 2 s timeout, best
     effort, logging released runs at info); upserts declared schedules on
-    start. `workerId` must be unique per `Worker` instance, also between
+    start. A worker polling a queue other than `default` warns at start
+    about each of its workflows that declares no queue (`client.start` /
+    `ctx.invoke` would put their runs on `default`). `workerId` must be
+    unique per `Worker` instance, also between
     two Workers of one process (the default `<hostname>:<pid>:<random>` is):
     deregistration releases every run leased to the id. `run()` rejects
     with a `RangeError` while another running Worker of the process uses the

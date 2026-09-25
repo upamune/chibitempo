@@ -19,6 +19,11 @@ export interface WorkerOptions {
   /**
    * Queue to poll. Defaults to the queue declared by the workflows (they must
    * all agree), then `default`. Run one worker per queue.
+   *
+   * Prefer declaring the queue with `defineWorkflow({ queue })`: `client.start`
+   * and `ctx.invoke` start runs of a workflow that declares none on
+   * `default` unless they pass a `queue` themselves, so a worker polling
+   * another queue would not see them (it logs a warning on start).
    */
   queue?: string;
   /** Maximum number of runs executing at once. Default `10`. */
@@ -220,6 +225,7 @@ export class Worker {
       workflows: [...this.workflows.keys()],
       concurrency: this.concurrency,
     });
+    this.warnAboutUndeclaredQueues();
     const heartbeats = this.heartbeatLoop();
     try {
       await this.upsertSchedules();
@@ -232,6 +238,25 @@ export class Worker {
       this.removeSignalHandlers?.();
       this.state = 'stopped';
       this.logger.info('worker stopped', { worker_id: this.workerId });
+    }
+  }
+
+  /**
+   * Warns about workflows that declare no queue while this worker polls a
+   * queue other than `default`: runs started without an explicit queue go to
+   * `default`, where this worker never looks.
+   */
+  private warnAboutUndeclaredQueues(): void {
+    if (this.queue === 'default') {
+      return;
+    }
+    for (const workflow of this.workflows.values()) {
+      if (workflow.queue === undefined) {
+        this.logger.warn(
+          `workflow "${workflow.name}" declares no queue, so client.start() and ctx.invoke() start its runs on "default" unless they pass a queue, but this worker polls "${this.queue}"; declare queue: "${this.queue}" in defineWorkflow()`,
+          { workflow: workflow.name, queue: this.queue },
+        );
+      }
     }
   }
 

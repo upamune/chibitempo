@@ -342,7 +342,7 @@ API 呼び出しでそれを知り、`ctx.signal` とステップの `signal` �
 const worker = new Worker({
   client,
   workflows: [a, b],
-  queue: 'default',          // ワークフローの queue 宣言から推論。1 つの Worker は 1 つのキューを担当
+  queue: 'default',          // ワークフローの queue 宣言から推論。1 つの Worker は 1 つのキューを担当(下記)
   concurrency: 10,           // 同時に実行する run の最大数
   leaseMs: 30_000,           // リース期間。heartbeat は leaseMs / 3 ごと
   pollWaitMs: 30_000,        // ロングポーリングの待ち時間
@@ -355,6 +355,11 @@ const worker = new Worker({
 await worker.run();
 ```
 
+- **キューはワークフロー側で宣言してください**(`defineWorkflow({ queue: 'emails' })`)。`client.start()` と
+  `ctx.invoke()` は、ワークフローが宣言したキュー(無ければ `default`)に run を入れます。Worker の `queue`
+  オプションだけで `'emails'` を指定し、ワークフローが queue を宣言していないと、`client.start(wf)` の run は
+  `default` に入り、そのワーカーには届かずに `pending` のままになります(スケジュールだけは Worker のキューで
+  登録されます)。この組み合わせでは起動時に警告をログに出します。
 - ポーリングは空きスロット数だけタスクを要求します。`defineWorkflow({ concurrency })` を指定すると
   ワークフロー単位の同時実行数も制限されます(1 台のマシン上のワーカー 1 つあたり)。
   ロングポーリング中に制限の空いたワークフローがあれば、実行中のポーリングを中断せずに

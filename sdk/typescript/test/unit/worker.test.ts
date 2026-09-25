@@ -45,6 +45,29 @@ describe('Worker configuration', () => {
     expect(() => new Worker({ client: h.client, workflows: [c], concurrency: 0 })).toThrow(/concurrency/);
   });
 
+  it('warns when runs of a workflow would be started on a queue it does not poll', async () => {
+    const emails = defineWorkflow({ name: 'send-email', queue: 'emails', run: () => 1 });
+    const undeclared = defineWorkflow({ name: 'no-queue', run: () => 2 });
+    const worker = h.startWorker([undeclared], { queue: 'emails' });
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 0);
+    expect(h.logs).toContainEqual({
+      level: 'warn',
+      message: expect.stringMatching(/"no-queue" declares no queue.*polls "emails"; declare queue: "emails"/),
+      fields: { workflow: 'no-queue', queue: 'emails' },
+    });
+    // Indeed: started without a queue, the run is not picked up.
+    const handle = await h.client.start(undeclared);
+    await expect(handle.result({ timeout: 300 })).rejects.toThrow(/timed out|did not finish|WaitTimeout/i);
+    await worker.shutdown();
+    h.logs.length = 0;
+    h.startWorker([emails, c], {});
+    h.startWorker([c], { queue: 'default' });
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 3);
+    expect(h.logs.filter((l) => l.level === 'warn')).toEqual([
+      expect.objectContaining({ fields: { workflow: 'c', queue: 'emails' } }),
+    ]);
+  });
+
   it('generates a worker id and polls with it', async () => {
     const worker = h.startWorker([c]);
     expect(worker.workerId).toMatch(/^.+:\d+:[0-9a-f]{6}$/);
