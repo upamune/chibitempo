@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { type Client, scheduleRequest } from './client.js';
-import { LeaseLostError } from './errors.js';
+import { isApiError, LeaseLostError } from './errors.js';
 import type { PollRequest, PollWorkflow, Task } from './gen/types.gen.js';
 import { linkSignals, sleep } from './internal/async.js';
 import { Execution } from './internal/execution.js';
@@ -35,6 +35,15 @@ export interface WorkerOptions {
   logger?: Logger;
   /** Shut down gracefully on SIGINT / SIGTERM (a second signal skips the grace period). Default `true`. */
   handleSignals?: boolean;
+  /**
+   * After upserting the declared schedules on start, delete every other
+   * schedule on the server that starts one of this worker's workflows on its
+   * queue, so that schedules removed from the code (or renamed) stop firing.
+   * Only enable this if all schedules of these workflows are declared in code:
+   * schedules created with `client.schedules.upsert()` for them are deleted
+   * too. Default `false` (schedules are never deleted automatically).
+   */
+  pruneSchedules?: boolean;
 }
 
 const DEFAULT_CONCURRENCY = 10;
@@ -45,6 +54,8 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 30_000;
 const MAX_TASKS_PER_POLL = 100;
 /** Extra time granted to a poll request on top of its long-poll duration. */
 const POLL_TIMEOUT_MARGIN_MS = 15_000;
+/** Heartbeat requests get at least this long (or one heartbeat interval, if shorter). */
+const MIN_HEARTBEAT_TIMEOUT_MS = 1_000;
 
 /** A poll request in flight and the worker capacity it reserves. */
 interface InflightPoll {
@@ -81,6 +92,7 @@ export class Worker {
   private readonly shutdownGraceMs: number;
   private readonly logger: Logger;
   private readonly handleSignals: boolean;
+  private readonly pruneSchedules: boolean;
 
   private readonly executions = new Map<string, Execution>();
   private state: 'idle' | 'running' | 'stopped' = 'idle';
@@ -136,6 +148,7 @@ export class Worker {
     this.workerId = options.workerId ?? `${hostname()}:${process.pid}:${randomBytes(3).toString('hex')}`;
     validateName('workerId', this.workerId);
     this.handleSignals = options.handleSignals ?? true;
+    this.pruneSchedules = options.pruneSchedules ?? false;
   }
 
   /** Number of runs currently executing. */
@@ -144,9 +157,10 @@ export class Worker {
   }
 
   /**
-   * Starts the worker: upserts the workflows' schedules, then polls and
-   * executes runs until {@link shutdown} is called (or SIGINT / SIGTERM is
-   * received). Resolves once the worker has fully stopped.
+   * Starts the worker: upserts the workflows' schedules (and, with
+   * `pruneSchedules`, deletes undeclared ones), then polls and executes runs
+   * until {@link shutdown} is called (or SIGINT / SIGTERM is received).
+   * Resolves once the worker has fully stopped.
    *
    * @throws if a schedule definition is rejected by the server.
    */
@@ -225,6 +239,52 @@ export class Worker {
           throw err;
         }
       }
+    }
+    if (this.pruneSchedules && !signal.aborted) {
+      await this.deleteUndeclaredSchedules(signal);
+    }
+  }
+
+  /** Deletes schedules of this worker's workflows (on its queue) that no workflow declares. */
+  private async deleteUndeclaredSchedules(signal: AbortSignal): Promise<void> {
+    const declared = new Set<string>();
+    for (const workflow of this.workflows.values()) {
+      for (const schedule of workflow.schedules) {
+        declared.add(schedule.id);
+      }
+    }
+    const call = <T>(what: string, fn: (s: AbortSignal) => Promise<T>): Promise<T> =>
+      retryTransient(() => fn(signal), { signal, logger: this.logger, what });
+    try {
+      const list = await call('listing schedules', (s) =>
+        this.transport.call((sig) => this.client.api.listSchedules({ signal: sig }), { signal: s }),
+      );
+      for (const schedule of list.items) {
+        if (declared.has(schedule.id) || schedule.queue !== this.queue || !this.workflows.has(schedule.workflow)) {
+          continue;
+        }
+        await call(`deleting schedule "${schedule.id}"`, (s) =>
+          this.transport.call(
+            (sig) => this.client.api.deleteSchedule({ path: { schedule_id: schedule.id }, signal: sig }),
+            { signal: s },
+          ),
+        ).catch((err: unknown) => {
+          // Deleted concurrently (e.g. by another worker): nothing to do.
+          if (!isApiError(err, 'not_found')) {
+            throw err;
+          }
+        });
+        this.logger.info('schedule deleted: no longer declared', {
+          schedule_id: schedule.id,
+          workflow: schedule.workflow,
+        });
+      }
+    } catch (err) {
+      if (signal.aborted) {
+        return;
+      }
+      this.logger.error('pruning schedules failed', { error: err });
+      throw err;
     }
   }
 
@@ -474,17 +534,33 @@ export class Worker {
     });
   }
 
+  /**
+   * Extends all leases every `leaseMs / 3`. The leases were last extended
+   * when the last successful heartbeat was sent, so each request is given at
+   * most the time left until they expire (and at most one interval), and a
+   * failed heartbeat is retried after a short back-off rather than a full
+   * interval: one hung request must not cost every lease on the worker.
+   */
   private async heartbeatLoop(): Promise<void> {
     const signal = this.heartbeatController.signal;
     const interval = Math.max(100, Math.floor(this.leaseMs / 3));
+    const minTimeout = Math.min(interval, MIN_HEARTBEAT_TIMEOUT_MS);
+    // When the last successful heartbeat was sent; leases acquired later expire later.
+    let extendedAt = Date.now();
     let failures = 0;
     while (!signal.aborted) {
+      const delay =
+        failures === 0
+          ? extendedAt + interval - Date.now()
+          : Math.min(backoffMs(TRANSIENT_BACKOFF, failures), interval);
       try {
-        await sleep(interval, signal);
+        await sleep(Math.max(0, delay), signal);
       } catch {
         return;
       }
       const sent = [...this.executions.values()].filter((e) => !e.isDone);
+      const startedAt = Date.now();
+      const timeoutMs = Math.max(minTimeout, Math.min(interval, extendedAt + this.leaseMs - startedAt));
       try {
         const response = await this.transport.call(
           (s) =>
@@ -492,8 +568,9 @@ export class Worker {
               body: { worker_id: this.workerId, leases: sent.map((e) => ({ run_id: e.runId, lease_id: e.leaseId })) },
               signal: s,
             }),
-          { signal, timeoutMs: Math.max(interval, 5_000) },
+          { signal, timeoutMs },
         );
+        extendedAt = startedAt;
         failures = 0;
         const byRun = new Map(sent.map((e) => [e.runId, e]));
         for (const lease of response.leases) {
@@ -515,7 +592,11 @@ export class Worker {
         }
         failures++;
         const log = failures === 1 || failures % 10 === 0 ? this.logger.warn : this.logger.debug;
-        log.call(this.logger, 'heartbeat failed', { error: err, failures });
+        log.call(this.logger, 'heartbeat failed, retrying', {
+          error: err,
+          failures,
+          leases_expire_in_ms: extendedAt + this.leaseMs - Date.now(),
+        });
       }
     }
   }

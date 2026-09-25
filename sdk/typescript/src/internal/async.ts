@@ -1,6 +1,35 @@
 /**
+ * Longest delay a single `setTimeout` supports (2^31 - 1 ms, about 24.8 days).
+ * Node.js fires longer delays after 1 ms instead.
+ */
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/**
+ * Like `setTimeout`, but also correct for delays longer than
+ * {@link MAX_TIMER_DELAY_MS} (the timer is re-armed until the delay has
+ * elapsed). Negative and `NaN` delays fire on the next timer tick.
+ *
+ * @returns A function that cancels the timer.
+ */
+export function setLongTimeout(callback: () => void, ms: number): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = (remaining: number): void => {
+    const step = Math.min(remaining, MAX_TIMER_DELAY_MS);
+    timer = setTimeout(() => {
+      if (remaining > step) {
+        arm(remaining - step);
+      } else {
+        callback();
+      }
+    }, step);
+  };
+  arm(ms > 0 ? ms : 0);
+  return () => clearTimeout(timer);
+}
+
+/**
  * Resolves after `ms` milliseconds, or rejects with `signal.reason` as soon as
- * `signal` is aborted.
+ * `signal` is aborted. Delays of any length are supported.
  */
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -9,10 +38,10 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       return;
     }
     const onAbort = (): void => {
-      clearTimeout(timer);
+      cancel();
       reject(signal?.reason);
     };
-    const timer = setTimeout(() => {
+    const cancel = setLongTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);

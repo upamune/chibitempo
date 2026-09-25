@@ -7,7 +7,7 @@
  *   node examples/approval.ts approve <run-id> yes    # or "no"
  */
 
-import { Client, defineWorkflow, Worker } from 'chibitempo';
+import { Client, defineWorkflow, SignalTimeoutError, Worker } from 'chibitempo';
 
 interface Decision {
   approved: boolean;
@@ -21,9 +21,14 @@ export const expense = defineWorkflow({
       ctx.log.info('approval requested', { amount: input.amount, requester: input.requester, run_id: ctx.runId });
     });
 
-    const decision = await ctx.waitForSignal<Decision>('decision', { timeout: '1d' });
-    if (decision === null) {
-      return { status: 'expired' as const };
+    let decision: Decision;
+    try {
+      decision = await ctx.waitForSignal<Decision>('decision', { timeout: '1d' });
+    } catch (err) {
+      if (err instanceof SignalTimeoutError) {
+        return { status: 'expired' as const };
+      }
+      throw err;
     }
     if (!decision.approved) {
       return { status: 'rejected' as const, by: decision.by };

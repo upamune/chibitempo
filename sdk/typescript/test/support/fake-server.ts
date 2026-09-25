@@ -119,6 +119,8 @@ export class FakeServer {
    * leased until the lease expires).
    */
   responseLatencyMs = 0;
+  /** Request bodies larger than this are rejected with `413 payload_too_large` (like `--max-body-bytes`). */
+  maxBodyBytes = Number.POSITIVE_INFINITY;
   private readonly faults: Array<{ op: string; fault: Fault; remaining: number }> = [];
   private readonly listeners = new Set<() => void>();
   private seq = 0;
@@ -260,6 +262,9 @@ export class FakeServer {
       return problem(404, 'not_found', 'no such endpoint');
     }
     this.calls.push({ op: route.op, runId: route.runId, body });
+    if (Buffer.byteLength(text) > this.maxBodyBytes) {
+      return problem(413, 'payload_too_large', `request body exceeds ${this.maxBodyBytes} bytes`);
+    }
     const fault = this.takeFault(route.op);
     if (fault === 'network') {
       throw new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED') });

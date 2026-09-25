@@ -3,6 +3,7 @@ import {
   ChildRunFailedError,
   createConsoleLogger,
   DEFAULT_RETRY_POLICY,
+  defineWorkflow,
   NonRetryableError,
   RunFailedError,
   SerializationError,
@@ -10,8 +11,104 @@ import {
   serializeError,
   toMillis,
 } from '../../src/index.js';
+import { MAX_TIMER_DELAY_MS, setLongTimeout } from '../../src/internal/async.js';
+import { DeliveryQueue } from '../../src/internal/execution.js';
 import { toJsonValue } from '../../src/json.js';
 import { backoffMs, resolveRetryPolicy, retryDelayMs } from '../../src/retry.js';
+
+describe('DeliveryQueue', () => {
+  it('pops deliveries by completion time, then key', () => {
+    let seed = 42;
+    const random = (): number => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
+      return seed / 2 ** 31;
+    };
+    for (let round = 0; round < 50; round++) {
+      const queue = new DeliveryQueue();
+      const expected: Array<[number, string]> = [];
+      const size = Math.floor(random() * 40);
+      for (let i = 0; i < size; i++) {
+        const at = Math.floor(random() * 10);
+        const key = `k${Math.floor(random() * 1_000)}:${i}`;
+        expected.push([at, key]);
+        queue.push({ order: { at, key, live: false }, n: i, callsBefore: 0, deliver: () => {} });
+        // Interleave pops with pushes like the executor does.
+        if (random() < 0.3) {
+          const item = queue.pop();
+          if (item) {
+            const index = expected.findIndex(([a, k]) => a === item.order.at && k === item.order.key);
+            const [min] = [...expected].sort((x, y) => x[0] - y[0] || (x[1] < y[1] ? -1 : 1));
+            expect([item.order.at, item.order.key]).toEqual(min);
+            expected.splice(index, 1);
+          }
+        }
+      }
+      const rest: Array<[number, string]> = [];
+      for (let item = queue.pop(); item; item = queue.pop()) {
+        rest.push([item.order.at, item.order.key]);
+      }
+      expect(rest).toEqual([...expected].sort((x, y) => x[0] - y[0] || (x[1] < y[1] ? -1 : 1)));
+      expect(queue.size).toBe(0);
+    }
+  });
+});
+
+describe('setLongTimeout', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('fires delays longer than 2^31 - 1 ms on time, not immediately', () => {
+    vi.useFakeTimers();
+    const fired = vi.fn();
+    setLongTimeout(fired, MAX_TIMER_DELAY_MS * 2 + 10);
+    vi.advanceTimersByTime(MAX_TIMER_DELAY_MS);
+    expect(fired).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(MAX_TIMER_DELAY_MS);
+    expect(fired).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(10);
+    expect(fired).toHaveBeenCalledTimes(1);
+  });
+
+  it('can be cancelled in any segment', () => {
+    vi.useFakeTimers();
+    const fired = vi.fn();
+    const cancel = setLongTimeout(fired, MAX_TIMER_DELAY_MS + 10);
+    vi.advanceTimersByTime(MAX_TIMER_DELAY_MS + 5);
+    cancel();
+    vi.advanceTimersByTime(MAX_TIMER_DELAY_MS);
+    expect(fired).not.toHaveBeenCalled();
+  });
+});
+
+describe('defineWorkflow', () => {
+  const run = (): number => 1;
+
+  it('validates the retry policy, timeouts and schedules up front', () => {
+    expect(() => defineWorkflow({ name: 'w', retry: { initialInterval: '1 sec' }, run })).toThrow(
+      /workflow "w": invalid duration "1 sec"/,
+    );
+    expect(() => defineWorkflow({ name: 'w', retry: { maxAttempts: 0 }, run })).toThrow(/maxAttempts/);
+    expect(() => defineWorkflow({ name: 'w', retry: { backoffCoefficient: 0.5 }, run })).toThrow(/backoffCoefficient/);
+    expect(() => defineWorkflow({ name: 'w', timeout: '5 minutes', run })).toThrow(/workflow "w": timeout/);
+    expect(() => defineWorkflow({ name: 'w', schedules: [{ id: 'bad id', cron: '@daily' }], run })).toThrow(
+      /schedule id/,
+    );
+    expect(() => defineWorkflow({ name: 'w', schedules: [{ id: 's', cron: ' ' }], run })).toThrow(/cron/);
+    expect(() =>
+      defineWorkflow({ name: 'w', schedules: [{ id: 's', cron: '@daily', catchupWindow: 'soon' }], run }),
+    ).toThrow(/schedule "s": catchupWindow/);
+    expect(() =>
+      defineWorkflow({
+        name: 'w',
+        retry: { maxAttempts: Number.POSITIVE_INFINITY, initialInterval: '1h30m' },
+        timeout: 1_000,
+        schedules: [{ id: 'nightly.1', cron: '0 3 * * *', timeout: '1h', catchupWindow: '6h' }],
+        run,
+      }),
+    ).not.toThrow();
+  });
+});
 
 describe('toMillis', () => {
   it.each([
@@ -165,6 +262,12 @@ describe('errors', () => {
     expect(err).toMatchObject({ childRunId: 'c1', childError, cancelled: false, stepKey: 'child' });
     expect(err.message).toContain('RangeError: negative');
     expect(new ChildRunFailedError('c', { name: 'ChildRunCancelled', message: 'x' }).cancelled).toBe(true);
+  });
+
+  it('replaces huge error data by a size note', () => {
+    const err = Object.assign(new Error('upstream failed'), { data: { body: 'x'.repeat(100_000) } });
+    expect(serializeError(err).data).toEqual({ truncated: true, json_length: 100_011 });
+    expect(serializeError(Object.assign(new Error('small'), { data: { body: 'ok' } })).data).toEqual({ body: 'ok' });
   });
 
   it('truncates huge stacks', () => {

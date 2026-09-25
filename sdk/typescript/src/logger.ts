@@ -11,9 +11,13 @@ export type LogFields = Record<string, unknown>;
  * plugged in (pino, winston and bunyan loggers can be adapted in one line).
  */
 export interface Logger {
+  /** Details for debugging (e.g. every lease, suspension and retried API call). */
   debug(message: string, fields?: LogFields): void;
+  /** Normal operation (e.g. worker started, run completed). */
   info(message: string, fields?: LogFields): void;
+  /** Something failed but is retried or handled (e.g. a step attempt, a transient API error). */
   warn(message: string, fields?: LogFields): void;
+  /** Something failed that needs attention (e.g. a schedule rejected by the server). */
   error(message: string, fields?: LogFields): void;
 }
 

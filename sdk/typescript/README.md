@@ -120,13 +120,36 @@ const result = await handle.result(); // { sent: boolean; rows: number } 型
    (結果の記録は exactly-once)。外部 API には `StepContext.idempotencyKey`(`<runId>:<stepKey>`)を渡してください。
 5. **ステップの結果・入力・出力は JSON。** `undefined` は `null` になり、`Date` は ISO 文字列になります
    (初回実行でも記録後の値が返るので、初回とリプレイで値が変わりません)。`bigint`、関数、`Map`、`Set`、
-   循環参照などは `SerializationError` になります。
+   循環参照などは `SerializationError` になります。戻り値の型もこれに合わせて `Jsonify<T>` になります
+   (`ctx.step('now', () => new Date())` は `Promise<string>`、`undefined` を返しうるステップは `... | null`)。
 6. **ステップ以外の Promise を長く await しない。** 他の分岐がブロックされている間に `setTimeout` や
    ステップ外の `fetch` を待っていると、その間に run が suspend され、その処理は再実行時にやり直しになります
    (ブロック中の分岐が無ければ suspend はされません)。待つ処理はステップ・`ctx.sleep` にしてください。
 
 同じキーを 1 回の実行中に複数回使うと、呼び出し順に `key`, `key#2`, `key#3`, ... というキーになります。
 ループ内で同じキーを使っても構いませんが、呼び出し順は決定的である必要があります。
+
+**結果が渡される順序。** ステップ・シグナル・子ワークフローなどの結果は、呼び出し順ではなく
+「結果が最初に得られた順」(サーバーの完了時刻順)に 1 つずつワークフローへ渡されます。初回実行でもリプレイでも同じ順序なので、
+次のようなコードもリプレイで別の分岐に入ったり、別の要素の結果を受け取ったりしません。
+
+```ts
+// 先に届いた方が勝つ。リプレイでも同じ方が勝つ
+const decision = await Promise.race([
+  ctx.waitForSignal('cancel').then(() => 'cancelled'),
+  ctx.step('work', () => doWork()),
+]);
+
+// 要素ごとの後続ステップ(自動で save, save#2, ... になる)も、リプレイで同じ要素に対応する
+await Promise.all(ids.map(async (id) => {
+  const row = await ctx.step(`fetch:${id}`, () => fetchRow(id));
+  await ctx.step('save', () => save(row));
+}));
+```
+
+ただし、これはステップ間のワークフローコードがタイマーやステップ外の I/O を待たない場合に限ります(ルール 6)。
+なお、実行中にシグナルや子 run の完了が届いた場合は、それより後に完了したステップの結果を渡す前に SDK がそれを確認し、
+suspend せずに同じ実行の中で受け取ります。
 
 ## WorkflowContext API
 
@@ -144,7 +167,7 @@ const result = await handle.result(); // { sent: boolean; rows: number } 型
 | `ctx.step(key, fn)` / `ctx.step(key, options, fn)` | ステップを実行し結果を記録する。`options`: `{ retry?, timeout? }` |
 | `ctx.sleep(key, duration)` | durable sleep |
 | `ctx.sleepUntil(key, date)` | 指定時刻まで durable sleep(`Date`、ISO 文字列、epoch ミリ秒) |
-| `ctx.waitForSignal<T>(name, { key?, timeout? })` | シグナルを待ち、ペイロードを返す。タイムアウトなら `null` |
+| `ctx.waitForSignal<T>(name, { key?, timeout? })` | シグナルを待ち、ペイロードを返す(ペイロード無しのシグナルは `null`)。タイムアウトすると `SignalTimeoutError` を投げる |
 | `ctx.invoke(key, workflow, input, { queue?, timeout?, metadata? })` | 子ワークフローを起動して結果を待つ |
 
 ステップ関数は `StepContext` を受け取ります。
@@ -187,17 +210,26 @@ await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['Valid
   catch しなければ run が失敗し、`client.runs.retry(runId)` / `handle.retry()` で**失敗したステップから**再開できます
   (完了済みのステップはそのまま)。バグを直したワーカーをデプロイしてから retry する、という運用ができます。
 
-API 呼び出しの一時的な失敗(ネットワークエラー、5xx、503)は SDK が指数バックオフで自動的にリトライします。
+ワーカー内の API 呼び出し(ポーリング、heartbeat、ステップの記録、スケジュールの登録)と `handle.result()` は、
+一時的な失敗(ネットワークエラー、408、429、5xx)を指数バックオフで自動的にリトライします。
+`Client` のその他のメソッド(`client.start()`、`client.runs.*`、`client.schedules.*` など)はリトライせず、
+`ConnectionError` / `ApiError` を投げます([Client API](#client-api) を参照)。
 
 ## シグナル
 
 ```ts
+import { SignalTimeoutError } from 'chibitempo';
+
 const approval = defineWorkflow({
   name: 'approval',
   async run(ctx, input: { amount: number }) {
-    const decision = await ctx.waitForSignal<{ approved: boolean }>('decision', { timeout: '1d' });
-    if (decision === null) return 'expired';
-    return decision.approved ? 'approved' : 'rejected';
+    try {
+      const decision = await ctx.waitForSignal<{ approved: boolean }>('decision', { timeout: '1d' });
+      return decision.approved ? 'approved' : 'rejected';
+    } catch (err) {
+      if (err instanceof SignalTimeoutError) return 'expired'; // 1 日以内に届かなかった
+      throw err;
+    }
   },
 });
 
@@ -207,6 +239,9 @@ await client.runs.signal(runId, 'decision', { approved: true });
 await client.getHandle(runId).signal('decision', { approved: true }, { idempotencyKey: 'mail-click-123' });
 ```
 
+- `timeout` を過ぎると `SignalTimeoutError`(`signalName`, `stepKey`, `timeoutMs`)が投げられます。
+  タイムアウトも記録されるので、リプレイでも同じように投げられます。ペイロード無しで送られたシグナル
+  (`handle.signal('go')`)は `null` を返すので、タイムアウトと区別できます。
 - ワークフローが待ち始める前に届いたシグナルはバッファされ、`waitForSignal` の時点で即座に消費されます。
 - 待っている間 run は suspend され、シグナルが届くとすぐに再開されます。
 - ステップキーの既定値は `signal:<name>` です。同じ名前を複数回待つと `signal:<name>#2` ... になります。
@@ -216,6 +251,8 @@ await client.getHandle(runId).signal('decision', { approved: true }, { idempoten
 
 ワークフローにスケジュールを宣言すると、ワーカー起動時にサーバーへ upsert されます。
 定義が変わらない限り次回発火時刻は維持されるので、ワーカーを何度再起動しても発火が重複したり飛んだりしません。
+ワークフローが入力を必須とする場合、スケジュールの `input` も必須です(型エラーになります)。
+スケジュールの定義(不正な `id` や Duration など)は `defineWorkflow` の時点で検証されます。
 
 ```ts
 const nightly = defineWorkflow({
@@ -236,6 +273,11 @@ const nightly = defineWorkflow({
 
 クライアントからも操作できます: `client.schedules.upsert(id, { workflow, cron, ... })`, `get`, `list`, `pause`, `resume`,
 `trigger`(今すぐ 1 回実行)、`delete`。
+
+**スケジュールの削除・リネーム。** コードからスケジュールを消したり `id` を変えたりしても、サーバー上の古いスケジュールは
+**削除されずに発火し続けます**。`client.schedules.delete(id)` で削除するか、ワーカーを `pruneSchedules: true` で起動してください。
+`pruneSchedules` を有効にすると、ワーカーは起動時に「自分が担当するワークフロー・キューのスケジュールのうち、コードで宣言されていないもの」
+を削除します(クライアントから同じワークフローに作ったスケジュールも削除されるので、スケジュールをすべてコードで宣言する場合にだけ使ってください)。
 
 ## 子ワークフロー
 
@@ -287,6 +329,7 @@ const worker = new Worker({
   workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>
   logger,                    // 既定はコンソール
   handleSignals: true,       // SIGINT / SIGTERM を処理する
+  pruneSchedules: false,     // true: 宣言されていないスケジュールを起動時に削除する
 });
 await worker.run();
 ```
@@ -296,11 +339,13 @@ await worker.run();
   ロングポーリング中に制限の空いたワークフローがあれば、実行中のポーリングを中断せずに
   追加のポーリングを送ります(サーバーが既にリースした run を取りこぼさないため)。
 - 実行中のすべての run のリースを 1 本の heartbeat でまとめて延長します。リースを失った run は abort されます。
+  heartbeat のタイムアウトはリースの残り時間に収まるように決まり、失敗したらすぐにバックオフ付きで再送するので、
+  1 回の応答の遅れでリースを失うことはありません。
 - **graceful shutdown**: `SIGINT` / `SIGTERM`(または `worker.shutdown()`)でポーリングを止め、
   実行中の run を最大 `shutdownGraceMs` 待ちます。残った run は `AbortSignal`(理由 `WorkerShutdownError`)で中断され、
   サーバーに返却(release)されるので、別のワーカーが最後のチェックポイントからすぐに再開します。
   シグナルをもう一度送ると待たずに返却します。
-- 1 つの run の失敗(例外、シリアライズできない値、同期的な throw など)でプロセスが落ちることはありません。
+- 1 つの run の失敗(例外、シリアライズできない値、同期的な throw、await する前に失敗したステップなど)でプロセスが落ちることはありません。
 
 ## Client API
 
@@ -336,7 +381,25 @@ client.api;                                  // 生成された低レベル SDK 
 ```
 
 レスポンスの型(`Run`, `Step`, `Schedule`, `ErrorInfo` など)は OpenAPI から生成されたもので、
-フィールド名はサーバーの JSON と同じ snake_case です。生成された SDK 全体は `chibitempo/api` からも import できます。
+フィールド名はサーバーの JSON と同じ snake_case です。
+
+- **リトライ:** `handle.result()` 以外のメソッドはリクエストを 1 回だけ送り、失敗すると `ConnectionError`(応答なし。
+  サーバーの再起動中など)か `ApiError` を投げます。必要なら呼び出し側でリトライしてください。`client.start()` をリトライするときは
+  `idempotencyKey` を付けてください(応答だけが失われた場合に run が二重に作られません)。
+- **`idempotencyKey` のスコープ:** キーはワークフローをまたいでサーバー全体で一意です。同じキーで別のワークフローを
+  `start()` すると `IdempotencyConflictError` になるので、`'send-report:u-123'` のようにワークフロー名を含めてください。
+  同じワークフローなら既存の run が返り(`created === false`)、2 回目の `input` やオプションは無視されます。
+
+生成された低レベル SDK は `chibitempo/api` からも使えます。
+
+```ts
+import { ChibitempoApi, createClient, createConfig } from 'chibitempo/api';
+
+const api = new ChibitempoApi({
+  client: createClient(createConfig({ baseUrl: 'http://127.0.0.1:7777', auth: process.env.CHIBITEMPO_AUTH_TOKEN })),
+});
+const { data, error } = await api.getStats(); // HTTP エラーでも throw せず { data, error, response } を返す
+```
 
 ## エラー型
 
@@ -353,6 +416,8 @@ client.api;                                  // 生成された低レベル SDK 
 | `WaitTimeoutError` | `handle.result({ timeout })` が時間切れ | `runId`, `timeoutMs` |
 | `NonRetryableError` | ステップ内で投げるとリトライせず即失敗 | `data` |
 | `StepTimeoutError` | ステップの試行が `timeout` を超えた | `stepKey`, `timeoutMs` |
+| `SignalTimeoutError` | `ctx.waitForSignal(name, { timeout })` がタイムアウトした(ワークフロー内で投げられる) | `signalName`, `stepKey`, `timeoutMs` |
+| `IdempotencyConflictError` | `client.start()`: `idempotencyKey` が別のワークフローの run で使われている | `idempotencyKey`, `existingRunId`, `existingWorkflow` |
 | `NonDeterminismError` | キーが別の種類のステップで再利用された(サーバーの `409 step_conflict`)。run は失敗する | `stepKey` |
 | `LeaseLostError` | リースを失った(キャンセル、タイムアウト、期限切れ)。`AbortSignal` の理由として使われる | `runId`, `runStatus` |
 | `WorkerShutdownError` | ワーカー停止で中断された。`AbortSignal` の理由として使われる | |
@@ -368,8 +433,10 @@ pino などを簡単に差し込めます。
 
 ```ts
 import pino from 'pino';
+import type { Logger } from 'chibitempo';
+
 const p = pino();
-const logger = {
+const logger: Logger = {
   debug: (msg, f) => p.debug(f ?? {}, msg),
   info: (msg, f) => p.info(f ?? {}, msg),
   warn: (msg, f) => p.warn(f ?? {}, msg),
@@ -383,6 +450,7 @@ new Worker({ client, workflows, logger });
 ## Duration の書式
 
 時間を受け取る引数はミリ秒の数値か文字列を受け付けます: `500`, `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`, `"1h30m"`, `"1.5s"`。
+`setTimeout` の上限(約 24.8 日)を超える長さ(`"30d"` など)も正しく扱われます。
 
 ## 生成クライアントの再生成
 

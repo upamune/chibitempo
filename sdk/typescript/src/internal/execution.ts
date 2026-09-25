@@ -6,6 +6,7 @@ import {
   NonDeterminismError,
   NonRetryableError,
   SerializationError,
+  SignalTimeoutError,
   StepFailedError,
   StepTimeoutError,
   serializeError,
@@ -24,7 +25,7 @@ import type {
   WorkflowContext,
 } from '../workflow.js';
 import { hasControlChars, validateName } from '../workflow.js';
-import { never, nextMacrotask } from './async.js';
+import { never, nextMacrotask, setLongTimeout } from './async.js';
 import { type CallData, type CallResult, retryTransient, type Transport } from './transport.js';
 
 /** How an execution ended. */
@@ -51,21 +52,44 @@ export interface ExecutionOptions {
   readonly random?: () => number;
 }
 
+/**
+ * Position of a step result in the order in which workflow code observes
+ * results: the step's `completed_at` (server clock, milliseconds), then its
+ * key. See "Result order" on {@link Execution}.
+ */
+export interface Order {
+  readonly at: number;
+  readonly key: string;
+  /** `true` for results of calls made in this execution (as opposed to recorded ones). */
+  readonly live: boolean;
+}
+
+/**
+ * A blocked `signal` / `invoke` step that the server may resolve while this
+ * execution runs (a signal arrives, a child run finishes).
+ */
+interface External<T> {
+  /** Issues the call that created the step again (idempotent); returns the step as stored. */
+  readonly refresh: () => Promise<Step>;
+  /** Maps the re-read step onto what the workflow observes. */
+  readonly map: (step: Step) => Resolution<T>;
+}
+
+/** A registered {@link External} wait. */
+interface ExternalWait {
+  readonly refresh: () => Promise<Step>;
+  /** Hands the resolved step to the blocked operation. */
+  readonly resolve: (step: Step) => void;
+}
+
 /** What a step operation resolved to. */
 type Resolution<T> =
-  | { readonly type: 'value'; readonly value: T }
-  | { readonly type: 'error'; readonly error: unknown }
-  | { readonly type: 'blocked' };
+  /** Results of steps carry their {@link Order}. */
+  | { readonly type: 'value'; readonly value: T; readonly order: Order }
+  | { readonly type: 'error'; readonly error: unknown; readonly order: Order }
+  | { readonly type: 'blocked'; readonly external: External<T> | undefined };
 
-const BLOCKED: Resolution<never> = Object.freeze({ type: 'blocked' });
-
-function value<T>(v: T): Resolution<T> {
-  return { type: 'value', value: v };
-}
-
-function failure<T>(error: unknown): Resolution<T> {
-  return { type: 'error', error };
-}
+const BLOCKED: Resolution<never> = Object.freeze({ type: 'blocked', external: undefined });
 
 /**
  * Thrown internally after the execution has been stopped (lease lost, fatal
@@ -77,6 +101,20 @@ class Stopped extends Error {
     super('execution stopped');
     this.name = 'Stopped';
   }
+}
+
+/** A result waiting to be handed to workflow code. */
+export interface Delivery {
+  readonly order: Order;
+  /** Enqueue sequence number. */
+  readonly n: number;
+  /**
+   * For live results: the number of API calls started before the result
+   * arrived. Those calls may record results that the server completed
+   * earlier, so the result waits for them.
+   */
+  readonly callsBefore: number;
+  readonly deliver: () => void;
 }
 
 /** Maximum length of a step key (including `#n` suffixes). */
@@ -99,12 +137,38 @@ const IDLE_SETTLE_ROUNDS = 2;
  * Executes one leased run: replays the recorded steps, runs new ones and
  * finally completes, fails or suspends the run (DESIGN.md §3).
  *
- * Bookkeeping for suspension: `activity` counts step functions currently
- * executing plus API calls in flight; `blocked` counts branches waiting on a
- * timer, retry back-off, signal or child run (their promises never settle in
- * this execution). When `activity === 0 && blocked > 0` persists for a few
- * event-loop turns while the workflow promise is unsettled, the run is
- * suspended and the execution discarded.
+ * **Bookkeeping for suspension.** `activity` counts context operations being
+ * processed (from the call until the result is known, including a step
+ * function and the call that records its result) plus other API calls in
+ * flight; `blocked` counts branches waiting on a timer, retry back-off,
+ * signal or child run (their promises do not settle in this execution unless
+ * the server resolves them meanwhile). When `activity === 0 && blocked > 0`
+ * persists for a few event-loop turns with no result left to deliver while the
+ * workflow promise is unsettled, the run is suspended and the execution
+ * discarded. When the workflow settles, the outcome is reported once
+ * `activity` has dropped to zero, so in-flight steps are recorded first.
+ *
+ * **Result order.** Workflow code may start several operations at once and
+ * react to whichever finishes first (`Promise.race`, `Promise.all` over items
+ * whose follow-up steps get automatic `#n` keys). To make such code take the
+ * same path on every execution, results are handed to workflow code one at a
+ * time in {@link Order} (`completed_at`, then step key) rather than in call
+ * order, on the first execution and on replays alike:
+ *
+ * - Results of recorded steps are queued and released in that order, one per
+ *   macrotask, so that workflow code can react to each (and issue the calls
+ *   that follow from it) before the next one is released.
+ * - Results of calls made in this execution carry the `completed_at` the
+ *   server returned, which is not earlier than any recorded one. Such a
+ *   result is held back until every API call that was already in flight when
+ *   it arrived has finished, because the server may have completed those
+ *   first (responses can arrive out of order).
+ * - A `signal` or `invoke` step can be resolved by the server while the run is
+ *   leased. Before a result of this execution is released, blocked signal and
+ *   child waits are re-read, and any that resolved earlier are released first,
+ *   exactly as a later replay will order them.
+ *
+ * This relies on the server's clock not going backwards.
  */
 export class Execution {
   readonly runId: string;
@@ -121,6 +185,8 @@ export class Execution {
 
   /** Recorded steps by key (updated with every server response). */
   private readonly steps = new Map<string, Step>();
+  /** The step objects of the task (to tell recorded results from results of this execution). */
+  private readonly recordedSteps: WeakSet<Step>;
   /** Per base key: how many times it has been used in this execution. */
   private readonly keyCounts = new Map<string, number>();
   /** Every final step key handed out in this execution. */
@@ -140,10 +206,29 @@ export class Execution {
   private terminating = false;
   private activity = 0;
   private blocked = 0;
-  /** Bumped on every change of `activity` / `blocked`; used by the idle check. */
+  /** Bumped on every change of `activity` / `blocked` / deliveries; used by the idle check. */
   private progress = 0;
   private idleCheckScheduled = false;
   private activityWaiters: Array<() => void> = [];
+
+  /** Results waiting to be handed to workflow code, in {@link Order}. */
+  private readonly deliveries = new DeliveryQueue();
+  private deliveryScheduled = false;
+  /** Number of results queued so far. */
+  private enqueued = 0;
+  /** Number of lease calls started so far (their ids). */
+  private callsStarted = 0;
+  /** Ids of the lease calls in flight. */
+  private readonly callsInFlight = new Set<number>();
+  /** Blocked `signal` / `invoke` operations that the server may resolve during this lease. */
+  private readonly externalWaits = new Set<ExternalWait>();
+  /** Bumped whenever an external wait is added. */
+  private externalGeneration = 0;
+  /**
+   * The last re-read of the external waits: it covers the results queued
+   * before it started (`upTo`), for the waits registered then (`generation`).
+   */
+  private refreshed = { upTo: 0, generation: -1 };
 
   /** Recorded steps that already have a final result (replayed without work). */
   private readonly resolvedRecorded: number;
@@ -167,6 +252,7 @@ export class Execution {
     for (const step of options.task.steps) {
       this.steps.set(step.key, step);
     }
+    this.recordedSteps = new WeakSet(options.task.steps);
     this.resolvedRecorded = options.task.steps.filter((s) => isResolved(s)).length;
     this.done = new Promise((resolve) => {
       this.resolveDone = resolve;
@@ -214,6 +300,8 @@ export class Execution {
     this.state = 'done';
     this.ctxController.abort(reason);
     this.lifeController.abort(reason);
+    this.deliveries.clear();
+    this.externalWaits.clear();
     this.flushActivityWaiters();
     this.resolveDone('aborted');
   }
@@ -267,7 +355,7 @@ export class Execution {
       waitForSignal: <T>(name: string, options?: WaitForSignalOptions) => this.waitForSignal<T>(name, options ?? {}),
       invoke: (key: string, workflow: AnyWorkflow | string, input?: unknown, options?: InvokeOptions) =>
         this.invoke(key, workflow, input, options ?? {}),
-    } as WorkflowContext<unknown>;
+    } as unknown as WorkflowContext<unknown>;
   }
 
   /** `true` while workflow code is still re-reaching steps that already have a final result. */
@@ -307,12 +395,12 @@ export class Execution {
 
   private sleep(key: string, target: { duration: Duration } | { until: Date | string | number }): Promise<void> {
     const stepKey = this.nextKey(key);
-    return this.op<unknown>(async () => {
+    return this.op<void>(async () => {
       const body =
         'duration' in target ? { duration_ms: toMillis(target.duration) } : { until: toIsoTimestamp(target.until) };
       const recorded = this.lookup(stepKey);
       if (recorded) {
-        return this.resolveStep(recorded, 'sleep');
+        return this.resolveStep<void>(recorded, 'sleep');
       }
       const step = await this.leaseCall('sleepStep', stepKey, (signal) =>
         this.transport.api.sleepStep({
@@ -321,32 +409,31 @@ export class Execution {
           signal,
         }),
       );
-      return this.resolveStep(step, 'sleep');
-    }).then(() => undefined);
+      return this.resolveStep<void>(step, 'sleep');
+    });
   }
 
-  private waitForSignal<T>(name: string, options: WaitForSignalOptions): Promise<T | null> {
+  private waitForSignal<T>(name: string, options: WaitForSignalOptions): Promise<T> {
     const stepKey = this.nextKey(options.key ?? `signal:${name}`);
-    return this.op<T | null>(async () => {
+    return this.op<T>(async () => {
       validateName('signal name', name);
       const timeoutMs = options.timeout === undefined ? undefined : toMillis(options.timeout);
+      const call = (): Promise<Step> =>
+        this.leaseCall('waitSignalStep', stepKey, (signal) =>
+          this.transport.api.waitSignalStep({
+            path: { run_id: this.runId },
+            body: {
+              lease_id: this.leaseId,
+              key: stepKey,
+              signal: name,
+              ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
+            },
+            signal,
+          }),
+        );
       const recorded = this.lookup(stepKey);
-      if (recorded) {
-        return this.resolveStep<T | null>(recorded, 'signal');
-      }
-      const step = await this.leaseCall('waitSignalStep', stepKey, (signal) =>
-        this.transport.api.waitSignalStep({
-          path: { run_id: this.runId },
-          body: {
-            lease_id: this.leaseId,
-            key: stepKey,
-            signal: name,
-            ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
-          },
-          signal,
-        }),
-      );
-      return this.resolveStep<T | null>(step, 'signal');
+      const step = recorded ?? (await call());
+      return this.resolveStep<T>(step, 'signal', { refresh: call, timeoutMs });
     });
   }
 
@@ -369,14 +456,14 @@ export class Execution {
           ? {}
           : { metadata: toJsonValue(options.metadata, `metadata of step "${stepKey}"`) }),
       };
+      // Idempotent: for an existing step the server returns it as stored.
+      const call = (): Promise<Step> =>
+        this.leaseCall('invokeStep', stepKey, (signal) =>
+          this.transport.api.invokeStep({ path: { run_id: this.runId }, body, signal }),
+        );
       const recorded = this.lookup(stepKey);
-      if (recorded) {
-        return this.resolveStep<T>(recorded, 'invoke');
-      }
-      const step = await this.leaseCall('invokeStep', stepKey, (signal) =>
-        this.transport.api.invokeStep({ path: { run_id: this.runId }, body, signal }),
-      );
-      return this.resolveStep<T>(step, 'invoke');
+      const step = recorded ?? (await call());
+      return this.resolveStep<T>(step, 'invoke', { refresh: call });
     });
   }
 
@@ -420,28 +507,60 @@ export class Execution {
     return wakeAt === null || Date.parse(wakeAt) <= this.serverTimeMs;
   }
 
-  /** Maps a recorded step onto what the workflow observes. */
-  private resolveStep<T>(step: Step, expected: StepKind): Resolution<T> {
+  /** Where the result of `step` goes in the order results are handed to workflow code. */
+  private orderOf(step: Step): Order {
+    const at = Date.parse(step.completed_at ?? step.updated_at);
+    return { at: Number.isNaN(at) ? 0 : at, key: step.key, live: !this.recordedSteps.has(step) };
+  }
+
+  /**
+   * Maps a recorded step onto what the workflow observes.
+   *
+   * @param wait For `signal` / `invoke` steps: how to re-read the step while
+   *   it is blocked (see {@link External}), and the signal timeout.
+   */
+  private resolveStep<T>(
+    step: Step,
+    expected: StepKind,
+    wait?: { readonly refresh: () => Promise<Step>; readonly timeoutMs?: number | undefined },
+  ): Resolution<T> {
     this.steps.set(step.key, step);
     if (step.kind !== expected) {
       return this.kindMismatch(step.key, step.kind, expected);
     }
     switch (step.status) {
       case 'completed':
-        return value((expected === 'sleep' ? undefined : (step.output ?? null)) as T);
+        return {
+          type: 'value',
+          value: (expected === 'sleep' ? undefined : (step.output ?? null)) as T,
+          order: this.orderOf(step),
+        };
       case 'timed_out':
-        return value(null as T);
+        return {
+          type: 'error',
+          error: new SignalTimeoutError(step.signal ?? step.key, step.key, wait?.timeoutMs),
+          order: this.orderOf(step),
+        };
       case 'failed': {
         const info = step.error ?? { name: 'Error', message: 'step failed' };
-        return failure(
-          expected === 'invoke'
-            ? new ChildRunFailedError(step.key, info)
-            : new StepFailedError(step.key, step.attempts, info),
-        );
+        return {
+          type: 'error',
+          error:
+            expected === 'invoke'
+              ? new ChildRunFailedError(step.key, info)
+              : new StepFailedError(step.key, step.attempts, info),
+          order: this.orderOf(step),
+        };
       }
       default:
-        // `retrying` / `waiting`: resolved in a later execution.
-        return BLOCKED;
+        // `retrying` / `waiting`: resolved in a later execution, except that a
+        // signal or child run may resolve the step while this one runs.
+        return step.status === 'waiting' && wait !== undefined && (expected === 'signal' || expected === 'invoke')
+          ? {
+              type: 'blocked',
+              external: { refresh: wait.refresh, map: (refreshed) => this.resolveStep<T>(refreshed, expected, wait) },
+            }
+          : BLOCKED;
     }
   }
 
@@ -462,7 +581,7 @@ export class Execution {
     timeoutMs: number | undefined,
     fn: (step: StepContext) => Promise<T> | T,
   ): Promise<Resolution<T>> {
-    const outcome = await this.track(() => this.callStepFunction(stepKey, attempt, timeoutMs, fn));
+    const outcome = await this.callStepFunction(stepKey, attempt, timeoutMs, fn);
     if (this.state === 'done') {
       throw new Stopped();
     }
@@ -487,7 +606,7 @@ export class Execution {
     } catch (err) {
       // The output was rejected (e.g. larger than the server's body limit):
       // retrying would produce the same output, so fail the step for good.
-      if (err instanceof ApiError && (err.status === 400 || err.status === 413)) {
+      if (isRejectedBody(err)) {
         return this.reportStepFailure<T>(stepKey, attempt, err, policy, true);
       }
       throw err;
@@ -517,7 +636,7 @@ export class Execution {
       stepKey,
       idempotencyKey: `${this.runId}:${stepKey}`,
     };
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelTimer: (() => void) | undefined;
     try {
       const work = (async () => fn(stepContext))();
       if (timeoutMs === undefined) {
@@ -527,7 +646,7 @@ export class Execution {
       // signal; make sure its eventual rejection is not reported as unhandled.
       work.catch(() => {});
       const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
+        cancelTimer = setLongTimeout(() => {
           const error = new StepTimeoutError(stepKey, timeoutMs);
           controller.abort(error);
           reject(error);
@@ -537,7 +656,7 @@ export class Execution {
     } catch (error) {
       return { ok: false, error };
     } finally {
-      clearTimeout(timer);
+      cancelTimer?.();
       parent.removeEventListener('abort', onAbort);
     }
   }
@@ -570,19 +689,36 @@ export class Execution {
     } else {
       this.log.info('step attempt failed, retry scheduled', { step: stepKey, attempt, retry_in_ms: retryDelay, error });
     }
-    const step = await this.leaseCall('failStep', stepKey, (signal) =>
-      this.transport.api.failStep({
-        path: { run_id: this.runId },
-        body: {
-          lease_id: this.leaseId,
-          key: stepKey,
-          attempt,
-          error: info,
-          ...(retryDelay === undefined ? {} : { retry_delay_ms: retryDelay }),
-        },
-        signal,
-      }),
-    );
+    const send = (details: ErrorInfo): Promise<Step> =>
+      this.leaseCall('failStep', stepKey, (signal) =>
+        this.transport.api.failStep({
+          path: { run_id: this.runId },
+          body: {
+            lease_id: this.leaseId,
+            key: stepKey,
+            attempt,
+            error: details,
+            ...(retryDelay === undefined ? {} : { retry_delay_ms: retryDelay }),
+          },
+          signal,
+        }),
+      );
+    let step: Step;
+    try {
+      step = await send(info);
+    } catch (err) {
+      // The error details were rejected (e.g. larger than the server's body
+      // limit): record the attempt with the bare error so the retry policy
+      // still applies.
+      if (!isRejectedBody(err)) {
+        throw err;
+      }
+      this.log.warn('step error details rejected by the server; recording a shortened error', {
+        step: stepKey,
+        error: err,
+      });
+      step = await send(minimalErrorInfo(info));
+    }
     // `retrying` blocks until the next execution; a duplicate report may also
     // return a step that was completed / failed by another attempt.
     return this.resolveStep<T>(step, 'run');
@@ -594,35 +730,54 @@ export class Execution {
 
   /**
    * Runs a context operation and settles the promise handed to workflow code:
-   * values resolve, errors reject, blocked branches (and stopped executions)
-   * never settle.
+   * step results resolve / reject in {@link Order} (see "Result order" on
+   * {@link Execution}), other errors (e.g. invalid arguments) reject at once;
+   * blocked branches (and stopped executions) never settle, unless the server
+   * resolves a blocked signal / child wait meanwhile.
+   *
+   * The whole operation counts as activity, so the run is not completed,
+   * failed or suspended while, e.g., a finished step's result is still being
+   * recorded.
    */
   private op<T>(body: () => Promise<Resolution<T>>): Promise<T> {
     if (this.state !== 'running') {
       return never();
     }
-    return new Promise<T>((resolve, reject) => {
-      body().then(
-        (res) => {
+    const promise = new Promise<T>((resolve, reject) => {
+      const settle = (res: Resolution<T>): void => {
+        if (this.state === 'done') {
+          return;
+        }
+        if (res.type === 'blocked') {
+          this.blockBranch(res.external, settle);
+          return;
+        }
+        const deliver = (): void => {
           if (this.state === 'done') {
             return;
           }
           if (res.type === 'value') {
             resolve(res.value);
-          } else if (res.type === 'error') {
-            reject(res.error);
           } else {
-            this.block();
+            reject(res.error);
           }
-        },
-        (err: unknown) => {
-          if (err instanceof Stopped || this.state === 'done') {
-            return;
-          }
-          reject(err);
-        },
-      );
+        };
+        this.enqueueDelivery(res.order, deliver);
+      };
+      this.track(body).then(settle, (err: unknown) => {
+        if (err instanceof Stopped || this.state === 'done') {
+          return;
+        }
+        reject(err);
+      });
     });
+    // Workflow code often starts several operations and awaits them one after
+    // the other (`const a = ctx.step(…); const b = ctx.step(…); await a; await b;`).
+    // If `b` fails first, Node.js would report its rejection as unhandled and
+    // terminate the worker. Mark the promise as handled; code that awaits it
+    // still sees the rejection.
+    promise.catch(() => {});
+    return promise;
   }
 
   /** Counts `fn` as activity (the execution is not idle while it runs). */
@@ -653,6 +808,8 @@ export class Execution {
     invoke: (signal: AbortSignal) => Promise<R>,
   ): Promise<CallData<R>> {
     const signal = this.lifeController.signal;
+    const id = ++this.callsStarted;
+    this.callsInFlight.add(id);
     try {
       return await this.track(() =>
         retryTransient(() => this.transport.call(invoke, { signal }), {
@@ -680,6 +837,10 @@ export class Execution {
         }
       }
       throw err;
+    } finally {
+      this.callsInFlight.delete(id);
+      // A result held back for this call may be deliverable now.
+      this.scheduleDelivery();
     }
   }
 
@@ -699,17 +860,136 @@ export class Execution {
   }
 
   // ---------------------------------------------------------------------------
+  // Result order
+  // ---------------------------------------------------------------------------
+
+  /** Queues a result for workflow code; see "Result order" on {@link Execution}. */
+  private enqueueDelivery(order: Order, deliver: () => void): void {
+    this.deliveries.push({ order, n: ++this.enqueued, callsBefore: this.callsStarted, deliver });
+    this.progress++;
+    this.scheduleDelivery();
+  }
+
+  private scheduleDelivery(): void {
+    const next = this.deliveries.peek();
+    if (this.deliveryScheduled || next === undefined || this.state === 'done' || this.isHeldBack(next)) {
+      return;
+    }
+    this.deliveryScheduled = true;
+    // A macrotask later, workflow code has fully reacted to the previous
+    // result, i.e. issued every call that follows from it.
+    setImmediate(() => void this.deliverNext());
+  }
+
+  /** Hands the earliest queued result to workflow code. */
+  private async deliverNext(): Promise<void> {
+    try {
+      for (;;) {
+        const next = this.deliveries.peek();
+        if (next === undefined || this.state === 'done') {
+          return;
+        }
+        if (this.isHeldBack(next)) {
+          // Rescheduled when the call finishes (see leaseCall).
+          return;
+        }
+        if (
+          next.order.live &&
+          this.externalWaits.size > 0 &&
+          this.state === 'running' &&
+          (next.n > this.refreshed.upTo || this.refreshed.generation !== this.externalGeneration)
+        ) {
+          // A signal or child run may have resolved a blocked step before this
+          // result was produced; then it must be observed first.
+          this.refreshed = { upTo: this.enqueued, generation: this.externalGeneration };
+          await this.refreshExternalWaits();
+          continue;
+        }
+        this.deliveries.pop();
+        this.progress++;
+        next.deliver();
+        return;
+      }
+    } finally {
+      this.deliveryScheduled = false;
+      this.scheduleDelivery();
+      this.scheduleIdleCheck();
+    }
+  }
+
+  /** `true` if `delivery` is a live result that must wait for an earlier API call to finish. */
+  private isHeldBack(delivery: Delivery): boolean {
+    if (!delivery.order.live) {
+      return false;
+    }
+    for (const id of this.callsInFlight) {
+      if (id <= delivery.callsBefore) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Re-reads blocked `signal` / `invoke` steps (the call that created them is
+   * idempotent) and queues the results of those the server resolved.
+   */
+  private async refreshExternalWaits(): Promise<void> {
+    await Promise.all(
+      [...this.externalWaits].map(async (wait) => {
+        let step: Step;
+        try {
+          step = await wait.refresh();
+        } catch (err) {
+          if (!(err instanceof Stopped)) {
+            this.log.warn('re-reading a blocked step failed', { error: err });
+          }
+          return;
+        }
+        if (this.state !== 'done' && this.externalWaits.has(wait) && isResolved(step)) {
+          this.externalWaits.delete(wait);
+          this.blocked--;
+          this.progress++;
+          wait.resolve(step);
+        }
+      }),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // Suspension and completion
   // ---------------------------------------------------------------------------
 
-  private block(): void {
+  /**
+   * Marks a branch as blocked. If the server can resolve it during this lease
+   * (`external`), its result is later passed to `settle`.
+   */
+  private blockBranch<T>(external: External<T> | undefined, settle: (res: Resolution<T>) => void): void {
     this.blocked++;
     this.progress++;
+    if (external !== undefined) {
+      this.externalWaits.add({
+        refresh: external.refresh,
+        resolve: (step) => {
+          let res: Resolution<T>;
+          try {
+            res = external.map(step);
+          } catch (err) {
+            if (err instanceof Stopped) {
+              return;
+            }
+            throw err;
+          }
+          settle(res);
+        },
+      });
+      this.externalGeneration++;
+    }
     this.scheduleIdleCheck();
   }
 
   private isIdle(): boolean {
-    return this.state === 'running' && this.activity === 0 && this.blocked > 0;
+    return this.state === 'running' && this.activity === 0 && this.deliveries.size === 0 && this.blocked > 0;
   }
 
   private scheduleIdleCheck(): void {
@@ -760,6 +1040,8 @@ export class Execution {
       return;
     }
     this.state = 'finishing';
+    // Operations still in flight (e.g. a step whose promise was not awaited)
+    // are recorded before the outcome is reported (DESIGN.md §3).
     await this.waitForActivities();
     if (this.isDone || this.terminating) {
       return;
@@ -815,10 +1097,10 @@ export class Execution {
         await send(info);
       } catch (err) {
         // The error details were rejected (e.g. too large): report the bare error.
-        if (!(err instanceof ApiError && (err.status === 400 || err.status === 413))) {
+        if (!isRejectedBody(err)) {
           throw err;
         }
-        await send({ name: info.name, message: info.message.slice(0, MINIMAL_MESSAGE_CHARS) });
+        await send(minimalErrorInfo(info));
       }
       this.log.info('run failed', { error_name: info.name, error_message: info.message });
       this.finish('failed');
@@ -866,14 +1148,93 @@ export class Execution {
       return;
     }
     this.state = 'done';
+    this.deliveries.clear();
+    this.externalWaits.clear();
     this.flushActivityWaiters();
     this.resolveDone(outcome);
   }
 }
 
+/** A binary min-heap of {@link Delivery} by {@link Order}. Exported for tests. */
+export class DeliveryQueue {
+  private readonly heap: Delivery[] = [];
+
+  get size(): number {
+    return this.heap.length;
+  }
+
+  peek(): Delivery | undefined {
+    return this.heap[0];
+  }
+
+  push(item: Delivery): void {
+    const heap = this.heap;
+    heap.push(item);
+    let i = heap.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (!before(item, heap[parent] as Delivery)) {
+        break;
+      }
+      heap[i] = heap[parent] as Delivery;
+      i = parent;
+    }
+    heap[i] = item;
+  }
+
+  pop(): Delivery | undefined {
+    const heap = this.heap;
+    const top = heap[0];
+    const last = heap.pop();
+    if (top === undefined || last === undefined || heap.length === 0) {
+      return top;
+    }
+    let i = 0;
+    for (;;) {
+      const left = 2 * i + 1;
+      const right = left + 1;
+      let smallest = last;
+      let index = i;
+      if (left < heap.length && before(heap[left] as Delivery, smallest)) {
+        smallest = heap[left] as Delivery;
+        index = left;
+      }
+      if (right < heap.length && before(heap[right] as Delivery, smallest)) {
+        smallest = heap[right] as Delivery;
+        index = right;
+      }
+      if (index === i) {
+        break;
+      }
+      heap[i] = smallest;
+      i = index;
+    }
+    heap[i] = last;
+    return top;
+  }
+
+  clear(): void {
+    this.heap.length = 0;
+  }
+}
+
+function before(a: Delivery, b: Delivery): boolean {
+  return a.order.at < b.order.at || (a.order.at === b.order.at && a.order.key < b.order.key);
+}
+
 /** `true` for steps whose outcome is final (replayed without any work). */
 function isResolved(step: Step): boolean {
   return step.status === 'completed' || step.status === 'failed' || step.status === 'timed_out';
+}
+
+/** `true` if the server rejected a request body as invalid or too large. */
+function isRejectedBody(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 400 || err.status === 413);
+}
+
+/** The bare error (name and shortened message), for when the full details are rejected. */
+function minimalErrorInfo(info: ErrorInfo): ErrorInfo {
+  return { name: info.name.slice(0, MINIMAL_MESSAGE_CHARS), message: info.message.slice(0, MINIMAL_MESSAGE_CHARS) };
 }
 
 function toIsoTimestamp(until: Date | string | number): string {
