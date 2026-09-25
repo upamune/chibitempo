@@ -109,6 +109,16 @@ describe('RunHandle.result', () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(90);
   });
 
+  it('honours the timeout while the server is unreachable', async () => {
+    const handle = await h.client.start('x');
+    h.server.inject('waitRun', 'network', 1_000);
+    const started = Date.now();
+    const err = await handle.result({ timeout: 300 }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WaitTimeoutError);
+    // Without the deadline the back-off would keep retrying until the faults run out.
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
   it('keeps waiting through transient errors', async () => {
     const run = h.server.startRun('x');
     h.server.inject('waitRun', 'network');

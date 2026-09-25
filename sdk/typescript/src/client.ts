@@ -16,7 +16,7 @@ import type {
   UpsertScheduleRequest,
   WorkerInfo,
 } from './gen/types.gen.js';
-import { sleep } from './internal/async.js';
+import { linkSignals, sleep } from './internal/async.js';
 import { retryTransient, Transport } from './internal/transport.js';
 import { toJsonValue } from './json.js';
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
@@ -248,39 +248,52 @@ export class RunHandle<Out = unknown> {
   async result(options: ResultOptions = {}): Promise<Out> {
     const timeoutMs = options.timeout === undefined ? undefined : toMillis(options.timeout);
     const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
-    let earlyReturns = 0;
-    for (;;) {
-      const waitMs = deadline === undefined ? MAX_WAIT_MS : Math.min(Math.max(deadline - Date.now(), 0), MAX_WAIT_MS);
-      const startedAt = Date.now();
-      const run = await retryTransient(
-        () =>
-          this.transport.call(
-            (signal) =>
-              this.transport.api.waitRun({ path: { run_id: this.id }, query: { timeout_ms: waitMs }, signal }),
-            { signal: options.signal, timeoutMs: waitMs + LONG_POLL_MARGIN_MS },
-          ),
-        { signal: options.signal, what: 'waitRun' },
-      );
-      switch (run.status) {
-        case 'completed':
-          return run.output as Out;
-        case 'failed':
-          throw new RunFailedError(this.id, run.error ?? { name: 'Error', message: 'run failed' });
-        case 'cancelled':
-          throw new RunCancelledError(this.id, run.error ?? { name: 'RunCancelled', message: 'cancelled' });
-        default:
-          break;
+    // Also bounds retries while the server is unreachable.
+    const expired = new AbortController();
+    const timer =
+      timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => expired.abort(new WaitTimeoutError(this.id, timeoutMs)), timeoutMs);
+    const stop = linkSignals(options.signal, expired.signal);
+    const signal = stop.signal;
+    try {
+      let earlyReturns = 0;
+      for (;;) {
+        const waitMs = deadline === undefined ? MAX_WAIT_MS : Math.min(Math.max(deadline - Date.now(), 0), MAX_WAIT_MS);
+        const startedAt = Date.now();
+        const run = await retryTransient(
+          () =>
+            this.transport.call(
+              (s) =>
+                this.transport.api.waitRun({ path: { run_id: this.id }, query: { timeout_ms: waitMs }, signal: s }),
+              { signal, timeoutMs: waitMs + LONG_POLL_MARGIN_MS },
+            ),
+          { signal, what: 'waitRun' },
+        );
+        switch (run.status) {
+          case 'completed':
+            return run.output as Out;
+          case 'failed':
+            throw new RunFailedError(this.id, run.error ?? { name: 'Error', message: 'run failed' });
+          case 'cancelled':
+            throw new RunCancelledError(this.id, run.error ?? { name: 'RunCancelled', message: 'cancelled' });
+          default:
+            break;
+        }
+        if (deadline !== undefined && Date.now() >= deadline) {
+          throw new WaitTimeoutError(this.id, timeoutMs ?? 0);
+        }
+        // The server answers early while it shuts down; do not spin.
+        if (Date.now() - startedAt < waitMs / 2) {
+          earlyReturns++;
+          await sleep(backoffMs(TRANSIENT_BACKOFF, earlyReturns), signal);
+        } else {
+          earlyReturns = 0;
+        }
       }
-      if (deadline !== undefined && Date.now() >= deadline) {
-        throw new WaitTimeoutError(this.id, timeoutMs ?? 0);
-      }
-      // The server answers early while it shuts down; do not spin.
-      if (Date.now() - startedAt < waitMs / 2) {
-        earlyReturns++;
-        await sleep(backoffMs(TRANSIENT_BACKOFF, earlyReturns), options.signal);
-      } else {
-        earlyReturns = 0;
-      }
+    } finally {
+      clearTimeout(timer);
+      stop.dispose();
     }
   }
 

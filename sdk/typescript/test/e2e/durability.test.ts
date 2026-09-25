@@ -9,6 +9,7 @@ import {
   NonRetryableError,
   RunCancelledError,
   RunFailedError,
+  WaitTimeoutError,
   Worker,
   type WorkerOptions,
 } from '../../src/index.js';
@@ -189,6 +190,21 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     startWorker([wf]);
     await expect(handle.result({ timeout: '30s' })).resolves.toBe(2);
     expect(lines('grace-over')).toEqual(['first', 'stuck 1', 'aborted: WorkerShutdownError', 'stuck 1']);
+  });
+
+  it('bounds result() by its timeout while the server is down', async () => {
+    const wf = defineWorkflow({ name: 'e2e-outage', run: () => 'after the outage' });
+    const handle = await client.start(wf);
+    await server.stop('SIGKILL');
+    try {
+      const started = Date.now();
+      await expect(handle.result({ timeout: '1s' })).rejects.toBeInstanceOf(WaitTimeoutError);
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      await server.restart();
+    }
+    startWorker([wf]);
+    await expect(handle.result({ timeout: '30s' })).resolves.toBe('after the outage');
   });
 
   it('survives a server crash while a step is executing', async () => {
