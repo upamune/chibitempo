@@ -2088,6 +2088,142 @@ async fn wait_runs_bounds_the_response_size() {
     assert!(left.is_empty());
 }
 
+/// After the first of its runs finished, a waiter keeps collecting runs
+/// that finish right after it, so they share one answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_runs_collects_runs_that_finish_right_after_the_first() {
+    let h = system().await;
+    let mut tasks = Vec::new();
+    for _ in 0..3 {
+        h.start("wf").await;
+        tasks.push(h.claim("wf").await);
+    }
+    let ids: Vec<String> = tasks.iter().map(|t| t.run.summary.id.clone()).collect();
+    let engine = h.engine.clone();
+    let wait_ids = ids.clone();
+    let waiter = tokio::spawn(async move {
+        let ids: Vec<&str> = wait_ids.iter().map(String::as_str).collect();
+        engine.wait_runs(wait_req(&ids, 10_000)).await
+    });
+    while h.engine.inner.finished.receiver_count() == 0 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = std::time::Instant::now();
+    h.complete_run(&tasks[0], "1").await.expect("complete");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    h.complete_run(&tasks[1], "2").await.expect("complete");
+    let got = waiter.await.expect("join").expect("wait");
+    let mut got_ids = ids_of(&got.runs);
+    got_ids.sort_unstable();
+    let mut want = vec![ids[0].as_str(), ids[1].as_str()];
+    want.sort_unstable();
+    assert_eq!(got_ids, want, "the second run was not collected");
+    // The third run never finished: the answer came after a short linger,
+    // not at the timeout.
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// The payloads of a `wait_runs` response are reserved in the server-wide
+/// task budget: while other responses hold all of it, finished runs wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_runs_payloads_count_against_the_task_budget() {
+    const BUDGET: u64 = 1024 * 1024;
+    let h = open_configured(tempfile::tempdir().expect("tempdir"), Clock::System, |c| {
+        c.task_budget_bytes = BUDGET
+    })
+    .await;
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    let output = format!("\"{}\"", "x".repeat(300_000));
+    h.complete_run(&task, &output).await.expect("complete");
+    let id = task.run.summary.id.clone();
+
+    // Another response holds the whole budget.
+    let budget = Arc::clone(&h.engine.inner.task_budget);
+    let mut held = Reservation::new(&budget);
+    assert!(held.try_add(BUDGET as i64));
+    let engine = h.engine.clone();
+    let wait_id = id.clone();
+    let waiter = tokio::spawn(async move { engine.wait_runs(wait_req(&[&wait_id], 10_000)).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !waiter.is_finished(),
+        "answered while the budget had no room"
+    );
+    drop(held);
+    let got = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("answered once the budget had room")
+        .expect("join")
+        .expect("wait");
+    assert_eq!(ids_of(&got.runs), vec![id.as_str()]);
+    // The response keeps its payload reserved until it is dropped
+    // (after it has been encoded).
+    assert!(budget.used() >= 300_000, "used {}", budget.used());
+    drop(got);
+    assert_eq!(budget.used(), 0);
+}
+
+/// Poll and `wait_runs` responses are encoded into buffers sized from
+/// their reservations: large enough, without much to spare.
+#[tokio::test]
+async fn response_size_hints_cover_the_encoded_responses() {
+    use crate::http::json::SizeHint as _;
+    let h = manual().await;
+    h.engine
+        .start_run(StartRunRequest {
+            input: Some(json(&format!("\"{}\"", "i".repeat(10_000)))),
+            ..start_req("wf")
+        })
+        .await
+        .expect("start");
+    let task = h.claim("wf").await;
+    let id = task.run.summary.id.clone();
+    for i in 0..200 {
+        let output = format!("{{\"n\":{i},\"text\":\"{}\"}}", "o".repeat(i * 10));
+        h.complete_step(&task, &format!("step-{i}"), &output)
+            .await
+            .expect("step");
+    }
+    h.engine
+        .release_run(
+            &id,
+            ReleaseRunRequest {
+                lease_id: task.lease_id.clone(),
+                delay_ms: None,
+            },
+        )
+        .await
+        .expect("release");
+    let polled = h.engine.poll(poll_req(&["wf"], 1, 0)).await.expect("poll");
+    assert_eq!(polled.tasks.len(), 1);
+    let encoded = serde_json::to_vec(&polled).expect("encode").len();
+    let hint = polled.size_hint();
+    assert!(hint >= encoded, "hint {hint} < {encoded}");
+    assert!(
+        hint <= encoded + encoded / 5 + 2048,
+        "hint {hint} for {encoded}"
+    );
+
+    let task = polled.tasks.into_iter().next().expect("task");
+    let output = format!("\"{}\"", "r".repeat(50_000));
+    h.complete_run(&task, &output).await.expect("complete");
+    let waited = h
+        .engine
+        .wait_runs(wait_req(&[&id, "no-such-run"], 0))
+        .await
+        .expect("wait");
+    assert_eq!(waited.runs.len(), 1);
+    let encoded = serde_json::to_vec(&waited).expect("encode").len();
+    let hint = waited.size_hint();
+    assert!(hint >= encoded, "hint {hint} < {encoded}");
+    assert!(
+        hint <= encoded + encoded / 5 + 2048,
+        "hint {hint} for {encoded}"
+    );
+}
+
 #[tokio::test]
 async fn wait_runs_validation() {
     let h = system().await;
@@ -3635,8 +3771,16 @@ async fn list_runs_queries_use_their_indexes() {
 #[tokio::test]
 async fn hot_queries_use_their_indexes() {
     let h = manual().await;
-    let cases: [(&str, &[&str]); 12] = [
+    let cases: [(&str, &[&str]); 14] = [
         (worker::READY_SQL, &["COVERING INDEX runs_ready"]),
+        (
+            reads::STEPS_AFTER_SEQ_SQL,
+            &["SEARCH steps USING INDEX steps_seq (run_id=? AND seq>?)"],
+        ),
+        (
+            reads::FINISHED_STATUS_SQL,
+            &["SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)"],
+        ),
         (
             worker::DUE_TIMERS_SQL,
             &["SEARCH steps USING INDEX sqlite_autoindex_steps_1 (run_id=?)"],
@@ -3666,9 +3810,15 @@ async fn hot_queries_use_their_indexes() {
         assert!(!plan.contains("runs_status"), "{sql}\n{plan}");
         assert!(!plan.contains("SCAN steps"), "{sql}\n{plan}");
         assert!(
-            !plan.lines().any(|l| l.trim() == "SCAN runs"),
+            !plan
+                .lines()
+                .any(|l| l.trim() == "SCAN runs" || l.trim() == "SCAN r"),
             "full table scan: {sql}\n{plan}"
         );
+        // Rows come out of the index in the order asked for.
+        if sql == reads::STEPS_AFTER_SEQ_SQL {
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+        }
         // The statistics never look at `runs` (its size is unbounded) and
         // come out of the primary key in order.
         if sql == reads::RUN_COUNTS_SQL || sql == reads::WORKFLOW_COUNTS_SQL {

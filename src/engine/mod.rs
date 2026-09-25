@@ -148,6 +148,11 @@ const MAX_WAIT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Batches of finished run ids that `wait_runs` callers may fall behind by
 /// before they re-read all of their runs instead (see [`Inner::finished`]).
 const FINISHED_CHANNEL_CAPACITY: usize = 1_024;
+/// After the first of its runs finished, a waiting `wait_runs` call keeps
+/// collecting finished runs this long (at most until its deadline) before
+/// it answers, so that runs finishing in quick succession share a response
+/// (and the client's next request) instead of costing one each.
+const WAIT_LINGER: Duration = Duration::from_millis(25);
 /// `deregister_worker` releases the worker's runs in write jobs of this size.
 const RELEASE_BATCH: usize = 500;
 
@@ -460,38 +465,44 @@ impl Inner {
     }
 
     /// The terminal and the missing runs among `ids` (`wait_runs`), read in
-    /// chunks of [`WAIT_READ_CHUNK`] ids.
-    async fn read_finished(&self, ids: &Arc<[String]>) -> Result<WaitRunsResponse> {
-        let mut out = WaitRunsResponse {
-            runs: Vec::new(),
-            missing: Vec::new(),
-        };
-        let mut budget = MAX_WAIT_RESPONSE_BYTES;
+    /// chunks of [`WAIT_READ_CHUNK`] ids. The runs' payloads are reserved in
+    /// the task budget until the response is dropped; the flag is set when
+    /// a terminal run was left out because the budget had no room.
+    async fn read_finished(&self, ids: &Arc<[String]>) -> Result<(WaitRunsResponse, bool)> {
+        let mut out = WaitRunsResponse::empty();
+        let mut reservation = Reservation::new(&self.task_budget);
+        let mut limit = MAX_WAIT_RESPONSE_BYTES;
+        let mut exhausted = false;
         let mut start = 0;
-        while start < ids.len() && budget > 0 {
+        while start < ids.len() && limit > 0 && !exhausted {
             let end = ids.len().min(start + WAIT_READ_CHUNK);
             let chunk = Arc::clone(ids);
-            let taken = out.runs.len();
-            let (runs, missing, left) = self
+            let take_one = out.runs.is_empty();
+            let (found, left, returned) = self
                 .read(move |conn| {
-                    let (mut runs, mut missing) = (Vec::new(), Vec::new());
+                    let mut found = reads::Finished::default();
                     reads::finished_runs(
                         conn,
                         &chunk[start..end],
-                        &mut budget,
-                        taken == 0,
-                        &mut runs,
-                        &mut missing,
+                        &mut limit,
+                        take_one,
+                        &mut reservation,
+                        &mut found,
                     )?;
-                    Ok((runs, missing, budget))
+                    Ok((found, limit, reservation))
                 })
                 .await?;
-            out.runs.extend(runs);
-            out.missing.extend(missing);
-            budget = left;
+            out.runs.extend(found.runs);
+            out.missing.extend(found.missing);
+            exhausted = found.budget_exhausted;
+            limit = left;
+            reservation = returned;
             start = end;
         }
-        Ok(out)
+        if !out.runs.is_empty() {
+            out.reservation = Some(reservation);
+        }
+        Ok((out, exhausted))
     }
 }
 
@@ -501,7 +512,9 @@ enum Woken {
     Runs,
     /// It fell behind the finished-runs channel: any of its runs may have finished.
     Lagged,
-    /// The deadline passed or shutdown began.
+    /// The task budget, which had no room for its finished runs, released memory.
+    Released,
+    /// The deadline passed, shutdown began or the HTTP server wants the connection.
     Stop,
 }
 
@@ -796,10 +809,31 @@ impl Engine {
             .await
     }
 
-    pub async fn list_steps(&self, run_id: &str) -> Result<StepList> {
+    /// A run without its payloads (cheap to poll).
+    pub async fn get_run_summary(&self, run_id: &str) -> Result<RunSummary> {
         let run_id = run_id.to_owned();
         self.inner
-            .read(move |conn| reads::list_steps(conn, &run_id))
+            .read(move |conn| {
+                reads::load_summary(conn, &run_id)?
+                    .ok_or_else(|| EngineError::not_found("run", run_id))
+            })
+            .await
+    }
+
+    pub async fn list_steps(&self, run_id: &str) -> Result<StepList> {
+        self.list_steps_with(run_id, ListStepsParams::default())
+            .await
+    }
+
+    /// `list_steps` with its query parameters: with `after_seq`, only the
+    /// steps resolved after that one, in `seq` order.
+    pub async fn list_steps_with(&self, run_id: &str, params: ListStepsParams) -> Result<StepList> {
+        if params.after_seq.is_some_and(|seq| seq < 0) {
+            return Err(EngineError::invalid("after_seq must not be negative"));
+        }
+        let run_id = run_id.to_owned();
+        self.inner
+            .read(move |conn| reads::list_steps(conn, &run_id, params.after_seq))
             .await
     }
 
@@ -944,18 +978,24 @@ impl Engine {
         // not missed.
         let mut finished = inner.finished.subscribe();
         let mut shutdown = inner.shutting_down.subscribe();
-        let mut found = inner.read_finished(&ids).await?;
         let stop = tokio::time::sleep_until(deadline);
         tokio::pin!(stop);
         tokio::pin!(interrupt);
+        // The ids to look up next: all of them at first.
+        let mut read = Arc::clone(&ids);
+        // The next read is the last one (the wait is over either way).
+        let mut last = false;
         loop {
-            if !found.runs.is_empty()
-                || !found.missing.is_empty()
-                || inner.is_shutting_down()
-                || Instant::now() >= deadline
-            {
+            // Before the read: a release while it runs is not missed.
+            let released = inner.task_budget.released();
+            tokio::pin!(released);
+            let (found, exhausted) = inner.read_finished(&read).await?;
+            if last || !found.is_empty() || inner.is_shutting_down() || Instant::now() >= deadline {
                 return Ok(found);
             }
+            // Finished runs the budget had no room for: read again once it
+            // releases memory.
+            let blocked = exhausted.then_some(read);
             let mut hits = Vec::new();
             let woken = loop {
                 tokio::select! {
@@ -963,41 +1003,78 @@ impl Engine {
                         Ok(batch) => {
                             finished_among(&ids, &batch, &mut hits);
                             if !hits.is_empty() {
-                                // Answer with everything that finished so far.
-                                break if drain_finished(&mut finished, &ids, &mut hits) {
-                                    Woken::Runs
-                                } else {
-                                    Woken::Lagged
-                                };
+                                break Woken::Runs;
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => break Woken::Lagged,
                         Err(broadcast::error::RecvError::Closed) => break Woken::Stop,
                     },
+                    _ = &mut released, if blocked.is_some() => break Woken::Released,
                     () = &mut stop => break Woken::Stop,
                     _ = shutdown.wait_for(|stopping| *stopping) => break Woken::Stop,
                     () = &mut interrupt => break Woken::Stop,
                 }
             };
-            let last = matches!(woken, Woken::Stop);
-            // On the way out, whatever finished in the last moment is
-            // reported too.
-            let lagged = match woken {
-                Woken::Runs => false,
-                Woken::Lagged => true,
-                Woken::Stop => !drain_finished(&mut finished, &ids, &mut hits),
-            };
-            if lagged {
-                found = inner.read_finished(&ids).await?;
-            } else if !hits.is_empty() {
+            let mut lagged = matches!(woken, Woken::Lagged);
+            match woken {
+                Woken::Runs => {
+                    hits.sort_unstable();
+                    hits.dedup();
+                    // Runs finishing right after this one share the answer
+                    // (unless nothing else is awaited).
+                    if hits.len() < ids.len() {
+                        let linger =
+                            tokio::time::sleep_until(deadline.min(Instant::now() + WAIT_LINGER));
+                        tokio::pin!(linger);
+                        loop {
+                            tokio::select! {
+                                batch = finished.recv() => match batch {
+                                    Ok(batch) => finished_among(&ids, &batch, &mut hits),
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        lagged = true;
+                                        break;
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                },
+                                () = &mut linger => break,
+                                () = &mut stop => {
+                                    last = true;
+                                    break;
+                                }
+                                _ = shutdown.wait_for(|stopping| *stopping) => {
+                                    last = true;
+                                    break;
+                                }
+                                () = &mut interrupt => {
+                                    last = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    lagged |= !drain_finished(&mut finished, &ids, &mut hits);
+                }
+                // On the way out, whatever finished in the last moment is
+                // reported too.
+                Woken::Stop => {
+                    last = true;
+                    lagged |= !drain_finished(&mut finished, &ids, &mut hits);
+                }
+                Woken::Lagged | Woken::Released => {}
+            }
+            read = if lagged {
+                Arc::clone(&ids)
+            } else {
                 hits.sort_unstable();
                 hits.dedup();
-                let subset: Arc<[String]> = hits.iter().map(|&i| ids[i].clone()).collect();
-                found = inner.read_finished(&subset).await?;
-            }
-            if last {
-                return Ok(found);
-            }
+                let mut subset: Vec<String> = hits.iter().map(|&i| ids[i].clone()).collect();
+                if let Some(blocked) = blocked {
+                    subset.extend(blocked.iter().cloned());
+                    subset.sort_unstable();
+                    subset.dedup();
+                }
+                subset.into()
+            };
         }
     }
 

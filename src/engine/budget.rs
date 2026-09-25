@@ -1,4 +1,4 @@
-//! Server-wide bound on the memory of tasks being handed out.
+//! Server-wide bound on the memory of large responses being built.
 //!
 //! A claim loads each leased run's input and whole step history (up to
 //! `--max-history-bytes`), and the response is serialized into a second
@@ -7,7 +7,8 @@
 //! lease expires together and every worker slot polls at the same moment.
 //! Each claimed task therefore reserves its size here until its poll
 //! response has been serialized; a claim that does not fit leases nothing
-//! more and the poll waits for a release. The limit is
+//! more and the poll waits for a release. `wait_runs` responses (the
+//! payloads of finished runs) reserve theirs the same way. The limit is
 //! [`EngineConfig::task_budget_bytes`](super::EngineConfig::task_budget_bytes).
 
 use std::sync::Arc;
@@ -64,7 +65,8 @@ impl ByteBudget {
     }
 }
 
-/// Bytes reserved for the tasks of one poll; released when dropped.
+/// Bytes reserved for the tasks of one poll (or the runs of one `wait_runs`
+/// response); released when dropped.
 #[derive(Debug)]
 pub struct Reservation {
     budget: Arc<ByteBudget>,
@@ -77,6 +79,11 @@ impl Reservation {
             budget: Arc::clone(budget),
             bytes: 0,
         }
+    }
+
+    /// Bytes currently reserved by this reservation.
+    pub(crate) fn bytes(&self) -> usize {
+        usize::try_from(self.bytes).unwrap_or(0)
     }
 
     /// Gives `bytes` of this reservation back (reserved for a task that was

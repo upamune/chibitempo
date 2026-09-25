@@ -576,6 +576,99 @@ async fn list_runs_validation() {
 }
 
 #[tokio::test]
+async fn run_summary_leaves_out_the_payloads() {
+    let app = TestApp::new().await;
+    let run = app
+        .start(json!({ "workflow": "w", "input": { "big": "x" }, "metadata": { "m": 1 } }))
+        .await;
+    let id = id_of(&run);
+    let r = app.get(&format!("/v1/runs/{id}/summary")).await;
+    r.assert_status(StatusCode::OK);
+    let summary = r.json();
+    assert_eq!(summary["status"], "pending");
+    assert_eq!(summary["metadata"], json!({ "m": 1 }));
+    assert!(summary.get("input").is_none() && summary.get("output").is_none());
+    // Everything else is what the full run says.
+    let mut full = app.run(&id).await;
+    let fields = full.as_object_mut().expect("object");
+    assert_eq!(fields.remove("input"), Some(json!({ "big": "x" })));
+    assert_eq!(fields.remove("output"), Some(Value::Null));
+    assert_eq!(full, summary);
+    app.get("/v1/runs/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/summary")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
+}
+
+#[tokio::test]
+async fn list_steps_after_seq_returns_later_resolutions_in_seq_order() {
+    let app = TestApp::new().await;
+    let id = app.start_simple("w").await;
+    let task = app.poll_one("w").await.expect("task");
+    let lease = lease_of(&task);
+    // Created first, resolved last.
+    app.post(
+        &format!("/v1/runs/{id}/steps/wait-signal"),
+        json!({ "lease_id": lease, "key": "sig", "signal": "go" }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    for key in ["a", "b"] {
+        app.complete_step(&id, &lease, key, json!(key))
+            .await
+            .assert_status(StatusCode::OK);
+    }
+    let after = |seq: i64| {
+        let (app, id) = (&app, &id);
+        async move {
+            let r = app
+                .get(&format!("/v1/runs/{id}/steps?after_seq={seq}"))
+                .await;
+            r.assert_status(StatusCode::OK);
+            r.json()["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|s| {
+                    (
+                        s["key"].as_str().expect("key").to_owned(),
+                        s["seq"].as_i64(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    // Open steps have no seq and are left out.
+    assert_eq!(
+        after(0).await,
+        [("a".to_owned(), Some(1)), ("b".to_owned(), Some(2))]
+    );
+    app.post(&format!("/v1/runs/{id}/signals"), json!({ "name": "go" }))
+        .await
+        .assert_status(StatusCode::ACCEPTED);
+    assert_eq!(
+        after(1).await,
+        [("b".to_owned(), Some(2)), ("sig".to_owned(), Some(3))]
+    );
+    assert_eq!(after(3).await, []);
+    // Without the parameter: every step in creation order.
+    let keys: Vec<Value> = app
+        .steps(&id)
+        .await
+        .iter()
+        .map(|s| s["key"].clone())
+        .collect();
+    assert_eq!(keys, [json!("sig"), json!("a"), json!("b")]);
+    for bad in ["-1", "x", "1.5"] {
+        app.get(&format!("/v1/runs/{id}/steps?after_seq={bad}"))
+            .await
+            .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    app.get("/v1/runs/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/steps?after_seq=0")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
+}
+
+#[tokio::test]
 async fn list_steps_is_empty_for_a_new_run() {
     let app = TestApp::new().await;
     let id = app.start_simple("w").await;

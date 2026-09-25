@@ -199,6 +199,13 @@ WHERE steps.id = r.id;
 UPDATE runs SET step_seq = (SELECT COUNT(seq) FROM steps WHERE run_id = runs.id)
 WHERE id IN (SELECT run_id FROM steps WHERE seq IS NOT NULL);
 "#,
+    // 8: the steps a run resolved after a given `seq`, in `seq` order
+    // (`list_steps` with `after_seq`: incremental reads by workers and the
+    // dashboard), as a range scan instead of a pass over every step of the
+    // run (whose `seq`, the last column, sits behind any large output).
+    r#"
+CREATE INDEX steps_seq ON steps(run_id, seq) WHERE seq IS NOT NULL;
+"#,
 ];
 
 /// Schema version of a fully migrated database.

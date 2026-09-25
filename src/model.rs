@@ -347,6 +347,39 @@ pub struct WaitRunsResponse {
     pub runs: Vec<Run>,
     /// Listed ids of runs that do not exist (never did, or were deleted).
     pub missing: Vec<String>,
+    /// Server memory reserved for `runs` until the response is dropped
+    /// (once serialized); not part of the wire format.
+    #[serde(skip)]
+    #[allow(dead_code)] // Held for its `Drop`.
+    pub(crate) reservation: Option<crate::engine::Reservation>,
+}
+
+impl WaitRunsResponse {
+    /// No runs.
+    pub(crate) fn empty() -> Self {
+        WaitRunsResponse {
+            runs: Vec::new(),
+            missing: Vec::new(),
+            reservation: None,
+        }
+    }
+
+    /// `true` if neither list has an entry.
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty() && self.missing.is_empty()
+    }
+}
+
+/// Query parameters of `listRunSteps`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListStepsParams {
+    /// Only steps resolved after the one with this `seq` (`seq` greater than
+    /// this value), ordered by `seq` instead of creation order. Open steps
+    /// (`waiting`, `retrying`) have no `seq` and are left out. Pass the
+    /// highest `seq` seen so far to fetch only what resolved since.
+    #[param(minimum = 0)]
+    pub after_seq: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -474,7 +507,8 @@ pub struct Step {
     pub seq: Option<i64>,
 }
 
-/// All steps of a run in creation order.
+/// Steps of a run: all of them in creation order, or (with `after_seq`)
+/// those resolved later, in resolution order.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct StepList {
     pub items: Vec<Step>,

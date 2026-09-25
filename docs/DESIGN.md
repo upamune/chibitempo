@@ -152,6 +152,7 @@ CREATE TABLE steps (
   seq           INTEGER,                   -- resolution order within the run; NULL while open
   UNIQUE (run_id, key)
 );
+CREATE INDEX steps_seq ON steps(run_id, seq) WHERE seq IS NOT NULL;  -- list_steps after_seq
 -- runs.history_bytes = SUM(256 + len(key) + len(output) + len(error)) over the
 -- run's steps, maintained by triggers on insert and on updates of output /
 -- error; retry_run recomputes it after deleting steps.
@@ -377,12 +378,18 @@ next `seq` in that transaction (§2).
 4. After commit: notify the queue; notify the timer loop if a deadline was set.
    Metric `runs_created`.
 
-**get_run / list_runs / list_steps / list_events** — reader pool. `list_runs`
+**get_run / get_run_summary / list_runs / list_steps / list_events** —
+reader pool. `get_run_summary` (`GET /v1/runs/{id}/summary`) returns the
+`RunSummary` (the run without `input` / `output`, which can be large) for
+cheap polling; 404 if missing. `list_runs`
 is newest first (`ORDER BY id DESC`), `limit` default 50 (1–500), cursor = the
 last returned id (opaque to clients; reject malformed cursors with 400),
 `next_cursor` only when more rows exist (fetch `limit + 1`). `list_steps`
 returns all steps ordered by `steps.id` (creation order; `seq` gives the
-resolution order); 404 if the run does not exist.
+resolution order); with `after_seq` (≥ 0, else 400) only the steps with
+`seq > after_seq`, ordered by `seq` (a range scan of `steps_seq`; open steps
+have no `seq` and are left out), so a client that has seen the steps up to
+some `seq` reads only what resolved since. 404 if the run does not exist.
 `list_events` ascending by id, `after` exclusive, `limit` default 100 (1–1000),
 `next_after` = last id when more rows exist; 404 if the run does not exist.
 
@@ -441,7 +448,12 @@ costs server memory and counts against `--max-connections`).
   immediately when either list is non-empty; otherwise waits until at least
   one listed run becomes terminal or is deleted, the timeout elapses,
   shutdown begins or the HTTP server asks it to yield, and returns the lists
-  as they are then (possibly both empty).
+  as they are then (possibly both empty). After the first listed run
+  finished (unless that was the only one), it keeps collecting further
+  finished runs for 25 ms (at most until the timeout; shutdown and a yield
+  request end it at once), so runs finishing in quick succession share one
+  answer and the client's next request instead of costing a round trip
+  each.
 * Wake-ups: after every commit, the ids in the job's `finished_runs` effect
   (runs that became terminal or were deleted — the same effect that wakes
   `wait_run`) are sent as one message on a `tokio::sync::broadcast` channel
@@ -451,11 +463,23 @@ costs server memory and counts against `--max-connections`).
   re-reads only the ids that finished. A receiver that falls behind
   (`Lagged`) re-reads all of its ids. Per finished run an idle waiter does
   one lookup, never a database read.
-* Reads go through the reader pool in jobs of at most 128 ids (a status point
-  lookup per id, the full row only for terminal ones). A response carries at
-  most ~16 MiB of run payloads (input, output, error, metadata; at least one
-  run); terminal runs beyond that are left for the next call, which returns
-  at once.
+* Reads go through the reader pool in jobs of at most 128 ids: one
+  statement finds the missing and the terminal ones among them (`json_each`
+  over the ids joined to `runs` by primary key), then the full row is read
+  for each terminal one. A response carries at most ~16 MiB of run payloads
+  (input, output, error, metadata; at least one run); terminal runs beyond
+  that are left for the next call, which returns at once.
+* **Budget**: the payloads (plus a fixed allowance per run) are reserved in
+  the server-wide task budget (see `poll`) until the response has been
+  serialized. A run that does not fit is left out; a response that could
+  take none because of that (and has no missing ids) is not sent: the
+  call waits for the budget to release memory and reads those runs again
+  (or answers empty at its timeout). So polls and `wait_runs` together hold
+  about `task_budget_bytes` of payloads at once.
+* Poll and `wait_runs` responses are serialized into a buffer sized from
+  their reservation (+1/16) instead of one that starts small and doubles,
+  which briefly holds both the old and the new buffer and can end up with
+  twice the needed capacity until the response is sent.
 
 ### 4.2 Worker operations
 
@@ -495,8 +519,8 @@ costs server memory and counts against `--max-connections`).
         rest stays claimable for the next poll.
       * **Task budget**: before leasing a run, reserve its input and history
         bytes in a server-wide budget (`EngineConfig::task_budget_bytes`,
-        32 MiB), released when the poll response has been serialized (or
-        the claim is dropped). A run that does not fit is not leased and
+        32 MiB, shared with `wait_runs` responses), released when the poll
+        response has been serialized (or the claim is dropped). A run that does not fit is not leased and
         ends the claim; a run larger than the whole budget is leased only
         while nothing else is reserved. So after a restart, when every
         lease expires at once and every worker slot polls together, the

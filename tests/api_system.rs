@@ -148,7 +148,7 @@ async fn openapi_document_is_served_and_matches_the_checked_in_file() {
             assert!(ids.insert(id.to_owned()), "duplicate operationId {id}");
         }
     }
-    assert_eq!(ids.len(), 32);
+    assert_eq!(ids.len(), 33);
     // Errors every operation can produce are documented on every operation,
     // so generated clients have types for them.
     for (path, item) in served["paths"].as_object().expect("paths") {

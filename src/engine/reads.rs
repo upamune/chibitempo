@@ -4,6 +4,7 @@
 use rusqlite::types::ToSql;
 use rusqlite::{Connection, OptionalExtension as _, params, params_from_iter};
 
+use super::budget::Reservation;
 use super::rows::{
     self, event_cols, run_cols, run_from, run_row_cols, schedule_cols, step_cols, summary_cols,
 };
@@ -46,38 +47,80 @@ pub(crate) fn run_status(conn: &Connection, run_id: &str) -> Result<Option<RunSt
         .transpose()
 }
 
-/// Sorts the runs among `ids` into terminal ones (`runs`, full) and missing
-/// ones (`missing`); others are skipped. A terminal run is taken only while
-/// its payloads fit into `budget` bytes (which it reduces), except that the
-/// first one is always taken when `take_one` is set; the rest is left for
-/// the caller's next request.
+/// The summary of a run (no payloads), `None` if it does not exist.
+pub(crate) fn load_summary(conn: &Connection, run_id: &str) -> Result<Option<RunSummary>> {
+    Ok(conn
+        .prepare_cached(concat!(
+            "SELECT ",
+            summary_cols!(),
+            " FROM runs WHERE id = ?1"
+        ))?
+        .query_row([run_id], rows::run_summary)
+        .optional()?)
+}
+
+/// The missing and the terminal runs among the ids in the JSON array `?1`
+/// (one index lookup each): their id and status (`NULL` if missing), in
+/// array order. Other runs are left out.
+pub(crate) const FINISHED_STATUS_SQL: &str = "SELECT j.value, r.status FROM json_each(?1) AS j \
+     LEFT JOIN runs AS r ON r.id = j.value \
+     WHERE r.id IS NULL OR r.status IN ('completed', 'failed', 'cancelled')";
+
+/// What [`finished_runs`] found.
+#[derive(Debug, Default)]
+pub(crate) struct Finished {
+    /// Terminal runs, with payloads.
+    pub(crate) runs: Vec<Run>,
+    /// Ids of runs that do not exist.
+    pub(crate) missing: Vec<String>,
+    /// A terminal run was left out because the server-wide budget had no room.
+    pub(crate) budget_exhausted: bool,
+}
+
+/// Sorts the runs among `ids` into terminal ones (full) and missing ones;
+/// others are skipped. A terminal run is taken only while its payloads fit
+/// into `limit` bytes (which it reduces) and into `reservation` (the
+/// server-wide budget), except that `limit` always admits the first one
+/// when `take_one` is set; the rest is left for the caller's next request.
 pub(crate) fn finished_runs(
     conn: &Connection,
     ids: &[String],
-    budget: &mut usize,
+    limit: &mut usize,
     mut take_one: bool,
-    runs: &mut Vec<Run>,
-    missing: &mut Vec<String>,
+    reservation: &mut Reservation,
+    out: &mut Finished,
 ) -> Result<()> {
-    for id in ids {
-        match run_status(conn, id)? {
-            None => missing.push(id.clone()),
-            Some(status) if status.is_terminal() && (*budget > 0 || take_one) => {
-                // Gone between the two statements: the next request reports it.
-                let Some(run) = load_run(conn, id)? else {
-                    continue;
-                };
-                let size = run_payload_bytes(&run);
-                if size > *budget && !take_one {
-                    *budget = 0;
-                    continue;
-                }
-                *budget = budget.saturating_sub(size);
-                take_one = false;
-                runs.push(run);
-            }
-            Some(_) => {}
+    let list = serde_json::to_string(ids)?;
+    let found = conn
+        .prepare_cached(FINISHED_STATUS_SQL)?
+        .query_map([list], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, status) in found {
+        if status.is_none() {
+            out.missing.push(id);
+            continue;
         }
+        if out.budget_exhausted || (*limit == 0 && !take_one) {
+            continue;
+        }
+        // Gone between the two statements: the next request reports it.
+        let Some(run) = load_run(conn, &id)? else {
+            continue;
+        };
+        let size = run_payload_bytes(&run);
+        if size > *limit && !take_one {
+            *limit = 0;
+            continue;
+        }
+        if !reservation.try_add(i64::try_from(size).unwrap_or(i64::MAX)) {
+            out.budget_exhausted = true;
+            continue;
+        }
+        *limit = limit.saturating_sub(size);
+        take_one = false;
+        out.runs.push(run);
     }
     Ok(())
 }
@@ -185,9 +228,28 @@ pub(crate) fn run_steps(conn: &Connection, run_id: &str) -> Result<Vec<Step>> {
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// All steps of a run; 404 if the run does not exist.
-pub(crate) fn list_steps(conn: &Connection, run_id: &str) -> Result<StepList> {
-    let items = run_steps(conn, run_id)?;
+/// The steps of run `?1` with `seq > ?2`, in `seq` order: a range scan of
+/// the `steps_seq` index.
+pub(crate) const STEPS_AFTER_SEQ_SQL: &str = concat!(
+    "SELECT ",
+    step_cols!(),
+    " FROM steps WHERE run_id = ?1 AND seq > ?2 ORDER BY seq"
+);
+
+/// All steps of a run in creation order or, with `after_seq`, those
+/// resolved after that one in `seq` order; 404 if the run does not exist.
+pub(crate) fn list_steps(
+    conn: &Connection,
+    run_id: &str,
+    after_seq: Option<i64>,
+) -> Result<StepList> {
+    let items = match after_seq {
+        None => run_steps(conn, run_id)?,
+        Some(after) => conn
+            .prepare_cached(STEPS_AFTER_SEQ_SQL)?
+            .query_map(params![run_id, after], rows::step)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    };
     if items.is_empty() {
         ensure_run_exists(conn, run_id)?;
     }

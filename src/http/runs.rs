@@ -9,6 +9,7 @@ use axum::{Extension, Json};
 use super::AppState;
 use super::error::{ApiResult, BadRequest, Conflict, NotFound, Unauthorized};
 use super::extract::{ApiJson, ApiPath, ApiQuery, OptionalJson};
+use super::json::SizedJson;
 use super::serve::{YieldSignal, yield_requested};
 use crate::model::*;
 
@@ -89,6 +90,29 @@ pub async fn get_run(
     Ok(Json(s.engine.get_run(&run_id).await?))
 }
 
+/// Get a run without its payloads.
+///
+/// The run's state as in `getRun`, but without `input` and `output` (which
+/// can be large): cheap to poll for progress.
+#[utoipa::path(
+    get,
+    path = "/v1/runs/{run_id}/summary",
+    tag = "runs",
+    operation_id = "getRunSummary",
+    params(("run_id" = String, Path, description = "Run id")),
+    responses(
+        (status = 200, description = "The run without input and output", body = RunSummary),
+        (status = 401, response = Unauthorized),
+        (status = 404, response = NotFound),
+    )
+)]
+pub async fn get_run_summary(
+    State(s): State<AppState>,
+    ApiPath(run_id): ApiPath<String>,
+) -> ApiResult<Json<RunSummary>> {
+    Ok(Json(s.engine.get_run_summary(&run_id).await?))
+}
+
 /// Delete a run.
 ///
 /// Permanently deletes a terminal run together with its steps, signals and
@@ -115,14 +139,20 @@ pub async fn delete_run(
 }
 
 /// List the steps of a run.
+///
+/// Returns every step in creation order. With `after_seq`, returns only the
+/// steps resolved after the step with that `seq` (their `seq` is greater),
+/// in `seq` order: poll with the highest `seq` seen so far to read just what
+/// completed, failed or timed out since.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/steps",
     tag = "runs",
     operation_id = "listRunSteps",
-    params(("run_id" = String, Path, description = "Run id")),
+    params(("run_id" = String, Path, description = "Run id"), ListStepsParams),
     responses(
-        (status = 200, description = "Steps in creation order", body = StepList),
+        (status = 200, description = "Steps in creation order, or with `after_seq` in `seq` order", body = StepList),
+        (status = 400, response = BadRequest),
         (status = 401, response = Unauthorized),
         (status = 404, response = NotFound),
     )
@@ -130,8 +160,9 @@ pub async fn delete_run(
 pub async fn list_steps(
     State(s): State<AppState>,
     ApiPath(run_id): ApiPath<String>,
+    ApiQuery(params): ApiQuery<ListStepsParams>,
 ) -> ApiResult<Json<StepList>> {
-    Ok(Json(s.engine.list_steps(&run_id).await?))
+    Ok(Json(s.engine.list_steps_with(&run_id, params).await?))
 }
 
 /// List the history events of a run.
@@ -298,7 +329,7 @@ pub async fn wait_runs(
     State(s): State<AppState>,
     signal: Option<Extension<YieldSignal>>,
     ApiJson(req): ApiJson<WaitRunsRequest>,
-) -> ApiResult<Json<WaitRunsResponse>> {
+) -> ApiResult<SizedJson<WaitRunsResponse>> {
     let interrupt = yield_requested(signal.map(|Extension(s)| s));
-    Ok(Json(s.engine.wait_runs_until(req, interrupt).await?))
+    Ok(SizedJson(s.engine.wait_runs_until(req, interrupt).await?))
 }

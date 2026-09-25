@@ -7,6 +7,7 @@ use axum::{Extension, Json};
 use super::AppState;
 use super::error::{ApiResult, BadRequest, Conflict, NotFound, Unauthorized};
 use super::extract::{ApiJson, ApiPath};
+use super::json::SizedJson;
 use super::serve::{YieldSignal, yield_requested};
 use crate::model::*;
 
@@ -34,9 +35,9 @@ pub async fn poll(
     State(s): State<AppState>,
     signal: Option<Extension<YieldSignal>>,
     ApiJson(req): ApiJson<PollRequest>,
-) -> ApiResult<Json<PollResponse>> {
+) -> ApiResult<SizedJson<PollResponse>> {
     let interrupt = yield_requested(signal.map(|Extension(s)| s));
-    Ok(Json(s.engine.poll_until(req, interrupt).await?))
+    Ok(SizedJson(s.engine.poll_until(req, interrupt).await?))
 }
 
 /// Extend leases.
