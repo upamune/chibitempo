@@ -56,6 +56,9 @@ chibitempo run start -w send-report -i '{"userId":"u-1"}' --idempotency-key repo
 chibitempo run result <run-id> --timeout 2m            # prints the output JSON
 chibitempo run execute -w send-report -i @input.json --command-timeout 2m   # start + follow
 
+# What is in flight? (--status takes several: -s pending,suspended)
+chibitempo run list --unfinished
+
 # Why did it fail?
 chibitempo run list --status failed --limit 10
 chibitempo run describe <run-id>                       # .error
@@ -67,14 +70,14 @@ chibitempo run trace <run-id>                          # child runs
 chibitempo run retry <run-id>
 
 # Control
-chibitempo run signal <run-id> --name approve -i '{"ok":true}' --idempotency-key approve:<run-id>
+chibitempo run signal <run-id> --name approve -i '{"ok":true}' --idempotency-key approve:<run-id>   # a retry returns duplicate:true
 chibitempo run cancel <run-id> --reason "..."
 chibitempo run cancel --workflow import --status pending --dry-run   # then --yes
 
 # Schedules
 chibitempo schedule list
 chibitempo schedule create nightly --cron '0 3 * * *' --tz Asia/Tokyo -w nightly-backup
-chibitempo schedule pause nightly                      # schedule unpause nightly
+chibitempo schedule pause nightly --reason "disk migration"   # kept as paused_reason; schedule unpause nightly
 chibitempo schedule trigger nightly
 ```
 

@@ -28,6 +28,17 @@ pub fn is_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled")
 }
 
+/// The statuses of unfinished runs (`--unfinished`).
+pub const UNFINISHED: [&str; 3] = ["pending", "running", "suspended"];
+
+/// The final statuses (`--finished`).
+pub const FINISHED: [&str; 3] = ["completed", "failed", "cancelled"];
+
+/// Whether `s` is a run status.
+pub fn is_run_status(s: &str) -> bool {
+    UNFINISHED.contains(&s) || FINISHED.contains(&s)
+}
+
 fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
 }
@@ -39,7 +50,9 @@ fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
 /// Filters of `GET /v1/runs` (combined with AND).
 #[derive(Debug, Clone, Default)]
 pub struct RunFilter {
-    pub status: Option<String>,
+    /// Only runs in one of these statuses (empty: any), sent as the API's
+    /// comma-separated `status`.
+    pub statuses: Vec<String>,
     pub workflow: Option<String>,
     pub queue: Option<String>,
     pub schedule_id: Option<String>,
@@ -48,7 +61,7 @@ pub struct RunFilter {
 
 impl RunFilter {
     pub fn is_empty(&self) -> bool {
-        self.status.is_none()
+        self.statuses.is_empty()
             && self.workflow.is_none()
             && self.queue.is_none()
             && self.schedule_id.is_none()
@@ -56,10 +69,11 @@ impl RunFilter {
     }
 
     fn path(&self, limit: usize, cursor: Option<&str>) -> String {
+        let status = (!self.statuses.is_empty()).then(|| self.statuses.join(","));
         with_query(
             "/v1/runs",
             &[
-                ("status", self.status.clone()),
+                ("status", status),
                 ("workflow", self.workflow.clone()),
                 ("queue", self.queue.clone()),
                 ("schedule_id", self.schedule_id.clone()),
@@ -276,9 +290,41 @@ pub fn poll_runs(
     run_ids: &[String],
     until: Option<Instant>,
 ) -> CliResult<Option<Value>> {
-    c.long_poll("/v1/runs/wait", until, MAX_POLL, &|hold| {
+    poll_runs_held(c, run_ids, until, MAX_POLL)
+}
+
+/// [`poll_runs`] with each attempt held at most `max_hold`: the answer
+/// comes within about `max_hold`, while transient failures are still
+/// retried until `until`.
+pub fn poll_runs_held(
+    c: &Client,
+    run_ids: &[String],
+    until: Option<Instant>,
+    max_hold: Duration,
+) -> CliResult<Option<Value>> {
+    c.long_poll("/v1/runs/wait", until, max_hold.min(MAX_POLL), &|hold| {
         json!({ "run_ids": run_ids, "timeout_ms": hold.as_millis() as u64 }).to_string()
     })
+}
+
+/// The finished runs and the missing ids of a `POST /v1/runs/wait` answer,
+/// moved out of it.
+pub fn wait_answer(answer: &mut Value) -> (Vec<Value>, Vec<String>) {
+    let runs = match answer.get_mut("runs").map(Value::take) {
+        Some(Value::Array(runs)) => runs,
+        _ => Vec::new(),
+    };
+    let missing = answer
+        .get("missing")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    (runs, missing)
 }
 
 /// Waits until every run in `run_ids` is terminal or missing, or `timeout`
@@ -331,20 +377,7 @@ pub fn wait_runs(
             }
             Err(e) => return Err(e),
         };
-        let runs = match resp.get_mut("runs").map(Value::take) {
-            Some(Value::Array(runs)) => runs,
-            _ => Vec::new(),
-        };
-        let gone: Vec<String> = resp
-            .get("missing")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (runs, gone) = wait_answer(&mut resp);
         let progressed = !runs.is_empty() || !gone.is_empty();
         for run in runs {
             let id = str_field(&run, "id").to_owned();
@@ -517,13 +550,18 @@ impl BatchAction {
         }
     }
 
-    /// Statuses the action applies to.
-    pub fn applies_to(&self, status: &str) -> bool {
+    /// The statuses of the runs the action applies to.
+    pub fn statuses(&self) -> &'static [&'static str] {
         match self {
-            BatchAction::Cancel { .. } => !is_terminal(status),
-            BatchAction::Retry => matches!(status, "failed" | "cancelled"),
-            BatchAction::Delete => is_terminal(status),
+            BatchAction::Cancel { .. } => &UNFINISHED,
+            BatchAction::Retry => &["failed", "cancelled"],
+            BatchAction::Delete => &FINISHED,
         }
+    }
+
+    /// Whether the action applies to a run in `status`.
+    pub fn applies_to(&self, status: &str) -> bool {
+        self.statuses().contains(&status)
     }
 
     pub fn apply(&self, c: &Client, run_id: &str) -> CliResult<Value> {
@@ -553,11 +591,27 @@ fn batch_targets_upto(
     action: &BatchAction,
     cap: usize,
 ) -> CliResult<(Vec<Value>, bool)> {
+    // Only the statuses the action applies to are listed, so the server
+    // skips the other runs instead of this loop paging through them.
+    let applicable = action.statuses();
+    let mut filter = filter.clone();
+    filter.statuses = if filter.statuses.is_empty() {
+        applicable.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        filter
+            .statuses
+            .into_iter()
+            .filter(|s| applicable.contains(&s.as_str()))
+            .collect()
+    };
+    if filter.statuses.is_empty() {
+        return Ok((Vec::new(), false)); // none of the statuses asked for
+    }
     let mut targets = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
         c.check_cancel()?;
-        let (page, next) = list_runs_upto(c, filter, RUN_PAGE, cursor.as_deref())?;
+        let (page, next) = list_runs_upto(c, &filter, RUN_PAGE, cursor.as_deref())?;
         targets.extend(
             page.into_iter()
                 .filter(|r| action.applies_to(str_field(r, "status"))),
@@ -839,9 +893,12 @@ pub fn delete_schedule(c: &Client, id: &str) -> CliResult<Value> {
     Ok(json!({ "deleted": true, "schedule_id": id }))
 }
 
-/// `POST /v1/schedules/{id}/pause` (idempotent; returns the schedule).
-pub fn pause_schedule(c: &Client, id: &str) -> CliResult<Value> {
-    c.call(&Request::post(format!("{}/pause", schedule_path(id)), None).retry(Retry::Safe))
+/// `POST /v1/schedules/{id}/pause` (idempotent; returns the schedule). A
+/// `reason` is stored as its `paused_reason` until it is resumed; without
+/// one, a paused schedule keeps the reason it has.
+pub fn pause_schedule(c: &Client, id: &str, reason: Option<&str>) -> CliResult<Value> {
+    let body = reason.map(|r| json!({ "reason": r }).to_string());
+    c.call(&Request::post(format!("{}/pause", schedule_path(id)), body).retry(Retry::Safe))
 }
 
 /// `POST /v1/schedules/{id}/resume` (idempotent; returns the schedule).
@@ -1013,7 +1070,7 @@ mod tests {
     #[test]
     fn filters_become_query_strings() {
         let f = RunFilter {
-            status: Some("failed".into()),
+            statuses: vec!["failed".into()],
             workflow: Some("send report".into()),
             ..RunFilter::default()
         };
@@ -1023,6 +1080,16 @@ mod tests {
         );
         assert!(!f.is_empty());
         assert!(RunFilter::default().is_empty());
+        // Several statuses: the API's comma-separated list.
+        let f = RunFilter {
+            statuses: vec!["pending".into(), "suspended".into()],
+            ..RunFilter::default()
+        };
+        assert_eq!(
+            f.path(1, None),
+            "/v1/runs?status=pending%2Csuspended&limit=1"
+        );
+        assert!(!f.is_empty());
     }
 
     #[test]
@@ -1213,6 +1280,14 @@ mod tests {
         let (targets, truncated) = batch_targets_upto(&c, &filter, &cancel, 3).expect("targets");
         assert_eq!((targets.len(), truncated), (3, false));
         assert_eq!(seen.lock().unwrap().len(), 2, "looked for one more");
+        // Only the statuses cancel applies to are listed.
+        assert!(
+            seen.lock().unwrap()[0]
+                .line
+                .starts_with("GET /v1/runs?status=pending%2Crunning%2Csuspended&workflow=w&"),
+            "{:?}",
+            seen.lock().unwrap()[0]
+        );
         // One more (after a run the action does not apply to): truncated.
         let (url, _) = fake_server(vec![
             page(
@@ -1228,6 +1303,38 @@ mod tests {
         let c = Client::new(&url, None, None).expect("client");
         let (targets, truncated) = batch_targets_upto(&c, &filter, &cancel, 3).expect("targets");
         assert_eq!((targets.len(), truncated), (3, true));
+    }
+
+    /// The statuses asked for are narrowed to those the action applies to;
+    /// when none is left, nothing is listed.
+    #[test]
+    fn batch_selection_lists_only_applicable_statuses() {
+        use crate::cli::client::testing::{answer, fake_server};
+        let (url, seen) = fake_server(vec![answer(
+            "200 OK",
+            "",
+            r#"{"items":[{"id":"a","workflow":"w","status":"failed"}],"next_cursor":null}"#,
+        )]);
+        let c = Client::new(&url, None, None).expect("client");
+        let finished = RunFilter {
+            statuses: FINISHED.iter().map(|s| (*s).to_owned()).collect(),
+            ..RunFilter::default()
+        };
+        let (targets, _) = batch_targets_upto(&c, &finished, &BatchAction::Retry, 10).expect("ok");
+        assert_eq!(targets.len(), 1);
+        let line = seen.lock().unwrap()[0].line.clone();
+        assert!(
+            line.starts_with("GET /v1/runs?status=failed%2Ccancelled&limit="),
+            "{line}"
+        );
+        let completed = RunFilter {
+            statuses: vec!["completed".into()],
+            ..RunFilter::default()
+        };
+        let cancel = BatchAction::Cancel { reason: None };
+        let (targets, truncated) = batch_targets_upto(&c, &completed, &cancel, 10).expect("ok");
+        assert_eq!((targets.len(), truncated), (0, false));
+        assert_eq!(seen.lock().unwrap().len(), 1, "no request for no status");
     }
 
     /// With only `--command-timeout`, a wait that runs out reports

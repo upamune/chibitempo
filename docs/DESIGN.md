@@ -1384,11 +1384,19 @@ key, and filter flags replace the query language.
   waiting for the root the same way for 1 s plus 10 ms per run (at most
   10 s), until every run in it is finished, redrawing it in place on a
   terminal.
-* **Batches.** `run cancel | retry | delete` take run ids, or filters
-  (`--status`, `--workflow`, `--queue`, `--schedule`, `--parent`) that select
-  the runs the action applies to (unfinished for cancel, failed / cancelled
-  for retry, finished for delete; at most 10000, listing on until one more
-  is found so that exactly 10000 is not reported as `truncated`). Filter
+* **Run filters.** `run list` and the batches take `--status`, `--workflow`,
+  `--queue`, `--schedule`, `--parent`, combined with AND. `--status` takes
+  several statuses, repeated or comma-separated (`-s pending,suspended`);
+  `--unfinished` and `--finished` stand for the two groups and exclude
+  `--status`. They go to `GET /v1/runs` as one comma-separated `status`
+  (duplicates dropped).
+* **Batches.** `run cancel | retry | delete` take run ids, or filters that
+  select the runs the action applies to (unfinished for cancel, failed /
+  cancelled for retry, finished for delete; at most 10000, listing on until
+  one more is found so that exactly 10000 is not reported as `truncated`).
+  The statuses asked for (all by default) are narrowed to those before
+  listing, so the server skips the other runs; a `--status` the action does
+  not apply to at all (`run cancel -s completed`) is exit 2. Filter
   mode never prompts: without `--yes` it fails with exit 2 and the number
   of matching runs; `--dry-run` lists them (`ok` says whether the action
   applies to each). Runs are processed one request each; one failure does
@@ -1400,8 +1408,11 @@ key, and filter flags replace the query language.
   `input` and `metadata` byte for byte, keeping its paused state unless
   `--paused` / `--unpaused` is given; both are a read followed by
   `upsertSchedule`, not atomic. `upsert` replaces the definition. `pause` /
-  `unpause` (`resume`) are `toggle --pause` / `--unpause`; their `--reason`
-  is only echoed in text output: the API has no field for it.
+  `unpause` (`resume`) are `toggle --pause` / `--unpause`. `--reason` goes
+  with a pause as `{reason}` and is stored in `paused_reason`, which
+  `describe` shows as a card row and `list` as a last column (only when a
+  schedule has one); with `--unpause`, which clears it, it is exit 2 before
+  anything is sent.
 * **Durations** (`--delay`, `--timeout`, `--command-timeout`, the MCP tools'
   duration strings) are whole numbers with the units `ms`, `s`, `m`, `h`,
   `d`, lower case and compound (`1h30m`); `0` where none is allowed. A bare
@@ -1467,7 +1478,10 @@ only. The connection (URL, token, `--env`) is resolved once at start.
   `trigger_schedule` (not idempotent); `pause_schedule`, `resume_schedule`
   (idempotent); `cancel_run`, `delete_run`, `delete_schedule`,
   `upsert_schedule` (destructive; their descriptions say what cannot be
-  undone). `--read-only` lists and accepts only the read-only ones.
+  undone). `list_runs` `status` is an array of statuses (one string, also
+  comma-separated, is accepted too but not advertised, like integer
+  milliseconds); `pause_schedule` takes an optional `reason`
+  (`paused_reason`). `--read-only` lists and accepts only the read-only ones.
   Descriptions point to a recent run's input to learn the input a workflow
   expects.
 * `tools/call` with a missing or non-string `name`, non-object `arguments`
@@ -1495,9 +1509,12 @@ only. The connection (URL, token, `--env`) is resolved once at start.
   seen worker serves its workflow on its queue.
 * **Waits** (`wait_runs`, `start_run` with `wait`) take `0s` to `1h`
   (default 30 s; more is a usage error, not clamped) and long-poll in 1 s
-  slices, checking between them for cancellation, stdin closing and the
-  call's deadline (they stop 0.5 s before it, returning the runs still
-  unfinished rather than an error). With `_meta.progressToken` they send
+  slices (`ops::poll_runs_held`), checking between them for cancellation,
+  stdin closing and the call's deadline (they stop 0.5 s before it,
+  returning the runs still unfinished rather than an error). Only the hold
+  is sliced: transient failures are retried up to the end of the wait, so a
+  server that stays unreachable fails the wait after the client's five
+  attempts (about 4 s) instead of looking like a run that has not finished. With `_meta.progressToken` they send
   `notifications/progress` (progress: seconds waited; total: the timeout)
   when a run finishes, otherwise at most every 5 s. `start_run` checks every
   argument before it starts the run; when its wait ends first, a `note`

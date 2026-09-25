@@ -136,9 +136,22 @@ impl RunStatusArg {
 /// Run filters (combined with AND).
 #[derive(Debug, Clone, Default, Args)]
 pub struct RunFilterArgs {
-    /// Only runs in this status.
-    #[arg(short = 's', long, value_enum, value_name = "STATUS")]
-    pub status: Option<RunStatusArg>,
+    /// Only runs in one of these statuses: repeat the option or separate
+    /// them with commas (-s pending,suspended).
+    #[arg(
+        short = 's',
+        long,
+        value_enum,
+        value_name = "STATUS",
+        value_delimiter = ','
+    )]
+    pub status: Vec<RunStatusArg>,
+    /// Only unfinished runs: pending, running or suspended.
+    #[arg(long, conflicts_with_all = ["status", "finished"])]
+    pub unfinished: bool,
+    /// Only finished runs: completed, failed or cancelled.
+    #[arg(long, conflicts_with = "status")]
+    pub finished: bool,
     /// Only runs of this workflow.
     #[arg(short = 'w', long, value_name = "NAME")]
     pub workflow: Option<String>,
@@ -155,8 +168,21 @@ pub struct RunFilterArgs {
 
 impl RunFilterArgs {
     pub fn filter(&self) -> ops::RunFilter {
+        let mut statuses: Vec<String> = if self.unfinished {
+            ops::UNFINISHED.iter().map(|s| (*s).to_owned()).collect()
+        } else if self.finished {
+            ops::FINISHED.iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            self.status.iter().map(|s| s.as_str().to_owned()).collect()
+        };
+        let mut seen = Vec::new();
+        statuses.retain(|s| {
+            let new = !seen.contains(s);
+            seen.push(s.clone());
+            new
+        });
         ops::RunFilter {
-            status: self.status.map(|s| s.as_str().to_owned()),
+            statuses,
             workflow: self.workflow.clone(),
             queue: self.queue.clone(),
             schedule_id: self.schedule.clone(),
@@ -473,7 +499,8 @@ pub struct ScheduleIdArgs {
 pub struct PauseArgs {
     /// Schedule id.
     pub schedule_id: String,
-    /// Why (shown in text output; the server does not store it).
+    /// Why, stored as the schedule's paused_reason until it is unpaused
+    /// (without --reason, a paused schedule keeps the one it has).
     #[arg(long, value_name = "TEXT")]
     pub reason: Option<String>,
 }
@@ -618,10 +645,12 @@ pub struct ToggleArgs {
     /// Pause the schedule.
     #[arg(long)]
     pub pause: bool,
-    /// Resume the schedule (missed occurrences are not caught up).
+    /// Resume the schedule (missed occurrences are not caught up); clears
+    /// its paused_reason.
     #[arg(long)]
     pub unpause: bool,
-    /// Why (shown in text output; the server does not store it).
+    /// With --pause: why, stored as the schedule's paused_reason until it is
+    /// unpaused.
     #[arg(long, value_name = "TEXT")]
     pub reason: Option<String>,
 }
@@ -789,6 +818,8 @@ pub enum EnvKey {
 /// Serve the Model Context Protocol over stdio, for AI agents.
 #[derive(Debug, Args)]
 #[command(after_help = "\
+The server runs until stdin closes; --command-timeout bounds each tool call, not the server.
+
 Register it with Claude Code:
   claude mcp add chibitempo -- chibitempo mcp
   claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 -- chibitempo mcp --read-only")]
@@ -866,7 +897,7 @@ pub fn run(command: Command, matches: &ArgMatches) -> ExitCode {
         Command::Mcp(args) => {
             let out = Out::new(OutputArg::Text, TimeFormat::Raw, ColorArg::Never);
             let r = connected(&args.conn, leaf, &out)
-                .and_then(|c| crate::mcp::serve(c, args.read_only));
+                .and_then(|c| crate::mcp::serve(c, args.read_only, args.conn.command_timeout));
             (out, r)
         }
         Command::Guide(args) => {

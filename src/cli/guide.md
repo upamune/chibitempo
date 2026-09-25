@@ -163,6 +163,8 @@ chibitempo run execute -w send-report -i @input.json --command-timeout 30m -o js
 chibitempo run describe <run-id>                        # card; -o json for the Run object
 chibitempo run describe <run-id> --summary              # without input/output
 chibitempo run list --status failed --workflow send-report --limit 20
+chibitempo run list --unfinished                        # pending, running or suspended: what is in flight
+chibitempo run list -s pending,suspended                # several statuses: comma-separated or -s repeated
 chibitempo run list --all -o jsonl                      # every run (up to 10000), one per line
 chibitempo run list --cursor <next_cursor>              # continue a listing
 chibitempo run count --by-workflow
@@ -184,11 +186,18 @@ chibitempo run delete <run-id>                          # finished runs only; pe
 chibitempo run cancel --workflow send-report --status pending --dry-run
 chibitempo run cancel --workflow send-report --status pending --yes
 chibitempo run retry --status failed --workflow import --yes
+chibitempo run cancel --unfinished --queue gpu --yes
 chibitempo run delete --status completed --schedule nightly-backup --yes
 ```
 
 Filters (`run list` and batch mode): `--status/-s`, `--workflow/-w`, `--queue/-q`,
-`--schedule <schedule-id>`, `--parent <run-id>`; combined with AND. Aliases:
+`--schedule <schedule-id>`, `--parent <run-id>`; combined with AND. `--status` takes
+several statuses (a run in any of them matches): `-s pending,suspended` or
+`-s pending -s suspended`; `--unfinished` is `pending,running,suspended` and
+`--finished` is `completed,failed,cancelled` (neither goes with `--status`). Batch
+mode selects only runs the action applies to (cancel: unfinished; retry: failed,
+cancelled; delete: finished); a `--status` it does not apply to at all, such as
+`run cancel -s completed`, is exit 2. Aliases:
 `runs` for `run`, `run get` for `run describe`, `run events` for `run show`,
 `run terminate` for `run cancel`, `ls` for `list`, `--id` for `--idempotency-key`.
 
@@ -210,7 +219,8 @@ chibitempo schedule describe nightly-backup
 chibitempo schedule list
 chibitempo schedule pause nightly-backup               # = toggle --pause
 chibitempo schedule unpause nightly-backup             # = toggle --unpause (alias: resume); missed occurrences are not caught up
-chibitempo schedule toggle nightly-backup --pause --reason "disk migration"   # the reason is only echoed in text output
+chibitempo schedule pause nightly-backup --reason "disk migration"   # stored as paused_reason until unpaused
+chibitempo schedule toggle nightly-backup --pause --reason "disk migration"  # the same
 chibitempo schedule trigger nightly-backup             # start a run now
 chibitempo schedule delete nightly-backup              # runs it started are kept
 ```
@@ -223,6 +233,11 @@ unfinished), `--catchup-window` (default 1d), `--paused`. `update` takes the sam
 options, each keeping its current value when not given (no defaults apply), plus
 `--paused` / `--unpaused`. `create` fails with exit 4 if the id exists; `update`
 fails with exit 3 if it does not.
+
+A pause reason (1-1024 characters, no control characters) is kept in the
+schedule's `paused_reason`, shown by `describe` and `list`. Pausing again without
+`--reason` keeps it; unpausing (also `update --unpaused`) clears it, so `--reason`
+with `--unpause` is exit 2.
 
 `last_run_id` names the last run the schedule started, including by `schedule
 trigger`; it stays after that run is deleted (then `run describe` on it is exit 3).
@@ -254,8 +269,9 @@ chibitempo commands --json                    # the command catalog
   `run.retried` and `run.completed` events carry no data (`data: null`): the output
   is in the Run, the retried steps in the events that follow.
 * Schedule: `{id, cron, timezone, workflow, queue, input, timeout_ms, metadata,
-  overlap_policy, catchup_window_ms, paused, next_fire_at, last_fire_at, last_run_id,
-  created_at, updated_at}`. Worker: `{worker_id, queue, workflows, active_leases, first_seen_at, last_seen_at}`.
+  overlap_policy, catchup_window_ms, paused, paused_reason, next_fire_at, last_fire_at,
+  last_run_id, created_at, updated_at}` (`paused_reason`: null unless paused with a
+  reason). Worker: `{worker_id, queue, workflows, active_leases, first_seen_at, last_seen_at}`.
 
 What each command prints with `-o json`:
 
@@ -290,6 +306,9 @@ unfinished runs) or, for `run execute`, `run_id`.
   run keeps its own input and a note says when yours differs; use a new key to
   start a run with other input. Keys are global: reusing one for another workflow
   is exit 4 (`idempotency_conflict`, the problem's `run_id` names the owner).
+* **Signal exactly once**: `run signal ... --idempotency-key <key>`. Repeating it
+  returns the first delivery (`duplicate: true`, exit 0), also after the run has
+  finished; without a key a signal to a finished run is exit 4.
 * **Start and get the result**: `run execute ... --command-timeout 10m`, or
   `id=$(chibitempo run start -w x -o json | jq -r .run.id)` then
   `chibitempo run result "$id" --timeout 10m`.
@@ -300,6 +319,8 @@ unfinished runs) or, for `run execute`, `run_id`.
   Then fix the cause and `run retry <id>`: completed steps are not repeated.
 * **Bulk operations**: run the batch command with `--dry-run` first, check the list,
   then repeat with `--yes`.
+* **What is in flight?** `run list --unfinished` (add `-w`, `-q` to narrow it);
+  `run count` gives the numbers per status.
 * **Paging**: `run list` returns `next_cursor` when more runs match; pass it to
   `--cursor`, or use `--all` (stops at 10000 with a note on stderr). In `jsonl` mode
   the cursor is the `{"next_cursor": ...}` line on stderr.
@@ -360,6 +381,9 @@ claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 -e CHIBITEMPO_
   (default `30s`); longer values are rejected. With `_meta.progressToken` a wait
   sends `notifications/progress`; `notifications/cancelled` stops a call.
 * At most 16 tool calls run at once; another gets the retryable error `busy`.
-* Durations are strings (`"30s"`, `"5m"`); `input`, `metadata` and `payload` are
-  JSON values, not JSON-encoded strings. To learn the input a workflow expects,
-  `get_run` a recent run of it.
+* `list_runs` `status` is an array of statuses (`["pending","running","suspended"]`
+  for everything in flight); one status string is accepted too. `pause_schedule`
+  takes an optional `reason`, stored as the schedule's `paused_reason`.
+* Durations are strings with the CLI's units (`"500ms"`, `"30s"`, `"5m"`, `"1h30m"`,
+  `"2d"`); `input`, `metadata` and `payload` are JSON values, not JSON-encoded
+  strings. To learn the input a workflow expects, `get_run` a recent run of it.

@@ -67,6 +67,9 @@ const MAX_CALLS: usize = 16;
 /// between two.
 const WAIT_SLICE: Duration = Duration::from_secs(1);
 
+/// The pause after a long-poll the server answered at once with nothing.
+const IDLE_PAUSE: Duration = Duration::from_millis(200);
+
 /// A wait stops this long before the call's `--command-timeout` deadline, so
 /// that its last long-poll is answered instead of cut off.
 const DEADLINE_MARGIN: Duration = Duration::from_millis(500);
@@ -113,8 +116,10 @@ fn instructions(read_only: bool) -> String {
     }
     s.push_str(
         " A run stays pending until a worker serving its workflow polls its queue (see \
-         list_workers); results for pending runs carry a hint when there is none. Durations are \
-         strings like \"30s\", \"5m\", \"1h30m\"; timestamps are RFC 3339. Results are the \
+         list_workers); results for pending runs carry a hint when there is none. list_runs \
+         takes several statuses (status [\"pending\", \"running\", \"suspended\"]: everything \
+         in flight). Durations are strings with the units ms, s, m, h, d, like \"30s\", \"5m\", \
+         \"1h30m\"; timestamps are RFC 3339. Results are the \
          chibitempo HTTP API's JSON; lists and summaries leave out run inputs and the stack \
          traces in errors (get_run has them).",
     );
@@ -182,7 +187,9 @@ fn duration(what: &str) -> Value {
     json!({
         "type": "string",
         "examples": ["30s", "5m"],
-        "description": format!("{what} A duration such as \"30s\", \"5m\" or \"1h30m\"."),
+        "description": format!(
+            "{what} A duration such as \"30s\", \"5m\" or \"1h30m\" (units ms, s, m, h, d)."
+        ),
     })
 }
 
@@ -194,11 +201,21 @@ fn any_json(what: &str) -> Value {
     })
 }
 
-fn status_enum() -> Value {
+/// Run statuses: an array for the schema (a single string, also
+/// comma-separated, is accepted too, but not advertised: a union type trips
+/// some clients).
+fn statuses() -> Value {
     json!({
-        "type": "string",
-        "enum": ["pending", "running", "suspended", "completed", "failed", "cancelled"],
-        "description": "Only runs in this status.",
+        "type": "array",
+        "items": {
+            "type": "string",
+            "enum": ["pending", "running", "suspended", "completed", "failed", "cancelled"],
+        },
+        "minItems": 1,
+        "examples": [["failed"], ["pending", "running", "suspended"]],
+        "description": "Only runs in one of these statuses, e.g. [\"failed\"], or \
+            [\"pending\", \"running\", \"suspended\"] for all unfinished runs. A single status \
+            string such as \"failed\" is accepted too.",
     })
 }
 
@@ -209,12 +226,14 @@ fn tools() -> Vec<Tool> {
         Tool {
             name: "list_runs",
             title: "List runs",
-            description: "List runs, newest first, optionally filtered (filters combine with AND). \
-                Returns {items, next_cursor}: items are run summaries (without input, output and \
-                the stack traces in error; get_run has them); pass next_cursor as cursor to get \
-                the next page (null when there are no more).",
+            description: "List runs, newest first, optionally filtered (filters combine with AND; \
+                status takes several statuses, e.g. [\"pending\", \"running\", \"suspended\"] for \
+                everything still in flight). Returns {items, next_cursor}: items are run \
+                summaries (without input, output and the stack traces in error; get_run has \
+                them); pass next_cursor as cursor to get the next page (null when there are no \
+                more).",
             properties: json!({
-                "status": status_enum(),
+                "status": statuses(),
                 "workflow": name("Only runs of this workflow."),
                 "queue": name("Only runs on this queue."),
                 "schedule_id": { "type": "string", "description": "Only runs started by this schedule." },
@@ -228,7 +247,7 @@ fn tools() -> Vec<Tool> {
             idempotent: true,
             handler: |x, a| {
                 let filter = RunFilter {
-                    status: a.string("status")?,
+                    statuses: a.statuses("status")?,
                     workflow: a.string("workflow")?,
                     queue: a.string("queue")?,
                     schedule_id: a.string("schedule_id")?,
@@ -548,7 +567,7 @@ fn tools() -> Vec<Tool> {
                 "metadata": any_json("Metadata of started runs."),
                 "overlap_policy": { "type": "string", "enum": ["skip", "allow"], "default": "skip", "description": "When the schedule fires while an earlier run of it is unfinished: skip that occurrence, or start another run anyway." },
                 "catchup_window": duration("After downtime, still fire a missed occurrence at most this old (default 1 day)."),
-                "paused": { "type": "boolean", "description": "Create or keep the schedule paused." },
+                "paused": { "type": "boolean", "description": "true: create or keep the schedule paused (keeping its paused_reason); false: active (clears paused_reason)." },
             }),
             required: &["schedule_id", "cron", "workflow"],
             read_only: false,
@@ -575,19 +594,34 @@ fn tools() -> Vec<Tool> {
         Tool {
             name: "pause_schedule",
             title: "Pause a schedule",
-            description: "Pause a schedule: it stops firing until resumed. Returns the schedule.",
-            properties: json!({ "schedule_id": schedule_id() }),
+            description: "Pause a schedule: it stops firing until resumed. The reason, if given, \
+                is stored as the schedule's paused_reason (shown by get_schedule, list_schedules \
+                and the dashboard) until it is resumed; pausing again without one keeps it. \
+                Returns the schedule.",
+            properties: json!({
+                "schedule_id": schedule_id(),
+                "reason": {
+                    "type": "string", "minLength": 1, "maxLength": 1024,
+                    "description": "Why it is paused (no control characters), e.g. \"disk migration\".",
+                },
+            }),
             required: &["schedule_id"],
             read_only: false,
             destructive: false,
             idempotent: true,
-            handler: |x, a| ops::pause_schedule(&x.c, &a.required("schedule_id")?),
+            handler: |x, a| {
+                ops::pause_schedule(
+                    &x.c,
+                    &a.required("schedule_id")?,
+                    a.string("reason")?.as_deref(),
+                )
+            },
         },
         Tool {
             name: "resume_schedule",
             title: "Resume a schedule",
-            description: "Resume a paused schedule. Occurrences missed while paused are not caught \
-                up. Returns the schedule.",
+            description: "Resume a paused schedule and clear its paused_reason. Occurrences missed \
+                while paused are not caught up. Returns the schedule.",
             properties: json!({ "schedule_id": schedule_id() }),
             required: &["schedule_id"],
             read_only: false,
@@ -741,11 +775,17 @@ fn cancelled() -> CliError {
     CliError::new(Exit::Timeout, "cancelled", "the client cancelled the call")
 }
 
-/// Waits for runs like [`ops::wait_runs`], in long-polls of at most
+/// Waits for runs like [`ops::wait_runs`], in long-polls held at most
 /// [`WAIT_SLICE`]: between them it notices cancellation (an error),
 /// stdin closing and the call's deadline, and sends progress notifications.
+/// A server that does not answer is retried as usual (until the wait ends);
+/// when it stays unreachable, the wait fails with the reason.
 fn wait(x: &Ctx, ids: &[String], timeout: Duration) -> CliResult<(WaitOutcome, WaitEnd)> {
+    if ids.is_empty() || ids.len() > 1000 {
+        return Err(CliError::usage("wait for 1 to 1000 runs at a time"));
+    }
     let start = Instant::now();
+    let wait_end = start.checked_add(timeout);
     let mut pending: Vec<String> = Vec::new();
     for id in ids {
         if !pending.contains(id) {
@@ -761,25 +801,38 @@ fn wait(x: &Ctx, ids: &[String], timeout: Duration) -> CliResult<(WaitOutcome, W
         if x.cancelled() {
             return Err(cancelled());
         }
-        let mut slice = WAIT_SLICE.min(timeout.saturating_sub(start.elapsed()));
+        let now = Instant::now();
+        let mut until = wait_end;
         if let Some(left) = x.c.remaining() {
             if left <= DEADLINE_MARGIN && !first {
                 break WaitEnd::CommandTimeout;
             }
-            slice = slice.min(left.saturating_sub(DEADLINE_MARGIN));
+            let cut = now + left.saturating_sub(DEADLINE_MARGIN);
+            until = Some(until.map_or(cut, |u| u.min(cut)));
         }
         first = false;
-        let w = ops::wait_runs(&x.c, &pending, Some(slice))?;
-        for run in w.runs {
-            let id = run.get("id").and_then(Value::as_str).unwrap_or_default();
-            done.insert(id.to_owned(), run);
-        }
-        for id in w.missing {
-            if !missing.contains(&id) {
-                missing.push(id);
+        let hold = x.c.poll_hold(until, WAIT_SLICE);
+        // `None`: `until` passed while retrying; the checks below end the wait.
+        if let Some(mut answer) = ops::poll_runs_held(&x.c, &pending, until, WAIT_SLICE)? {
+            let (runs, gone) = ops::wait_answer(&mut answer);
+            let progressed = !runs.is_empty() || !gone.is_empty();
+            for run in runs {
+                let id = run.get("id").and_then(Value::as_str).unwrap_or_default();
+                pending.retain(|p| p != id);
+                done.insert(id.to_owned(), run);
+            }
+            for id in gone {
+                pending.retain(|p| *p != id);
+                if !missing.contains(&id) {
+                    missing.push(id);
+                }
+            }
+            // An empty answer long before the hold was up: the server is
+            // shutting down; do not hammer it.
+            if !progressed && !pending.is_empty() && now.elapsed() < hold / 4 {
+                x.c.sleep(IDLE_PAUSE)?;
             }
         }
-        pending = w.pending;
         if pending.is_empty() {
             break WaitEnd::Finished;
         }
@@ -1044,6 +1097,43 @@ impl ToolArgs<'_> {
                 .map(Some)
                 .map_err(|e| CliError::usage(format!("{key}: {e}"))),
         }
+    }
+
+    /// Run statuses: an array of strings, or one string (several may be
+    /// separated by commas, as in the CLI and the API); each must be a
+    /// status. Duplicates are dropped.
+    fn statuses(&self, key: &str) -> CliResult<Vec<String>> {
+        let expected = || {
+            CliError::usage(format!(
+                "{key}: expected an array of statuses (pending, running, suspended, completed, \
+                 failed, cancelled), e.g. [\"pending\", \"running\"]"
+            ))
+        };
+        let names: Vec<&str> = match self.get(key) {
+            None => return Ok(Vec::new()),
+            Some(Value::String(s)) => s.split(',').map(str::trim).collect(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| v.as_str().map(str::trim).ok_or_else(expected))
+                .collect::<CliResult<_>>()?,
+            Some(_) => return Err(expected()),
+        };
+        let mut statuses: Vec<String> = Vec::new();
+        for name in names {
+            if !ops::is_run_status(name) {
+                return Err(CliError::usage(format!(
+                    "{key}: unknown status {name:?}; the statuses are pending, running, \
+                     suspended (unfinished), completed, failed and cancelled"
+                )));
+            }
+            if !statuses.iter().any(|s| s == name) {
+                statuses.push(name.to_owned());
+            }
+        }
+        if statuses.is_empty() {
+            return Err(expected());
+        }
+        Ok(statuses)
     }
 
     fn strings(&self, key: &str) -> CliResult<Vec<String>> {
@@ -1725,14 +1815,10 @@ impl Server {
     }
 }
 
-/// Serves MCP on stdin / stdout until stdin closes.
-pub fn serve(client: Client, read_only: bool) -> CliResult<()> {
-    // --command-timeout (or CHIBITEMPO_COMMAND_TIMEOUT) bounds each tool call,
-    // not the life of the server. The client's deadline started when it was
-    // made, just now, so what is left of it is the configured timeout.
-    let call_timeout = client
-        .remaining()
-        .map(|left| Duration::from_millis(left.as_nanos().div_ceil(1_000_000) as u64));
+/// Serves MCP on stdin / stdout until stdin closes. `call_timeout`
+/// (`--command-timeout` / `CHIBITEMPO_COMMAND_TIMEOUT`) bounds each tool
+/// call, not the life of the server.
+pub fn serve(client: Client, read_only: bool, call_timeout: Option<Duration>) -> CliResult<()> {
     let server = Server::new(client, read_only, call_timeout, Box::new(std::io::stdout()));
     log(&format!(
         "serving {} tools for {} on stdio",
@@ -2136,7 +2222,7 @@ mod tests {
         // Out-of-range waits are refused before anything is started.
         for (tool, args) in [
             ("wait_runs", json!({"run_ids": ["x"], "timeout": "2h"})),
-            ("wait_runs", json!({"run_ids": ["x"], "timeout": "1y"})),
+            ("wait_runs", json!({"run_ids": ["x"], "timeout": "2d"})),
             (
                 "start_run",
                 json!({"workflow": "w", "wait": true, "wait_timeout": "61m"}),
@@ -2172,7 +2258,7 @@ mod tests {
         assert!(a.duration("frac").is_err());
         assert!(a.duration("neg").is_err());
         assert_eq!(a.wait_timeout("missing").unwrap(), DEFAULT_WAIT);
-        let map = json!({"t": "1h", "u": "3601s", "z": "0s"});
+        let map = json!({"t": "1h", "u": "3601s", "z": "0s", "y": "1y", "bare": "30"});
         let a = ToolArgs {
             map: map.as_object().unwrap(),
         };
@@ -2180,6 +2266,11 @@ mod tests {
         assert_eq!(a.wait_timeout("z").unwrap(), Duration::ZERO);
         let err = a.wait_timeout("u").unwrap_err();
         assert!(err.message.contains("allowed range is 0s to 1h"), "{err}");
+        // Duration strings are strict, as in the CLI: known units only.
+        let err = a.duration("y").unwrap_err();
+        assert!(err.message.contains("ms, s, m, h or d"), "{err}");
+        let err = a.duration("bare").unwrap_err();
+        assert!(err.message.contains("no unit"), "{err}");
     }
 
     #[test]

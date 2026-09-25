@@ -355,6 +355,39 @@ fn mcp_initialize_list_and_call_tools() {
     assert_eq!(w["structuredContent"]["pending"], json!([pending_id]));
     assert!(w["structuredContent"]["hint"].is_string(), "{w}");
 
+    // list_runs: several statuses as an array; one string (also
+    // comma-separated) works too.
+    assert_eq!(
+        tool("list_runs")["inputSchema"]["properties"]["status"]["type"],
+        "array"
+    );
+    let mut listed = |status: Value| {
+        let r = mcp.call("list_runs", json!({ "status": status }));
+        assert_eq!(r["isError"], false, "{r}");
+        let mut ids: Vec<String> = r["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let mut both = vec![id.clone(), pending_id.clone()];
+    both.sort();
+    assert_eq!(
+        listed(json!(["pending", "running", "suspended"])),
+        [pending_id.as_str()]
+    );
+    assert_eq!(listed(json!(["completed", "pending"])), both);
+    assert_eq!(listed(json!("completed")), [id.as_str()]);
+    assert_eq!(listed(json!("completed, pending")), both);
+    for bad in [json!(["done"]), json!([]), json!(3), json!("pending,")] {
+        let r = mcp.call("list_runs", json!({ "status": bad }));
+        assert_eq!(r["isError"], true, "{bad}: {r}");
+        assert_eq!(r["structuredContent"]["error"]["code"], "usage", "{r}");
+    }
+
     // Signals, cancel, retry, delete.
     let sig = mcp.call(
         "send_signal",
@@ -436,8 +469,26 @@ fn mcp_initialize_list_and_call_tools() {
     assert_eq!(up["structuredContent"]["schedule"]["paused"], true);
     let resumed = mcp.call("resume_schedule", json!({ "schedule_id": "nightly" }));
     assert_eq!(resumed["structuredContent"]["paused"], false);
-    let paused = mcp.call("pause_schedule", json!({ "schedule_id": "nightly" }));
+    // A reason is stored with the pause, kept by a pause without one.
+    let paused = mcp.call(
+        "pause_schedule",
+        json!({ "schedule_id": "nightly", "reason": "disk migration" }),
+    );
     assert_eq!(paused["structuredContent"]["paused"], true);
+    assert_eq!(
+        paused["structuredContent"]["paused_reason"],
+        "disk migration"
+    );
+    let again = mcp.call("pause_schedule", json!({ "schedule_id": "nightly" }));
+    assert_eq!(
+        again["structuredContent"]["paused_reason"],
+        "disk migration"
+    );
+    let bad = mcp.call(
+        "pause_schedule",
+        json!({ "schedule_id": "nightly", "reason": "two\nlines" }),
+    );
+    assert_eq!(bad["isError"], true, "{bad}");
     let fired = mcp.call("trigger_schedule", json!({ "schedule_id": "nightly" }));
     assert_eq!(fired["structuredContent"]["run"]["schedule_id"], "nightly");
     let got = mcp.call("get_schedule", json!({ "schedule_id": "nightly" }));
@@ -445,11 +496,18 @@ fn mcp_initialize_list_and_call_tools() {
         got["structuredContent"]["last_run_id"],
         fired["structuredContent"]["run"]["id"]
     );
+    assert_eq!(got["structuredContent"]["paused_reason"], "disk migration");
     let list = mcp.call("list_schedules", json!({}));
     assert_eq!(
         list["structuredContent"]["items"].as_array().unwrap().len(),
         1
     );
+    assert_eq!(
+        list["structuredContent"]["items"][0]["paused_reason"],
+        "disk migration"
+    );
+    let resumed = mcp.call("resume_schedule", json!({ "schedule_id": "nightly" }));
+    assert!(resumed["structuredContent"]["paused_reason"].is_null());
     let gone = mcp.call("delete_schedule", json!({ "schedule_id": "nightly" }));
     assert_eq!(gone["structuredContent"]["deleted"], true);
     let bad = mcp.call(
@@ -779,7 +837,10 @@ fn mcp_start_run_reports_the_run_when_waiting_fails() {
     );
     std::thread::sleep(Duration::from_millis(500));
     drop(s); // the server goes away during the wait
+    let gone = Instant::now();
     let resp = mcp.read();
+    // Retried for a few seconds, not until wait_timeout.
+    assert!(gone.elapsed() < Duration::from_secs(15), "{resp}");
     assert_eq!(resp["id"], 7);
     let v = &resp["result"]["structuredContent"];
     // The run exists: the result has its id, so a retry need not start another.

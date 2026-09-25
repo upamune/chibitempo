@@ -319,6 +319,8 @@ chibitempo server status                                   # 到達できるか�
 chibitempo run start -w send-report -i '{"userId":"u-1"}' --idempotency-key report:u-1
 chibitempo run execute -w nightly-backup --command-timeout 30m   # 開始して履歴を流し、結果を表示(失敗なら終了コード 1)
 chibitempo run list --status failed -o json                # {"items": [...], "next_cursor": ...}
+chibitempo run list --unfinished                           # 実行中のもの全部(pending / running / suspended)
+chibitempo run list -s pending,suspended                   # 状態は複数指定できる(カンマ区切りか -s の繰り返し)
 chibitempo run describe <run-id>                           # --summary で input / output を省く
 chibitempo run steps <run-id>                              # どのステップが何回失敗したか
 chibitempo run show <run-id> --follow                      # 履歴(イベント)。--follow で完了まで追う
@@ -330,10 +332,14 @@ chibitempo run cancel <run-id> --reason 'wrong input'
 chibitempo run retry <run-id>                              # 失敗 / キャンセルした run を最後に完了したステップから再開
 chibitempo run cancel --workflow import --status pending --dry-run   # バッチ: 対象を確認してから --yes
 chibitempo schedule create nightly --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
-chibitempo schedule pause nightly                          # 再開は schedule unpause(resume でも可)
+chibitempo schedule pause nightly --reason 'ディスク移行'   # 理由は再開まで paused_reason に残る。再開は schedule unpause(resume でも可)
 chibitempo worker list
 chibitempo api GET '/v1/runs?status=failed&limit=5'       # 任意のエンドポイントを叩く抜け道
 ```
+
+run の絞り込み(`run list` とバッチの `run cancel` / `retry` / `delete`)は `--status`、`--workflow`、`--queue`、`--schedule`、`--parent` を AND で組み合わせます。
+`--status` には複数の状態を指定でき(どれかに当てはまる run)、`--unfinished` は `pending,running,suspended`、`--finished` は `completed,failed,cancelled` の略記です。
+バッチは操作できる状態の run だけを選び(cancel は未完了、retry は failed / cancelled、delete は完了済み)、どれにも当たらない `--status`(`run cancel -s completed` など)は終了コード 2 にします。
 
 `runs` / `schedules` / `workers` のような複数形も使えます。接続と出力のオプションは名詞の前後どちらにも置けます
 (`chibitempo run list -o json` も `chibitempo -o json run list` も同じ)。ただし `serve` などサーバー側のコマンドの前には置けません。
@@ -390,7 +396,7 @@ GitHub のリリースで配布する静的バイナリ([deploy/github-workflows
 | `temporal workflow start --type T --task-queue Q --workflow-id ID --input '{...}'` | `chibitempo run start -w T -q Q --idempotency-key ID -i '{...}'`(`--id` でも可) |
 | `temporal workflow execute ...` | `chibitempo run execute ...` |
 | `temporal workflow describe -w ID` | `chibitempo run describe <run-id>` |
-| `temporal workflow list --query '...'` | `chibitempo run list --status ... --workflow ... --queue ...` |
+| `temporal workflow list --query '...'` | `chibitempo run list --status ... --workflow ... --queue ...`(`--status` は複数指定可。`--unfinished` / `--finished`) |
 | `temporal workflow count` | `chibitempo run count [--by-workflow]` |
 | `temporal workflow show -w ID --follow` | `chibitempo run show <run-id> --follow` |
 | `temporal workflow result -w ID` | `chibitempo run result <run-id>` |
@@ -400,7 +406,7 @@ GitHub のリリースで配布する静的バイナリ([deploy/github-workflows
 | `temporal workflow reset` | `chibitempo run retry`(失敗したステップから再開) |
 | `temporal workflow delete` | `chibitempo run delete` |
 | `temporal workflow cancel --query '...' --yes`(バッチ) | `chibitempo run cancel --status ... --workflow ... --yes`(`retry` / `delete` も同様) |
-| `temporal schedule create / update / describe / list / delete / toggle / trigger` | `chibitempo schedule ...`(同名。`upsert` と、toggle の代わりの `pause` / `unpause` もある) |
+| `temporal schedule create / update / describe / list / delete / toggle / trigger` | `chibitempo schedule ...`(同名。`upsert` と、toggle の代わりの `pause` / `unpause` もある。`--pause --reason` の理由は `paused_reason` に保存) |
 | `temporal task-queue describe`(ポーラー) | `chibitempo worker list` |
 | `temporal operator cluster health` | `chibitempo server status` |
 | `temporal env set / get / list / delete` | `chibitempo env set / get / list / delete` |
@@ -430,6 +436,9 @@ claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 \
 - 結果はコンテキストを節約するため、一覧・サマリー・`wait_runs`・`start_run` では run の入力と `error` 内のスタックトレースを省きます(`get_run` には含まれます)。
   ワーカーのいない pending の run には `hint` が付きます。`start_run` の待機が失敗しても結果には `run.id`・`created`・`wait_error` が入るので、
   同じ run を二重に起動せずに済みます。
+- `list_runs` の `status` は状態の配列です(`["pending", "running", "suspended"]` で実行中のもの全部。文字列 1 つでも可)。
+  `pause_schedule` は任意の `reason` を受け取り、スケジュールの `paused_reason` に保存します。
+  期間は CLI と同じ単位付きの文字列(`"500ms"`、`"30s"`、`"5m"`、`"1h30m"`、`"2d"`)です。
 - JSON-RPC のメッセージは仕様どおりに検証します(バッチはプロトコル 2025-03-26 以前でだけ受け付けます)。標準入力が閉じると、
   実行中の呼び出しに最大 2 秒の猶予を与えて応答を書き出してから終了します。
 

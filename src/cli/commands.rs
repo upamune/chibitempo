@@ -857,8 +857,15 @@ fn run_batch(c: &Client, out: &Out, a: &BatchArgs, action: BatchAction) -> CliRe
     }
     if a.run_ids.is_empty() && filter.is_empty() {
         return Err(CliError::usage(format!(
-            "run {verb}: give run ids, or select runs with --status / --workflow / --queue / \
-             --schedule / --parent and confirm with --yes"
+            "run {verb}: give run ids, or select runs with --status (--unfinished, --finished) / \
+             --workflow / --queue / --schedule / --parent and confirm with --yes"
+        )));
+    }
+    if !filter.statuses.is_empty() && !filter.statuses.iter().any(|s| action.applies_to(s)) {
+        return Err(CliError::usage(format!(
+            "run {verb} applies only to {} runs; --status {} selects none of them",
+            action.statuses().join(", "),
+            filter.statuses.join(",")
         )));
     }
     if a.run_ids.len() == 1 && !a.dry_run {
@@ -1316,19 +1323,33 @@ pub(super) fn schedule(c: &Client, out: &Out, cmd: ScheduleSub) -> CliResult<()>
                         ]
                     })
                     .collect();
+                // The reasons of paused schedules, when any has one.
+                let reasons = items.iter().any(|s| s["paused_reason"].is_string());
+                let rows: Vec<Vec<String>> = if reasons {
+                    rows.into_iter()
+                        .zip(items)
+                        .map(|(mut row, s)| {
+                            row.push(truncate(&text(s, "paused_reason"), 60));
+                            row
+                        })
+                        .collect()
+                } else {
+                    rows
+                };
+                let mut headers = vec![
+                    "SCHEDULE",
+                    "CRON",
+                    "TIME ZONE",
+                    "WORKFLOW",
+                    "STATE",
+                    "NEXT FIRE",
+                    "LAST RUN",
+                ];
+                if reasons {
+                    headers.push("PAUSED REASON");
+                }
                 if !rows.is_empty() {
-                    out.table(
-                        &[
-                            "SCHEDULE",
-                            "CRON",
-                            "TIME ZONE",
-                            "WORKFLOW",
-                            "STATE",
-                            "NEXT FIRE",
-                            "LAST RUN",
-                        ],
-                        &rows,
-                    );
+                    out.table(&headers, &rows);
                 }
             }
         }
@@ -1353,21 +1374,24 @@ pub(super) fn schedule(c: &Client, out: &Out, cmd: ScheduleSub) -> CliResult<()>
     Ok(())
 }
 
-/// `schedule pause` / `unpause` / `toggle`.
+/// `schedule pause` / `unpause` / `toggle`. A reason is stored with a pause
+/// (unpausing clears it, so it goes with --pause only).
 fn set_paused(c: &Client, out: &Out, id: &str, pause: bool, reason: Option<&str>) -> CliResult<()> {
     let s = if pause {
-        ops::pause_schedule(c, id)?
+        ops::pause_schedule(c, id, reason)?
+    } else if reason.is_some() {
+        return Err(CliError::usage(
+            "--reason goes with --pause: unpausing clears the schedule's paused_reason",
+        ));
     } else {
         ops::resume_schedule(c, id)?
     };
-    let reason = reason
-        .map(|r| format!(" (reason: {})", sanitize(r, false)))
-        .unwrap_or_default();
-    let title = format!(
-        "{} schedule{reason}",
-        if pause { "Paused" } else { "Unpaused" }
-    );
-    print_schedule(c, out, &s, Some(&title));
+    let title = if pause {
+        "Paused schedule"
+    } else {
+        "Unpaused schedule"
+    };
+    print_schedule(c, out, &s, Some(title));
     Ok(())
 }
 
@@ -1438,6 +1462,11 @@ fn print_schedule(c: &Client, out: &Out, s: &Value, title: Option<&str>) {
                 "active"
             }),
         ),
+    ];
+    if s["paused_reason"].is_string() {
+        rows.push(("Paused reason", text(s, "paused_reason").into_owned()));
+    }
+    rows.extend([
         ("Next fire", out.time(&s["next_fire_at"])),
         ("Last fire", out.time(&s["last_fire_at"])),
         ("Last run", text(s, "last_run_id").into_owned()),
@@ -1449,7 +1478,7 @@ fn print_schedule(c: &Client, out: &Out, s: &Value, title: Option<&str>) {
                 .map(human_duration)
                 .unwrap_or_else(|| "-".into()),
         ),
-    ];
+    ]);
     if let Some(ms) = s["timeout_ms"].as_i64() {
         rows.push(("Run timeout", human_duration(ms)));
     }

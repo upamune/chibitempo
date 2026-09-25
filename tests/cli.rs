@@ -698,6 +698,76 @@ fn cancel_retry_delete_single_and_batch() {
     s.cli(&["run", "delete"]).code(2);
 }
 
+/// `--status` takes several statuses (repeated or comma-separated) and
+/// `--unfinished` / `--finished` name the two groups, in `run list` and in
+/// the batch selections.
+#[test]
+fn several_statuses_select_runs() {
+    let s = Server::start();
+    let done = s.completed_run("job", json!(1));
+    let failed = s.failed_run("job", "boom");
+    let pending = s.start_run("job");
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let listed = |args: &[&str]| {
+        let mut all = vec!["run", "list"];
+        all.extend_from_slice(args);
+        sorted(ids(&s.cli(&all).ok().json()))
+    };
+    let pending_or_failed = sorted(vec![pending.clone(), failed.clone()]);
+    assert_eq!(listed(&["-s", "pending,failed"]), pending_or_failed);
+    assert_eq!(
+        listed(&["--status", "pending", "-s", "failed"]),
+        pending_or_failed
+    );
+    assert_eq!(listed(&["-s", "failed,failed"]), vec![failed.clone()]);
+    assert_eq!(listed(&["--unfinished"]), vec![pending.clone()]);
+    assert_eq!(
+        listed(&["--finished"]),
+        sorted(vec![done.clone(), failed.clone()])
+    );
+    assert_eq!(listed(&["--finished", "-w", "other"]), Vec::<String>::new());
+    // Unknown statuses and contradicting options are usage errors.
+    for bad in [
+        &["-s", "pending,bogus"][..],
+        &["--unfinished", "--finished"],
+        &["--unfinished", "-s", "failed"],
+    ] {
+        let mut args = vec!["run", "list"];
+        args.extend_from_slice(bad);
+        s.cli(&args).code(2);
+    }
+
+    // Batches: the selection is narrowed to the runs the action applies to.
+    let report = s
+        .cli(&["run", "retry", "--finished", "--dry-run"])
+        .ok()
+        .json();
+    assert_eq!(report["matched"], 1, "{report}");
+    assert_eq!(report["results"][0]["run_id"], failed.as_str());
+    let out = s.cli(&["run", "cancel", "-s", "completed,failed", "--yes"]);
+    out.code(2);
+    let message = out.error()["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("applies only to"), "{message}");
+    let report = s
+        .cli(&["run", "cancel", "--unfinished", "--yes"])
+        .ok()
+        .json();
+    assert_eq!(
+        (report["matched"].as_i64(), report["succeeded"].as_i64()),
+        (Some(1), Some(1)),
+        "{report}"
+    );
+    assert_eq!(listed(&["--unfinished"]), Vec::<String>::new());
+    assert_eq!(
+        listed(&["-s", "cancelled"]),
+        vec![pending],
+        "the pending run was cancelled"
+    );
+}
+
 #[test]
 fn signals_steps_history_and_trace() {
     let s = Server::start();
@@ -1047,23 +1117,59 @@ fn schedules() {
         2
     );
 
-    // toggle.
+    // toggle: the reason of a pause is stored, shown and cleared on unpause.
     let out = s.cli(&[
         "schedule",
         "toggle",
         "nightly",
         "--pause",
         "--reason",
-        "migration",
+        "disk migration",
         "-o",
         "text",
     ]);
+    let text = out.ok().stdout.clone();
+    assert!(text.starts_with("Paused schedule"), "{text}");
     assert!(
-        out.ok()
-            .stdout
-            .contains("Paused schedule (reason: migration)"),
+        text.lines()
+            .any(|l| l.starts_with("Paused reason") && l.ends_with("disk migration")),
+        "{text}"
+    );
+    let sched = s.cli(&["schedule", "describe", "nightly"]).ok().json();
+    assert_eq!(
+        (&sched["paused"], &sched["paused_reason"]),
+        (&json!(true), &json!("disk migration"))
+    );
+    let list = s.cli(&["schedule", "list", "-o", "text"]);
+    let header = list
+        .ok()
+        .stdout
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(header.ends_with("PAUSED REASON"), "{}", list.stdout);
+    assert!(list.stdout.contains("disk migration"), "{}", list.stdout);
+    // JSON output is the stored schedule, reason included.
+    let out = s.cli(&["schedule", "pause", "nightly", "--reason", "new disks"]);
+    assert_eq!(out.ok().json()["paused_reason"], "new disks");
+    // Pausing again without a reason keeps it.
+    let out = s.cli(&["schedule", "toggle", "nightly", "--pause"]);
+    assert_eq!(out.ok().json()["paused_reason"], "new disks");
+    // A reason is refused before anything is sent when unpausing.
+    let out = s.cli(&[
+        "schedule",
+        "toggle",
+        "nightly",
+        "--unpause",
+        "--reason",
+        "done",
+    ]);
+    out.code(2);
+    assert!(
+        out.error()["message"].as_str().unwrap().contains("--pause"),
         "{}",
-        out.stdout
+        out.stderr
     );
     assert_eq!(
         s.cli(&["schedule", "describe", "nightly"]).ok().json()["paused"],
@@ -1072,7 +1178,14 @@ fn schedules() {
     let out = s.cli(&["schedule", "toggle", "nightly", "--unpause"]);
     let sched = out.ok().json();
     assert_eq!(sched["paused"], false);
+    assert!(sched["paused_reason"].is_null(), "{sched}");
     assert!(sched["next_fire_at"].is_string());
+    let list = s.cli(&["schedule", "list", "-o", "text"]);
+    assert!(
+        !list.ok().stdout.contains("PAUSED REASON"),
+        "{}",
+        list.stdout
+    );
 
     // trigger: a run with the schedule's id.
     let out = s.cli(&["schedule", "trigger", "nightly"]);
