@@ -119,7 +119,7 @@
           "runs"
         ],
         "summary": "Start a run.",
-        "description": "Creates a new run of `workflow` that will be picked up by a worker polling\n`queue`. With `idempotency_key`, starting the same key twice returns the\nexisting run (`200`, `created: false`) instead of creating a duplicate; a\nkey already used by a run of another workflow is a `409 invalid_state`.",
+        "description": "Creates a new run of `workflow` that will be picked up by a worker polling\n`queue`. With `idempotency_key`, starting the same key twice returns the\nexisting run (`200`, `created: false`) instead of creating a duplicate; a\nkey already used by a run of another workflow is a `409 idempotency_conflict`\nwhose problem document names the existing run in `run_id`.",
         "operationId": "startRun",
         "requestBody": {
           "content": {
@@ -1837,6 +1837,7 @@
           "lease_lost",
           "invalid_state",
           "step_conflict",
+          "idempotency_conflict",
           "payload_too_large",
           "internal",
           "unavailable"
@@ -2259,6 +2260,10 @@
           },
           "code": {
             "$ref": "#/components/schemas/ErrorCode"
+          },
+          "run_id": {
+            "type": "string",
+            "description": "Run the problem refers to, when there is one (for `idempotency_conflict`:\nthe existing run that owns the key)."
           }
         }
       },
@@ -2829,7 +2834,7 @@
               "string",
               "null"
             ],
-            "description": "De-duplication key. If a run of the same workflow with this key already\nexists, that run is returned (with `created: false`) instead of starting a\nnew one. Keys are unique across all workflows: a key already used by a run\nof another workflow is rejected with `409 invalid_state`.",
+            "description": "De-duplication key. If a run of the same workflow with this key already\nexists, that run is returned (with `created: false`) instead of starting a\nnew one. Keys are unique across all workflows: a key already used by a run\nof another workflow is rejected with `409 idempotency_conflict`.",
             "maxLength": 512,
             "minLength": 1
           },

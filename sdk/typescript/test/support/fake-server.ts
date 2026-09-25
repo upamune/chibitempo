@@ -94,6 +94,8 @@ class HttpError extends Error {
     readonly status: number,
     readonly code: string,
     detail: string,
+    /** Problem extension member `run_id`, if any. */
+    readonly runId?: string,
   ) {
     super(detail);
   }
@@ -290,7 +292,7 @@ export class FakeServer {
       });
     } catch (err) {
       if (err instanceof HttpError) {
-        return problem(err.status, err.code, err.message);
+        return problem(err.status, err.code, err.message, err.runId);
       }
       throw err;
     }
@@ -400,6 +402,14 @@ export class FakeServer {
     if (key !== undefined) {
       const existing = [...this.runs.values()].find((r) => r.idempotency_key === key);
       if (existing) {
+        if (existing.workflow !== body['workflow']) {
+          throw new HttpError(
+            409,
+            'idempotency_conflict',
+            `idempotency key ${JSON.stringify(key)} is already used by run ${existing.id} of workflow ${JSON.stringify(existing.workflow)}`,
+            existing.id,
+          );
+        }
         return { status: 200, body: { run: this.toRun(existing), created: false } };
       }
     }
@@ -1102,9 +1112,16 @@ function ok(body: unknown): { status: number; body: unknown } {
   return { status: 200, body };
 }
 
-function problem(status: number, code: string, detail: string): Response {
+function problem(status: number, code: string, detail: string, runId?: string): Response {
   return new Response(
-    JSON.stringify({ type: `https://chibitempo.dev/problems/${code}`, title: 'Error', status, detail, code }),
+    JSON.stringify({
+      type: `https://chibitempo.dev/problems/${code}`,
+      title: 'Error',
+      status,
+      detail,
+      code,
+      ...(runId === undefined ? {} : { run_id: runId }),
+    }),
     {
       status,
       headers: { 'content-type': 'application/problem+json' },

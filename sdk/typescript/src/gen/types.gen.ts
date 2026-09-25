@@ -43,7 +43,7 @@ export type CompleteStepRequest = {
 /**
  * Machine readable error code of a [`Problem`].
  */
-export type ErrorCode = 'invalid_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'method_not_allowed' | 'lease_lost' | 'invalid_state' | 'step_conflict' | 'payload_too_large' | 'internal' | 'unavailable';
+export type ErrorCode = 'invalid_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'method_not_allowed' | 'lease_lost' | 'invalid_state' | 'step_conflict' | 'idempotency_conflict' | 'payload_too_large' | 'internal' | 'unavailable';
 
 /**
  * A serialized error, modelled after JavaScript `Error` objects.
@@ -261,6 +261,11 @@ export type Problem = {
      */
     detail: string;
     code: ErrorCode;
+    /**
+     * Run the problem refers to, when there is one (for `idempotency_conflict`:
+     * the existing run that owns the key).
+     */
+    run_id?: string;
 };
 
 /**
@@ -529,7 +534,7 @@ export type StartRunRequest = {
      * De-duplication key. If a run of the same workflow with this key already
      * exists, that run is returned (with `created: false`) instead of starting a
      * new one. Keys are unique across all workflows: a key already used by a run
-     * of another workflow is rejected with `409 invalid_state`.
+     * of another workflow is rejected with `409 idempotency_conflict`.
      */
     idempotency_key?: string | null;
     /**

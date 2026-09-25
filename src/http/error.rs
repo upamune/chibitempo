@@ -16,6 +16,8 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: ErrorCode,
     pub detail: String,
+    /// Extension member `run_id` of the problem document, if any.
+    pub run_id: Option<String>,
 }
 
 impl ApiError {
@@ -24,6 +26,7 @@ impl ApiError {
             status,
             code,
             detail: detail.into(),
+            run_id: None,
         }
     }
 
@@ -54,6 +57,7 @@ impl ApiError {
             status: self.status.as_u16(),
             detail: self.detail.clone(),
             code: self.code,
+            run_id: self.run_id.clone(),
         }
     }
 }
@@ -67,9 +71,10 @@ impl From<EngineError> for ApiError {
             ErrorCode::Forbidden => StatusCode::FORBIDDEN,
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
             ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            ErrorCode::LeaseLost | ErrorCode::InvalidState | ErrorCode::StepConflict => {
-                StatusCode::CONFLICT
-            }
+            ErrorCode::LeaseLost
+            | ErrorCode::InvalidState
+            | ErrorCode::StepConflict
+            | ErrorCode::IdempotencyConflict => StatusCode::CONFLICT,
             ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -82,7 +87,14 @@ impl From<EngineError> for ApiError {
             }
             other => other.to_string(),
         };
-        ApiError::new(status, code, detail)
+        let run_id = match e {
+            EngineError::IdempotencyConflict { run_id, .. } => Some(run_id),
+            _ => None,
+        };
+        ApiError {
+            run_id,
+            ..ApiError::new(status, code, detail)
+        }
     }
 }
 

@@ -30,6 +30,14 @@ pub enum EngineError {
     #[error("{0}")]
     StepConflict(String),
 
+    /// An idempotency key is already used by a run of another workflow. HTTP 409.
+    #[error("idempotency key {key:?} is already used by run {run_id} of workflow {workflow:?}")]
+    IdempotencyConflict {
+        key: String,
+        run_id: String,
+        workflow: String,
+    },
+
     /// Storing the payload would exceed a size limit (for example the run's
     /// history limit). HTTP 413.
     #[error("{0}")]
@@ -63,6 +71,7 @@ impl EngineError {
             EngineError::LeaseLost(_) => ErrorCode::LeaseLost,
             EngineError::InvalidState(_) => ErrorCode::InvalidState,
             EngineError::StepConflict(_) => ErrorCode::StepConflict,
+            EngineError::IdempotencyConflict { .. } => ErrorCode::IdempotencyConflict,
             EngineError::PayloadTooLarge(_) => ErrorCode::PayloadTooLarge,
             EngineError::Unavailable => ErrorCode::Unavailable,
             EngineError::Internal(_) => ErrorCode::Internal,

@@ -57,10 +57,11 @@ pub(crate) fn start_run(tx: &mut Tx<'_>, new: &NewRun<'_>) -> Result<StartRunRes
             // the caller a handle whose output has a different type, and the
             // run it asked for would silently never start.
             if run.summary.workflow != new.workflow {
-                return Err(EngineError::InvalidState(format!(
-                    "idempotency key {key:?} is already used by run {} of workflow {:?}",
-                    run.summary.id, run.summary.workflow
-                )));
+                return Err(EngineError::IdempotencyConflict {
+                    key: key.to_owned(),
+                    run_id: run.summary.id,
+                    workflow: run.summary.workflow,
+                });
             }
             return Ok(StartRunResponse {
                 run,

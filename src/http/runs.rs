@@ -16,7 +16,8 @@ use crate::model::*;
 /// Creates a new run of `workflow` that will be picked up by a worker polling
 /// `queue`. With `idempotency_key`, starting the same key twice returns the
 /// existing run (`200`, `created: false`) instead of creating a duplicate; a
-/// key already used by a run of another workflow is a `409 invalid_state`.
+/// key already used by a run of another workflow is a `409 idempotency_conflict`
+/// whose problem document names the existing run in `run_id`.
 #[utoipa::path(
     post,
     path = "/v1/runs",

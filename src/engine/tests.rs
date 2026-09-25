@@ -469,10 +469,18 @@ async fn start_run_is_idempotent() {
     // get that run back.
     let mut other = start_req("other-workflow");
     other.idempotency_key = Some("order-42".to_owned());
-    assert_eq!(
-        code(h.engine.start_run(other).await),
-        ErrorCode::InvalidState
-    );
+    match h.engine.start_run(other).await {
+        Err(EngineError::IdempotencyConflict {
+            key,
+            run_id,
+            workflow,
+        }) => {
+            assert_eq!(key, "order-42");
+            assert_eq!(run_id, first.run.summary.id);
+            assert_eq!(workflow, "wf");
+        }
+        other => panic!("expected an idempotency conflict, got {other:?}"),
+    }
     assert_eq!(h.metrics().runs_created.get(), 1);
 }
 

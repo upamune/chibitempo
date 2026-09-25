@@ -158,12 +158,14 @@ async fn start_run_idempotency_key_returns_the_existing_run() {
     );
     // Same key, another workflow: rejected rather than answered with a run
     // of a different workflow.
-    app.post(
-        "/v1/runs",
-        json!({ "workflow": "other", "idempotency_key": "order-42" }),
-    )
-    .await
-    .assert_problem(StatusCode::CONFLICT, "invalid_state");
+    let conflict = app
+        .post(
+            "/v1/runs",
+            json!({ "workflow": "other", "idempotency_key": "order-42" }),
+        )
+        .await;
+    conflict.assert_problem(StatusCode::CONFLICT, "idempotency_conflict");
+    assert_eq!(conflict.json()["run_id"], first["run"]["id"]);
     assert_eq!(app.metrics.runs_created.get(), 1);
 
     // The key is still honoured once the run is terminal.

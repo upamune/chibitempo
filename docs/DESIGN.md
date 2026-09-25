@@ -293,7 +293,8 @@ in the same transaction and bumps the relevant `Metrics` counters.
 2. If `idempotency_key` is set and a run with that key exists → return it with
    `created: false` (no writes). Must be race-free: do the lookup inside the
    write job (the unique index is the final guard). Keys are global: if the
-   existing run belongs to another workflow → `409 invalid_state` (returning
+   existing run belongs to another workflow → `409 idempotency_conflict` with
+   the existing run's id in the problem's `run_id` member (returning
    it would hand the caller a run of a different type while the requested
    run silently never starts).
 3. Insert run: `status=pending`, `wake_at = start_at | now + delay_ms | now`

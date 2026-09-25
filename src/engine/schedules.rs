@@ -365,8 +365,8 @@ pub(crate) fn fire(tx: &mut Tx<'_>, id: &str) -> Result<FireOutcome> {
             // The occurrence's key is taken by a run of another workflow
             // (started by hand with that key, or the schedule's workflow was
             // changed): skip it instead of failing the timer loop forever.
-            Err(EngineError::InvalidState(reason)) => {
-                tracing::warn!(schedule = id, %reason, "schedule occurrence skipped");
+            Err(e @ EngineError::IdempotencyConflict { .. }) => {
+                tracing::warn!(schedule = id, reason = %e, "schedule occurrence skipped");
                 skip = true;
             }
             Err(e) => return Err(e),

@@ -244,14 +244,25 @@ export class IdempotencyConflictError extends ChibitempoError {
   readonly idempotencyKey: string;
   /** The workflow `start()` was asked to start. */
   readonly workflow: string;
-  /** Id of the existing run that owns the key. */
-  readonly existingRunId: string;
-  /** Workflow of the existing run. */
-  readonly existingWorkflow: string;
+  /** Id of the existing run that owns the key (`undefined` if the server did not say). */
+  readonly existingRunId: string | undefined;
+  /** Workflow of the existing run (`undefined` if it could not be looked up). */
+  readonly existingWorkflow: string | undefined;
 
-  constructor(idempotencyKey: string, workflow: string, existingRunId: string, existingWorkflow: string) {
+  constructor(
+    idempotencyKey: string,
+    workflow: string,
+    existingRunId: string | undefined,
+    existingWorkflow: string | undefined,
+    options?: ErrorOptions,
+  ) {
+    const owner =
+      existingRunId === undefined
+        ? 'a run of another workflow'
+        : `run ${existingRunId}${existingWorkflow === undefined ? '' : ` of workflow "${existingWorkflow}"`}`;
     super(
-      `idempotency key ${JSON.stringify(idempotencyKey)} already belongs to run ${existingRunId} of workflow "${existingWorkflow}", not "${workflow}"`,
+      `idempotency key ${JSON.stringify(idempotencyKey)} already belongs to ${owner}, not to "${workflow}"`,
+      options,
     );
     this.idempotencyKey = idempotencyKey;
     this.workflow = workflow;

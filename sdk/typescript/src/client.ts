@@ -1,5 +1,12 @@
 import { type Duration, toMillis } from './duration.js';
-import { IdempotencyConflictError, RunCancelledError, RunFailedError, WaitTimeoutError } from './errors.js';
+import {
+  type ApiError,
+  IdempotencyConflictError,
+  isApiError,
+  RunCancelledError,
+  RunFailedError,
+  WaitTimeoutError,
+} from './errors.js';
 import type { ChibitempoApi } from './gen/sdk.gen.js';
 import type {
   EventList,
@@ -11,6 +18,7 @@ import type {
   RunSummary,
   Schedule,
   SendSignalResponse,
+  StartRunResponse,
   Stats,
   Step,
   UpsertScheduleRequest,
@@ -216,7 +224,7 @@ export class Client {
     }
     const queue = options.queue ?? definition?.queue;
     const timeout = options.timeout ?? definition?.timeout;
-    const response = await this.transport.call((signal) =>
+    const request = (signal: AbortSignal) =>
       this.api.startRun({
         body: {
           workflow: name,
@@ -229,12 +237,36 @@ export class Client {
           ...(options.metadata === undefined ? {} : { metadata: toJsonValue(options.metadata, 'run metadata') }),
         },
         signal,
-      }),
-    );
+      });
+    let response: StartRunResponse;
+    try {
+      response = await this.transport.call(request);
+    } catch (err) {
+      if (options.idempotencyKey !== undefined && isApiError(err) && err.code === 'idempotency_conflict') {
+        throw await this.idempotencyConflict(options.idempotencyKey, name, err);
+      }
+      throw err;
+    }
+    // Servers that predate `idempotency_conflict` answered with the other
+    // workflow's run instead of an error.
     if (!response.created && options.idempotencyKey !== undefined && response.run.workflow !== name) {
       throw new IdempotencyConflictError(options.idempotencyKey, name, response.run.id, response.run.workflow);
     }
     return new RunHandle(this, response.run.id, response.created);
+  }
+
+  /** Builds the error for a `409 idempotency_conflict`, looking up the run that owns the key. */
+  private async idempotencyConflict(key: string, workflow: string, cause: ApiError): Promise<IdempotencyConflictError> {
+    const existingRunId = cause.problem?.run_id;
+    let existingWorkflow: string | undefined;
+    if (existingRunId !== undefined) {
+      try {
+        existingWorkflow = (await this.runs.get(existingRunId)).workflow;
+      } catch {
+        // Best effort: the run may have been deleted in the meantime.
+      }
+    }
+    return new IdempotencyConflictError(key, workflow, existingRunId, existingWorkflow, { cause });
   }
 
   /** Returns a handle for an existing run (no request is made). */

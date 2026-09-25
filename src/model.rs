@@ -246,7 +246,7 @@ pub struct StartRunRequest {
     /// De-duplication key. If a run of the same workflow with this key already
     /// exists, that run is returned (with `created: false`) instead of starting a
     /// new one. Keys are unique across all workflows: a key already used by a run
-    /// of another workflow is rejected with `409 invalid_state`.
+    /// of another workflow is rejected with `409 idempotency_conflict`.
     #[serde(default)]
     #[schema(min_length = 1, max_length = 512)]
     pub idempotency_key: Option<String>,
@@ -1104,6 +1104,9 @@ pub enum ErrorCode {
     /// A step key was reused with a different kind — workflow code is not
     /// deterministic (409).
     StepConflict,
+    /// The `idempotency_key` of `startRun` already belongs to a run of another
+    /// workflow; `run_id` names that run (409).
+    IdempotencyConflict,
     /// Request body too large (413).
     PayloadTooLarge,
     /// Unexpected server error (500).
@@ -1129,4 +1132,9 @@ pub struct Problem {
     #[schema(example = "run 0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b not found")]
     pub detail: String,
     pub code: ErrorCode,
+    /// Run the problem refers to, when there is one (for `idempotency_conflict`:
+    /// the existing run that owns the key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub run_id: Option<String>,
 }
