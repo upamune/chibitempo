@@ -208,6 +208,138 @@ fn state_survives_an_engine_dropped_without_shutdown() {
     });
 }
 
+/// Schedules that came due while the server was down fire once on start-up
+/// when within their catch-up window and are skipped otherwise (DESIGN §4.5).
+#[test]
+fn missed_schedule_firings_are_caught_up_within_the_window() {
+    use chrono::{Timelike as _, Utc};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("sched.db");
+    // A daily occurrence ~2 s from now (whole second).
+    let target = Utc::now() + chrono::Duration::milliseconds(2_500);
+    let target = target.with_nanosecond(0).expect("valid time");
+    let cron = format!("{} {} {} * * *", target.second(), target.minute(), target.hour());
+
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let app = TestApp::open_at(&db, AppOptions::default()).await;
+        for (id, window) in [("catchup", 60_000), ("missed", 500)] {
+            let r = app
+                .put(
+                    &format!("/v1/schedules/{id}"),
+                    json!({ "cron": cron, "workflow": id, "catchup_window_ms": window }),
+                )
+                .await;
+            r.assert_status(StatusCode::CREATED);
+            assert_eq!(ms(&r.json()["next_fire_at"]), target.timestamp_millis());
+        }
+    });
+    // "Crash" before the occurrence.
+    rt.shutdown_timeout(Duration::from_secs(5));
+    let wait = target.timestamp_millis() + 1_600 - now_ms();
+    std::thread::sleep(Duration::from_millis(u64::try_from(wait).unwrap_or(0)));
+
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let app = TestApp::open_at(&db, AppOptions::default()).await;
+        // A worker re-declaring the unchanged schedule on start must not skip it.
+        app.put(
+            "/v1/schedules/catchup",
+            json!({ "cron": cron, "workflow": "catchup", "catchup_window_ms": 60_000 }),
+        )
+        .await
+        .assert_status(StatusCode::OK);
+        let run = app
+            .eventually(Duration::from_secs(10), "the caught-up firing", || async {
+                let list = app.get("/v1/runs?schedule_id=catchup").await.json();
+                list["items"].as_array().and_then(|a| a.first().cloned())
+            })
+            .await;
+        let full = app.run(&id_of(&run)).await;
+        assert_eq!(
+            full["idempotency_key"],
+            format!("schedule:catchup:{}", target.timestamp_millis())
+        );
+        let s = app.get("/v1/schedules/catchup").await.json();
+        assert_eq!(ms(&s["last_fire_at"]), target.timestamp_millis());
+        assert_eq!(ms(&s["next_fire_at"]), target.timestamp_millis() + 86_400_000);
+
+        let missed = app
+            .eventually(Duration::from_secs(10), "the skipped firing", || async {
+                let s = app.get("/v1/schedules/missed").await.json();
+                (!s["next_fire_at"].is_null() && ms(&s["next_fire_at"]) > now_ms()).then_some(s)
+            })
+            .await;
+        assert_eq!(missed["last_fire_at"], Value::Null);
+        assert_eq!(ms(&missed["next_fire_at"]), target.timestamp_millis() + 86_400_000);
+        let list = app.get("/v1/runs?schedule_id=missed").await.json();
+        assert_eq!(list["items"], json!([]));
+        assert!(app.metrics.schedule_skips.get() >= 1);
+        // Exactly one run for the caught-up occurrence.
+        let list = app.get("/v1/runs?schedule_id=catchup").await.json();
+        assert_eq!(list["items"].as_array().expect("items").len(), 1);
+        app.engine.shutdown().await;
+    });
+}
+
+/// Retention deletes old terminal runs (with their history) on start-up and
+/// leaves active runs alone (DESIGN §4.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_purges_old_terminal_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("retention.db");
+    let opts = || AppOptions {
+        retention: Some(Duration::from_millis(500)),
+        ..AppOptions::default()
+    };
+    let app = TestApp::open_at(&db, opts()).await;
+    let active = app.start_simple("keep").await;
+    let mut finished = Vec::new();
+    for i in 0..5 {
+        let id = app.start_simple("done").await;
+        let t = app.poll_one("done").await.expect("task");
+        app.complete_step(&id, &lease_of(&t), "s", json!(i))
+            .await
+            .assert_status(StatusCode::OK);
+        app.complete_run(&id, &lease_of(&t), json!(i))
+            .await
+            .assert_status(StatusCode::OK);
+        finished.push(id);
+    }
+    app.engine.shutdown().await;
+    drop(app);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    // The first timer pass after start-up runs the retention sweep.
+    let app = TestApp::open_at(&db, opts()).await;
+    app.eventually(Duration::from_secs(5), "the retention sweep", || async {
+        (app.metrics.runs_purged.get() == 5).then_some(())
+    })
+    .await;
+    for id in &finished {
+        app.get(&format!("/v1/runs/{id}"))
+            .await
+            .assert_problem(StatusCode::NOT_FOUND, "not_found");
+        app.get(&format!("/v1/runs/{id}/events"))
+            .await
+            .assert_problem(StatusCode::NOT_FOUND, "not_found");
+    }
+    assert_eq!(app.run(&active).await["status"], "pending");
+    let conn = rusqlite::Connection::open(&db).expect("open");
+    let orphans: i64 = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM steps) + (SELECT COUNT(*) FROM events \
+             WHERE run_id NOT IN (SELECT id FROM runs))",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(orphans, 0, "steps and events are deleted with their runs");
+    assert_invariants(&db);
+    app.engine.shutdown().await;
+}
+
 /// The invariant checker used throughout the tests is not vacuous.
 #[tokio::test]
 async fn invariant_checker_detects_a_corrupted_run() {
