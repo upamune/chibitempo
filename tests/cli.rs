@@ -1912,6 +1912,11 @@ fn tokens_stay_with_their_server() {
                 ("CHIBITEMPO_AUTH_TOKEN_FILE", tf),
             ][..],
         ),
+        // A withheld token's file is not even read.
+        (
+            &["run", "list", "--address", &b][..],
+            &[("CHIBITEMPO_AUTH_TOKEN_FILE", "/nonexistent/token")][..],
+        ),
     ] {
         run_cli(args, None, env, &config).ok();
         assert_eq!(auth(&b_seen), None, "{args:?} {env:?}");

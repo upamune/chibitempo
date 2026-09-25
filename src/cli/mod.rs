@@ -963,44 +963,46 @@ pub fn connect(conn: &ConnOpts, m: &ArgMatches) -> CliResult<Client> {
             .transpose()?;
         return Client::new(&url, token, conn.command_timeout);
     }
-    // The configured token (read only if it is sent), where it came from and
-    // the URL it belongs to.
-    let (token, source, home) = match &named {
-        Some((name, env)) => {
-            let token = match (&env.token, &env.token_file) {
-                (Some(t), _) => Some(Ok(t.clone())),
-                (None, Some(p)) => Some(envconfig::read_token_file(p)),
-                (None, None) => None,
-            };
-            let home = env.url.clone().unwrap_or_else(|| DEFAULT_URL.to_owned());
-            (token, format!("the token of environment {name:?}"), home)
-        }
-        None => {
-            let token = match (&conn.token, &conn.token_file) {
-                (Some(t), _) => Some(Ok(t.trim().to_owned())),
-                (None, Some(p)) => Some(envconfig::read_token_file(p)),
-                (None, None) => None,
-            };
-            let var = if conn.token.is_some() {
-                "CHIBITEMPO_AUTH_TOKEN"
-            } else {
-                "CHIBITEMPO_AUTH_TOKEN_FILE"
-            };
-            let home = std::env::var("CHIBITEMPO_URL")
+    // The configured token (a file is read only if the token is sent), where
+    // it came from and the URL it belongs to.
+    let (inline, file, source, home) = match &named {
+        Some((name, env)) => (
+            env.token.clone(),
+            env.token_file.as_deref(),
+            format!("the token of environment {name:?}"),
+            env.url.clone().unwrap_or_else(|| DEFAULT_URL.to_owned()),
+        ),
+        None => (
+            conn.token.as_deref().map(|t| t.trim().to_owned()),
+            conn.token_file.as_deref(),
+            format!(
+                "the token from {}",
+                if conn.token.is_some() {
+                    "CHIBITEMPO_AUTH_TOKEN"
+                } else {
+                    "CHIBITEMPO_AUTH_TOKEN_FILE"
+                }
+            ),
+            std::env::var("CHIBITEMPO_URL")
                 .ok()
                 .filter(|u| !u.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_URL.to_owned());
-            (token, format!("the token from {var}"), home)
-        }
+                .unwrap_or_else(|| DEFAULT_URL.to_owned()),
+        ),
     };
-    if flag_url && token.is_some() && !same_server(&url, &home) {
+    let configured = inline.is_some() || file.is_some();
+    if flag_url && configured && !same_server(&url, &home) {
         let note = format!(
             "{source} is sent only to {home} (its own server), not to {url} given with \
              --address; pass --token-file or --token for that server"
         );
         return Ok(Client::new(&url, None, conn.command_timeout)?.with_token_note(note));
     }
-    Client::new(&url, token.transpose()?, conn.command_timeout)
+    let token = match (inline, file) {
+        (Some(t), _) => Some(t),
+        (None, Some(p)) => Some(envconfig::read_token_file(p)?),
+        (None, None) => None,
+    };
+    Client::new(&url, token, conn.command_timeout)
 }
 
 /// Client options that take a value (long names without the dashes);
