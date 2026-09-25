@@ -500,6 +500,22 @@ function highlight(pre, text) {
 }
 
 const pretty = (v) => JSON.stringify(v, null, 2) ?? 'null';
+
+/** Whether the browser can keep numbers as source text (`JSON.rawJSON`, reviver source access). */
+const LOSSLESS_JSON = typeof JSON.rawJSON === 'function' && typeof JSON.isRawJSON === 'function';
+
+/**
+ * Parses JSON from the API or an editor. Numbers a double would print
+ * differently (e.g. 64-bit ids inside user payloads, `1.0`) are kept as their
+ * exact source text where the browser supports it, so the viewer, the Format
+ * button and the copy buttons never alter them.
+ */
+function parseJson(text) {
+  if (!LOSSLESS_JSON) return JSON.parse(text);
+  return JSON.parse(text, (k, v, ctx) =>
+    (typeof v === 'number' && ctx && typeof ctx.source === 'string' && String(v) !== ctx.source ? JSON.rawJSON(ctx.source) : v));
+}
+
 const byteLen = (s) => new TextEncoder().encode(s).length;
 
 function fmtBytes(n) {
@@ -512,6 +528,7 @@ function fmtBytes(n) {
 function jsonSummary(v) {
   const size = fmtBytes(byteLen(JSON.stringify(v) ?? 'null'));
   if (v === null) return 'null';
+  if (LOSSLESS_JSON && JSON.isRawJSON(v)) return `number · ${size}`;
   if (Array.isArray(v)) return `array · ${v.length} item${v.length === 1 ? '' : 's'} · ${size}`;
   if (typeof v === 'object') { const n = Object.keys(v).length; return `object · ${n} key${n === 1 ? '' : 's'} · ${size}`; }
   return `${typeof v} · ${size}`;
@@ -641,7 +658,7 @@ async function api(method, path, { query, body } = {}) {
     if (res.status === 204) return null;
     const text = await res.text();
     let data = null;
-    if (text) { try { data = JSON.parse(text); } catch { data = null; } }
+    if (text) { try { data = parseJson(text); } catch { data = null; } }
     if (!res.ok) {
       throw new ApiError(res.status, data && typeof data === 'object' ? data : { title: res.statusText || `HTTP ${res.status}`, detail: text.slice(0, 300) });
     }
@@ -676,6 +693,8 @@ function modal({ title, body, submit = 'Save', danger = false, wide = false, ext
     form.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); }
     });
+    // An error describes the last submission; editing the form makes it stale.
+    form.addEventListener('input', () => { err.hidden = true; });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!form.checkValidity()) {
@@ -762,7 +781,7 @@ function jsonField(label, { value, hint = 'Any JSON value. Leave empty for none.
   };
   ta.addEventListener('input', validate);
   const fmt = h('button', { type: 'button', class: 'btn sm ghost', onclick: () => {
-    if (validate() && ta.value.trim()) ta.value = pretty(JSON.parse(ta.value));
+    if (validate() && ta.value.trim()) ta.value = pretty(parseJson(ta.value));
   } }, 'Format');
   const el = h('div', { class: 'field' }, h('div', { class: 'lrow' }, h('label', { for: id }, label), fmt), ta, msg);
   return { el, get raw() { const t = ta.value.trim(); return t ? new RawJson(t) : undefined; } };
@@ -846,12 +865,16 @@ function promptToken(required) {
     extra: clear,
     body: [
       h('p', { class: 'hint', style: 'margin:0;font-size:13px' }, required
-        ? ['The server rejected the request (401). Enter the bearer token the server was started with (', h('code', null, '--auth-token'), ').']
+        ? ['The server rejected the request (401). Enter the bearer token the server was started with (', h('code', { style: 'white-space:nowrap' }, '--auth-token'), ').']
         : 'Bearer token sent with every API request. It is stored in this browser only (localStorage).'),
       field('Token', input, null, { required: true }),
     ],
-    onSubmit: () => {
-      store.set(K_TOKEN, input.value.trim());
+    onSubmit: async () => {
+      const t = input.value.trim();
+      // Check the token first, so a typo is reported here rather than by the next 401.
+      const res = await fetch('/v1/stats', { headers: { Accept: 'application/json', Authorization: `Bearer ${t}` }, cache: 'no-store' }).catch(() => null);
+      if (res && res.status === 401) throw new Error('The server rejected this token.');
+      store.set(K_TOKEN, t);
       updateTokenBtn();
       return true;
     },
@@ -872,8 +895,12 @@ function setConn(err) {
     kids.push('Authentication required.', h('button', { type: 'button', class: 'btn sm', onclick: () => { authDismissed = false; promptToken(true).then((ok) => ok && refreshNow()); } }, 'Enter token'));
   } else if (err.status === 0) {
     kids.push('Cannot reach the server — retrying…');
+  } else if (err.status >= 502 && err.status <= 504) {
+    // Shutting down, or a reverse proxy in front of a server that is down.
+    kids.push(`Server unavailable (${err.status}${err.problem?.title ? ` ${err.problem.title}` : ''}) — retrying…`);
   } else {
-    kids.push(`${err.problem?.title || 'Error'}: ${err.problem?.detail || err.message}`);
+    const p = err.problem || {};
+    kids.push(p.detail && p.detail !== p.title ? `${p.title || 'Error'}: ${p.detail}` : p.title || err.message);
   }
   $conn.replaceChildren(...kids);
   $conn.hidden = false;
@@ -915,6 +942,9 @@ async function refresh(force) {
     if (view && current && view === current.view && view.onStats && st.status === 'fulfilled') view.onStats();
     const failed = [st, vw].find((r) => r.status === 'rejected');
     setConn(failed ? failed.reason : null);
+    for (const el of $main.querySelectorAll('.loading-msg')) {
+      el.textContent = vw.status === 'rejected' ? 'Not loaded yet — see the message above.' : el.dataset.text;
+    }
     if (failed && !(failed.reason instanceof ApiError)) console.warn(failed.reason);
   } finally {
     refreshing = false;
@@ -1003,6 +1033,12 @@ function pageHead(title, actions = [], { crumb, sub } = {}) {
   };
 }
 
+/**
+ * "Loading …" placeholder text. While refreshes fail it says so instead (see
+ * `refresh`); views replace or hide it once their data arrived.
+ */
+const loadingMsg = (text) => h('span', { class: 'loading-msg', 'data-text': text }, text);
+
 /** Datalist of the workflow names known from stats (input suggestions). */
 function workflowList() {
   const id = uid('dl');
@@ -1089,7 +1125,7 @@ function RunsView(q) {
   const empty = h('div', { class: 'empty', hidden: true });
   const count = h('span', { class: 'muted small', 'aria-live': 'polite' });
   const more = h('button', { type: 'button', class: 'btn', hidden: true, onclick: () => loadMore() }, 'Load more');
-  const loading = h('div', { class: 'empty' }, 'Loading runs…');
+  const loading = h('div', { class: 'empty' }, loadingMsg('Loading runs…'));
   const foot = h('div', { class: 'foot', hidden: true }, count, h('span', { style: 'margin-left:auto' }), more);
 
   const el = h('section', null, head.el,
@@ -1275,15 +1311,16 @@ function RunView(id) {
   const stepsCount = h('span', { class: 'count' });
   const childrenCard = h('div', { class: 'card', hidden: true });
   const tl = h('ol', { class: 'tl' });
-  const eventsMore = h('button', { type: 'button', class: 'btn', hidden: true, onclick: () => act(eventsMore, async () => { await loadEvents(); tickTimes(); }) }, 'Load more events');
+  const eventsMore = h('button', { type: 'button', class: 'btn', onclick: () => act(eventsMore, async () => { await loadEvents(); tickTimes(); }) }, 'Load more events');
   const eventsEmpty = h('div', { class: 'empty' }, 'No events yet.');
+  const eventsFoot = h('div', { class: 'foot', hidden: true }, eventsMore);
   const content = h('div', { hidden: true }, head.el, errSlot,
     h('div', { class: 'card' }, h('h2', null, 'Summary'), summary),
     payloads,
     h('div', { class: 'card' }, h('h2', null, 'Steps ', stepsCount), stepsBody),
     childrenCard,
-    h('div', { class: 'card' }, h('h2', null, 'History'), eventsEmpty, tl, h('div', { class: 'foot' }, eventsMore)));
-  const placeholder = h('div', { class: 'empty' }, 'Loading run…');
+    h('div', { class: 'card' }, h('h2', null, 'History'), eventsEmpty, tl, eventsFoot));
+  const placeholder = h('div', { class: 'empty' }, loadingMsg('Loading run…'));
   const el = h('section', null, placeholder, content);
 
   function setActions() {
@@ -1317,7 +1354,7 @@ function RunView(id) {
     if (r.completed_at) add('Completed', full(r.completed_at));
     else add('Updated', full(r.updated_at));
     add('Duration', durEl(r.started_at, r.completed_at));
-    if (r.status === 'pending' || r.status === 'suspended') add('Wakes', r.wake_at ? timeEl(r.wake_at) : h('span', { class: 'muted' }, 'on signal or child completion'));
+    if (r.status === 'pending' || r.status === 'suspended') add('Wakes', r.wake_at ? timeEl(r.wake_at) : awaited());
     if (r.timeout_ms != null) add('Timeout', fmtDur(r.timeout_ms), r.deadline_at && h('div', { class: 'muted small' }, 'deadline ', timeEl(r.deadline_at)));
     add(r.status === 'running' ? 'Worker' : 'Last worker', r.worker_id ? h('code', null, r.worker_id) : h('span', { class: 'muted' }, '—'));
     if (r.status === 'running') add('Lease expires', timeEl(r.lease_expires_at));
@@ -1325,6 +1362,17 @@ function RunView(id) {
     if (r.parent_run_id) add('Parent run', runLink(r.parent_run_id), r.parent_step_key && h('div', { class: 'muted small' }, 'via step ', h('code', null, r.parent_step_key)));
     if (r.schedule_id) add('Schedule', h('a', { href: `#/schedules?id=${enc(r.schedule_id)}` }, r.schedule_id), h('div', { class: 'small' }, h('a', { href: `#/runs?schedule_id=${enc(r.schedule_id)}` }, 'all runs from this schedule')));
     return rows;
+  }
+
+  /** Open signal / invoke waits without a timeout: what a timer-less suspended run waits for. */
+  const openWaits = () => lastSteps.filter((s) => s.status === 'waiting' && !s.wake_at && (s.kind === 'signal' || s.kind === 'invoke'));
+
+  function awaited() {
+    const waits = openWaits();
+    if (!waits.length) return h('span', { class: 'muted' }, 'on signal or child completion');
+    return waits.map((s) => h('div', null, s.kind === 'signal'
+      ? ['on signal ', h('code', null, s.signal)]
+      : ['after child ', runLink(s.child_run_id)]));
   }
 
   function renderPayloads() {
@@ -1365,7 +1413,10 @@ function RunView(id) {
       td('Status', h('span', null, badge(s.status), s.error && s.status !== 'completed' && h('span', { class: 'sub err ellipsis', title: s.error.message }, s.error.name))),
       h('td', { class: 'num', 'data-label': 'Attempts' }, s.kind === 'run' ? s.attempts : '—'),
       td('Details', h('span', null, stepDetailLine(s))),
-      td('Updated', s.completed_at ? h('span', null, timeEl(s.completed_at), h('span', { class: 'sub' }, 'took ', fmtDur(Date.parse(s.completed_at) - Date.parse(s.created_at)))) : timeEl(s.updated_at)));
+      // `run` steps are only recorded once they finish, so only waits have a meaningful duration.
+      td('Updated', s.completed_at && s.kind !== 'run'
+        ? h('span', null, timeEl(s.completed_at), h('span', { class: 'sub' }, 'waited ', fmtDur(Date.parse(s.completed_at) - Date.parse(s.created_at))))
+        : timeEl(s.completed_at || s.updated_at)));
     tr.addEventListener('click', (e) => { if (!e.target.closest('a,button') && !String(getSelection())) toggle.click(); });
     tr.classList.add('nav-row');
     return h('tbody', { class: 'step' }, tr, detail);
@@ -1442,7 +1493,7 @@ function RunView(id) {
     tl.append(...fresh.map((e) => eventItem(e, t0)));
     nextAfter = res.next_after;
     eventsDone = nextAfter == null;
-    eventsMore.hidden = eventsDone;
+    eventsFoot.hidden = eventsDone;
     eventsEmpty.hidden = events.length > 0;
   }
 
@@ -1467,9 +1518,9 @@ function RunView(id) {
     titleText.textContent = r.workflow;
     section('status', statusSlot, r.status, () => badge(r.status, 'lg'));
     section('err', errSlot, r.error, () => errorBox(r.error, r.status === 'cancelled'));
-    section('summary', summary, r, renderSummary);
-    section('payloads', payloads, [r.input, r.output, r.metadata, r.status], renderPayloads);
     lastSteps = steps.items;
+    section('summary', summary, [r, openWaits()], renderSummary);
+    section('payloads', payloads, [r.input, r.output, r.metadata, r.status], renderPayloads);
     if (sigs.steps !== JSON.stringify(lastSteps)) { sigs.steps = JSON.stringify(lastSteps); renderSteps(lastSteps); }
     // The children request covers every row loaded so far (up to 500), so it replaces them.
     children = kids.items;
@@ -1564,8 +1615,8 @@ function scheduleDialog(existing) {
   const timeout = durationField('Run timeout', { min: 1, value: s.timeout_ms ? durStr(s.timeout_ms) : '' });
   const catchup = durationField('Catch-up window', { value: durStr(s.catchup_window_ms ?? 864e5), hint: 'Fire once after downtime if the missed time is at most this old.' });
   const overlap = h('select', null,
-    h('option', { value: 'skip' }, 'skip — do not start while the previous run is unfinished'),
-    h('option', { value: 'allow' }, 'allow — always start a new run'));
+    h('option', { value: 'skip' }, 'skip — if the last run is unfinished'),
+    h('option', { value: 'allow' }, 'allow — always start a run'));
   overlap.value = s.overlap_policy || 'skip';
   const paused = h('input', { type: 'checkbox', checked: !!s.paused });
   return modal({
@@ -1615,7 +1666,7 @@ function SchedulesView(q) {
   const { table: tbl } = table('Schedules', cols, 'schedules');
   const tbody = h('tbody');
   tbl.append(tbody);
-  const empty = h('div', { class: 'empty' }, 'Loading schedules…');
+  const empty = h('div', { class: 'empty' }, loadingMsg('Loading schedules…'));
   const el = h('section', null, head.el, h('div', { class: 'card' }, h('div', { class: 'tw' }, tbl), empty));
   tbl.hidden = true;
 
@@ -1684,7 +1735,7 @@ function WorkersView() {
   const { table: tbl } = table('Workers', cols, 'workers');
   const tbody = h('tbody');
   tbl.append(tbody);
-  const empty = h('div', { class: 'empty' }, 'Loading workers…');
+  const empty = h('div', { class: 'empty' }, loadingMsg('Loading workers…'));
   const note = h('p', { class: 'muted small' }, 'Workers are tracked in memory and listed while they polled or heartbeated within the last 5 minutes.');
   const el = h('section', null, head.el, h('div', { class: 'card' }, h('div', { class: 'tw' }, tbl), empty), note);
   tbl.hidden = true;
