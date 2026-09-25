@@ -675,8 +675,14 @@ cannot drift from the handlers.
   arrive within 15 s of the connection becoming ready for one (this also
   closes idle keep-alive connections; handler time, e.g. long-polls, does not
   count), a request body may not stall for more than 30 s between chunks, and
-  at most `--max-connections` (default 256) connections are served at once;
-  further ones wait in the listen backlog. Shutdown stops accepting, drains
+  at most `--max-connections` (default 256) connections are served at once.
+  One connection accepted beyond that waits for a slot (the rest wait in the
+  listen backlog); while one waits, every response is sent with
+  `Connection: close`, so slots pass to waiting clients as requests finish
+  instead of staying with keep-alive connections until they idle out. Idle
+  keep-alive connections are deliberately not closed to make room: that
+  races with the client reusing them and fails requests that are not safe
+  to retry. Shutdown stops accepting, closes idle connections, drains
   in-flight requests for up to 10 s, then closes the engine.
 * **Connections and file descriptors** (operator notes). An open connection
   costs a task, hyper's buffers and a file descriptor, plus kernel socket
@@ -685,10 +691,9 @@ cannot drift from the handlers.
   run: the SDK multiplexes all awaited runs of a `Client` onto a few
   `wait_runs` requests, and a worker needs roughly one connection per
   concurrently executing run plus its polls and heartbeats. The default of
-  256 serves several busy workers and clients on a small host; when the
-  limit is reached, new connections queue in the backlog (and requests on
-  them wait), so size it for the sum of all workers' concurrency plus a
-  margin. At startup the server raises its soft `RLIMIT_NOFILE` to the hard
+  256 serves several busy workers and clients on a small host. At the limit
+  nothing fails, but clients reconnect for almost every request, so size it
+  for the sum of all workers' concurrency plus a margin. At startup the server raises its soft `RLIMIT_NOFILE` to the hard
   limit (Linux; the effective limit is logged at debug level) and lowers
   `--max-connections` to the soft limit minus 64 (descriptors for SQLite,
   the listener and the runtime), with a warning if it had to. Under
@@ -719,9 +724,29 @@ cannot drift from the handlers.
     `client.getHandle(runId)`, `client.runs.{get,list,iterate,cancel,retry,signal,wait,steps,events,delete}`,
     `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`,
     `client.workers()`, `client.stats()`, and `client.api` (the raw generated SDK).
-  * `RunHandle<Out>`: `id`, `result({timeout?})` (loops `waitRun`, throws
-    `RunFailedError` / `RunCancelledError`), `describe()`, `cancel(reason?)`,
-    `retry()`, `signal(name, payload?)`.
+  * `new Client()` without `token` uses `CHIBITEMPO_AUTH_TOKEN`, then the
+    contents of the file named by `CHIBITEMPO_AUTH_TOKEN_FILE` (trimmed; an
+    unreadable or empty file is an error), e.g. a systemd credential.
+  * `RunHandle<Out>`: `id`, `result({timeout?, signal?})` (throws
+    `RunFailedError` / `RunCancelledError`, `WaitTimeoutError`, the signal's
+    reason, `ApiError` 404 for a run that does not exist), `describe()`,
+    `cancel(reason?)`, `retry()`, `signal(name, payload?)`.
+  * All pending `result()` calls of a `Client` share its run waiter, which
+    multiplexes them onto `waitRuns` long-polls (60 s, at most 1000 ids
+    each): the ids awaited in one tick go out in one request; ids awaited
+    while requests are in flight go into an additional request (in-flight
+    requests are not aborted for them) as long as fewer than
+    `ceil(awaited runs / 1000) + 2` are in flight; beyond that the smallest
+    request is aborted after 100 ms and re-sent together with them. When a
+    request returns, its terminal runs settle their waiters, missing ids
+    reject theirs with the same `ApiError` 404 `waitRun` produced, and the
+    rest is re-sent with whatever was awaited meanwhile. A waiter that times
+    out or is aborted is removed at once; a request left without waiters is
+    aborted, and no timer outlives the last waiter. Transient failures and
+    early answers (a server shutting down) back off exponentially; a 413
+    halves the ids per request; any other error status rejects the waiters
+    of that request; a 404 / 405 (a server without `waitRuns`) switches the
+    client to per-run `waitRun` loops.
   * `defineWorkflow<In, Out>({ name, queue?, concurrency?, retry?, timeout?, schedules?, run })`
     returns a typed workflow definition usable by `client.start` and `ctx.invoke`.
   * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, workerId?, logger?, handleSignals? })`
@@ -733,8 +758,11 @@ cannot drift from the handlers.
     reserved by polls in flight. Polls are aborted only on shutdown. One heartbeat
     loop every `leaseMs / 3` for all active leases; graceful shutdown on
     SIGINT/SIGTERM (stop polling, wait up to `shutdownGraceMs` for runs, then
-    abort their `AbortSignal`s and `releaseRun` whatever is left); upserts
-    declared schedules on start.
+    abort their `AbortSignal`s and `releaseRun` whatever is left; finally,
+    with the polls aborted, `deregisterWorker` with a 2 s timeout, best
+    effort, logging released runs at info); upserts declared schedules on
+    start. `workerId` must be unique per process (the default
+    `<hostname>:<pid>:<random>` is).
   * `WorkflowContext`: `runId`, `workflow`, `attempt`, `signal` (AbortSignal
     fired on cancellation / lost lease / shutdown), `log`,
     `step(key, fn)` / `step(key, opts, fn)` (fn receives `{attempt, signal, runId, stepKey, idempotencyKey}`),

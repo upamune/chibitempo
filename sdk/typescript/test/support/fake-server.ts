@@ -87,7 +87,9 @@ export type Fault =
   /** HTTP 503 without processing. */
   | 503
   /** HTTP 500 without processing. */
-  | 500;
+  | 500
+  /** HTTP 405 without processing (a server that predates the operation). */
+  | 405;
 
 class HttpError extends Error {
   constructor(
@@ -123,6 +125,10 @@ export class FakeServer {
   responseLatencyMs = 0;
   /** Request bodies larger than this are rejected with `413 payload_too_large` (like `--max-body-bytes`). */
   maxBodyBytes = Number.POSITIVE_INFINITY;
+  /** Requests being handled right now, per operation. */
+  readonly active = new Map<string, number>();
+  /** The most requests of one operation handled at the same time. */
+  readonly maxActive = new Map<string, number>();
   private readonly faults: Array<{ op: string; fault: Fault; remaining: number }> = [];
   private readonly listeners = new Set<() => void>();
   private seq = 0;
@@ -274,7 +280,13 @@ export class FakeServer {
     if (fault === 503 || fault === 500) {
       return problem(fault, fault === 503 ? 'unavailable' : 'internal', 'injected fault');
     }
+    if (fault === 405) {
+      return problem(405, 'method_not_allowed', `method ${request.method} is not allowed on this endpoint`);
+    }
     this.reap();
+    const active = (this.active.get(route.op) ?? 0) + 1;
+    this.active.set(route.op, active);
+    this.maxActive.set(route.op, Math.max(active, this.maxActive.get(route.op) ?? 0));
     try {
       const result = await route.handler(body ?? {}, url.searchParams, request.signal);
       if (this.responseLatencyMs > 0) {
@@ -295,6 +307,8 @@ export class FakeServer {
         return problem(err.status, err.code, err.message, err.runId);
       }
       throw err;
+    } finally {
+      this.active.set(route.op, (this.active.get(route.op) ?? 1) - 1);
     }
   }
 
@@ -320,6 +334,9 @@ export class FakeServer {
     if (a === 'runs' && id === undefined) {
       if (method === 'POST') return { op: 'startRun', handler: (body) => this.opStartRun(body) };
       if (method === 'GET') return { op: 'listRuns', handler: (_, q) => this.opListRuns(q) };
+    }
+    if (a === 'runs' && id === 'wait' && b === undefined && method === 'POST') {
+      return { op: 'waitRuns', handler: (body, _, s) => this.opWaitRuns(body, s) };
     }
     if (a === 'runs' && id !== undefined) {
       const runId = id;
@@ -356,6 +373,9 @@ export class FakeServer {
     }
     if (a === 'worker' && id === 'poll') return { op: 'pollTasks', handler: (body, _, s) => this.opPoll(body, s) };
     if (a === 'worker' && id === 'heartbeat') return { op: 'heartbeat', handler: (body) => this.opHeartbeat(body) };
+    if (a === 'worker' && id === 'deregister') {
+      return { op: 'deregisterWorker', handler: (body) => this.opDeregister(body) };
+    }
     if (a === 'schedules' && id === undefined) {
       return { op: 'listSchedules', handler: () => ok({ items: [...this.schedules.values()] }) };
     }
@@ -550,6 +570,42 @@ export class FakeServer {
     }
   }
 
+  private async opWaitRuns(
+    body: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<{ status: number; body: unknown }> {
+    const ids = body['run_ids'];
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 1_000) {
+      throw new HttpError(400, 'invalid_request', 'run_ids must list 1-1000 runs');
+    }
+    const timeout = (body['timeout_ms'] as number | undefined) ?? 30_000;
+    if (timeout < 0 || timeout > 60_000) {
+      throw new HttpError(400, 'invalid_request', 'timeout_ms must be between 0 and 60000');
+    }
+    const unique = [...new Set(ids as string[])];
+    const deadline = Date.now() + timeout;
+    for (;;) {
+      this.reap();
+      const runs: Run[] = [];
+      const missing: string[] = [];
+      for (const id of unique) {
+        const run = this.runs.get(id);
+        if (run === undefined) {
+          missing.push(id);
+        } else if (TERMINAL.has(run.status)) {
+          runs.push(this.toRun(run));
+        }
+      }
+      if (runs.length > 0 || missing.length > 0 || Date.now() >= deadline || this.closed) {
+        return ok({ runs, missing });
+      }
+      await this.waitForChange(Math.min(25, deadline - Date.now()), signal);
+      if (signal.aborted) {
+        throw signal.reason;
+      }
+    }
+  }
+
   // ----- worker operations ---------------------------------------------------
 
   private async opPoll(body: Record<string, unknown>, signal: AbortSignal): Promise<{ status: number; body: unknown }> {
@@ -651,6 +707,29 @@ export class FakeServer {
         return { run_id: l.run_id, ok: false, lease_expires_at: null, run_status: run?.status ?? null };
       }),
     });
+  }
+
+  private opDeregister(body: Record<string, unknown>): { status: number; body: unknown } {
+    const workerId = body['worker_id'] as string;
+    this.workers.delete(workerId);
+    const released: string[] = [];
+    const now = Date.now();
+    for (const run of this.runs.values()) {
+      if (run.status === 'running' && run.worker_id === workerId) {
+        Object.assign(run, {
+          status: 'pending',
+          wake_at: now,
+          wake_pending: false,
+          lease_id: null,
+          lease_ms: null,
+          lease_expires_at: null,
+          updated_at: now,
+        });
+        released.push(run.id);
+      }
+    }
+    this.notify();
+    return ok({ released });
   }
 
   private opCompleteStep(runId: string, body: Record<string, unknown>): { status: number; body: unknown } {

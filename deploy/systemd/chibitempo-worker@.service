@@ -29,11 +29,11 @@ Environment=CHIBITEMPO_URL=http://127.0.0.1:7777
 Environment=NODE_ENV=production
 # Auth token: put it in /etc/chibitempo/auth-token (mode 0600, root) and
 # uncomment the next two lines. systemd hands the file to the service as a
-# credential; the SDK reads CHIBITEMPO_AUTH_TOKEN, which is set only inside the
-# process (not in the unit, where `systemctl show` would reveal it).
+# credential (readable only by the service, under $CREDENTIALS_DIRECTORY = %d)
+# and the SDK reads the token from the file CHIBITEMPO_AUTH_TOKEN_FILE names,
+# so the token itself appears neither in the unit nor in the environment.
 #LoadCredential=auth-token:/etc/chibitempo/auth-token
-#ExecStart=
-#ExecStart=/bin/sh -c 'CHIBITEMPO_AUTH_TOKEN="$(cat "$CREDENTIALS_DIRECTORY/auth-token")" exec /usr/bin/env node --enable-source-maps worker.js'
+#Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
 ExecStart=/usr/bin/env node --enable-source-maps worker.js
 Restart=always
 RestartSec=2s

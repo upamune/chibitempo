@@ -29,7 +29,12 @@ export interface WorkerOptions {
   pollWaitMs?: number;
   /** On shutdown, how long to wait for executing runs before releasing them. Default `30000`. */
   shutdownGraceMs?: number;
-  /** Stable worker identifier. Default `<hostname>:<pid>:<random>`. */
+  /**
+   * Worker identifier reported to the server. Default
+   * `<hostname>:<pid>:<random>`. Must be unique per worker process: on
+   * shutdown the worker deregisters, which releases every run still leased
+   * to this id.
+   */
   workerId?: string;
   /** Logger for worker messages and `ctx.log`. Default: console. */
   logger?: Logger;
@@ -56,6 +61,8 @@ const MAX_TASKS_PER_POLL = 100;
 const POLL_TIMEOUT_MARGIN_MS = 15_000;
 /** Heartbeat requests get at least this long (or one heartbeat interval, if shorter). */
 const MIN_HEARTBEAT_TIMEOUT_MS = 1_000;
+/** Shutdown waits at most this long for the server to acknowledge the deregistration. */
+const DEREGISTER_TIMEOUT_MS = 2_000;
 
 /** A poll request in flight and the worker capacity it reserves. */
 interface InflightPoll {
@@ -203,6 +210,7 @@ export class Worker {
       await this.drain();
       this.heartbeatController.abort();
       await heartbeats;
+      await this.deregister();
       this.removeSignalHandlers?.();
       this.state = 'stopped';
       this.logger.info('worker stopped', { worker_id: this.workerId });
@@ -630,6 +638,27 @@ export class Worker {
       this.logger.warn('releasing runs that did not finish in time', { runs: remaining.map((e) => e.runId) });
       await Promise.all(remaining.map((e) => e.shutdown()));
       this.executions.clear();
+    }
+  }
+
+  /**
+   * Last step of shutdown, after the known runs were released and the polls
+   * aborted: tells the server this worker is gone, so that runs it leased
+   * to an aborted poll (whose response never arrived) become claimable now
+   * instead of when their leases expire. Best effort: an unreachable (or
+   * older) server leaves them to lease expiry.
+   */
+  private async deregister(): Promise<void> {
+    try {
+      const response = await this.transport.call(
+        (signal) => this.client.api.deregisterWorker({ body: { worker_id: this.workerId }, signal }),
+        { timeoutMs: DEREGISTER_TIMEOUT_MS },
+      );
+      if (response.released.length > 0) {
+        this.logger.info('released runs leased to aborted polls', { runs: response.released });
+      }
+    } catch (err) {
+      this.logger.debug('deregistering the worker failed', { error: err });
     }
   }
 

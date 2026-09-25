@@ -190,6 +190,42 @@ describe('graceful shutdown', () => {
     await expect(handle.result()).resolves.toBe('finished');
   });
 
+  it('deregisters last, releasing runs leased to a poll it aborted', async () => {
+    const wf = defineWorkflow({ name: 'late', run: () => 'done' });
+    const worker = h.startWorker([wf], { pollWaitMs: 5_000, leaseMs: 60_000 });
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 0);
+    // The poll's response spends a while on the wire; shutdown aborts the
+    // poll before it arrives, so the server keeps the run leased.
+    h.server.responseLatencyMs = 300;
+    const run = h.server.startRun('late');
+    await h.server.until(() => h.server.run(run.id).status === 'running');
+    await worker.shutdown();
+    h.server.responseLatencyMs = 0;
+    expect(h.server.abortedRequests).toContain('/v1/worker/poll');
+    expect(h.server.calls.at(-1)).toMatchObject({ op: 'deregisterWorker', body: { worker_id: worker.workerId } });
+    expect(h.server.callsOf('deregisterWorker')).toHaveLength(1);
+    expect(h.server.run(run.id)).toMatchObject({ status: 'pending', lease_id: null, worker_id: worker.workerId });
+    expect(h.logs).toContainEqual({
+      level: 'info',
+      message: 'released runs leased to aborted polls',
+      fields: { runs: [run.id] },
+    });
+    // Another worker gets the run right away, not after its 60 s lease.
+    h.startWorker([wf]);
+    await expect(h.client.getHandle(run.id).result({ timeout: 2_000 })).resolves.toBe('done');
+  });
+
+  it('finishes shutting down when deregistering fails', async () => {
+    const wf = defineWorkflow({ name: 'offline', run: () => 1 });
+    const worker = h.startWorker([wf]);
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 0);
+    h.server.inject('deregisterWorker', 'network');
+    await worker.shutdown();
+    expect(h.server.callsOf('deregisterWorker')).toHaveLength(1);
+    expect(h.logs.some((l) => l.level === 'debug' && l.message === 'deregistering the worker failed')).toBe(true);
+    expect(h.logs.at(-1)?.message).toBe('worker stopped');
+  });
+
   it('can be shut down before it was started', async () => {
     const worker = new Worker({ client: h.client, workflows: [defineWorkflow({ name: 'x', run: () => 1 })] });
     await worker.shutdown();

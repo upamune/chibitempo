@@ -41,6 +41,27 @@ export type CompleteStepRequest = {
 };
 
 /**
+ * Request body of `deregisterWorker`.
+ */
+export type DeregisterWorkerRequest = {
+    /**
+     * The worker that is going away (as sent in its polls).
+     */
+    worker_id: string;
+};
+
+/**
+ * Response of `deregisterWorker`.
+ */
+export type DeregisterWorkerResponse = {
+    /**
+     * Ids of the runs that were still leased to the worker and are claimable
+     * again.
+     */
+    released: Array<string>;
+};
+
+/**
  * Machine readable error code of a [`Problem`].
  */
 export type ErrorCode = 'invalid_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'method_not_allowed' | 'lease_lost' | 'invalid_state' | 'step_conflict' | 'idempotency_conflict' | 'payload_too_large' | 'internal' | 'unavailable';
@@ -716,6 +737,37 @@ export type UpsertScheduleRequest = {
 };
 
 /**
+ * Request body of `waitRuns`.
+ */
+export type WaitRunsRequest = {
+    /**
+     * Runs to wait for (1-1000 ids of 1-128 characters without control
+     * characters; duplicates are ignored).
+     */
+    run_ids: Array<string>;
+    /**
+     * Maximum time to wait for one of the runs to reach a terminal state
+     * (0-60000, default 30000).
+     */
+    timeout_ms?: number | null;
+};
+
+/**
+ * Response of `waitRuns`.
+ */
+export type WaitRunsResponse = {
+    /**
+     * Listed runs that are terminal, with their output / error. Empty when
+     * the wait timed out (or the server is shutting down).
+     */
+    runs: Array<Run>;
+    /**
+     * Listed ids of runs that do not exist (never did, or were deleted).
+     */
+    missing: Array<string>;
+};
+
+/**
  * Request body of `waitSignalStep`.
  */
 export type WaitSignalStepRequest = {
@@ -1328,6 +1380,51 @@ export type WaitRunResponses = {
 
 export type WaitRunResult = WaitRunResponses[keyof WaitRunResponses];
 
+export type WaitRunsData = {
+    body: WaitRunsRequest;
+    path?: never;
+    query?: never;
+    url: '/v1/runs/wait';
+};
+
+export type WaitRunsErrors = {
+    /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
+     * Unauthorized
+     */
+    401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
+};
+
+export type WaitRunsError = WaitRunsErrors[keyof WaitRunsErrors];
+
+export type WaitRunsResponses = {
+    /**
+     * The terminal and the missing runs among `run_ids` (both empty if the wait timed out)
+     */
+    200: WaitRunsResponse;
+};
+
+export type WaitRunsResult = WaitRunsResponses[keyof WaitRunsResponses];
+
 export type ListSchedulesData = {
     body?: never;
     path?: never;
@@ -1758,6 +1855,51 @@ export type HeartbeatResponses = {
 };
 
 export type HeartbeatResult = HeartbeatResponses[keyof HeartbeatResponses];
+
+export type DeregisterWorkerData = {
+    body: DeregisterWorkerRequest;
+    path?: never;
+    query?: never;
+    url: '/v1/worker/deregister';
+};
+
+export type DeregisterWorkerErrors = {
+    /**
+     * Invalid request
+     */
+    400: Problem;
+    /**
+     * Unauthorized
+     */
+    401: Problem;
+    /**
+     * Forbidden
+     */
+    403: Problem;
+    /**
+     * Payload too large
+     */
+    413: Problem;
+    /**
+     * Internal error
+     */
+    500: Problem;
+    /**
+     * Service unavailable
+     */
+    503: Problem;
+};
+
+export type DeregisterWorkerError = DeregisterWorkerErrors[keyof DeregisterWorkerErrors];
+
+export type DeregisterWorkerResponses = {
+    /**
+     * The runs that were released
+     */
+    200: DeregisterWorkerResponse;
+};
+
+export type DeregisterWorkerResult = DeregisterWorkerResponses[keyof DeregisterWorkerResponses];
 
 export type CompleteStepData = {
     body: CompleteStepRequest;

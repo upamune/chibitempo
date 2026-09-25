@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ChibitempoApi, createClient, createConfig } from '../../src/api.js';
 import {
@@ -11,7 +14,7 @@ import {
   RunFailedError,
   WaitTimeoutError,
 } from '../../src/index.js';
-import { createHarness, type Harness } from '../support/harness.js';
+import { createHarness, delay, type Harness } from '../support/harness.js';
 
 let h: Harness;
 
@@ -132,7 +135,7 @@ describe('RunHandle.result', () => {
 
   it('honours the timeout while the server is unreachable', async () => {
     const handle = await h.client.start('x');
-    h.server.inject('waitRun', 'network', 1_000);
+    h.server.inject('waitRuns', 'network', 1_000);
     const started = Date.now();
     const err = await handle.result({ timeout: 300 }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(WaitTimeoutError);
@@ -142,8 +145,8 @@ describe('RunHandle.result', () => {
 
   it('keeps waiting through transient errors', async () => {
     const run = h.server.startRun('x');
-    h.server.inject('waitRun', 'network');
-    h.server.inject('waitRun', 503);
+    h.server.inject('waitRuns', 'network');
+    h.server.inject('waitRuns', 503);
     setTimeout(() => Object.assign(run, { status: 'completed', output: 5 }), 50);
     await expect(h.client.getHandle(run.id).result()).resolves.toBe(5);
   });
@@ -159,6 +162,189 @@ describe('RunHandle.result', () => {
     const run = h.server.startRun('x', null, { status: 'failed', error: { name: 'E', message: 'm' } });
     const retried = await h.client.getHandle(run.id).retry();
     expect(retried.status).toBe('pending');
+  });
+});
+
+describe('RunHandle.result: shared waits', () => {
+  const idle = { runs: 0, waiters: 0, unsent: 0, requests: 0, timers: 0 };
+  const sentIds = (call: { body?: Record<string, unknown> | undefined } | undefined) =>
+    (call?.body?.['run_ids'] as string[] | undefined) ?? [];
+
+  it('waits for many runs with a few waitRuns requests', async () => {
+    const runs = Array.from({ length: 50 }, () => h.server.startRun('x'));
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    await h.server.until(() => h.server.callsOf('waitRuns').length > 0);
+    runs.forEach((r, i) => {
+      Object.assign(r, { status: 'completed', output: i });
+    });
+    await expect(results).resolves.toEqual(runs.map((_, i) => i));
+    expect(h.server.callsOf('waitRun')).toHaveLength(0);
+    expect(h.server.callsOf('waitRuns')).toHaveLength(1);
+    expect(sentIds(h.server.callsOf('waitRuns')[0])).toHaveLength(50);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('splits more than 1000 runs over a bounded number of requests', async () => {
+    const runs = Array.from({ length: 2_500 }, () => h.server.startRun('x'));
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    await h.server.until(() => h.server.callsOf('waitRuns').length === 3);
+    // They finish in waves; the rest is watched again after every answer.
+    for (let i = 0; i < runs.length; i++) {
+      Object.assign(runs[i] as object, { status: 'completed', output: i });
+      if (i % 400 === 399) {
+        await delay(30);
+      }
+    }
+    const outputs = await results;
+    expect(outputs).toEqual(runs.map((_, i) => i));
+    for (const call of h.server.callsOf('waitRuns')) {
+      expect(sentIds(call).length).toBeLessThanOrEqual(1_000);
+    }
+    expect(h.server.maxActive.get('waitRuns')).toBeLessThanOrEqual(Math.ceil(2_500 / 1_000) + 2);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('watches runs awaited later with an additional request instead of aborting', async () => {
+    const a = h.server.startRun('x');
+    const first = h.client.getHandle(a.id).result();
+    await h.server.until(() => h.server.callsOf('waitRuns').length === 1);
+    const b = h.server.startRun('x');
+    const second = h.client.getHandle(b.id).result();
+    await h.server.until(() => h.server.callsOf('waitRuns').length === 2);
+    expect(sentIds(h.server.callsOf('waitRuns')[1])).toEqual([b.id]);
+    expect(h.server.abortedRequests).toEqual([]);
+    Object.assign(b, { status: 'completed', output: 'b' });
+    await expect(second).resolves.toBe('b');
+    Object.assign(a, { status: 'completed', output: 'a' });
+    await expect(first).resolves.toBe('a');
+    expect(h.server.abortedRequests).toEqual([]);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('merges requests when too many are in flight', async () => {
+    const runs = [];
+    const results = [];
+    // One request each, up to ceil(runs / 1000) + 2 = 3 in flight.
+    for (let i = 0; i < 3; i++) {
+      const run = h.server.startRun('x');
+      runs.push(run);
+      results.push(h.client.getHandle(run.id).result());
+      await h.server.until(() => h.server.callsOf('waitRuns').length === i + 1);
+    }
+    const late = h.server.startRun('x');
+    const lateResult = h.client.getHandle(late.id).result();
+    await h.server.until(() => h.server.callsOf('waitRuns').length === 4);
+    // The smallest request was re-sent together with the new run.
+    expect(h.server.abortedRequests).toEqual(['/v1/runs/wait']);
+    expect(sentIds(h.server.callsOf('waitRuns')[3])).toHaveLength(2);
+    expect(sentIds(h.server.callsOf('waitRuns')[3])).toContain(late.id);
+    Object.assign(late, { status: 'completed', output: 'late' });
+    await expect(lateResult).resolves.toBe('late');
+    for (const run of runs) {
+      Object.assign(run, { status: 'completed', output: run.id });
+    }
+    await expect(Promise.all(results)).resolves.toEqual(runs.map((r) => r.id));
+    expect(h.server.maxActive.get('waitRuns')).toBeLessThanOrEqual(4);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('stops waiting for one run without disturbing the others', async () => {
+    const a = h.server.startRun('x');
+    const b = h.server.startRun('x');
+    const controller = new AbortController();
+    const aborted = h.client.getHandle(a.id).result({ signal: controller.signal });
+    const timedOut = h.client.getHandle(a.id).result({ timeout: 50 });
+    const waiting = h.client.getHandle(b.id).result();
+    await expect(timedOut).rejects.toBeInstanceOf(WaitTimeoutError);
+    controller.abort(new Error('not interested'));
+    await expect(aborted).rejects.toThrow('not interested');
+    expect(h.client.runWaiter.stats()).toMatchObject({ runs: 1, waiters: 1 });
+    Object.assign(b, { status: 'completed', output: 'b' });
+    await expect(waiting).resolves.toBe('b');
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('aborts a request once nobody waits for its runs', async () => {
+    const run = h.server.startRun('x');
+    await expect(h.client.getHandle(run.id).result({ timeout: 50 })).rejects.toBeInstanceOf(WaitTimeoutError);
+    await h.server.until(() => h.server.abortedRequests.includes('/v1/runs/wait'));
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+    // An already aborted signal does not send anything.
+    const calls = h.server.callsOf('waitRuns').length;
+    const err = await h.client
+      .getHandle(run.id)
+      .result({ signal: AbortSignal.abort(new Error('never mind')) })
+      .catch((e: unknown) => e);
+    expect(err).toEqual(new Error('never mind'));
+    await delay(10);
+    expect(h.server.callsOf('waitRuns')).toHaveLength(calls);
+  });
+
+  it('rejects missing runs like waitRun did, without affecting the others', async () => {
+    const run = h.server.startRun('x');
+    const missing = h.client
+      .getHandle('run-missing')
+      .result()
+      .catch((e: unknown) => e);
+    const invalid = h.client
+      .getHandle('')
+      .result()
+      .catch((e: unknown) => e);
+    const found = h.client.getHandle(run.id).result();
+    const err = await missing;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(isApiError(err, 'not_found')).toBe(true);
+    expect((err as ApiError).status).toBe(404);
+    expect((err as ApiError).problem?.detail).toBe('run run-missing not found');
+    expect(await invalid).toMatchObject({ status: 404, code: 'not_found' });
+    for (const call of h.server.callsOf('waitRuns')) {
+      expect(sentIds(call)).not.toContain('');
+    }
+    Object.assign(run, { status: 'completed', output: 1 });
+    await expect(found).resolves.toBe(1);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('keeps every waiter through a server restart', async () => {
+    const runs = Array.from({ length: 3 }, () => h.server.startRun('x'));
+    h.server.inject('waitRuns', 'network', 2);
+    h.server.inject('waitRuns', 503);
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    await h.server.until(() => h.server.callsOf('waitRuns').length >= 4);
+    runs.forEach((r, i) => {
+      Object.assign(r, { status: 'completed', output: i });
+    });
+    await expect(results).resolves.toEqual([0, 1, 2]);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('splits requests the server finds too large', async () => {
+    h.server.maxBodyBytes = 2_000;
+    const runs = Array.from({ length: 300 }, () => h.server.startRun('x'));
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    await h.server.until(() => h.server.callsOf('waitRuns').length >= 3);
+    expect(sentIds(h.server.callsOf('waitRuns')[0])).toHaveLength(300);
+    expect(sentIds(h.server.callsOf('waitRuns')[1])).toHaveLength(150);
+    runs.forEach((r, i) => {
+      Object.assign(r, { status: 'completed', output: i });
+    });
+    await expect(results).resolves.toEqual(runs.map((_, i) => i));
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('falls back to waitRun against servers without waitRuns', async () => {
+    h.server.inject('waitRuns', 405);
+    const a = h.server.startRun('x');
+    const b = h.server.startRun('x');
+    const results = Promise.all([h.client.getHandle(a.id).result(), h.client.getHandle(b.id).result()]);
+    await h.server.until(() => h.server.callsOf('waitRun').length === 2);
+    Object.assign(a, { status: 'completed', output: 'a' });
+    Object.assign(b, { status: 'failed', error: { name: 'E', message: 'm' } });
+    const settled = await Promise.allSettled([results, h.client.getHandle(a.id).result()]);
+    expect(settled[0]).toMatchObject({ status: 'rejected', reason: expect.any(RunFailedError) });
+    expect(settled[1]).toEqual({ status: 'fulfilled', value: 'a' });
+    expect(h.server.callsOf('waitRuns')).toHaveLength(1);
+    await expect(h.client.getHandle('run-missing').result()).rejects.toMatchObject({ status: 404 });
   });
 });
 
@@ -247,6 +433,56 @@ describe('transport', () => {
     expect(seen[0]?.url).toBe('http://example.test/v1/workers');
     expect(seen[0]?.headers.get('authorization')).toBe('Bearer secret');
     expect(seen[0]?.headers.get('x-trace')).toBe('abc');
+  });
+
+  it('reads the token from CHIBITEMPO_AUTH_TOKEN_FILE', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chibitempo-token-'));
+    const saved = {
+      token: process.env['CHIBITEMPO_AUTH_TOKEN'],
+      file: process.env['CHIBITEMPO_AUTH_TOKEN_FILE'],
+    };
+    const restore = (name: string, value: string | undefined): void => {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    };
+    /** The `Authorization` header a client created with `options` sends. */
+    const authorization = async (options: { token?: string } = {}): Promise<string | null> => {
+      let header: string | null = null;
+      await new Client({
+        ...options,
+        baseUrl: 'http://example.test',
+        fetch: async (input, init) => {
+          header = (input instanceof Request ? input : new Request(input, init)).headers.get('authorization');
+          return new Response(JSON.stringify({ items: [] }), { headers: { 'content-type': 'application/json' } });
+        },
+      }).workers();
+      return header;
+    };
+    try {
+      const file = join(dir, 'token');
+      writeFileSync(file, '  file-secret\n');
+      delete process.env['CHIBITEMPO_AUTH_TOKEN'];
+      process.env['CHIBITEMPO_AUTH_TOKEN_FILE'] = file;
+      expect(await authorization()).toBe('Bearer file-secret');
+      // CHIBITEMPO_AUTH_TOKEN and the token option take precedence.
+      process.env['CHIBITEMPO_AUTH_TOKEN'] = 'env-secret';
+      expect(await authorization()).toBe('Bearer env-secret');
+      expect(await authorization({ token: 'explicit' })).toBe('Bearer explicit');
+      delete process.env['CHIBITEMPO_AUTH_TOKEN'];
+      process.env['CHIBITEMPO_AUTH_TOKEN_FILE'] = join(dir, 'missing');
+      expect(() => new Client({ token: 'explicit' })).not.toThrow();
+      expect(() => new Client()).toThrow(/cannot read the auth token from CHIBITEMPO_AUTH_TOKEN_FILE \(.*missing\)/);
+      writeFileSync(file, ' \n');
+      process.env['CHIBITEMPO_AUTH_TOKEN_FILE'] = file;
+      expect(() => new Client()).toThrow(/is empty/);
+    } finally {
+      restore('CHIBITEMPO_AUTH_TOKEN', saved.token);
+      restore('CHIBITEMPO_AUTH_TOKEN_FILE', saved.file);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('rejects invalid server URLs up front', () => {
