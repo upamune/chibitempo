@@ -799,7 +799,8 @@ async fn dropped_poll_releases_claimed_runs() {
         .expect("valid");
     // Poll the claim once (which starts it) and drop it immediately, like a
     // request whose client disconnected.
-    let claim = h.engine.inner.claim_detached(Arc::new(spec));
+    let since = h.engine.inner.departures.current();
+    let claim = h.engine.inner.claim_detached(Arc::new(spec), since);
     let _ = tokio::time::timeout(Duration::ZERO, claim).await;
 
     let mut released = false;
@@ -1869,6 +1870,391 @@ async fn wait_run_returns_when_the_run_finishes() {
     );
 }
 
+// ----- wait_runs --------------------------------------------------------------
+
+fn wait_req(ids: &[&str], timeout_ms: u64) -> WaitRunsRequest {
+    WaitRunsRequest {
+        run_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        timeout_ms: Some(timeout_ms),
+    }
+}
+
+fn ids_of(runs: &[Run]) -> Vec<&str> {
+    runs.iter().map(|r| r.summary.id.as_str()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_runs_returns_finished_and_missing_runs() {
+    let h = system().await;
+    let a = h.start("wf").await.summary.id;
+    let b = h.start("wf").await.summary.id;
+
+    // Nothing finished: an immediate answer with timeout 0, empty.
+    let now = h
+        .engine
+        .wait_runs(wait_req(&[&a, &b, &a], 0))
+        .await
+        .expect("wait");
+    assert!(now.runs.is_empty() && now.missing.is_empty());
+
+    // A missing run is reported at once, even with a long timeout.
+    let started = std::time::Instant::now();
+    let missing = h
+        .engine
+        .wait_runs(wait_req(&[&a, "no-such-run", "no-such-run"], 10_000))
+        .await
+        .expect("wait");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(missing.runs.is_empty());
+    assert_eq!(missing.missing, vec!["no-such-run"]);
+
+    // A waiter is woken by the first of its runs to finish, with its output.
+    let engine = h.engine.clone();
+    let (wa, wb) = (a.clone(), b.clone());
+    let waiter = tokio::spawn(async move { engine.wait_runs(wait_req(&[&wa, &wb], 10_000)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished());
+    let started = std::time::Instant::now();
+    let task = h.claim("wf").await;
+    assert_eq!(task.run.summary.id, a);
+    h.complete_run(&task, r#"{"n":7}"#).await.expect("complete");
+    let done = waiter.await.expect("join").expect("wait");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(ids_of(&done.runs), vec![a.as_str()]);
+    assert_eq!(done.runs[0].summary.status, RunStatus::Completed);
+    assert_eq!(text(&done.runs[0].output), Some(r#"{"n":7}"#));
+    assert!(done.missing.is_empty());
+
+    // Terminal runs are returned at once; cancellation counts as finished.
+    h.cancel(&b, Some("stop")).await.expect("cancel");
+    let both = h
+        .engine
+        .wait_runs(wait_req(&[&b, &a], 60_000))
+        .await
+        .expect("wait");
+    let mut got = ids_of(&both.runs);
+    got.sort_unstable();
+    let mut want = vec![a.as_str(), b.as_str()];
+    want.sort_unstable();
+    assert_eq!(got, want);
+
+    // A timeout returns empty lists after roughly that long.
+    let c = h.start("wf").await.summary.id;
+    let started = std::time::Instant::now();
+    let timed_out = h
+        .engine
+        .wait_runs(wait_req(&[&c], 150))
+        .await
+        .expect("wait");
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert!(timed_out.runs.is_empty() && timed_out.missing.is_empty());
+    assert_eq!(h.engine.inner.finished.receiver_count(), 0, "unsubscribed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_runs_ignores_other_runs_and_returns_on_shutdown() {
+    let h = system().await;
+    let mine = h.start("mine").await.summary.id;
+    let other = h.start("other").await.summary.id;
+    let engine = h.engine.clone();
+    let id = mine.clone();
+    let waiter = tokio::spawn(async move { engine.wait_runs(wait_req(&[&id], 30_000)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Another run finishing wakes nobody who waits for `mine`.
+    let task = h.claim("other").await;
+    h.complete_run(&task, "1").await.expect("complete");
+    h.engine.delete_run(&other).await.expect("delete");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished(), "woken by an unrelated run");
+    let started = std::time::Instant::now();
+    h.engine.initiate_shutdown();
+    let stopped = waiter.await.expect("join").expect("wait");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(stopped.runs.is_empty() && stopped.missing.is_empty());
+    // During shutdown new waits answer at once with the current state.
+    let now = h
+        .engine
+        .wait_runs(wait_req(&[&mine, &other], 30_000))
+        .await
+        .expect("wait");
+    assert!(now.runs.is_empty());
+    assert_eq!(now.missing, vec![other.as_str()]);
+}
+
+/// A waiter that falls behind the finished-runs channel must re-read its
+/// runs rather than miss the one that finished.
+#[tokio::test]
+async fn wait_runs_rereads_after_falling_behind() {
+    let h = system().await;
+    let id = h.start("wf").await.summary.id;
+    let engine = h.engine.clone();
+    let wid = id.clone();
+    let waiter = tokio::spawn(async move { engine.wait_runs(wait_req(&[&wid], 30_000)).await });
+    while h.engine.inner.finished.receiver_count() == 0 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Finish the run without its notification, then overflow the channel
+    // before the (single-threaded) waiter gets to run again.
+    let finish_id = id.clone();
+    h.engine
+        .inner
+        .write(move |tx| {
+            tx.conn.execute(
+                "UPDATE runs SET status = 'completed', wake_at = NULL, completed_at = ?2 \
+                 WHERE id = ?1",
+                rusqlite::params![finish_id, tx.now],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("finish");
+    for i in 0..FINISHED_CHANNEL_CAPACITY + 10 {
+        let _ = h
+            .engine
+            .inner
+            .finished
+            .send(Arc::new(vec![format!("unrelated-{i}")]));
+    }
+    let done = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("the lagging waiter re-read its runs")
+        .expect("join")
+        .expect("wait");
+    assert_eq!(ids_of(&done.runs), vec![id.as_str()]);
+}
+
+#[tokio::test]
+async fn wait_runs_bounds_the_response_size() {
+    let h = system().await;
+    let big = format!("\"{}\"", "x".repeat(MAX_WAIT_RESPONSE_BYTES / 2));
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let task = {
+            h.start("big").await;
+            h.claim("big").await
+        };
+        h.complete_run(&task, &big).await.expect("complete");
+        ids.push(task.run.summary.id);
+    }
+    let mut left: Vec<&str> = ids.iter().map(String::as_str).collect();
+    for _ in 0..3 {
+        // One run fits; the next one would exceed the budget.
+        let got = h
+            .engine
+            .wait_runs(wait_req(&left, 1_000))
+            .await
+            .expect("wait");
+        assert_eq!(got.runs.len(), 1);
+        let done = got.runs[0].summary.id.clone();
+        left.retain(|id| *id != done);
+    }
+    assert!(left.is_empty());
+}
+
+#[tokio::test]
+async fn wait_runs_validation() {
+    let h = system().await;
+    let too_many: Vec<String> = (0..1_001).map(|i| format!("r{i}")).collect();
+    let long = "r".repeat(129);
+    let cases = [
+        ("no ids", wait_req(&[], 0)),
+        (
+            "too many ids",
+            WaitRunsRequest {
+                run_ids: too_many,
+                timeout_ms: None,
+            },
+        ),
+        ("empty id", wait_req(&[""], 0)),
+        ("long id", wait_req(&[&long], 0)),
+        ("control character", wait_req(&["a\nb"], 0)),
+        ("timeout", wait_req(&["a"], 60_001)),
+    ];
+    for (desc, req) in cases {
+        assert_eq!(
+            code(h.engine.wait_runs(req).await),
+            ErrorCode::InvalidRequest,
+            "{desc}"
+        );
+    }
+    let max: Vec<String> = (0..1_000).map(|i| format!("r{i}")).collect();
+    let all_missing = h
+        .engine
+        .wait_runs(WaitRunsRequest {
+            run_ids: max,
+            timeout_ms: None,
+        })
+        .await
+        .expect("1000 ids are fine");
+    assert_eq!(all_missing.missing.len(), 1_000);
+}
+
+// ----- deregister_worker ------------------------------------------------------
+
+fn poll_as(worker_id: &str, workflows: &[&str], max_tasks: u32, wait_ms: u64) -> PollRequest {
+    PollRequest {
+        worker_id: worker_id.to_owned(),
+        ..poll_req(workflows, max_tasks, wait_ms)
+    }
+}
+
+fn deregister(worker_id: &str) -> DeregisterWorkerRequest {
+    DeregisterWorkerRequest {
+        worker_id: worker_id.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn deregister_worker_releases_its_runs() {
+    let h = manual().await;
+    for _ in 0..4 {
+        h.start("wf").await;
+    }
+    let mine = h
+        .engine
+        .poll(poll_as("leaving", &["wf"], 3, 0))
+        .await
+        .expect("poll")
+        .tasks;
+    assert_eq!(mine.len(), 3);
+    let theirs = h
+        .engine
+        .poll(poll_as("staying", &["wf"], 1, 0))
+        .await
+        .expect("poll")
+        .tasks;
+    assert_eq!(theirs.len(), 1);
+    // A suspended run of the leaving worker is not leased: left alone.
+    h.sleep(&mine[2], "nap", 60_000).await.expect("sleep");
+    h.suspend(&mine[2]).await.expect("suspend");
+
+    h.advance(5);
+    let released = h
+        .engine
+        .deregister_worker(deregister("leaving"))
+        .await
+        .expect("deregister")
+        .released;
+    let mut expected = vec![
+        mine[0].run.summary.id.clone(),
+        mine[1].run.summary.id.clone(),
+    ];
+    expected.sort_unstable();
+    let mut got = released.clone();
+    got.sort_unstable();
+    assert_eq!(got, expected);
+    for id in &released {
+        let run = h.run(id).await;
+        assert_eq!(run.summary.status, RunStatus::Pending);
+        assert_eq!(ms(&run.summary.wake_at), Some(h.now()));
+        assert_eq!(run.summary.lease_expires_at, None);
+        assert_eq!(run.summary.worker_id.as_deref(), Some("leaving"));
+        let events = h
+            .engine
+            .list_events(id, ListEventsParams::default())
+            .await
+            .expect("events");
+        let last = events.items.last().expect("event");
+        assert_eq!(last.event_type, RunEventType::RunReleased);
+        assert_eq!(
+            text(&last.data),
+            Some(r#"{"reason":"worker deregistered"}"#)
+        );
+    }
+    // The old lease is gone; the run resumes on another worker.
+    assert_eq!(
+        code(h.complete_step(&mine[0], "k", "1").await),
+        ErrorCode::LeaseLost
+    );
+    assert_eq!(
+        h.run(&mine[2].run.summary.id).await.summary.status,
+        RunStatus::Suspended
+    );
+    assert_eq!(
+        h.run(&theirs[0].run.summary.id).await.summary.status,
+        RunStatus::Running
+    );
+    let workers = h.engine.list_workers().await.expect("workers").items;
+    let names: Vec<&str> = workers.iter().map(|w| w.worker_id.as_str()).collect();
+    assert_eq!(names, vec!["staying"]);
+    let again = h.engine.poll(poll_as("staying", &["wf"], 10, 0)).await;
+    assert_eq!(again.expect("poll").tasks.len(), 2);
+
+    // Unknown workers are fine; invalid ids are not.
+    let none = h
+        .engine
+        .deregister_worker(deregister("never-seen"))
+        .await
+        .expect("deregister");
+    assert!(none.released.is_empty());
+    assert_eq!(
+        code(h.engine.deregister_worker(deregister("")).await),
+        ErrorCode::InvalidRequest
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polls_in_flight_of_a_deregistered_worker_lease_nothing() {
+    let h = system().await;
+    let engine = h.engine.clone();
+    let poller =
+        tokio::spawn(async move { engine.poll(poll_as("leaving", &["wf"], 1, 10_000)).await });
+    for _ in 0..200 {
+        if h.engine.gauges().await.expect("gauges").poll_waiters == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.engine.gauges().await.expect("gauges").poll_waiters, 1);
+    let released = h
+        .engine
+        .deregister_worker(deregister("leaving"))
+        .await
+        .expect("deregister");
+    assert!(released.released.is_empty());
+    // A run arriving now wakes the abandoned poll, which must not take it.
+    let run = h.start("wf").await.summary.id;
+    let tasks = tokio::time::timeout(Duration::from_secs(5), poller)
+        .await
+        .expect("the poll ended")
+        .expect("join")
+        .expect("poll")
+        .tasks;
+    assert!(tasks.is_empty());
+    assert_eq!(h.run(&run).await.summary.status, RunStatus::Pending);
+
+    // Same for a claim that raced with the deregistration: decided inside
+    // the write job.
+    let (spec, _) = h
+        .engine
+        .inner
+        .validate_poll(poll_as("racing", &["wf"], 1, 0))
+        .expect("valid");
+    let since = h.engine.inner.departures.current();
+    h.engine
+        .deregister_worker(deregister("racing"))
+        .await
+        .expect("deregister");
+    let claimed = h
+        .engine
+        .inner
+        .claim_detached(Arc::new(spec), since)
+        .await
+        .expect("claim");
+    assert!(matches!(claimed, Claimed::Idle { .. }));
+
+    // A poll started afterwards (the worker id came back) works normally.
+    let tasks = h
+        .engine
+        .poll(poll_as("leaving", &["wf"], 1, 0))
+        .await
+        .expect("poll")
+        .tasks;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].run.summary.id, run);
+}
+
 // ----- schedules --------------------------------------------------------------
 
 #[tokio::test]
@@ -2869,7 +3255,7 @@ async fn list_runs_queries_use_their_indexes() {
 #[tokio::test]
 async fn hot_queries_use_their_indexes() {
     let h = manual().await;
-    let cases: [(&str, &[&str]); 10] = [
+    let cases: [(&str, &[&str]); 11] = [
         (worker::READY_SQL, &["COVERING INDEX runs_ready"]),
         (
             schedules::ACTIVE_SCHEDULE_RUN_SQL,
@@ -2886,6 +3272,7 @@ async fn hot_queries_use_their_indexes() {
         (timers::DUE_SCHEDULES_SQL, &["schedules_due"]),
         (timers::PURGE_SQL, &["runs_finished"]),
         (runs::ACTIVE_DESCENDANTS_SQL, &["runs_parent"]),
+        (worker::RELEASE_WORKER_SQL, &["runs_lease"]),
     ];
     for (sql, expected) in cases {
         let plan = query_plan(&h, sql.to_owned()).await;

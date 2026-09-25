@@ -324,6 +324,31 @@ pub struct WaitRunParams {
     pub timeout_ms: Option<u64>,
 }
 
+/// Request body of `waitRuns`.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WaitRunsRequest {
+    /// Runs to wait for (1-1000 ids of 1-128 characters without control
+    /// characters; duplicates are ignored).
+    #[schema(min_items = 1, max_items = 1000)]
+    pub run_ids: Vec<String>,
+    /// Maximum time to wait for one of the runs to reach a terminal state
+    /// (0-60000, default 30000).
+    #[serde(default)]
+    #[schema(minimum = 0, maximum = 60000)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Response of `waitRuns`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WaitRunsResponse {
+    /// Listed runs that are terminal, with their output / error. Empty when
+    /// the wait timed out (or the server is shutting down).
+    pub runs: Vec<Run>,
+    /// Listed ids of runs that do not exist (never did, or were deleted).
+    pub missing: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Steps
 // ---------------------------------------------------------------------------
@@ -732,6 +757,23 @@ pub struct LeaseStatus {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct HeartbeatResponse {
     pub leases: Vec<LeaseStatus>,
+}
+
+/// Request body of `deregisterWorker`.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeregisterWorkerRequest {
+    /// The worker that is going away (as sent in its polls).
+    #[schema(min_length = 1, max_length = 256)]
+    pub worker_id: String,
+}
+
+/// Response of `deregisterWorker`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DeregisterWorkerResponse {
+    /// Ids of the runs that were still leased to the worker and are claimable
+    /// again.
+    pub released: Vec<String>,
 }
 
 /// Request body of `completeStep`.

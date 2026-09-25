@@ -353,6 +353,32 @@ reading the run; return immediately if terminal; otherwise wait until notified
 that it became terminal or the timeout / shutdown elapses, then return the
 current run (re-read). 404 if missing.
 
+**wait_runs** (`POST /v1/runs/wait`) — one long-poll for many runs, so that a
+client awaiting N runs holds one connection instead of N (each connection
+costs server memory and counts against `--max-connections`).
+* Validate: `run_ids` 1–1000 ids of 1–128 chars without control characters
+  (duplicates are ignored); `timeout_ms` 0–60000, default 30000.
+* Response `{runs, missing}`: every listed run that is terminal (full `Run`,
+  with `output` / `error`) and every listed id that does not exist. Returns
+  immediately when either list is non-empty; otherwise waits until at least
+  one listed run becomes terminal or is deleted, the timeout elapses or
+  shutdown begins, and returns the lists as they are then (possibly both
+  empty).
+* Wake-ups: after every commit, the ids in the job's `finished_runs` effect
+  (runs that became terminal or were deleted — the same effect that wakes
+  `wait_run`) are sent as one message on a `tokio::sync::broadcast` channel
+  (capacity 1024 messages, sent only while a receiver exists). A waiter
+  subscribes *before* its first read, so nothing is lost; it looks each id of
+  a message up in its sorted id list (O(log n), no per-waiter map) and
+  re-reads only the ids that finished. A receiver that falls behind
+  (`Lagged`) re-reads all of its ids. Per finished run an idle waiter does
+  one lookup, never a database read.
+* Reads go through the reader pool in jobs of at most 128 ids (a status point
+  lookup per id, the full row only for terminal ones). A response carries at
+  most ~16 MiB of run payloads (input, output, error, metadata; at least one
+  run); terminal runs beyond that are left for the next call, which returns
+  at once.
+
 ### 4.2 Worker operations
 
 **poll** (`POST /v1/worker/poll`)
@@ -396,7 +422,29 @@ current run (re-read). 404 if missing.
    task that hands the result to the request through a oneshot and releases
    the leases if the receiver is gone.
 4. During shutdown: return an empty task list immediately.
+5. A poll that was in flight when its worker deregistered (see
+   `deregister_worker`) returns an empty task list and leases nothing: the
+   check runs before every probe and again inside the claim job, which the
+   writer orders against the deregistration's release job (a claim
+   committed first is released by it, one committed later sees the
+   deregistration). Polls started after the deregistration are unaffected.
 Metric `polls`.
+
+**deregister_worker** (`POST /v1/worker/deregister`, `{worker_id}` →
+`{released}`) — a worker that shuts down gracefully first releases the runs
+it knows about, then aborts its polls and calls this. A poll it aborted may
+already have leased runs whose response it never read; without this they
+would stay `running` until their leases expire.
+* Validate `worker_id`. Remember the deregistration (in memory, 2 minutes,
+  at most 1024 workers) for step 5 of `poll`.
+* Every run with `status = 'running' AND worker_id = ?` (scan of the
+  `runs_lease` partial index, write jobs of 500 runs): `status=pending`,
+  `wake_at=now`, `wake_pending=0`, lease fields cleared, `worker_id` kept.
+  Event `run.released` `{reason:"worker deregistered"}`, notify the queue.
+* Drop the worker from the registry. Return the released run ids.
+* Worker ids must be unique per worker process: a second process using the
+  same id would lose its leases. The SDK's default id
+  (`<hostname>:<pid>:<random>`) is.
 
 **Lease check** (all following operations take a `lease_id`): the run must exist
 (else 404 `not_found`), be `running` and have the same `lease_id`
@@ -560,7 +608,8 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
 ### 4.6 System
 
 * **Worker registry** (in memory): updated by `poll` and `heartbeat`; entries
-  not seen for 5 minutes are dropped. `list_workers` sorted by `worker_id`.
+  not seen for 5 minutes are dropped, and `deregister_worker` drops its
+  worker at once. `list_workers` sorted by `worker_id`.
   Bounded to 4096 entries and ~4 MiB of ids, queues and workflow names; the
   least recently seen workers are forgotten first.
 * **stats**: counts per status overall and per workflow (from `run_counts`,
@@ -626,9 +675,30 @@ cannot drift from the handlers.
   arrive within 15 s of the connection becoming ready for one (this also
   closes idle keep-alive connections; handler time, e.g. long-polls, does not
   count), a request body may not stall for more than 30 s between chunks, and
-  at most `--max-connections` (default 512) connections are served at once.
-  Shutdown stops accepting, drains in-flight requests for up to 10 s, then
-  closes the engine.
+  at most `--max-connections` (default 256) connections are served at once.
+  One connection accepted beyond that waits for a slot (the rest wait in the
+  listen backlog); while one waits, every response is sent with
+  `Connection: close`, so slots pass to waiting clients as requests finish
+  instead of staying with keep-alive connections until they idle out. Idle
+  keep-alive connections are deliberately not closed to make room: that
+  races with the client reusing them and fails requests that are not safe
+  to retry. Shutdown stops accepting, closes idle connections, drains
+  in-flight requests for up to 10 s, then closes the engine.
+* **Connections and file descriptors** (operator notes). An open connection
+  costs a task, hyper's buffers and a file descriptor — measured about
+  11 KiB of server RSS per connection, idle or long-polling — plus kernel
+  socket buffers. Clients should therefore not hold one long-poll per
+  awaited run: the SDK multiplexes all awaited runs of a `Client` onto a
+  few `wait_runs` requests, and a worker needs roughly one connection per
+  concurrently executing run plus its polls and heartbeats. The default of
+  256 serves several busy workers and clients on a small host. At the limit
+  nothing fails, but clients reconnect for almost every request, so size it
+  for the sum of all workers' concurrency plus a margin. At startup the
+  server raises its soft `RLIMIT_NOFILE` to the hard
+  limit (Linux; the effective limit is logged at debug level) and lowers
+  `--max-connections` to the soft limit minus 64 (descriptors for SQLite,
+  the listener and the runtime), with a warning if it had to. Under
+  systemd, raise the hard limit with `LimitNOFILE=` if needed.
 * Without an auth token the server refuses to listen on a non-loopback
   address unless `--insecure-no-auth` is given, and a guard middleware
   rejects (403 `forbidden`) requests whose `Host` is a DNS name other than
@@ -655,9 +725,29 @@ cannot drift from the handlers.
     `client.getHandle(runId)`, `client.runs.{get,list,iterate,cancel,retry,signal,wait,steps,events,delete}`,
     `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`,
     `client.workers()`, `client.stats()`, and `client.api` (the raw generated SDK).
-  * `RunHandle<Out>`: `id`, `result({timeout?})` (loops `waitRun`, throws
-    `RunFailedError` / `RunCancelledError`), `describe()`, `cancel(reason?)`,
-    `retry()`, `signal(name, payload?)`.
+  * `new Client()` without `token` uses `CHIBITEMPO_AUTH_TOKEN`, then the
+    contents of the file named by `CHIBITEMPO_AUTH_TOKEN_FILE` (trimmed; an
+    unreadable or empty file is an error), e.g. a systemd credential.
+  * `RunHandle<Out>`: `id`, `result({timeout?, signal?})` (throws
+    `RunFailedError` / `RunCancelledError`, `WaitTimeoutError`, the signal's
+    reason, `ApiError` 404 for a run that does not exist), `describe()`,
+    `cancel(reason?)`, `retry()`, `signal(name, payload?)`.
+  * All pending `result()` calls of a `Client` share its run waiter, which
+    multiplexes them onto `waitRuns` long-polls (60 s, at most 1000 ids
+    each): the ids awaited in one tick go out in one request; ids awaited
+    while requests are in flight go into an additional request (in-flight
+    requests are not aborted for them) as long as fewer than
+    `ceil(awaited runs / 1000) + 2` are in flight; beyond that the smallest
+    request is aborted after 100 ms and re-sent together with them. When a
+    request returns, its terminal runs settle their waiters, missing ids
+    reject theirs with the same `ApiError` 404 `waitRun` produced, and the
+    rest is re-sent with whatever was awaited meanwhile. A waiter that times
+    out or is aborted is removed at once; a request left without waiters is
+    aborted, and no timer outlives the last waiter. Transient failures and
+    early answers (a server shutting down) back off exponentially; a 413
+    halves the ids per request; any other error status rejects the waiters
+    of that request; a 404 / 405 (a server without `waitRuns`) switches the
+    client to per-run `waitRun` loops.
   * `defineWorkflow<In, Out>({ name, queue?, concurrency?, retry?, timeout?, schedules?, run })`
     returns a typed workflow definition usable by `client.start` and `ctx.invoke`.
   * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, workerId?, logger?, handleSignals? })`
@@ -669,8 +759,11 @@ cannot drift from the handlers.
     reserved by polls in flight. Polls are aborted only on shutdown. One heartbeat
     loop every `leaseMs / 3` for all active leases; graceful shutdown on
     SIGINT/SIGTERM (stop polling, wait up to `shutdownGraceMs` for runs, then
-    abort their `AbortSignal`s and `releaseRun` whatever is left); upserts
-    declared schedules on start.
+    abort their `AbortSignal`s and `releaseRun` whatever is left; finally,
+    with the polls aborted, `deregisterWorker` with a 2 s timeout, best
+    effort, logging released runs at info); upserts declared schedules on
+    start. `workerId` must be unique per process (the default
+    `<hostname>:<pid>:<random>` is).
   * `WorkflowContext`: `runId`, `workflow`, `attempt`, `signal` (AbortSignal
     fired on cancellation / lost lease / shutdown), `log`,
     `step(key, fn)` / `step(key, opts, fn)` (fn receives `{attempt, signal, runId, stepKey, idempotencyKey}`),

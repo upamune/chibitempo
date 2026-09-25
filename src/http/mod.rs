@@ -120,6 +120,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(runs::retry_run))
         .routes(routes!(runs::send_signal))
         .routes(routes!(runs::wait_run))
+        .routes(routes!(runs::wait_runs))
         .routes(routes!(schedules::list_schedules))
         .routes(routes!(
             schedules::upsert_schedule,
@@ -131,6 +132,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(schedules::trigger_schedule))
         .routes(routes!(worker::poll))
         .routes(routes!(worker::heartbeat))
+        .routes(routes!(worker::deregister_worker))
         .routes(routes!(worker::complete_step))
         .routes(routes!(worker::fail_step))
         .routes(routes!(worker::sleep_step))

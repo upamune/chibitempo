@@ -59,6 +59,13 @@ pub(crate) fn worker_id(value: &str) -> Result<()> {
     check_text("worker_id", value, 256, true)
 }
 
+/// Run ids in requests that name many runs (`wait_runs`): 1-128
+/// characters, no control characters. Real ids are UUIDs; anything else
+/// passing this check simply does not exist.
+pub(crate) fn run_id(value: &str) -> Result<()> {
+    check_text("run id", value, 128, false)
+}
+
 /// Schedule ids: 1-128 characters of `[A-Za-z0-9._:-]`.
 pub(crate) fn schedule_id(value: &str) -> Result<()> {
     let ok = !value.is_empty()
@@ -146,6 +153,10 @@ mod tests {
         assert!(step_key(&"k".repeat(513)).is_err());
         assert!(idempotency_key("with\ttab").is_ok());
         assert!(worker_id("").is_err());
+        assert!(run_id("0199a3b4-0000-7000-8000-000000000000").is_ok());
+        assert!(run_id("").is_err());
+        assert!(run_id(&"r".repeat(129)).is_err());
+        assert!(run_id("a\u{0}").is_err());
         assert_eq!(queue(None).unwrap(), "default");
         assert!(queue(Some(String::new())).is_err());
     }

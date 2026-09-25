@@ -508,6 +508,66 @@ async fn heartbeat_reports_every_lease() {
     assert_invariants(&app.db_path);
 }
 
+// ----- deregister ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn deregister_releases_the_runs_of_a_worker() {
+    let app = TestApp::new().await;
+    let a = app.start_simple("w").await;
+    let b = app.start_simple("w").await;
+    let tasks = app
+        .poll_with(&["w"], json!({ "worker_id": "leaving", "max_tasks": 1 }))
+        .await;
+    assert_eq!(task_run_id(&tasks[0]), a);
+    let other = app
+        .poll_with(&["w"], json!({ "worker_id": "staying", "max_tasks": 1 }))
+        .await;
+    assert_eq!(task_run_id(&other[0]), b);
+
+    let r = app
+        .post("/v1/worker/deregister", json!({ "worker_id": "leaving" }))
+        .await;
+    r.assert_status(StatusCode::OK);
+    assert_eq!(r.json(), json!({ "released": [a] }));
+    let run = app.run(&a).await;
+    assert_eq!(run["status"], "pending");
+    assert_eq!(run["worker_id"], "leaving");
+    assert_eq!(run["lease_expires_at"], Value::Null);
+    let events = app.events(&a).await;
+    let last = events.last().expect("event");
+    assert_eq!(last["type"], "run.released");
+    assert_eq!(last["data"], json!({ "reason": "worker deregistered" }));
+    assert_eq!(app.run(&b).await["status"], "running");
+    let workers = app.get("/v1/workers").await.json();
+    let ids: Vec<&str> = workers["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|w| w["worker_id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, vec!["staying"]);
+    // The released run is handed out again right away.
+    let again = app.poll_one("w").await.expect("task");
+    assert_eq!(task_run_id(&again), a);
+
+    // Idempotent for unknown workers.
+    let r = app
+        .post("/v1/worker/deregister", json!({ "worker_id": "leaving" }))
+        .await;
+    assert_eq!(r.json(), json!({ "released": [] }));
+    for body in [
+        json!({}),
+        json!({ "worker_id": "" }),
+        json!({ "worker_id": "x".repeat(257) }),
+        json!({ "worker_id": "w", "extra": true }),
+    ] {
+        app.post("/v1/worker/deregister", body)
+            .await
+            .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    assert_invariants(&app.db_path);
+}
+
 // ----- complete_step -----------------------------------------------------------------
 
 #[tokio::test]

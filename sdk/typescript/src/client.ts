@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { type Duration, toMillis } from './duration.js';
 import {
   type ApiError,
@@ -25,6 +26,7 @@ import type {
   WorkerInfo,
 } from './gen/types.gen.js';
 import { linkSignals, setLongTimeout, sleep } from './internal/async.js';
+import { RunWaiter } from './internal/run-waiter.js';
 import { retryTransient, Transport } from './internal/transport.js';
 import { toJsonValue } from './json.js';
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
@@ -37,7 +39,12 @@ export const DEFAULT_BASE_URL = 'http://127.0.0.1:7777';
 export interface ClientOptions {
   /** Server URL. Defaults to the `CHIBITEMPO_URL` environment variable, then `http://127.0.0.1:7777`. */
   baseUrl?: string;
-  /** Bearer token. Defaults to the `CHIBITEMPO_AUTH_TOKEN` environment variable. */
+  /**
+   * Bearer token. Defaults to the `CHIBITEMPO_AUTH_TOKEN` environment
+   * variable, then to the contents of the file named by
+   * `CHIBITEMPO_AUTH_TOKEN_FILE` (surrounding whitespace removed; e.g. a
+   * systemd credential).
+   */
   token?: string;
   /** Custom `fetch` implementation (e.g. for proxies or tests). */
   fetch?: typeof fetch;
@@ -179,6 +186,8 @@ export class Client {
   readonly schedules: SchedulesApi;
   /** @internal Shared with workers created from this client. */
   readonly transport: Transport;
+  /** @internal Waits for runs on behalf of every `RunHandle.result()` of this client. */
+  readonly runWaiter: RunWaiter;
 
   constructor(options: ClientOptions = {}) {
     const env = globalThis.process?.env ?? {};
@@ -190,12 +199,13 @@ export class Client {
     }
     this.transport = new Transport({
       baseUrl,
-      token: options.token ?? env['CHIBITEMPO_AUTH_TOKEN'],
+      token: options.token ?? env['CHIBITEMPO_AUTH_TOKEN'] ?? readTokenFile(env['CHIBITEMPO_AUTH_TOKEN_FILE']),
       fetch: options.fetch,
       headers: options.headers,
       requestTimeoutMs: toMillis(options.requestTimeout ?? '30s'),
     });
     this.api = this.transport.api;
+    this.runWaiter = new RunWaiter(this.transport, (runId, signal) => waitForRun(this.transport, runId, signal));
     this.runs = new RunsApi(this);
     this.schedules = new SchedulesApi(this);
   }
@@ -296,10 +306,12 @@ export class RunHandle<Out = unknown> {
    */
   readonly created: boolean | undefined;
   private readonly transport: Transport;
+  private readonly waiter: RunWaiter;
 
   /** Usually obtained from `client.start` or `client.getHandle`. */
   constructor(client: Client, id: string, created?: boolean) {
     this.transport = client.transport;
+    this.waiter = client.runWaiter;
     this.id = id;
     this.created = created;
   }
@@ -313,13 +325,16 @@ export class RunHandle<Out = unknown> {
    * Waits until the run is terminal and returns its output. Survives server
    * restarts and network failures (retrying with back-off).
    *
+   * Concurrent calls of one `Client` share a few long-poll requests (up to
+   * 1000 runs each), so awaiting thousands of runs needs only a handful of
+   * connections.
+   *
    * @throws {RunFailedError} if the run failed (including `RunTimedOut`).
    * @throws {RunCancelledError} if the run was cancelled.
    * @throws {WaitTimeoutError} if `timeout` elapsed first.
    */
   async result(options: ResultOptions = {}): Promise<Out> {
     const timeoutMs = options.timeout === undefined ? undefined : toMillis(options.timeout);
-    const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
     // Also bounds retries while the server is unreachable.
     const expired = new AbortController();
     const cancelTimer =
@@ -327,41 +342,15 @@ export class RunHandle<Out = unknown> {
         ? undefined
         : setLongTimeout(() => expired.abort(new WaitTimeoutError(this.id, timeoutMs)), timeoutMs);
     const stop = linkSignals(options.signal, expired.signal);
-    const signal = stop.signal;
     try {
-      let earlyReturns = 0;
-      for (;;) {
-        const waitMs = deadline === undefined ? MAX_WAIT_MS : Math.min(Math.max(deadline - Date.now(), 0), MAX_WAIT_MS);
-        const startedAt = Date.now();
-        const run = await retryTransient(
-          () =>
-            this.transport.call(
-              (s) =>
-                this.transport.api.waitRun({ path: { run_id: this.id }, query: { timeout_ms: waitMs }, signal: s }),
-              { signal, timeoutMs: waitMs + LONG_POLL_MARGIN_MS },
-            ),
-          { signal, what: 'waitRun' },
-        );
-        switch (run.status) {
-          case 'completed':
-            return run.output as Out;
-          case 'failed':
-            throw new RunFailedError(this.id, run.error ?? { name: 'Error', message: 'run failed' });
-          case 'cancelled':
-            throw new RunCancelledError(this.id, run.error ?? { name: 'RunCancelled', message: 'cancelled' });
-          default:
-            break;
-        }
-        if (deadline !== undefined && Date.now() >= deadline) {
-          throw new WaitTimeoutError(this.id, timeoutMs ?? 0);
-        }
-        // The server answers early while it shuts down; do not spin.
-        if (Date.now() - startedAt < waitMs / 2) {
-          earlyReturns++;
-          await sleep(backoffMs(TRANSIENT_BACKOFF, earlyReturns), signal);
-        } else {
-          earlyReturns = 0;
-        }
+      const run = await this.waiter.wait(this.id, stop.signal);
+      switch (run.status) {
+        case 'completed':
+          return run.output as Out;
+        case 'cancelled':
+          throw new RunCancelledError(this.id, run.error ?? { name: 'RunCancelled', message: 'cancelled' });
+        default:
+          throw new RunFailedError(this.id, run.error ?? { name: 'Error', message: 'run failed' });
       }
     } finally {
       cancelTimer?.();
@@ -543,6 +532,59 @@ export class SchedulesApi {
     );
     return new RunHandle<Out>(this.client, response.run.id, response.created);
   }
+}
+
+/**
+ * Waits for one run with `waitRun` long-polls until it is terminal (for
+ * servers without `waitRuns`), retrying transient failures.
+ */
+async function waitForRun(transport: Transport, runId: string, signal: AbortSignal): Promise<Run> {
+  let earlyReturns = 0;
+  for (;;) {
+    const startedAt = Date.now();
+    const run = await retryTransient(
+      () =>
+        transport.call(
+          (s) => transport.api.waitRun({ path: { run_id: runId }, query: { timeout_ms: MAX_WAIT_MS }, signal: s }),
+          { signal, timeoutMs: MAX_WAIT_MS + LONG_POLL_MARGIN_MS },
+        ),
+      { signal, what: 'waitRun' },
+    );
+    if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') {
+      return run;
+    }
+    // The server answers early while it shuts down; do not spin.
+    if (Date.now() - startedAt < MAX_WAIT_MS / 2) {
+      earlyReturns++;
+      await sleep(backoffMs(TRANSIENT_BACKOFF, earlyReturns), signal);
+    } else {
+      earlyReturns = 0;
+    }
+  }
+}
+
+/**
+ * Reads the auth token from `CHIBITEMPO_AUTH_TOKEN_FILE`, if set.
+ *
+ * @throws {Error} if the file cannot be read or is empty.
+ */
+function readTokenFile(path: string | undefined): string | undefined {
+  if (path === undefined || path === '') {
+    return undefined;
+  }
+  let token: string;
+  try {
+    token = readFileSync(path, 'utf8').trim();
+  } catch (err) {
+    throw new Error(
+      `cannot read the auth token from CHIBITEMPO_AUTH_TOKEN_FILE (${path}): ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  if (token === '') {
+    throw new Error(`the auth token file CHIBITEMPO_AUTH_TOKEN_FILE (${path}) is empty`);
+  }
+  return token;
 }
 
 /** Builds the `upsertSchedule` request body. */

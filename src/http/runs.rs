@@ -263,3 +263,33 @@ pub async fn wait_run(
     let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(30_000).min(60_000));
     Ok(Json(s.engine.wait_run(&run_id, timeout).await?))
 }
+
+/// Wait for any of several runs to finish.
+///
+/// Long-polls until at least one of the listed runs is terminal, `timeout_ms`
+/// elapses or the server begins to shut down, then returns every listed run
+/// that is terminal at that moment (with its output or error) and every
+/// listed id that does not exist. Returns at once if any listed run is
+/// already terminal or missing; after a timeout both lists may be empty.
+/// Waiting for many runs this way needs a single connection instead of one
+/// `waitRun` long-poll each: remove the reported ids and call again with the
+/// rest. A response carries at most about 16 MiB of run payloads; further
+/// terminal runs are reported by the next call, which then returns at once.
+#[utoipa::path(
+    post,
+    path = "/v1/runs/wait",
+    tag = "runs",
+    operation_id = "waitRuns",
+    request_body = WaitRunsRequest,
+    responses(
+        (status = 200, description = "The terminal and the missing runs among `run_ids` (both empty if the wait timed out)", body = WaitRunsResponse),
+        (status = 400, response = BadRequest),
+        (status = 401, response = Unauthorized),
+    )
+)]
+pub async fn wait_runs(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<WaitRunsRequest>,
+) -> ApiResult<Json<WaitRunsResponse>> {
+    Ok(Json(s.engine.wait_runs(req).await?))
+}

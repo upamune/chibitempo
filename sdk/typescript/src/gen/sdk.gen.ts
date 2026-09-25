@@ -2,7 +2,7 @@
 
 import { client } from './client.gen.js';
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client/index.js';
-import type { CancelRunData, CancelRunErrors, CancelRunResponses, CompleteRunData, CompleteRunErrors, CompleteRunResponses, CompleteStepData, CompleteStepErrors, CompleteStepResponses, DeleteRunData, DeleteRunErrors, DeleteRunResponses, DeleteScheduleData, DeleteScheduleErrors, DeleteScheduleResponses, FailRunData, FailRunErrors, FailRunResponses, FailStepData, FailStepErrors, FailStepResponses, GetRunData, GetRunErrors, GetRunResponses, GetScheduleData, GetScheduleErrors, GetScheduleResponses, GetStatsData, GetStatsErrors, GetStatsResponses, HeartbeatData, HeartbeatErrors, HeartbeatResponses, InvokeStepData, InvokeStepErrors, InvokeStepResponses, ListRunEventsData, ListRunEventsErrors, ListRunEventsResponses, ListRunsData, ListRunsErrors, ListRunsResponses, ListRunStepsData, ListRunStepsErrors, ListRunStepsResponses, ListSchedulesData, ListSchedulesErrors, ListSchedulesResponses, ListWorkersData, ListWorkersErrors, ListWorkersResponses, PauseScheduleData, PauseScheduleErrors, PauseScheduleResponses, PollTasksData, PollTasksErrors, PollTasksResponses, ReleaseRunData, ReleaseRunErrors, ReleaseRunResponses, ResumeScheduleData, ResumeScheduleErrors, ResumeScheduleResponses, RetryRunData, RetryRunErrors, RetryRunResponses, SendSignalData, SendSignalErrors, SendSignalResponses, SleepStepData, SleepStepErrors, SleepStepResponses, StartRunData, StartRunErrors, StartRunResponses, SuspendRunData, SuspendRunErrors, SuspendRunResponses, TriggerScheduleData, TriggerScheduleErrors, TriggerScheduleResponses, UpsertScheduleData, UpsertScheduleErrors, UpsertScheduleResponses, WaitRunData, WaitRunErrors, WaitRunResponses, WaitSignalStepData, WaitSignalStepErrors, WaitSignalStepResponses } from './types.gen.js';
+import type { CancelRunData, CancelRunErrors, CancelRunResponses, CompleteRunData, CompleteRunErrors, CompleteRunResponses, CompleteStepData, CompleteStepErrors, CompleteStepResponses, DeleteRunData, DeleteRunErrors, DeleteRunResponses, DeleteScheduleData, DeleteScheduleErrors, DeleteScheduleResponses, DeregisterWorkerData, DeregisterWorkerErrors, DeregisterWorkerResponses, FailRunData, FailRunErrors, FailRunResponses, FailStepData, FailStepErrors, FailStepResponses, GetRunData, GetRunErrors, GetRunResponses, GetScheduleData, GetScheduleErrors, GetScheduleResponses, GetStatsData, GetStatsErrors, GetStatsResponses, HeartbeatData, HeartbeatErrors, HeartbeatResponses, InvokeStepData, InvokeStepErrors, InvokeStepResponses, ListRunEventsData, ListRunEventsErrors, ListRunEventsResponses, ListRunsData, ListRunsErrors, ListRunsResponses, ListRunStepsData, ListRunStepsErrors, ListRunStepsResponses, ListSchedulesData, ListSchedulesErrors, ListSchedulesResponses, ListWorkersData, ListWorkersErrors, ListWorkersResponses, PauseScheduleData, PauseScheduleErrors, PauseScheduleResponses, PollTasksData, PollTasksErrors, PollTasksResponses, ReleaseRunData, ReleaseRunErrors, ReleaseRunResponses, ResumeScheduleData, ResumeScheduleErrors, ResumeScheduleResponses, RetryRunData, RetryRunErrors, RetryRunResponses, SendSignalData, SendSignalErrors, SendSignalResponses, SleepStepData, SleepStepErrors, SleepStepResponses, StartRunData, StartRunErrors, StartRunResponses, SuspendRunData, SuspendRunErrors, SuspendRunResponses, TriggerScheduleData, TriggerScheduleErrors, TriggerScheduleResponses, UpsertScheduleData, UpsertScheduleErrors, UpsertScheduleResponses, WaitRunData, WaitRunErrors, WaitRunResponses, WaitRunsData, WaitRunsErrors, WaitRunsResponses, WaitSignalStepData, WaitSignalStepErrors, WaitSignalStepResponses } from './types.gen.js';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -209,6 +209,31 @@ export class ChibitempoApi extends HeyApiClient {
     }
     
     /**
+     * Wait for any of several runs to finish.
+     *
+     * Long-polls until at least one of the listed runs is terminal, `timeout_ms`
+     * elapses or the server begins to shut down, then returns every listed run
+     * that is terminal at that moment (with its output or error) and every
+     * listed id that does not exist. Returns at once if any listed run is
+     * already terminal or missing; after a timeout both lists may be empty.
+     * Waiting for many runs this way needs a single connection instead of one
+     * `waitRun` long-poll each: remove the reported ids and call again with the
+     * rest. A response carries at most about 16 MiB of run payloads; further
+     * terminal runs are reported by the next call, which then returns at once.
+     */
+    public waitRuns<ThrowOnError extends boolean = false>(options: Options<WaitRunsData, ThrowOnError>): RequestResult<WaitRunsResponses, WaitRunsErrors, ThrowOnError> {
+        return (options.client ?? this.client).post<WaitRunsResponses, WaitRunsErrors, ThrowOnError>({
+            security: [{ scheme: 'bearer', type: 'http' }],
+            url: '/v1/runs/wait',
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...options.headers
+            }
+        });
+    }
+    
+    /**
      * List schedules.
      */
     public listSchedules<ThrowOnError extends boolean = false>(options?: Options<ListSchedulesData, ThrowOnError>): RequestResult<ListSchedulesResponses, ListSchedulesErrors, ThrowOnError> {
@@ -328,6 +353,28 @@ export class ChibitempoApi extends HeyApiClient {
         return (options.client ?? this.client).post<HeartbeatResponses, HeartbeatErrors, ThrowOnError>({
             security: [{ scheme: 'bearer', type: 'http' }],
             url: '/v1/worker/heartbeat',
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...options.headers
+            }
+        });
+    }
+    
+    /**
+     * Deregister a worker that is shutting down.
+     *
+     * Every run still leased to `worker_id` becomes `pending` again at once
+     * (event `run.released` with reason `worker deregistered`), polls of this
+     * worker still in flight lease nothing more, and the worker disappears from
+     * the worker list. Workers call this at the end of a graceful shutdown so
+     * that runs leased to a poll they abandoned do not wait for their lease to
+     * expire. Worker ids must therefore be unique per worker process.
+     */
+    public deregisterWorker<ThrowOnError extends boolean = false>(options: Options<DeregisterWorkerData, ThrowOnError>): RequestResult<DeregisterWorkerResponses, DeregisterWorkerErrors, ThrowOnError> {
+        return (options.client ?? this.client).post<DeregisterWorkerResponses, DeregisterWorkerErrors, ThrowOnError>({
+            security: [{ scheme: 'bearer', type: 'http' }],
+            url: '/v1/worker/deregister',
             ...options,
             headers: {
                 'Content-Type': 'application/json',

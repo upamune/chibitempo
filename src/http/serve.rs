@@ -11,22 +11,32 @@
 //!   connection is ready for it. That covers the first request and the idle
 //!   time between keep-alive requests (not the time a handler takes, so
 //!   long-polls are unaffected);
-//! * at most [`ServeOptions::max_connections`] connections are served at once;
-//!   further ones wait in the listen backlog until a slot frees up;
+//! * at most [`ServeOptions::max_connections`] connections are served at once.
+//!   A connection accepted beyond that waits for a slot (further ones wait in
+//!   the listen backlog). While one waits, every response is sent with
+//!   `Connection: close`, so slots are handed over as requests finish:
+//!   otherwise keep-alive connections would keep them until they idle out
+//!   while the clients' new connections queue. (Closing idle keep-alive
+//!   connections instead would race with clients reusing them, failing
+//!   requests that are not safe to retry.)
 //! * shutdown stops accepting, lets in-flight requests finish (closing idle
 //!   keep-alive connections) and gives up after a drain timeout.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
+use axum::http::{HeaderValue, Response, header};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
 
 /// Connection limits.
 #[derive(Debug, Clone, Copy)]
@@ -43,7 +53,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Serves `app` on `listener` until `shutdown` completes, then drains.
 /// Returns `false` if in-flight requests did not finish within the drain
-/// timeout (their connections are left to be dropped with the runtime).
+/// timeout (their connections are then closed).
 pub async fn serve(
     listener: TcpListener,
     app: Router,
@@ -55,14 +65,13 @@ pub async fn serve(
         .timer(TokioTimer::new())
         .header_read_timeout(options.header_read_timeout)
         .keep_alive(true);
-    let graceful = GracefulShutdown::new();
     let slots = Arc::new(Semaphore::new(options.max_connections.max(1)));
+    // Accepted connections waiting for a slot.
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let (stop, stopping) = watch::channel(false);
+    let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
-        let slot = tokio::select! {
-            slot = Arc::clone(&slots).acquire_owned() => slot.expect("the semaphore is never closed"),
-            () = &mut shutdown => break,
-        };
         let (stream, peer) = tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
@@ -74,24 +83,99 @@ pub async fn serve(
             },
             () = &mut shutdown => break,
         };
+        let slot = match Arc::clone(&slots).try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) => {
+                waiting.fetch_add(1, Ordering::AcqRel);
+                let slot = tokio::select! {
+                    slot = Arc::clone(&slots).acquire_owned() => {
+                        Some(slot.expect("the semaphore is never closed"))
+                    }
+                    () = &mut shutdown => None,
+                };
+                waiting.fetch_sub(1, Ordering::AcqRel);
+                match slot {
+                    Some(slot) => slot,
+                    None => break,
+                }
+            }
+        };
         if let Err(e) = stream.set_nodelay(true) {
             tracing::debug!(%peer, error = %e, "setting TCP_NODELAY failed");
         }
-        let connection =
-            builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app.clone()));
-        let connection = graceful.watch(connection);
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
+        let service = TowerToHyperService::new(CloseWhenBusy {
+            inner: app.clone(),
+            waiting: Arc::clone(&waiting),
+        });
+        let connection = builder.serve_connection(TokioIo::new(stream), service);
+        let mut stopping = stopping.clone();
+        connections.spawn(async move {
+            tokio::pin!(connection);
+            let finished = tokio::select! {
+                result = connection.as_mut() => Some(result),
+                _ = stopping.wait_for(|stop| *stop) => None,
+            };
+            let result = match finished {
+                Some(result) => result,
+                None => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            };
+            if let Err(e) = result {
                 // Timeouts, resets and malformed requests: routine.
                 tracing::debug!(%peer, error = %e, "connection closed with an error");
             }
             drop(slot);
         });
+        // Forget finished connections.
+        while connections.try_join_next().is_some() {}
     }
     drop(listener);
-    tokio::time::timeout(options.drain_timeout, graceful.shutdown())
-        .await
-        .is_ok()
+    stop.send_replace(true);
+    tokio::time::timeout(options.drain_timeout, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await
+    .is_ok()
+}
+
+/// Sends responses with `Connection: close` while connections wait for a
+/// slot, so that this connection's slot goes to one of them.
+#[derive(Clone)]
+struct CloseWhenBusy<S> {
+    inner: S,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl<S, R, B> tower::Service<R> for CloseWhenBusy<S>
+where
+    S: tower::Service<R, Response = Response<B>>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<S::Response, S::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: R) -> Self::Future {
+        let response = self.inner.call(request);
+        let waiting = Arc::clone(&self.waiting);
+        Box::pin(async move {
+            let mut response = response.await?;
+            // Checked when the response is ready: a long-poll that started
+            // before the pressure hands its slot over too.
+            if waiting.load(Ordering::Acquire) > 0 {
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            Ok(response)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -106,7 +190,15 @@ mod tests {
     ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let app = Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let app = Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/slow",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    "ok"
+                }),
+            );
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(serve(listener, app, options, async {
             let _ = stopped.await;
@@ -122,6 +214,22 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.expect("read");
         out
+    }
+
+    /// Sends `GET <path>` on a keep-alive connection and reads the response
+    /// (whose body is `ok`), leaving the connection open.
+    async fn keep_alive_get(s: &mut TcpStream, path: &str) -> String {
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .expect("write");
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !out.ends_with(b"\r\n\r\nok") {
+            let n = s.read(&mut buf).await.expect("read");
+            assert!(n > 0, "closed early: {}", String::from_utf8_lossy(&out));
+            out.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(out).expect("utf-8")
     }
 
     #[tokio::test]
@@ -157,6 +265,74 @@ mod tests {
                 .expect("closed by the server");
             assert!(read.is_err() || buf.is_empty() || buf.starts_with(b"HTTP/1.1 408"));
         }
+    }
+
+    #[tokio::test]
+    async fn busy_connections_hand_their_slots_over_to_waiting_ones() {
+        let (addr, _stop) = start(ServeOptions {
+            max_connections: 1,
+            header_read_timeout: Duration::from_secs(30),
+            drain_timeout: Duration::from_secs(1),
+        })
+        .await;
+        // Without pressure, connections are kept alive.
+        let mut first = TcpStream::connect(addr).await.expect("connect");
+        let response = keep_alive_get(&mut first, "/").await;
+        assert!(!response.contains("connection: close"), "{response}");
+
+        // A second client waits for the only slot while a request is in
+        // flight on the first connection...
+        let slow = tokio::spawn(async move {
+            let response = keep_alive_get(&mut first, "/slow").await;
+            (response, first)
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        let waiting = tokio::spawn(get(addr));
+        // ... so that response closes the connection, and the second client
+        // is served right after it (not after the 30 s idle timeout).
+        let (response, mut first) = slow.await.expect("slow request");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("connection: close"), "{response}");
+        let mut rest = Vec::new();
+        first.read_to_end(&mut rest).await.expect("closed");
+        assert!(rest.is_empty());
+        let response = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("served")
+            .expect("join");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_requests_in_flight() {
+        let (addr, stop) = start(ServeOptions {
+            max_connections: 4,
+            header_read_timeout: Duration::from_secs(5),
+            drain_timeout: Duration::from_secs(5),
+        })
+        .await;
+        let mut idle = TcpStream::connect(addr).await.expect("connect");
+        let mut busy = TcpStream::connect(addr).await.expect("connect");
+        busy.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .expect("write");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.send(()).expect("stop");
+        // The request in flight completes, then its connection is closed;
+        // so is the idle one.
+        let mut response = String::new();
+        busy.read_to_string(&mut response).await.expect("read");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("ok"), "{response}");
+        let mut rest = Vec::new();
+        let _ = idle.read_to_end(&mut rest).await;
+        assert!(rest.is_empty());
     }
 
     #[tokio::test]

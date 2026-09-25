@@ -48,6 +48,7 @@ SDK は次の環境変数を既定値として使います。
 |---|---|---|
 | `CHIBITEMPO_URL` | サーバーの URL | `http://127.0.0.1:7777` |
 | `CHIBITEMPO_AUTH_TOKEN` | Bearer トークン(サーバーを `--auth-token` 付きで起動した場合) | なし |
+| `CHIBITEMPO_AUTH_TOKEN_FILE` | トークンを読むファイル。`token` オプションも `CHIBITEMPO_AUTH_TOKEN` もない場合に使い、前後の空白は取り除く(systemd の `LoadCredential` 向け)。読めない・空の場合は `new Client()` がエラーを投げる | なし |
 | `CHIBITEMPO_LOG_LEVEL` | 既定のコンソールロガーのレベル (`debug` / `info` / `warn` / `error`) | `info` |
 
 ## クイックスタート
@@ -326,7 +327,7 @@ const worker = new Worker({
   leaseMs: 30_000,           // リース期間。heartbeat は leaseMs / 3 ごと
   pollWaitMs: 30_000,        // ロングポーリングの待ち時間
   shutdownGraceMs: 30_000,   // 停止時に実行中の run を待つ時間
-  workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>
+  workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>。プロセスごとに一意にすること(下記)
   logger,                    // 既定はコンソール
   handleSignals: true,       // SIGINT / SIGTERM を処理する
   pruneSchedules: false,     // true: 宣言されていないスケジュールを起動時に削除する
@@ -344,7 +345,10 @@ await worker.run();
 - **graceful shutdown**: `SIGINT` / `SIGTERM`(または `worker.shutdown()`)でポーリングを止め、
   実行中の run を最大 `shutdownGraceMs` 待ちます。残った run は `AbortSignal`(理由 `WorkerShutdownError`)で中断され、
   サーバーに返却(release)されるので、別のワーカーが最後のチェックポイントからすぐに再開します。
-  シグナルをもう一度送ると待たずに返却します。
+  シグナルをもう一度送ると待たずに返却します。最後にポーリングを中断したうえでサーバーに登録解除
+  (`deregisterWorker`)を送るので、中断したポーリングにサーバーがリースしていた run(応答が届かなかったもの)も
+  リース期限を待たずにすぐ別のワーカーへ渡ります(登録解除に失敗しても停止は妨げません)。
+  このため `workerId` は同時に動くワーカープロセスごとに一意にしてください(既定値は一意です)。
 - 1 つの run の失敗(例外、シリアライズできない値、同期的な throw、await する前に失敗したステップなど)でプロセスが落ちることはありません。
 
 ## Client API
@@ -356,7 +360,7 @@ const handle = await client.start(workflowOrName, input, {
   queue, idempotencyKey, startAt, delay, timeout, metadata,
 });
 handle.id; handle.created;        // created: idempotencyKey で既存 run が返った場合は false
-await handle.result({ timeout, signal }); // 完了を待つ(サーバー再起動にも耐える)
+await handle.result({ timeout, signal }); // 完了を待つ(サーバー再起動にも耐える。下記)
 await handle.describe();          // 現在の状態 (Run)
 await handle.cancel(reason);
 await handle.retry();
@@ -383,6 +387,10 @@ client.api;                                  // 生成された低レベル SDK 
 レスポンスの型(`Run`, `Step`, `Schedule`, `ErrorInfo` など)は OpenAPI から生成されたもので、
 フィールド名はサーバーの JSON と同じ snake_case です。
 
+- **`handle.result()` の待ち合わせ:** 同じ `Client` で同時に待っている `result()` はすべて、数本の
+  `POST /v1/runs/wait` ロングポーリング(1 本あたり最大 1000 run)を共有します。数千の run を同時に待っても
+  接続数は数本で済み、サーバーの `--max-connections` を食いつぶしてワーカーを待たせることがありません。
+  タイムアウトや `signal` で 1 つの待ちをやめても、他の待ちには影響しません。
 - **リトライ:** `handle.result()` 以外のメソッドはリクエストを 1 回だけ送り、失敗すると `ConnectionError`(応答なし。
   サーバーの再起動中など)か `ApiError` を投げます。必要なら呼び出し側でリトライしてください。`client.start()` をリトライするときは
   `idempotencyKey` を付けてください(応答だけが失われた場合に run が二重に作られません)。

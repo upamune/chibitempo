@@ -298,3 +298,30 @@ pub async fn release_run(
 ) -> ApiResult<Json<RunSummary>> {
     Ok(Json(s.engine.release_run(&run_id, req).await?))
 }
+
+/// Deregister a worker that is shutting down.
+///
+/// Every run still leased to `worker_id` becomes `pending` again at once
+/// (event `run.released` with reason `worker deregistered`), polls of this
+/// worker still in flight lease nothing more, and the worker disappears from
+/// the worker list. Workers call this at the end of a graceful shutdown so
+/// that runs leased to a poll they abandoned do not wait for their lease to
+/// expire. Worker ids must therefore be unique per worker process.
+#[utoipa::path(
+    post,
+    path = "/v1/worker/deregister",
+    tag = "worker",
+    operation_id = "deregisterWorker",
+    request_body = DeregisterWorkerRequest,
+    responses(
+        (status = 200, description = "The runs that were released", body = DeregisterWorkerResponse),
+        (status = 400, response = BadRequest),
+        (status = 401, response = Unauthorized),
+    )
+)]
+pub async fn deregister_worker(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<DeregisterWorkerRequest>,
+) -> ApiResult<Json<DeregisterWorkerResponse>> {
+    Ok(Json(s.engine.deregister_worker(req).await?))
+}
