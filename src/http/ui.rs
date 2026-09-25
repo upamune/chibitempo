@@ -84,7 +84,8 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     //! Checks of the dashboard: its colour tokens keep the WCAG AA contrast
-    //! ratio (4.5:1) for text in both themes, and it loads nothing from elsewhere.
+    //! ratio (4.5:1) for text in both themes, it loads nothing from elsewhere,
+    //! and its motion respects `prefers-reduced-motion`.
 
     use super::INDEX_HTML;
     use std::collections::HashMap;
@@ -255,6 +256,19 @@ mod tests {
         ] {
             assert!(!html.contains(needle), "external reference: {needle}");
         }
+    }
+
+    #[test]
+    fn motion_is_disabled_for_reduced_motion() {
+        let start = INDEX_HTML
+            .find("@media (prefers-reduced-motion: reduce)")
+            .expect("reduced motion block");
+        let block = &INDEX_HTML[start..];
+        let block = &block[..block.find("\n}").expect("end of block")];
+        assert!(block.contains("animation: none !important"), "{block}");
+        assert!(block.contains("transition: none !important"), "{block}");
+        // Script driven motion (particles, confetti, page transitions) follows the same preference.
+        assert!(INDEX_HTML.contains("matchMedia('(prefers-reduced-motion: reduce)')"));
     }
 
     #[test]
