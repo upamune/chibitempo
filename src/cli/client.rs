@@ -604,6 +604,38 @@ pub fn with_query(path: &str, pairs: &[(&str, Option<String>)]) -> String {
     }
 }
 
+// ---- BEGIN MCP CONTRACT STUB (replaced at integration) ----
+impl Client {
+    /// A copy of this client (same URL, token, HTTP agent) with a fresh overall deadline
+    /// `timeout` from now (None: no deadline). The MCP server uses it per tool call.
+    pub fn with_deadline(&self, timeout: Option<std::time::Duration>) -> Client {
+        let timeout = timeout.filter(|d| !d.is_zero());
+        Client {
+            base: self.base.clone(),
+            token: self.token.clone(),
+            agent: self.agent.clone(),
+            deadline: timeout.map(|d| Instant::now() + d),
+            command_timeout: timeout,
+        }
+    }
+
+    /// A copy that gives up promptly once `flag` is true: requests, retries and waits check it and
+    /// fail with a CliError whose code is "cancelled". While a flag is attached, long-polls are
+    /// issued in slices of at most 5 s so cancellation takes effect within about 5 s.
+    /// (Stub: the flag is not checked.)
+    pub fn with_cancel(&self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Client {
+        let _ = flag;
+        Client {
+            base: self.base.clone(),
+            token: self.token.clone(),
+            agent: self.agent.clone(),
+            deadline: self.deadline,
+            command_timeout: self.command_timeout,
+        }
+    }
+}
+// ---- END MCP CONTRACT STUB ----
+
 #[cfg(test)]
 mod tests {
     use super::*;

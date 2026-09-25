@@ -874,6 +874,27 @@ pub fn server_status(c: &Client) -> (Value, Option<CliError>) {
     }
 }
 
+// ---- BEGIN MCP CONTRACT STUB (replaced at integration) ----
+/// None when a worker seen recently serves `workflow` on `queue` (or when the worker list
+/// cannot be fetched); otherwise a one-sentence hint, e.g. "no worker has polled queue \"gpu\"
+/// for workflow \"transcode\" recently; the run stays pending until one does".
+pub fn no_worker_hint(c: &Client, workflow: &str, queue: &str) -> Option<String> {
+    let workers = list_workers(c).ok()?;
+    let served = workers.get("items")?.as_array()?.iter().any(|w| {
+        str_field(w, "queue") == queue
+            && w.get("workflows")
+                .and_then(Value::as_array)
+                .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(workflow)))
+    });
+    (!served).then(|| {
+        format!(
+            "no worker has polled queue {queue:?} for workflow {workflow:?} recently; the run \
+             stays pending until one does"
+        )
+    })
+}
+// ---- END MCP CONTRACT STUB ----
+
 #[cfg(test)]
 mod tests {
     use super::*;
