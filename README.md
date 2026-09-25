@@ -423,6 +423,16 @@ claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 \
 
 他の MCP クライアントでは、stdio のサーバーとして `{"command": "chibitempo", "args": ["mcp"], "env": {"CHIBITEMPO_URL": "http://127.0.0.1:7777"}}` を登録してください。
 
+- ツール呼び出しはそれぞれ別スレッドで動き、同時に 16 個までです(超えた分はすぐにリトライ可能なエラー `busy` になります)。
+  `--command-timeout` / `CHIBITEMPO_COMMAND_TIMEOUT` はサーバーの寿命ではなく、呼び出しごとの制限時間として働きます。
+- `notifications/cancelled` は呼び出しの HTTP 処理を止め、その応答は送りません。待機(`wait_runs`、`start_run` の `wait`)は 0 秒から 1 時間までで
+  (それより長い値はエラー)、`_meta.progressToken` を付けると `notifications/progress` を送ります。
+- 結果はコンテキストを節約するため、一覧・サマリー・`wait_runs`・`start_run` では run の入力と `error` 内のスタックトレースを省きます(`get_run` には含まれます)。
+  ワーカーのいない pending の run には `hint` が付きます。`start_run` の待機が失敗しても結果には `run.id`・`created`・`wait_error` が入るので、
+  同じ run を二重に起動せずに済みます。
+- JSON-RPC のメッセージは仕様どおりに検証します(バッチはプロトコル 2025-03-26 以前でだけ受け付けます)。標準入力が閉じると、
+  実行中の呼び出しに最大 2 秒の猶予を与えて応答を書き出してから終了します。
+
 ### Claude Code のスキル
 
 [skills/chibitempo/SKILL.md](skills/chibitempo/SKILL.md) は、エージェントがいつ・どう CLI を使うか(安全な使い方、よく使う手順、終了コード)をまとめた

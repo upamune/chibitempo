@@ -5,7 +5,7 @@ mod cli_support;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -21,10 +21,21 @@ struct Mcp {
 
 impl Mcp {
     fn spawn(s: &Server, extra: &[&str]) -> Mcp {
-        Self::spawn_with_token(s, extra, s.token.as_deref())
+        Self::spawn_with(s, extra, s.token.as_deref(), |_| {})
     }
 
     fn spawn_with_token(s: &Server, extra: &[&str], token: Option<&str>) -> Mcp {
+        Self::spawn_with(s, extra, token, |_| {})
+    }
+
+    /// Spawns `chibitempo mcp`; `configure` can add to the command (stderr
+    /// goes nowhere unless it says otherwise).
+    fn spawn_with(
+        s: &Server,
+        extra: &[&str],
+        token: Option<&str>,
+        configure: impl FnOnce(&mut Command),
+    ) -> Mcp {
         let mut cmd = Command::new(BIN);
         cmd.arg("mcp")
             .args(extra)
@@ -32,12 +43,14 @@ impl Mcp {
             .env_remove("CHIBITEMPO_AUTH_TOKEN")
             .env_remove("CHIBITEMPO_AUTH_TOKEN_FILE")
             .env_remove("CHIBITEMPO_ENV")
+            .env_remove("CHIBITEMPO_COMMAND_TIMEOUT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(t) = token {
             cmd.env("CHIBITEMPO_AUTH_TOKEN", t);
         }
+        configure(&mut cmd);
         let mut child = cmd.spawn().expect("spawn chibitempo mcp");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
@@ -54,9 +67,53 @@ impl Mcp {
     }
 
     fn send_raw(&mut self, line: &str) {
+        self.send_bytes(format!("{line}\n").as_bytes());
+    }
+
+    fn send_bytes(&mut self, bytes: &[u8]) {
         let stdin = self.stdin.as_mut().expect("stdin open");
-        writeln!(stdin, "{line}").expect("write");
+        stdin.write_all(bytes).expect("write");
         stdin.flush().expect("flush");
+    }
+
+    /// Sends a `tools/call` without waiting for its response.
+    fn start_call(&mut self, id: Value, name: &str, arguments: Value) {
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                           "params": { "name": name, "arguments": arguments } }));
+    }
+
+    fn cancel(&mut self, id: Value) {
+        self.send(
+            &json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+                           "params": { "requestId": id, "reason": "test" } }),
+        );
+    }
+
+    /// Closes stdin and waits (at most 10 s) for the server to exit.
+    fn close(&mut self) -> std::process::ExitStatus {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait") {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the server did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The number of threads of the server process (Linux).
+    #[cfg(target_os = "linux")]
+    fn threads(&self) -> usize {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id()))
+            .expect("proc status");
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:"))
+            .expect("Threads line")
+            .trim()
+            .parse()
+            .expect("a number")
     }
 
     fn read(&mut self) -> Value {
@@ -95,14 +152,19 @@ impl Mcp {
     }
 
     fn initialize(&mut self) -> Value {
+        self.initialize_with("2025-06-18")
+    }
+
+    fn initialize_with(&mut self, version: &str) -> Value {
         let resp = self.request(
             "initialize",
             json!({
-                "protocolVersion": "2025-06-18",
+                "protocolVersion": version,
                 "capabilities": {},
                 "clientInfo": { "name": "test", "version": "0" },
             }),
         );
+        assert_eq!(resp["result"]["protocolVersion"], version);
         self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
         resp
     }
@@ -229,7 +291,13 @@ fn mcp_initialize_list_and_call_tools() {
         .as_str()
         .unwrap()
         .to_owned();
-    let list = mcp.call("list_runs", json!({ "workflow": "mcp-demo", "limit": 10 }));
+    // Integer arguments may be written with a zero fraction (JSON Schema's
+    // "integer" allows 10.0).
+    let list = mcp.call(
+        "list_runs",
+        json!({ "workflow": "mcp-demo", "limit": 10.0 }),
+    );
+    assert_eq!(list["isError"], false, "{list}");
     assert_eq!(list["structuredContent"]["items"][0]["id"], id.as_str());
     let run = mcp.call("get_run", json!({ "run_id": id }));
     assert_eq!(run["structuredContent"]["input"], json!({ "q": "life" }));
@@ -264,14 +332,28 @@ fn mcp_initialize_list_and_call_tools() {
         .unwrap()
         .to_owned();
     assert_eq!(pending["structuredContent"]["run"]["timeout_ms"], 3_600_000);
+    // No worker executes "idle": the result says so.
+    assert!(
+        pending["structuredContent"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("idle"),
+        "{pending}"
+    );
     let w = mcp.call(
         "wait_runs",
-        json!({ "run_ids": [id, pending_id, "nope"], "timeout": 300 }),
+        json!({ "run_ids": [id, pending_id, "nope"], "timeout": 300.0 }),
     );
-    assert_eq!(w["isError"], false);
+    assert_eq!(w["isError"], false, "{w}");
     assert_eq!(w["structuredContent"]["runs"][0]["id"], id.as_str());
+    assert!(w["structuredContent"]["runs"][0].get("input").is_none());
+    assert_eq!(
+        w["structuredContent"]["runs"][0]["output"],
+        json!({ "answer": 42 })
+    );
     assert_eq!(w["structuredContent"]["missing"], json!(["nope"]));
     assert_eq!(w["structuredContent"]["pending"], json!([pending_id]));
+    assert!(w["structuredContent"]["hint"].is_string(), "{w}");
 
     // Signals, cancel, retry, delete.
     let sig = mcp.call(
@@ -322,6 +404,20 @@ fn mcp_initialize_list_and_call_tools() {
     );
     // Unknown tools and methods are JSON-RPC errors.
     let resp = mcp.request("tools/call", json!({ "name": "rm_rf", "arguments": {} }));
+    assert_eq!(resp["error"]["code"], -32602);
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("available tools: list_runs"),
+        "{resp}"
+    );
+    let resp = mcp.request("tools/call", json!({ "name": 5, "arguments": {} }));
+    assert_eq!(resp["error"]["code"], -32602);
+    let resp = mcp.request(
+        "tools/call",
+        json!({ "name": "get_stats", "arguments": [] }),
+    );
     assert_eq!(resp["error"]["code"], -32602);
     let resp = mcp.request("prompts/list", json!({}));
     assert_eq!(resp["error"]["code"], -32601);
@@ -382,12 +478,34 @@ fn mcp_protocol_edge_cases() {
         (resp["error"]["code"].as_i64(), resp["id"].is_null()),
         (Some(-32700), true)
     );
-    // A batch (2025-03-26) answers every request in one array.
-    mcp.send(&json!([
+    // Invalid requests without a usable id get -32600 with id null; a
+    // response is never answered (the next message is the pong).
+    mcp.send_raw(r#"{"jsonrpc":"2.0","method":1,"params":"bar"}"#);
+    let resp = mcp.read();
+    assert_eq!(
+        (resp["error"]["code"].as_i64(), resp["id"].is_null()),
+        (Some(-32600), true)
+    );
+    mcp.send_raw(r#"{"jsonrpc":"2.0","id":999,"result":{}}"#);
+    mcp.send_raw(r#"{"jsonrpc":"2.0","id":18446744073709551616,"method":"ping"}"#);
+    let mut line = String::new();
+    mcp.stdout.read_line(&mut line).expect("read");
+    assert_eq!(
+        line.trim_end(),
+        r#"{"jsonrpc":"2.0","id":18446744073709551616,"result":{}}"#
+    );
+    // 2025-11-25 has no batches: one error for the whole batch.
+    let batch = json!([
         { "jsonrpc": "2.0", "id": "a", "method": "ping" },
         { "jsonrpc": "2.0", "method": "notifications/initialized" },
         { "jsonrpc": "2.0", "id": "b", "method": "tools/call", "params": { "name": "get_stats", "arguments": {} } },
-    ]));
+    ]);
+    mcp.send(&batch);
+    let resp = mcp.read();
+    assert_eq!(resp["error"]["code"], -32600, "{resp}");
+    // A batch of 2025-03-26 answers every request in one array.
+    mcp.initialize_with("2025-03-26");
+    mcp.send(&batch);
     let batch = mcp.read();
     let batch = batch.as_array().expect("array");
     assert_eq!(batch.len(), 2);
@@ -435,6 +553,13 @@ fn mcp_read_only_and_auth() {
         json!({ "name": "cancel_run", "arguments": { "run_id": "x" } }),
     );
     assert_eq!(resp["error"]["code"], -32602);
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cancel_run is not available: the server was started with --read-only"),
+        "{resp}"
+    );
     // The token from the environment is used.
     let stats = mcp.call("get_stats", json!({}));
     assert_eq!(stats["isError"], false, "{stats}");
@@ -447,4 +572,357 @@ fn mcp_read_only_and_auth() {
     assert_eq!(denied["structuredContent"]["error"]["code"], "unauthorized");
     assert_eq!(denied["structuredContent"]["error"]["status"], 401);
     assert!(!denied.to_string().contains("mcp-token"));
+}
+
+#[test]
+fn mcp_command_timeout_bounds_each_call() {
+    let s = Server::start();
+    let pending = s.start_run("idle");
+    // As an option and as the environment variable an agent may have set
+    // for the CLI.
+    let mut flag = Mcp::spawn(&s, &["--command-timeout", "2s"]);
+    let mut env = Mcp::spawn_with(&s, &[], None, |cmd| {
+        cmd.env("CHIBITEMPO_COMMAND_TIMEOUT", "2s");
+    });
+    for mcp in [&mut flag, &mut env] {
+        mcp.initialize();
+        assert_eq!(mcp.call("get_stats", json!({}))["isError"], false);
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    for mcp in [&mut flag, &mut env] {
+        // Past the timeout since the start: calls still work.
+        let stats = mcp.call("get_stats", json!({}));
+        assert_eq!(stats["isError"], false, "{stats}");
+        // A longer wait ends before the call's own deadline.
+        let started = Instant::now();
+        let w = mcp.call(
+            "wait_runs",
+            json!({ "run_ids": [pending], "timeout": "10s" }),
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(w["isError"], false, "{w}");
+        assert_eq!(w["structuredContent"]["pending"], json!([pending]));
+    }
+    let r = flag.call(
+        "start_run",
+        json!({ "workflow": "idle", "wait": true, "wait_timeout": "10s" }),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"]["run"]["status"], "pending");
+    assert!(
+        r["structuredContent"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("--command-timeout"),
+        "{r}"
+    );
+}
+
+#[test]
+fn mcp_cancellation_stops_calls_and_calls_are_bounded() {
+    let s = Server::start();
+    let pending = s.start_run("idle");
+    let mut mcp = Mcp::spawn(&s, &[]);
+    mcp.initialize();
+    #[cfg(target_os = "linux")]
+    let idle_threads = mcp.threads();
+    // 16 calls may run at once; a 17th fails at once with a retryable error.
+    for i in 0..16 {
+        mcp.start_call(
+            json!(format!("w{i}")),
+            "wait_runs",
+            json!({ "run_ids": [pending], "timeout": "1h" }),
+        );
+    }
+    let busy = mcp.call("get_stats", json!({}));
+    assert_eq!(busy["isError"], true);
+    assert_eq!(busy["structuredContent"]["error"]["code"], "busy");
+    assert_eq!(busy["structuredContent"]["error"]["retryable"], true);
+    #[cfg(target_os = "linux")]
+    assert!(mcp.threads() >= idle_threads + 16);
+    // Cancelling stops them (their threads and long-polls end) and sends no
+    // responses; cancelling unknown or finished ids is ignored.
+    for i in 0..16 {
+        mcp.cancel(json!(format!("w{i}")));
+    }
+    for i in 0..100 {
+        mcp.cancel(json!(format!("unknown{i}")));
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let resp = mcp.call("get_stats", json!({}));
+        if resp["isError"] == false {
+            break;
+        }
+        assert_eq!(resp["structuredContent"]["error"]["code"], "busy");
+        assert!(Instant::now() < deadline, "the cancelled calls did not end");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while mcp.threads() > idle_threads {
+            assert!(Instant::now() < deadline, "threads left: {}", mcp.threads());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    // Nothing was answered for the cancelled calls: the next message is the
+    // pong.
+    assert_eq!(mcp.request("ping", json!({}))["result"], json!({}));
+}
+
+#[test]
+fn mcp_batches_run_calls_off_the_reader() {
+    let s = Server::start();
+    let pending = s.start_run("idle");
+    let mut mcp = Mcp::spawn(&s, &[]);
+    mcp.initialize_with("2025-03-26");
+    mcp.send(&json!([
+        { "jsonrpc": "2.0", "id": "b1", "method": "tools/call",
+          "params": { "name": "wait_runs", "arguments": { "run_ids": [pending], "timeout": "4s" } } },
+        { "jsonrpc": "2.0", "id": "b2", "method": "ping" },
+    ]));
+    // A ping sent after the batch is answered at once, not after the wait.
+    let started = Instant::now();
+    assert_eq!(mcp.request("ping", json!({}))["result"], json!({}));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    // A cancelled batch member is left out of the batch's answer.
+    mcp.cancel(json!("b1"));
+    let batch = mcp.read();
+    assert_eq!(
+        batch,
+        json!([{ "jsonrpc": "2.0", "id": "b2", "result": {} }]),
+        "{batch}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn mcp_survives_invalid_utf8() {
+    let s = Server::start();
+    let pending = s.start_run("idle");
+    let mut mcp = Mcp::spawn(&s, &[]);
+    mcp.initialize();
+    mcp.start_call(
+        json!(50),
+        "wait_runs",
+        json!({ "run_ids": [pending], "timeout": "2s" }),
+    );
+    mcp.send_bytes(
+        b"{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"ping\",\"params\":{\"x\":\"\xff\"}}\n",
+    );
+    let resp = mcp.read();
+    assert_eq!(
+        (resp["error"]["code"].as_i64(), resp["id"].is_null()),
+        (Some(-32700), true),
+        "{resp}"
+    );
+    mcp.send_bytes(b"\xff\xfe garbage\n");
+    assert_eq!(mcp.read()["error"]["code"], -32700);
+    assert_eq!(mcp.request("ping", json!({}))["result"], json!({}));
+    // The call in progress is still answered.
+    let resp = mcp.read();
+    assert_eq!(resp["id"], 50);
+    assert_eq!(
+        resp["result"]["structuredContent"]["pending"],
+        json!([pending])
+    );
+}
+
+#[test]
+fn mcp_answers_calls_in_progress_when_stdin_closes() {
+    let s = Server::start();
+    // A one-shot pipeline: the call is answered before the server exits.
+    let mut mcp = Mcp::spawn(&s, &[]);
+    mcp.start_call(json!(1), "get_stats", json!({}));
+    drop(mcp.stdin.take());
+    let resp = mcp.read();
+    assert_eq!(resp["id"], 1);
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    assert!(mcp.close().success());
+
+    // A start_run waiting when stdin closes ends its wait early and reports
+    // the run it started.
+    let mut mcp = Mcp::spawn(&s, &[]);
+    mcp.initialize();
+    mcp.start_call(
+        json!(3),
+        "start_run",
+        json!({ "workflow": "eof-probe", "wait": true, "wait_timeout": "30s" }),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    drop(mcp.stdin.take());
+    let resp = mcp.read();
+    assert_eq!(resp["id"], 3);
+    let v = &resp["result"]["structuredContent"];
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    assert_eq!(v["created"], true);
+    assert_eq!(v["run"]["workflow"], "eof-probe");
+    assert!(
+        v["note"].as_str().unwrap().contains("closed stdin"),
+        "{resp}"
+    );
+    assert!(mcp.close().success());
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn mcp_start_run_reports_the_run_when_waiting_fails() {
+    let s = Server::start();
+    let mut mcp = Mcp::spawn(&s, &[]);
+    mcp.initialize();
+    mcp.start_call(
+        json!(7),
+        "start_run",
+        json!({ "workflow": "dup-probe", "wait": true, "wait_timeout": "60s" }),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    drop(s); // the server goes away during the wait
+    let resp = mcp.read();
+    assert_eq!(resp["id"], 7);
+    let v = &resp["result"]["structuredContent"];
+    // The run exists: the result has its id, so a retry need not start another.
+    assert!(!v["run"]["id"].as_str().unwrap().is_empty(), "{resp}");
+    assert_eq!(v["created"], true);
+    assert!(v["wait_error"]["code"].is_string(), "{resp}");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("do not start it again"), "{text}");
+}
+
+#[test]
+fn mcp_results_are_compact_and_hint_at_missing_workers() {
+    let s = Server::start();
+    let mut mcp = Mcp::spawn(&s, &[]);
+    mcp.initialize();
+    // start_run does not echo the input; with no worker on the queue the run
+    // stays pending, and the result says why.
+    let r = mcp.call(
+        "start_run",
+        json!({ "workflow": "greet", "queue": "nope-queue", "input": { "name": "x".repeat(1000) },
+                "wait": true, "wait_timeout": "1s" }),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    let v = &r["structuredContent"];
+    assert_eq!(v["run"]["status"], "pending");
+    assert!(v["run"].get("input").is_none(), "{r}");
+    assert!(!r.to_string().contains(&"x".repeat(1000)), "{r}");
+    let hint = v["hint"].as_str().expect("a hint");
+    assert!(
+        hint.contains("nope-queue") && hint.contains("greet"),
+        "{hint}"
+    );
+    assert!(v["note"].as_str().unwrap().contains("wait_timeout"), "{r}");
+    let id = v["run"]["id"].as_str().unwrap().to_owned();
+    let got = mcp.call("get_run", json!({ "run_id": id }));
+    assert!(got["structuredContent"]["hint"].is_string(), "{got}");
+    assert!(got["structuredContent"]["input"].is_object());
+    let w = mcp.call("wait_runs", json!({ "run_ids": [id], "timeout": "0s" }));
+    assert_eq!(w["structuredContent"]["pending"], json!([id]));
+    assert!(w["structuredContent"]["hint"].is_string(), "{w}");
+
+    // With a worker serving the workflow on the queue: no hint.
+    s.start_run("served");
+    s.lease("served");
+    let r = mcp.call("start_run", json!({ "workflow": "served" }));
+    assert_eq!(r["structuredContent"]["run"]["status"], "pending");
+    assert!(r["structuredContent"].get("hint").is_none(), "{r}");
+
+    // Stack traces (also those of wrapped step errors, as the SDK reports
+    // them) are left out of lists and summaries, not out of get_run.
+    let failed = s.start_run("stacky");
+    let l = s.lease("stacky");
+    s.post(
+        &format!("/v1/runs/{failed}/fail"),
+        json!({ "lease_id": l.lease_id,
+                "error": { "name": "StepFailedError", "message": "boom",
+                           "stack": "StepFailedError: boom\n    at file:///run.js:1:1",
+                           "data": { "step_key": "parse", "attempts": 2,
+                                     "error": { "name": "TypeError", "message": "boom",
+                                                "stack": "TypeError: boom\n    at file:///step.js:1:1" } } } }),
+    );
+    let list = mcp.call("list_runs", json!({ "status": "failed", "limit": 1 }));
+    let item = &list["structuredContent"]["items"][0];
+    assert_eq!(item["error"]["message"], "boom");
+    assert_eq!(item["error"]["data"]["error"]["message"], "boom");
+    assert!(!item.to_string().contains("file:///"), "{item}");
+    let full = mcp.call("get_run", json!({ "run_id": failed }));
+    assert!(full["structuredContent"]["error"]["stack"].is_string());
+    assert!(full["structuredContent"]["error"]["data"]["error"]["stack"].is_string());
+    let summary = mcp.call("get_run", json!({ "run_id": failed, "summary": true }));
+    assert!(
+        !summary["structuredContent"]
+            .to_string()
+            .contains("file:///")
+    );
+    let w = mcp.call("wait_runs", json!({ "run_ids": [failed] }));
+    let run = &w["structuredContent"]["runs"][0];
+    assert_eq!(run["status"], "failed");
+    assert!(!run.to_string().contains("file:///") && run.get("input").is_none());
+}
+
+#[test]
+fn mcp_waits_report_progress_when_asked() {
+    let s = Server::start();
+    let a = s.start_run("first");
+    let b = s.start_run("second");
+    let mut mcp = Mcp::spawn(&s, &[]);
+    mcp.initialize();
+    mcp.send(&json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                      "params": { "name": "wait_runs", "arguments": { "run_ids": [a, b], "timeout": "20s" },
+                                  "_meta": { "progressToken": "tok-1" } } }));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for workflow in ["first", "second"] {
+                std::thread::sleep(Duration::from_millis(1500));
+                let l = s.lease(workflow);
+                s.complete_step(&l, "work", json!(1));
+                s.complete(&l, json!(workflow));
+            }
+        });
+        let mut notes = Vec::new();
+        let resp = loop {
+            let msg = mcp.read();
+            if msg["method"] == "notifications/progress" {
+                notes.push(msg["params"].clone());
+            } else {
+                break msg;
+            }
+        };
+        assert_eq!(resp["id"], 9);
+        assert_eq!(
+            resp["result"]["structuredContent"]["runs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let first = notes
+            .iter()
+            .find(|n| n["message"].as_str().unwrap().starts_with("1 of 2"))
+            .unwrap_or_else(|| panic!("no progress for the first run: {notes:?}"));
+        assert_eq!(first["progressToken"], "tok-1");
+        assert_eq!(first["total"], 20.0);
+        let progress: Vec<f64> = notes
+            .iter()
+            .map(|n| n["progress"].as_f64().unwrap())
+            .collect();
+        assert!(progress.windows(2).all(|w| w[0] < w[1]), "{progress:?}");
+    });
+}
+
+#[test]
+fn mcp_closed_stderr_is_harmless() {
+    let s = Server::start();
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let mut mcp = Mcp::spawn_with(&s, &[], None, |cmd| {
+        cmd.stderr(writer);
+    });
+    mcp.initialize();
+    assert_eq!(mcp.request("ping", json!({}))["result"], json!({}));
+    // A response sent to the server is logged (to the closed stderr).
+    mcp.send_raw(r#"{"jsonrpc":"2.0","id":"r","result":{}}"#);
+    assert_eq!(mcp.call("get_stats", json!({}))["isError"], false);
+    assert!(mcp.close().success());
 }

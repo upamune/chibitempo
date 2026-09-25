@@ -2,48 +2,126 @@
 //! agents can operate a chibitempo server through tools.
 //!
 //! * Transport: newline-delimited JSON-RPC 2.0 on stdin / stdout (one
-//!   message per line); diagnostics go to stderr.
+//!   message per line); diagnostics go to stderr (write errors ignored, so a
+//!   host that closes stderr does not stop the server).
+//! * Messages are checked as JSON-RPC 2.0 and MCP require: a line that is not
+//!   UTF-8 JSON gets -32700; an invalid request (`jsonrpc` not `"2.0"`, a
+//!   method that is not a string, an id that is not a string or an integer)
+//!   gets -32600, with id null when the id itself is unusable. Ids are echoed
+//!   exactly as sent (also integers beyond 64 bits). Responses sent to the
+//!   server are never answered: it sends no requests.
 //! * Methods: `initialize`, `ping`, `tools/list`, `tools/call`; the
-//!   notifications `notifications/initialized` and `notifications/cancelled`
-//!   (a cancelled call's response is not sent). Batches (JSON arrays) of the
-//!   2025-03-26 revision are accepted.
+//!   notifications `notifications/initialized` and `notifications/cancelled`.
+//! * `tools/call` runs on its own thread, at most 16 at once (further calls
+//!   get a retryable `busy` tool error at once), so a long wait does not
+//!   block `ping` or other calls. Each call has its own client: a fresh
+//!   `--command-timeout` deadline and a cancel flag, which
+//!   `notifications/cancelled` sets to stop the call's HTTP work; a cancelled
+//!   call's response is not sent. Waits long-poll in slices of 1 s, so
+//!   cancellation, stdin closing and progress notifications
+//!   (`_meta.progressToken`) take effect between them.
+//! * Batches (JSON arrays) belong to protocol 2025-03-26 and older: then
+//!   their items are handled like single messages and answered with one
+//!   array once all are done; with 2025-06-18 or later (which removed them) a
+//!   batch gets a single -32600 error.
+//! * When stdin closes, waits end early and the calls in progress get up to
+//!   2 s to write their responses; then the server exits.
 //! * Tools reuse the CLI's operations ([`crate::cli::ops`]) and return the
-//!   API's JSON as `structuredContent` (plus the same JSON as text). Failures
-//!   are tool results with `isError: true` and `{"error": {...}}` as in the
-//!   CLI; an unknown tool is a JSON-RPC error (-32602).
-//! * `tools/call` runs on its own thread, so a long wait does not block
-//!   `ping` or other calls.
+//!   API's JSON as `structuredContent` (plus the same JSON as text); lists
+//!   and summaries leave out run inputs and error stack traces. Failures are
+//!   tool results with `isError: true` and `{"error": {...}}` as in the CLI;
+//!   an unknown tool or a malformed `tools/call` is a JSON-RPC error
+//!   (-32602).
 
-use std::collections::HashSet;
-use std::io::{BufRead as _, Write as _};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::io::{BufRead as _, Write};
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::cli::client::Client;
-use crate::cli::error::{CliError, CliResult};
+use crate::cli::error::{CliError, CliResult, Exit};
 use crate::cli::input::{self, RawJson};
-use crate::cli::ops::{self, RunFilter, ScheduleSpec, StartRun};
+use crate::cli::ops::{self, RunFilter, ScheduleSpec, StartRun, WaitOutcome};
 
 /// Protocol revisions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "\
-chibitempo is a durable execution engine: a run is one execution of a named workflow \
-(job type) that workers execute step by step, resuming from the last completed step after \
-crashes. Run statuses: pending, running, suspended (sleeping / waiting for a signal or child \
-run) are unfinished; completed, failed, cancelled are final (failed and cancelled runs can be \
-resumed with retry_run). Start runs with an idempotency_key whenever a retry must not start \
-a second run. Use wait_runs (or start_run with wait=true) instead of polling get_run. \
-Durations are strings like \"30s\", \"5m\", \"1h30m\" or integer milliseconds; timestamps are \
-RFC 3339. Every result is the chibitempo HTTP API's JSON.";
+/// The first revision without JSON-RPC batches.
+const NO_BATCHES_SINCE: &str = "2025-06-18";
 
 /// Default and largest waits of `start_run` / `wait_runs`.
 const DEFAULT_WAIT: Duration = Duration::from_secs(30);
 const MAX_WAIT: Duration = Duration::from_secs(3600);
 
-type Handler = fn(&Client, &ToolArgs) -> CliResult<Value>;
+/// Most `tools/call` requests in progress at once.
+const MAX_CALLS: usize = 16;
+
+/// Longest long-poll of a wait: cancellation and stdin closing are noticed
+/// between two.
+const WAIT_SLICE: Duration = Duration::from_secs(1);
+
+/// A wait stops this long before the call's `--command-timeout` deadline, so
+/// that its last long-poll is answered instead of cut off.
+const DEADLINE_MARGIN: Duration = Duration::from_millis(500);
+
+/// Progress notifications of a wait come at least this far apart, unless a
+/// run has finished since the last one.
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// How long the calls in progress may still take once stdin has closed.
+const EOF_GRACE: Duration = Duration::from_secs(2);
+
+/// Most unfinished runs a wait looks up for a no-worker hint.
+const HINT_LOOKUPS: usize = 10;
+
+// JSON-RPC error codes.
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+/// The `instructions` of `initialize`: the concepts in one paragraph,
+/// mentioning only the tools this server offers.
+fn instructions(read_only: bool) -> String {
+    let mut s = String::from(
+        "chibitempo is a durable execution engine: a run is one execution of a named workflow \
+         (job type) that workers execute step by step, resuming from the last completed step \
+         after crashes. Run statuses: pending, running, suspended (sleeping / waiting for a \
+         signal or child run) are unfinished; completed, failed, cancelled are final",
+    );
+    if read_only {
+        s.push_str(
+            ". This server is read-only: its tools list and inspect runs, schedules and workers \
+             and wait for runs, but cannot start or change anything. Use wait_runs instead of \
+             polling get_run.",
+        );
+    } else {
+        s.push_str(
+            " (failed and cancelled runs can be resumed with retry_run). Start runs with an \
+             idempotency_key whenever a retry must not start a second run. To learn the input \
+             a workflow expects, look at the input of a recent run of it (list_runs with \
+             workflow, then get_run). Use wait_runs (or start_run with wait=true) instead of \
+             polling get_run.",
+        );
+    }
+    s.push_str(
+        " A run stays pending until a worker serving its workflow polls its queue (see \
+         list_workers); results for pending runs carry a hint when there is none. Durations are \
+         strings like \"30s\", \"5m\", \"1h30m\"; timestamps are RFC 3339. Results are the \
+         chibitempo HTTP API's JSON; lists and summaries leave out run inputs and the stack \
+         traces in errors (get_run has them).",
+    );
+    s
+}
+
+type Handler = fn(&Ctx, &ToolArgs) -> CliResult<Value>;
 
 /// A tool: its description, input schema, hints and handler.
 struct Tool {
@@ -98,15 +176,22 @@ fn name(what: &str) -> Value {
     json!({ "type": "string", "minLength": 1, "maxLength": 256, "description": what })
 }
 
+/// A duration: a string for the schema (integer milliseconds are accepted
+/// too, but not advertised: a union type trips some clients).
 fn duration(what: &str) -> Value {
     json!({
-        "type": ["string", "integer"], "minimum": 0,
-        "description": format!("{what} A duration string such as \"30s\", \"5m\" or \"1h30m\", or integer milliseconds."),
+        "type": "string",
+        "examples": ["30s", "5m"],
+        "description": format!("{what} A duration such as \"30s\", \"5m\" or \"1h30m\"."),
     })
 }
 
 fn any_json(what: &str) -> Value {
-    json!({ "description": format!("{what} Any JSON value.") })
+    json!({
+        "description": format!(
+            "{what} Any JSON value (usually an object); do not JSON-encode it into a string."
+        ),
+    })
 }
 
 fn status_enum() -> Value {
@@ -125,8 +210,9 @@ fn tools() -> Vec<Tool> {
             name: "list_runs",
             title: "List runs",
             description: "List runs, newest first, optionally filtered (filters combine with AND). \
-                Returns {items, next_cursor}: items are run summaries without input/output; pass \
-                next_cursor as cursor to get the next page (null when there are no more).",
+                Returns {items, next_cursor}: items are run summaries (without input, output and \
+                the stack traces in error; get_run has them); pass next_cursor as cursor to get \
+                the next page (null when there are no more).",
             properties: json!({
                 "status": status_enum(),
                 "workflow": name("Only runs of this workflow."),
@@ -140,7 +226,7 @@ fn tools() -> Vec<Tool> {
             read_only: true,
             destructive: false,
             idempotent: true,
-            handler: |c, a| {
+            handler: |x, a| {
                 let filter = RunFilter {
                     status: a.string("status")?,
                     workflow: a.string("workflow")?,
@@ -152,44 +238,66 @@ fn tools() -> Vec<Tool> {
                 if !(1..=500).contains(&limit) {
                     return Err(CliError::usage("limit: must be between 1 and 500"));
                 }
-                ops::list_runs(c, &filter, limit as usize, a.string("cursor")?.as_deref())
+                let mut page = ops::list_runs(
+                    &x.c,
+                    &filter,
+                    limit as usize,
+                    a.string("cursor")?.as_deref(),
+                )?;
+                if let Some(items) = page.get_mut("items").and_then(Value::as_array_mut) {
+                    items.iter_mut().for_each(strip_run);
+                }
+                Ok(page)
             },
         },
         Tool {
             name: "get_run",
             title: "Get a run",
-            description: "Get one run: status, attempt, timestamps, error, input and output. \
-                With summary=true, input and output are left out (use it for large payloads).",
+            description: "Get one run: status, attempt, timestamps, error (with stack traces), \
+                input and output. With summary=true, input, output and the stack traces are left \
+                out (use it for large payloads). A pending run carries a hint when no worker \
+                serves its workflow on its queue.",
             properties: json!({
                 "run_id": run_id(),
-                "summary": { "type": "boolean", "default": false, "description": "Leave out input and output." },
+                "summary": { "type": "boolean", "default": false, "description": "Leave out input, output and the stack traces in error." },
             }),
             required: &["run_id"],
             read_only: true,
             destructive: false,
             idempotent: true,
-            handler: |c, a| {
+            handler: |x, a| {
                 let id = a.required("run_id")?;
-                if a.boolean("summary")?.unwrap_or(false) {
-                    ops::get_run_summary(c, &id)
+                let mut run = if a.boolean("summary")?.unwrap_or(false) {
+                    let mut run = ops::get_run_summary(&x.c, &id)?;
+                    strip_run(&mut run);
+                    run
                 } else {
-                    ops::get_run(c, &id)
+                    ops::get_run(&x.c, &id)?
+                };
+                if let Some(hint) = run_hint(x, &run) {
+                    run["hint"] = Value::from(hint);
                 }
+                Ok(run)
             },
         },
         Tool {
             name: "start_run",
             title: "Start a run",
-            description: "Start a run of a workflow. Returns {run, created, dashboard_url}. With \
-                idempotency_key, starting again with the same key returns the existing run \
-                (created=false) instead of a second one, so retrying is safe; always pass one when \
-                a duplicate would do harm. With wait=true, waits up to wait_timeout (default 30s) \
-                and returns the run in its final state (check run.status: completed, failed or \
-                cancelled); if it is still pending, running or suspended, the wait ended first and \
-                the run keeps going.",
+            description: "Start a run of a workflow. Returns {run, created, dashboard_url}; run \
+                leaves out the input. With idempotency_key, starting again with the same key \
+                returns the existing run (created=false) instead of a second one, so retrying is \
+                safe; always pass one when a duplicate would do harm. With wait=true, waits up \
+                to wait_timeout (default 30s) and returns the run in its final state with its \
+                output or error (check run.status: completed, failed or cancelled); if it is \
+                still pending, running or suspended, the wait ended first, the run keeps going \
+                and a note says so. If waiting fails, the result still has run.id and created, \
+                plus wait_error: the run exists, so do not start it again (use wait_runs or \
+                get_run). A pending run comes with a hint when no worker serves its workflow on \
+                its queue. To learn the input a workflow expects, look at the input of a recent \
+                run of it (list_runs with workflow and limit 1, then get_run).",
             properties: json!({
                 "workflow": name("Workflow (job type) to run."),
-                "input": any_json("Input of the run."),
+                "input": any_json("Input of the run, as the workflow expects it."),
                 "queue": name("Queue to dispatch the run on (default: default)."),
                 "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 512, "description": "De-duplication key, unique across all runs." },
                 "delay": duration("Do not start before this delay has passed."),
@@ -197,13 +305,13 @@ fn tools() -> Vec<Tool> {
                 "timeout": duration("Fail the run (RunTimedOut) unless it finishes within this long of its start."),
                 "metadata": any_json("Metadata stored with the run."),
                 "wait": { "type": "boolean", "default": false, "description": "Wait for the run to finish." },
-                "wait_timeout": duration("With wait: how long to wait at most (default 30s, at most 1h)."),
+                "wait_timeout": duration("With wait: how long to wait at most (default 30s, 0s to 1h)."),
             }),
             required: &["workflow"],
             read_only: false,
             destructive: false,
             idempotent: false,
-            handler: |c, a| {
+            handler: |x, a| {
                 let start_at = match a.string("start_at")? {
                     Some(s) => Some(input::format_timestamp(
                         input::parse_timestamp(&s)
@@ -221,17 +329,21 @@ fn tools() -> Vec<Tool> {
                     timeout_ms: a.millis("timeout")?.filter(|ms| *ms > 0),
                     metadata: a.raw("metadata")?,
                 };
-                let mut v = ops::start_run(c, &req)?;
-                if a.boolean("wait")?.unwrap_or(false) {
-                    let timeout = a
-                        .duration("wait_timeout")?
-                        .unwrap_or(DEFAULT_WAIT)
-                        .min(MAX_WAIT);
-                    let id = v["run"]["id"].as_str().unwrap_or_default().to_owned();
-                    let w = ops::wait_runs(c, &[id], Some(timeout))?;
-                    if let Some(run) = w.runs.into_iter().next() {
-                        v["run"] = run;
-                    }
+                // Checked before the run is started: an invalid argument must
+                // not leave a run behind.
+                let wait = a.boolean("wait")?.unwrap_or(false);
+                let wait_timeout = a.wait_timeout("wait_timeout")?;
+                let mut v = ops::start_run(&x.c, &req)?;
+                if let Some(run) = v.get_mut("run") {
+                    strip_run(run);
+                }
+                if wait {
+                    wait_for_started(x, &mut v, wait_timeout);
+                }
+                if v.get("wait_error").is_none()
+                    && let Some(hint) = run_hint(x, &v["run"])
+                {
+                    v["hint"] = Value::from(hint);
                 }
                 Ok(v)
             },
@@ -240,24 +352,34 @@ fn tools() -> Vec<Tool> {
             name: "wait_runs",
             title: "Wait for runs",
             description: "Wait until the given runs finish (completed, failed or cancelled), at \
-                most timeout (default 30s, at most 1h). Returns {runs, missing, pending}: finished \
-                runs with their output or error, ids that do not exist, and ids still unfinished \
-                when the wait ended (call again to keep waiting). Prefer this to polling get_run.",
+                most timeout (default 30s, 0s to 1h). Returns {runs, missing, pending}: finished \
+                runs with their output or error (without input and stack traces; get_run has \
+                them), ids that do not exist, and ids still unfinished when the wait ended (call \
+                again to keep waiting); a hint is added when unfinished runs are pending with no \
+                worker to execute them. Prefer this to polling get_run.",
             properties: json!({
                 "run_ids": {
                     "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "minItems": 1, "maxItems": 1000, "description": "Runs to wait for.",
                 },
-                "timeout": duration("How long to wait at most (default 30s, at most 1h)."),
+                "timeout": duration("How long to wait at most (default 30s, 0s to 1h)."),
             }),
             required: &["run_ids"],
             read_only: true,
             destructive: false,
             idempotent: true,
-            handler: |c, a| {
+            handler: |x, a| {
                 let ids = a.strings("run_ids")?;
-                let timeout = a.duration("timeout")?.unwrap_or(DEFAULT_WAIT).min(MAX_WAIT);
-                Ok(ops::wait_runs(c, &ids, Some(timeout))?.to_json())
+                let timeout = a.wait_timeout("timeout")?;
+                let (w, _) = wait(x, &ids, timeout)?;
+                let hint = pending_hint(x, &w.pending);
+                let mut runs = w.runs;
+                runs.iter_mut().for_each(strip_run);
+                let mut v = json!({ "runs": runs, "missing": w.missing, "pending": w.pending });
+                if let Some(hint) = hint {
+                    v["hint"] = Value::from(hint);
+                }
+                Ok(v)
             },
         },
         Tool {
@@ -276,8 +398,8 @@ fn tools() -> Vec<Tool> {
             read_only: false,
             destructive: true,
             idempotent: true,
-            handler: |c, a| {
-                ops::cancel_run(c, &a.required("run_id")?, a.string("reason")?.as_deref())
+            handler: |x, a| {
+                ops::cancel_run(&x.c, &a.required("run_id")?, a.string("reason")?.as_deref())
             },
         },
         Tool {
@@ -286,13 +408,20 @@ fn tools() -> Vec<Tool> {
             description: "Resume a failed or cancelled run from its last completed step: steps \
                 that failed run again, completed steps are kept (not re-executed). Only failed or \
                 cancelled runs (error invalid_state otherwise); child runs are retried through \
-                their parent. Returns the re-queued run.",
+                their parent. Returns the re-queued run, with a hint when no worker serves its \
+                workflow on its queue.",
             properties: json!({ "run_id": run_id() }),
             required: &["run_id"],
             read_only: false,
             destructive: false,
             idempotent: false,
-            handler: |c, a| ops::retry_run(c, &a.required("run_id")?),
+            handler: |x, a| {
+                let mut run = ops::retry_run(&x.c, &a.required("run_id")?)?;
+                if let Some(hint) = run_hint(x, &run) {
+                    run["hint"] = Value::from(hint);
+                }
+                Ok(run)
+            },
         },
         Tool {
             name: "delete_run",
@@ -305,7 +434,7 @@ fn tools() -> Vec<Tool> {
             read_only: false,
             destructive: true,
             idempotent: true,
-            handler: |c, a| ops::delete_run(c, &a.required("run_id")?),
+            handler: |x, a| ops::delete_run(&x.c, &a.required("run_id")?),
         },
         Tool {
             name: "send_signal",
@@ -324,9 +453,9 @@ fn tools() -> Vec<Tool> {
             read_only: false,
             destructive: false,
             idempotent: false,
-            handler: |c, a| {
+            handler: |x, a| {
                 ops::send_signal(
-                    c,
+                    &x.c,
                     &a.required("run_id")?,
                     &a.required("name")?,
                     a.raw("payload")?,
@@ -349,7 +478,7 @@ fn tools() -> Vec<Tool> {
             read_only: true,
             destructive: false,
             idempotent: true,
-            handler: |c, a| ops::list_steps(c, &a.required("run_id")?, a.integer("after_seq")?),
+            handler: |x, a| ops::list_steps(&x.c, &a.required("run_id")?, a.integer("after_seq")?),
         },
         Tool {
             name: "list_events",
@@ -366,13 +495,13 @@ fn tools() -> Vec<Tool> {
             read_only: true,
             destructive: false,
             idempotent: true,
-            handler: |c, a| {
+            handler: |x, a| {
                 let limit = a.integer("limit")?;
                 if limit.is_some_and(|l| !(1..=1000).contains(&l)) {
                     return Err(CliError::usage("limit: must be between 1 and 1000"));
                 }
                 ops::list_events(
-                    c,
+                    &x.c,
                     &a.required("run_id")?,
                     a.integer("after")?,
                     limit.map(|l| l as usize),
@@ -388,7 +517,7 @@ fn tools() -> Vec<Tool> {
             read_only: true,
             destructive: false,
             idempotent: true,
-            handler: |c, _| ops::list_schedules(c),
+            handler: |x, _| ops::list_schedules(&x.c),
         },
         Tool {
             name: "get_schedule",
@@ -399,7 +528,7 @@ fn tools() -> Vec<Tool> {
             read_only: true,
             destructive: false,
             idempotent: true,
-            handler: |c, a| ops::get_schedule(c, &a.required("schedule_id")?),
+            handler: |x, a| ops::get_schedule(&x.c, &a.required("schedule_id")?),
         },
         Tool {
             name: "upsert_schedule",
@@ -425,7 +554,7 @@ fn tools() -> Vec<Tool> {
             read_only: false,
             destructive: true,
             idempotent: true,
-            handler: |c, a| {
+            handler: |x, a| {
                 let spec = ScheduleSpec {
                     cron: a.required("cron")?,
                     timezone: a.string("timezone")?,
@@ -439,7 +568,7 @@ fn tools() -> Vec<Tool> {
                     paused: a.boolean("paused")?,
                 };
                 let (schedule, created) =
-                    ops::upsert_schedule(c, &a.required("schedule_id")?, &spec)?;
+                    ops::upsert_schedule(&x.c, &a.required("schedule_id")?, &spec)?;
                 Ok(json!({ "schedule": schedule, "created": created }))
             },
         },
@@ -452,7 +581,7 @@ fn tools() -> Vec<Tool> {
             read_only: false,
             destructive: false,
             idempotent: true,
-            handler: |c, a| ops::pause_schedule(c, &a.required("schedule_id")?),
+            handler: |x, a| ops::pause_schedule(&x.c, &a.required("schedule_id")?),
         },
         Tool {
             name: "resume_schedule",
@@ -464,19 +593,30 @@ fn tools() -> Vec<Tool> {
             read_only: false,
             destructive: false,
             idempotent: true,
-            handler: |c, a| ops::resume_schedule(c, &a.required("schedule_id")?),
+            handler: |x, a| ops::resume_schedule(&x.c, &a.required("schedule_id")?),
         },
         Tool {
             name: "trigger_schedule",
             title: "Trigger a schedule now",
             description: "Start a run from a schedule's definition right now, whatever its cron \
-                expression, paused state or overlap policy. Returns {run, created, dashboard_url}.",
+                expression, paused state or overlap policy. Returns {run, created, \
+                dashboard_url}; run leaves out the input. A pending run comes with a hint when no \
+                worker serves its workflow on its queue.",
             properties: json!({ "schedule_id": schedule_id() }),
             required: &["schedule_id"],
             read_only: false,
             destructive: false,
             idempotent: false,
-            handler: |c, a| ops::trigger_schedule(c, &a.required("schedule_id")?),
+            handler: |x, a| {
+                let mut v = ops::trigger_schedule(&x.c, &a.required("schedule_id")?)?;
+                if let Some(run) = v.get_mut("run") {
+                    strip_run(run);
+                }
+                if let Some(hint) = run_hint(x, &v["run"]) {
+                    v["hint"] = Value::from(hint);
+                }
+                Ok(v)
+            },
         },
         Tool {
             name: "delete_schedule",
@@ -488,20 +628,21 @@ fn tools() -> Vec<Tool> {
             read_only: false,
             destructive: true,
             idempotent: true,
-            handler: |c, a| ops::delete_schedule(c, &a.required("schedule_id")?),
+            handler: |x, a| ops::delete_schedule(&x.c, &a.required("schedule_id")?),
         },
         Tool {
             name: "list_workers",
             title: "List workers",
             description: "List the workers seen in the last few minutes: id, queue, workflows they \
-                execute, active leases. No workers for a workflow means its runs stay pending. \
-                Returns {items}.",
+                execute (names only; to learn the input a workflow expects, get_run a recent run \
+                of it), active leases. No worker for a workflow on a queue means its runs there \
+                stay pending. Returns {items}.",
             properties: json!({}),
             required: &[],
             read_only: true,
             destructive: false,
             idempotent: true,
-            handler: |c, _| ops::list_workers(c),
+            handler: |x, _| ops::list_workers(&x.c),
         },
         Tool {
             name: "get_stats",
@@ -513,14 +654,318 @@ fn tools() -> Vec<Tool> {
             read_only: true,
             destructive: false,
             idempotent: true,
-            handler: |c, _| ops::get_stats(c),
+            handler: |x, _| ops::get_stats(&x.c),
         },
     ]
 }
 
+// ----- results -----------------------------------------------------------------
+
+/// A run as lists and summaries show it: without its input (the caller sent
+/// it, or get_run shows it) and without the stack traces in its error
+/// (`error.stack`, and those of wrapped errors such as the SDK's
+/// `error.data.error.stack`). Keeps the key order.
+fn strip_run(run: &mut Value) {
+    fn strip_stacks(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                if map.get("stack").is_some_and(Value::is_string) {
+                    map.shift_remove("stack");
+                }
+                map.values_mut().for_each(strip_stacks);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip_stacks),
+            _ => {}
+        }
+    }
+    if let Value::Object(map) = run {
+        map.shift_remove("input");
+        if let Some(error) = map.get_mut("error") {
+            strip_stacks(error);
+        }
+    }
+}
+
+/// The no-worker hint for a run that is pending, if any.
+fn run_hint(x: &Ctx, run: &Value) -> Option<String> {
+    let field = |key: &str| run.get(key).and_then(Value::as_str);
+    if field("status") != Some("pending") || x.server.closing() {
+        return None;
+    }
+    ops::no_worker_hint(&x.c, field("workflow")?, field("queue")?)
+}
+
+/// The no-worker hints for unfinished runs that are pending (looking at the
+/// first [`HINT_LOOKUPS`] of them), joined.
+fn pending_hint(x: &Ctx, ids: &[String]) -> Option<String> {
+    if x.server.closing() {
+        return None;
+    }
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for id in ids.iter().take(HINT_LOOKUPS) {
+        let Ok(run) = ops::get_run_summary(&x.c, id) else {
+            break; // the server is unreachable or the deadline has passed
+        };
+        let field = |key: &str| run.get(key).and_then(Value::as_str).map(str::to_owned);
+        if let (Some("pending"), Some(workflow), Some(queue)) = (
+            run.get("status").and_then(Value::as_str),
+            field("workflow"),
+            field("queue"),
+        ) && !targets.contains(&(workflow.clone(), queue.clone()))
+        {
+            targets.push((workflow, queue));
+        }
+    }
+    let hints: Vec<String> = targets
+        .iter()
+        .filter_map(|(workflow, queue)| ops::no_worker_hint(&x.c, workflow, queue))
+        .collect();
+    (!hints.is_empty()).then(|| hints.join(" "))
+}
+
+/// Why a wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitEnd {
+    /// Every run finished or does not exist.
+    Finished,
+    /// Its timeout elapsed.
+    Timeout,
+    /// The call's `--command-timeout` is (nearly) up.
+    CommandTimeout,
+    /// Stdin closed: the server is shutting down.
+    Closing,
+}
+
+/// The error of a call the client cancelled.
+fn cancelled() -> CliError {
+    CliError::new(Exit::Timeout, "cancelled", "the client cancelled the call")
+}
+
+/// Waits for runs like [`ops::wait_runs`], in long-polls of at most
+/// [`WAIT_SLICE`]: between them it notices cancellation (an error),
+/// stdin closing and the call's deadline, and sends progress notifications.
+fn wait(x: &Ctx, ids: &[String], timeout: Duration) -> CliResult<(WaitOutcome, WaitEnd)> {
+    let start = Instant::now();
+    let mut pending: Vec<String> = Vec::new();
+    for id in ids {
+        if !pending.contains(id) {
+            pending.push(id.clone());
+        }
+    }
+    let total = pending.len();
+    let mut done: HashMap<String, Value> = HashMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut progress = Progress::new();
+    let mut first = true;
+    let end = loop {
+        if x.cancelled() {
+            return Err(cancelled());
+        }
+        let mut slice = WAIT_SLICE.min(timeout.saturating_sub(start.elapsed()));
+        if let Some(left) = x.c.remaining() {
+            if left <= DEADLINE_MARGIN && !first {
+                break WaitEnd::CommandTimeout;
+            }
+            slice = slice.min(left.saturating_sub(DEADLINE_MARGIN));
+        }
+        first = false;
+        let w = ops::wait_runs(&x.c, &pending, Some(slice))?;
+        for run in w.runs {
+            let id = run.get("id").and_then(Value::as_str).unwrap_or_default();
+            done.insert(id.to_owned(), run);
+        }
+        for id in w.missing {
+            if !missing.contains(&id) {
+                missing.push(id);
+            }
+        }
+        pending = w.pending;
+        if pending.is_empty() {
+            break WaitEnd::Finished;
+        }
+        if x.cancelled() {
+            return Err(cancelled());
+        }
+        if x.server.closing() {
+            break WaitEnd::Closing;
+        }
+        if start.elapsed() >= timeout {
+            break WaitEnd::Timeout;
+        }
+        progress.report(x, total - pending.len(), total, start.elapsed(), timeout);
+    };
+    let runs = ids.iter().filter_map(|id| done.remove(id)).collect();
+    Ok((
+        WaitOutcome {
+            runs,
+            missing,
+            pending,
+        },
+        end,
+    ))
+}
+
+/// `start_run` with `wait`: `v` gets the run as the wait left it, a note when
+/// it has not finished, or `wait_error` when waiting failed (the run exists
+/// all the same, and the result says so).
+fn wait_for_started(x: &Ctx, v: &mut Value, timeout: Duration) {
+    let id = v["run"]["id"].as_str().unwrap_or_default().to_owned();
+    match wait(x, std::slice::from_ref(&id), timeout) {
+        Ok((w, end)) => {
+            if let Some(mut run) = w.runs.into_iter().next() {
+                strip_run(&mut run);
+                v["run"] = run;
+                return;
+            }
+            if !w.missing.is_empty() {
+                v["note"] = Value::from(format!("run {id} was deleted while waiting for it"));
+                return;
+            }
+            // Unfinished: show its current state (it may be running by now).
+            if let Ok(mut run) = ops::get_run_summary(&x.c, &id) {
+                strip_run(&mut run);
+                v["run"] = run;
+            }
+            let why = match end {
+                WaitEnd::Closing => "the wait was cut short because the client closed stdin",
+                WaitEnd::CommandTimeout => "the wait was cut short by --command-timeout",
+                _ => "wait_timeout elapsed",
+            };
+            v["note"] = Value::from(format!(
+                "run {id} has not finished ({why}); it keeps going: call wait_runs with its id \
+                 to wait longer"
+            ));
+        }
+        Err(e) => {
+            let created = v["created"].as_bool().unwrap_or(false);
+            v["note"] = Value::from(format!(
+                "run {id} was started (created: {created}), but waiting for it failed: {}. The \
+                 run exists: do not start it again; call wait_runs or get_run with its id.",
+                e.message
+            ));
+            v["wait_error"] = e.to_json()["error"].take();
+        }
+    }
+}
+
+/// Progress notifications of a wait, if the client asked for them.
+struct Progress {
+    last_at: Instant,
+    last_finished: usize,
+    last_progress: f64,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Progress {
+            last_at: Instant::now(),
+            last_finished: 0,
+            last_progress: 0.0,
+        }
+    }
+
+    /// Sends `notifications/progress` (progress: seconds waited of the
+    /// timeout) when a run has finished since the last one or
+    /// [`PROGRESS_EVERY`] has passed.
+    fn report(
+        &mut self,
+        x: &Ctx,
+        finished: usize,
+        total: usize,
+        waited: Duration,
+        timeout: Duration,
+    ) {
+        let Some(token) = &x.call.progress_token else {
+            return;
+        };
+        let progress = waited.as_millis() as f64 / 1000.0;
+        let due = finished != self.last_finished || self.last_at.elapsed() >= PROGRESS_EVERY;
+        if !due || progress <= self.last_progress {
+            return;
+        }
+        #[derive(Serialize)]
+        struct Params<'a> {
+            #[serde(rename = "progressToken")]
+            token: &'a RawValue,
+            progress: f64,
+            total: f64,
+            message: String,
+        }
+        let params = Params {
+            token,
+            progress,
+            total: timeout.as_millis() as f64 / 1000.0,
+            message: format!(
+                "{finished} of {total} run(s) finished after {}s (waiting at most {})",
+                waited.as_secs(),
+                humantime::format_duration(timeout)
+            ),
+        };
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{}}}"#,
+            serde_json::to_string(&params).expect("serialize progress")
+        );
+        x.server.send(&line);
+        self.last_at = Instant::now();
+        self.last_finished = finished;
+        self.last_progress = progress;
+    }
+}
+
+/// A tool result: the value as structured content and as text, or the error
+/// with `isError`.
+fn tool_result(outcome: CliResult<Value>) -> Value {
+    match outcome {
+        Ok(v) => {
+            let structured = match v {
+                Value::Object(_) => v,
+                other => json!({ "result": other }),
+            };
+            json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&structured).expect("serialize JSON") }],
+                "structuredContent": structured,
+                "isError": false,
+            })
+        }
+        Err(e) => {
+            let structured = e.to_json();
+            json!({
+                "content": [{ "type": "text", "text": format!("{} {}", e.to_text(), serde_json::to_string(&structured).expect("serialize JSON")) }],
+                "structuredContent": structured,
+                "isError": true,
+            })
+        }
+    }
+}
+
+/// The result of a call refused because [`MAX_CALLS`] calls are in progress.
+fn busy() -> Value {
+    tool_result(Err(CliError::new(
+        Exit::Server,
+        "busy",
+        format!(
+            "{MAX_CALLS} tool calls are already in progress (the most this server runs at \
+             once); retry when one has finished (wait_runs waits for many runs in one call)"
+        ),
+    )
+    .with("retryable", true)))
+}
+
+// ----- arguments ---------------------------------------------------------------
+
 /// The arguments of a tool call.
 struct ToolArgs<'a> {
     map: &'a Map<String, Value>,
+}
+
+/// An integer, also written with a zero fraction (`3.0`) as JSON Schema's
+/// "integer" allows.
+fn integral(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
+            .map(|f| f as i64)
+    })
 }
 
 impl ToolArgs<'_> {
@@ -545,8 +990,7 @@ impl ToolArgs<'_> {
     fn integer(&self, key: &str) -> CliResult<Option<i64>> {
         match self.get(key) {
             None => Ok(None),
-            Some(v) => v
-                .as_i64()
+            Some(v) => integral(v)
                 .map(Some)
                 .ok_or_else(|| CliError::usage(format!("{key}: expected an integer"))),
         }
@@ -562,16 +1006,34 @@ impl ToolArgs<'_> {
         }
     }
 
+    /// A duration string, or integer milliseconds (also written as `300.0`).
     fn duration(&self, key: &str) -> CliResult<Option<Duration>> {
-        self.get(key)
-            .map(|v| input::duration_value(key, v))
-            .transpose()
+        let Some(v) = self.get(key) else {
+            return Ok(None);
+        };
+        match integral(v) {
+            Some(ms) if ms >= 0 => Ok(Some(Duration::from_millis(ms as u64))),
+            _ => input::duration_value(key, v).map(Some),
+        }
     }
 
     fn millis(&self, key: &str) -> CliResult<Option<i64>> {
         self.duration(key)?
             .map(|d| input::millis(key, d))
             .transpose()
+    }
+
+    /// How long a wait may take: default 30 s, 0 s to 1 h.
+    fn wait_timeout(&self, key: &str) -> CliResult<Duration> {
+        let d = self.duration(key)?.unwrap_or(DEFAULT_WAIT);
+        if d > MAX_WAIT {
+            return Err(CliError::usage(format!(
+                "{key}: {} is too long; the allowed range is 0s to 1h (call wait_runs again to \
+                 wait longer)",
+                humantime::format_duration(d)
+            )));
+        }
+        Ok(d)
     }
 
     /// Any JSON value; an explicit `null` is sent as `null`.
@@ -600,23 +1062,221 @@ impl ToolArgs<'_> {
     }
 }
 
-/// The server state shared by the request threads.
+// ----- JSON-RPC ------------------------------------------------------------------
+
+/// The members of a JSON-RPC message the server looks at. `id` and `params`
+/// are kept as sent (ids are echoed verbatim); `id: null` is `Some("null")`.
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    #[serde(default)]
+    jsonrpc: Option<Value>,
+    #[serde(default, borrow, deserialize_with = "raw_present")]
+    id: Option<&'a RawValue>,
+    #[serde(default)]
+    method: Option<Value>,
+    #[serde(default, borrow)]
+    params: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "present")]
+    result: bool,
+    #[serde(default, deserialize_with = "present")]
+    error: bool,
+}
+
+/// A member that is present, even if it is `null`.
+fn raw_present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(d).map(Some)
+}
+
+/// Whether a member is present (whatever its value).
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    IgnoredAny::deserialize(d).map(|_| true)
+}
+
+/// `params` of `tools/call`.
+#[derive(Default, Deserialize)]
+struct CallParams<'a> {
+    #[serde(default)]
+    name: Option<Value>,
+    #[serde(default)]
+    arguments: Option<Value>,
+    #[serde(default, borrow, rename = "_meta")]
+    meta: Option<&'a RawValue>,
+}
+
+/// `params._meta` of a request.
+#[derive(Deserialize)]
+struct Meta<'a> {
+    #[serde(default, borrow, rename = "progressToken")]
+    progress_token: Option<&'a RawValue>,
+}
+
+/// Whether a request id is usable: a string or an integer (MCP: never null;
+/// JSON-RPC: no fractional part).
+fn valid_id(id: &RawValue) -> bool {
+    let text = id.get();
+    match text.as_bytes().first() {
+        Some(b'"') => true,
+        Some(b'-' | b'0'..=b'9') => {
+            !text.contains(['.', 'e', 'E'])
+                || text
+                    .parse::<f64>()
+                    .is_ok_and(|f| f.is_finite() && f.fract() == 0.0)
+        }
+        _ => false,
+    }
+}
+
+fn result_response(id: &RawValue, result: &Value) -> String {
+    #[derive(Serialize)]
+    struct Response<'a> {
+        jsonrpc: &'static str,
+        id: &'a RawValue,
+        result: &'a Value,
+    }
+    serde_json::to_string(&Response {
+        jsonrpc: "2.0",
+        id,
+        result,
+    })
+    .expect("serialize a response")
+}
+
+fn error_response(id: &RawValue, code: i64, message: &str) -> String {
+    #[derive(Serialize)]
+    struct Error<'a> {
+        code: i64,
+        message: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Response<'a> {
+        jsonrpc: &'static str,
+        id: &'a RawValue,
+        error: Error<'a>,
+    }
+    serde_json::to_string(&Response {
+        jsonrpc: "2.0",
+        id,
+        error: Error { code, message },
+    })
+    .expect("serialize a response")
+}
+
+/// A diagnostic on stderr; failing to write it is ignored.
+fn log(message: &str) {
+    let _ = writeln!(std::io::stderr(), "chibitempo mcp: {message}");
+}
+
+/// Locks a mutex, also one a panicking thread held.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ----- the server ------------------------------------------------------------------
+
+/// A `tools/call` in progress.
+struct Call {
+    /// Set by `notifications/cancelled`: the call stops its HTTP work and
+    /// its response is not sent.
+    cancel: Arc<AtomicBool>,
+    /// `_meta.progressToken`, when the client asked for progress.
+    progress_token: Option<Box<RawValue>>,
+}
+
+/// What a tool handler works with.
+struct Ctx<'a> {
+    /// A client for this call alone: its own `--command-timeout` deadline and
+    /// cancel flag.
+    c: Client,
+    server: &'a Server,
+    call: &'a Call,
+}
+
+impl Ctx<'_> {
+    fn cancelled(&self) -> bool {
+        self.call.cancel.load(Ordering::SeqCst)
+    }
+}
+
+/// Where the response of a request goes.
+#[derive(Clone)]
+enum Reply {
+    /// A line of its own.
+    Line,
+    /// Into the array answering a batch.
+    Batch(Arc<Batch>),
+}
+
+/// The responses of a batch, sent as one array once all its requests are
+/// done.
+struct Batch {
+    state: Mutex<BatchState>,
+}
+
+struct BatchState {
+    /// Requests still running, plus one while the reader handles the items.
+    running: usize,
+    responses: Vec<String>,
+}
+
+/// The server state shared by the reader and the call threads.
 struct Server {
+    /// The connection. Each call uses a copy with its own deadline and
+    /// cancel flag.
     client: Client,
+    /// `--command-timeout`: the deadline of each call.
+    call_timeout: Option<Duration>,
     tools: Vec<Tool>,
-    stdout: Mutex<std::io::Stdout>,
-    /// Ids of `tools/call` requests in flight that the client cancelled.
-    cancelled: Mutex<HashSet<String>>,
+    /// The tools left out by `--read-only`.
+    hidden: Vec<&'static str>,
+    read_only: bool,
+    /// Where messages go; `None` once the server has shut down.
+    out: Mutex<Option<Box<dyn Write + Send>>>,
+    /// The `tools/call` requests in progress, by their id as sent.
+    calls: Mutex<HashMap<String, Arc<Call>>>,
+    /// Signalled when a call ends.
+    call_ended: Condvar,
+    /// The protocol version agreed on by `initialize`.
+    protocol: Mutex<Option<&'static str>>,
+    /// Stdin has closed: waits end early.
+    closing: AtomicBool,
 }
 
 impl Server {
-    fn send(&self, msg: &Value) {
-        let mut line = serde_json::to_string(msg).expect("serialize JSON-RPC message");
-        line.push('\n');
-        let mut out = self.stdout.lock().expect("stdout lock");
-        if out
-            .write_all(line.as_bytes())
-            .and_then(|()| out.flush())
+    fn new(
+        client: Client,
+        read_only: bool,
+        call_timeout: Option<Duration>,
+        out: Box<dyn Write + Send>,
+    ) -> Arc<Server> {
+        let (tools, hidden): (Vec<Tool>, Vec<Tool>) =
+            tools().into_iter().partition(|t| t.read_only || !read_only);
+        Arc::new(Server {
+            client,
+            call_timeout,
+            tools,
+            hidden: hidden.iter().map(|t| t.name).collect(),
+            read_only,
+            out: Mutex::new(Some(out)),
+            calls: Mutex::new(HashMap::new()),
+            call_ended: Condvar::new(),
+            protocol: Mutex::new(None),
+            closing: AtomicBool::new(false),
+        })
+    }
+
+    fn closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Writes one message line; exits when the client is gone.
+    fn send(&self, line: &str) {
+        let mut out = lock(&self.out);
+        let Some(w) = out.as_mut() else {
+            return; // shut down
+        };
+        if w.write_all(line.as_bytes())
+            .and_then(|()| w.write_all(b"\n"))
+            .and_then(|()| w.flush())
             .is_err()
         {
             // The client is gone.
@@ -624,89 +1284,241 @@ impl Server {
         }
     }
 
-    fn tool(&self, name: &str) -> Option<&Tool> {
-        self.tools.iter().find(|t| t.name == name)
+    /// Delivers the response of a call that ran on its own thread (`None`:
+    /// no response, the call was cancelled).
+    fn deliver(&self, reply: &Reply, response: Option<String>) {
+        match reply {
+            Reply::Line => {
+                if let Some(r) = response {
+                    self.send(&r);
+                }
+            }
+            Reply::Batch(batch) => {
+                let mut state = lock(&batch.state);
+                state.responses.extend(response);
+                state.running -= 1;
+                if state.running == 0 && !state.responses.is_empty() {
+                    let line = format!("[{}]", state.responses.join(","));
+                    drop(state);
+                    self.send(&line);
+                }
+            }
+        }
     }
 
-    /// Handles one message; returns the response for requests handled on
-    /// this thread (`None` for notifications and calls run elsewhere).
-    fn handle(self: &Arc<Self>, msg: Value, inline: bool) -> Option<Value> {
-        let Some(obj) = msg.as_object() else {
-            return Some(error_response(
-                Value::Null,
-                -32600,
-                "invalid request: not an object",
+    fn tool_names(&self) -> String {
+        self.tools
+            .iter()
+            .map(|t| t.name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Handles one line of input.
+    fn handle_line(self: &Arc<Self>, line: &[u8]) {
+        let line = line.trim_ascii();
+        if line.is_empty() {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(line) else {
+            return self.send(&error_response(
+                RawValue::NULL,
+                PARSE_ERROR,
+                "parse error: the message is not valid UTF-8",
             ));
         };
-        let id = obj.get("id").cloned();
-        let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            // A response to a request of ours (we send none) or garbage.
-            return id.map(|id| error_response(id, -32600, "invalid request: no method"));
-        };
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        let Some(id) = id else {
-            if method == "notifications/cancelled"
-                && let Some(req) = params.get("requestId")
-            {
-                self.cancelled.lock().expect("lock").insert(req.to_string());
+        let msg: &RawValue = match serde_json::from_str(text) {
+            Ok(msg) => msg,
+            Err(e) => {
+                return self.send(&error_response(
+                    RawValue::NULL,
+                    PARSE_ERROR,
+                    &format!("parse error: {e}"),
+                ));
             }
-            return None; // notifications/initialized and others need no answer
         };
+        if text.starts_with('[') {
+            self.handle_batch(msg);
+        } else if let Some(response) = self.handle_message(msg, &Reply::Line, false) {
+            self.send(&response);
+        }
+    }
+
+    fn handle_batch(self: &Arc<Self>, msg: &RawValue) {
+        let items: Vec<&RawValue> = serde_json::from_str(msg.get()).unwrap_or_default();
+        if items.is_empty() {
+            return self.send(&error_response(
+                RawValue::NULL,
+                INVALID_REQUEST,
+                "invalid request: empty batch",
+            ));
+        }
+        let protocol = *lock(&self.protocol);
+        if let Some(version) = protocol
+            && version >= NO_BATCHES_SINCE
+        {
+            return self.send(&error_response(
+                RawValue::NULL,
+                INVALID_REQUEST,
+                &format!(
+                    "invalid request: protocol version {version} has no JSON-RPC batches \
+                     (removed in {NO_BATCHES_SINCE}); send one message per line"
+                ),
+            ));
+        }
+        let batch = Arc::new(Batch {
+            state: Mutex::new(BatchState {
+                running: 1,
+                responses: Vec::new(),
+            }),
+        });
+        let reply = Reply::Batch(Arc::clone(&batch));
+        for item in items {
+            if let Some(response) = self.handle_message(item, &reply, true) {
+                lock(&batch.state).responses.push(response);
+            }
+        }
+        self.deliver(&reply, None); // the reader is done with the items
+    }
+
+    /// Handles one message; returns the response if it is ready at once
+    /// (`None` for notifications, responses and calls run on their own
+    /// thread, which answer through `reply`).
+    fn handle_message(
+        self: &Arc<Self>,
+        msg: &RawValue,
+        reply: &Reply,
+        in_batch: bool,
+    ) -> Option<String> {
+        let text = msg.get();
+        let envelope = match text
+            .starts_with('{')
+            .then(|| serde_json::from_str::<Envelope>(text))
+        {
+            Some(Ok(envelope)) => envelope,
+            _ => {
+                return Some(error_response(
+                    RawValue::NULL,
+                    INVALID_REQUEST,
+                    "invalid request: expected a JSON-RPC 2.0 message object",
+                ));
+            }
+        };
+        // The id to answer with: null unless it is a string or an integer.
+        let answer_id = envelope
+            .id
+            .filter(|id| valid_id(id))
+            .unwrap_or(RawValue::NULL);
+        let Some(method) = envelope.method else {
+            if envelope.result || envelope.error {
+                // A response, which is never answered; this server sends no
+                // requests it could belong to.
+                log(&format!(
+                    "ignoring a JSON-RPC response (id {})",
+                    envelope.id.map_or("none", RawValue::get)
+                ));
+                return None;
+            }
+            return Some(error_response(
+                answer_id,
+                INVALID_REQUEST,
+                "invalid request: no method",
+            ));
+        };
+        if envelope.jsonrpc.as_ref().and_then(Value::as_str) != Some("2.0") {
+            return Some(error_response(
+                answer_id,
+                INVALID_REQUEST,
+                "invalid request: \"jsonrpc\" must be \"2.0\"",
+            ));
+        }
+        let Some(method) = method.as_str() else {
+            return Some(error_response(
+                answer_id,
+                INVALID_REQUEST,
+                "invalid request: method must be a string",
+            ));
+        };
+        let Some(id) = envelope.id else {
+            self.notification(method, envelope.params);
+            return None;
+        };
+        if !valid_id(id) {
+            return Some(error_response(
+                RawValue::NULL,
+                INVALID_REQUEST,
+                "invalid request: id must be a string or an integer",
+            ));
+        }
+        if envelope.params.is_some_and(|p| !p.get().starts_with('{')) {
+            return Some(error_response(
+                id,
+                INVALID_PARAMS,
+                "invalid params: params must be an object",
+            ));
+        }
         let result = match method {
-            "initialize" => Ok(self.initialize(&params)),
+            "initialize" if in_batch => Err((
+                INVALID_REQUEST,
+                "invalid request: initialize must not be part of a batch".to_owned(),
+            )),
+            "initialize" => self.initialize(envelope.params),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({
                 "tools": self.tools.iter().map(Tool::to_json).collect::<Vec<_>>(),
             })),
-            "tools/call" => {
-                let name = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if self.tool(name).is_none() {
-                    return Some(error_response(
-                        id,
-                        -32602,
-                        &format!("unknown tool: {name:?}"),
-                    ));
-                }
-                if inline {
-                    Ok(self.call(&params))
-                } else {
-                    let server = Arc::clone(self);
-                    std::thread::spawn(move || {
-                        let result = server.call(&params);
-                        let cancelled = server
-                            .cancelled
-                            .lock()
-                            .expect("lock")
-                            .remove(&id.to_string());
-                        if !cancelled {
-                            server.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-                        }
-                    });
-                    return None;
-                }
-            }
-            other => Err((-32601, format!("method not found: {other}"))),
+            "tools/call" => return self.tools_call(id, envelope.params, reply),
+            other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         };
         Some(match result {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Ok(result) => result_response(id, &result),
             Err((code, message)) => error_response(id, code, &message),
         })
     }
 
-    fn initialize(&self, params: &Value) -> Value {
-        let requested = params
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let version = if PROTOCOL_VERSIONS.contains(&requested) {
-            requested
-        } else {
-            PROTOCOL_VERSIONS[0]
+    fn notification(&self, method: &str, params: Option<&RawValue>) {
+        // notifications/initialized and others need no action.
+        if method != "notifications/cancelled" {
+            return;
+        }
+        #[derive(Deserialize)]
+        struct Cancelled<'a> {
+            #[serde(borrow, rename = "requestId")]
+            request_id: &'a RawValue,
+        }
+        let Some(Ok(cancelled)) = params
+            .filter(|p| p.get().starts_with('{'))
+            .map(|p| serde_json::from_str::<Cancelled>(p.get()))
+        else {
+            return;
         };
-        json!({
+        // Only calls in progress can be cancelled; any other id (unknown,
+        // finished, not a tools/call) is ignored.
+        if let Some(call) = lock(&self.calls).get(cancelled.request_id.get()) {
+            call.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn initialize(&self, params: Option<&RawValue>) -> Result<Value, (i64, String)> {
+        let params: Value = params
+            .and_then(|p| serde_json::from_str(p.get()).ok())
+            .unwrap_or(Value::Null);
+        let Some(requested) = params.get("protocolVersion").and_then(Value::as_str) else {
+            return Err((
+                INVALID_PARAMS,
+                format!(
+                    "invalid params: protocolVersion is required (a string such as \"{}\")",
+                    PROTOCOL_VERSIONS[0]
+                ),
+            ));
+        };
+        let version = PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .find(|v| *v == requested)
+            .unwrap_or(PROTOCOL_VERSIONS[0]);
+        *lock(&self.protocol) = Some(version);
+        Ok(json!({
             "protocolVersion": version,
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": {
@@ -714,25 +1526,133 @@ impl Server {
                 "title": "chibitempo",
                 "version": env!("CARGO_PKG_VERSION"),
             },
-            "instructions": INSTRUCTIONS,
-        })
+            "instructions": instructions(self.read_only),
+        }))
+    }
+
+    /// Checks a `tools/call` and starts it on its own thread; returns the
+    /// response if it is ready at once (an error, or `busy`).
+    fn tools_call(
+        self: &Arc<Self>,
+        id: &RawValue,
+        params: Option<&RawValue>,
+        reply: &Reply,
+    ) -> Option<String> {
+        let params = match params.map(|p| serde_json::from_str::<CallParams>(p.get())) {
+            None => CallParams::default(),
+            Some(Ok(params)) => params,
+            Some(Err(e)) => {
+                return Some(error_response(
+                    id,
+                    INVALID_PARAMS,
+                    &format!("invalid params: {e}"),
+                ));
+            }
+        };
+        let Some(Value::String(name)) = params.name else {
+            return Some(error_response(
+                id,
+                INVALID_PARAMS,
+                "invalid params: params.name is required and must be a string (the tool name)",
+            ));
+        };
+        let Some(index) = self.tools.iter().position(|t| t.name == name) else {
+            let message = if self.hidden.contains(&name.as_str()) {
+                format!(
+                    "{name} is not available: the server was started with --read-only \
+                     (available tools: {})",
+                    self.tool_names()
+                )
+            } else {
+                format!(
+                    "unknown tool {name:?}; available tools: {}",
+                    self.tool_names()
+                )
+            };
+            return Some(error_response(id, INVALID_PARAMS, &message));
+        };
+        let args = match params.arguments {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Some(error_response(
+                    id,
+                    INVALID_PARAMS,
+                    "invalid params: params.arguments must be an object",
+                ));
+            }
+        };
+        let progress_token = params
+            .meta
+            .filter(|m| m.get().starts_with('{'))
+            .and_then(|m| serde_json::from_str::<Meta>(m.get()).ok())
+            .and_then(|m| m.progress_token)
+            .filter(|t| valid_id(t))
+            .map(ToOwned::to_owned);
+        let call = Arc::new(Call {
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress_token,
+        });
+        let key = id.get().to_owned();
+        {
+            let mut calls = lock(&self.calls);
+            if calls.contains_key(&key) {
+                return Some(error_response(
+                    id,
+                    INVALID_REQUEST,
+                    &format!("invalid request: id {key} is already used by a call in progress"),
+                ));
+            }
+            if calls.len() >= MAX_CALLS {
+                return Some(result_response(id, &busy()));
+            }
+            calls.insert(key.clone(), Arc::clone(&call));
+        }
+        if let Reply::Batch(batch) = reply {
+            lock(&batch.state).running += 1;
+        }
+        let server = Arc::clone(self);
+        let thread_reply = reply.clone();
+        let thread_id = id.to_owned();
+        let thread_key = key.clone();
+        let spawned = std::thread::Builder::new()
+            .name("mcp-call".to_owned())
+            .spawn(move || {
+                let result = server.run_tool(&server.tools[index], &args, &call);
+                let response = (!call.cancel.load(Ordering::SeqCst))
+                    .then(|| result_response(&thread_id, &result));
+                // Answered before it leaves `calls`, so that shutting down
+                // waits for the response to be written.
+                server.deliver(&thread_reply, response);
+                server.end_call(&thread_key);
+            });
+        if spawned.is_err() {
+            self.end_call(&key);
+            if let Reply::Batch(batch) = reply {
+                lock(&batch.state).running -= 1;
+            }
+            return Some(result_response(id, &busy()));
+        }
+        None
+    }
+
+    fn end_call(&self, key: &str) {
+        lock(&self.calls).remove(key);
+        self.call_ended.notify_all();
     }
 
     /// Runs a tool: the result, with `isError` for failures.
-    fn call(&self, params: &Value) -> Value {
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let empty = Map::new();
-        let args = match params.get("arguments") {
-            None | Some(Value::Null) => Ok(&empty),
-            Some(Value::Object(m)) => Ok(m),
-            Some(_) => Err(CliError::usage("arguments must be an object")),
+    fn run_tool(&self, tool: &Tool, args: &Map<String, Value>, call: &Call) -> Value {
+        let ctx = Ctx {
+            c: self
+                .client
+                .with_deadline(self.call_timeout)
+                .with_cancel(Arc::clone(&call.cancel)),
+            server: self,
+            call,
         };
-        let tool = self.tool(name).expect("checked by the caller");
-        let outcome = args.and_then(|map| {
-            if let Some(unknown) = map
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some(unknown) = args
                 .keys()
                 .find(|k| tool.properties.get(k.as_str()).is_none())
             {
@@ -746,96 +1666,91 @@ impl Server {
                         .unwrap_or_else(|| "no arguments".to_owned())
                 )));
             }
-            (tool.handler)(&self.client, &ToolArgs { map })
+            (tool.handler)(&ctx, &ToolArgs { map: args })
+        }))
+        .unwrap_or_else(|_| {
+            Err(CliError::new(
+                Exit::Server,
+                "internal_error",
+                format!(
+                    "{} failed unexpectedly (see the MCP server's stderr)",
+                    tool.name
+                ),
+            ))
         });
-        match outcome {
-            Ok(v) => {
-                let structured = match v {
-                    Value::Object(_) => v,
-                    other => json!({ "result": other }),
-                };
-                json!({
-                    "content": [{ "type": "text", "text": serde_json::to_string(&structured).expect("serialize JSON") }],
-                    "structuredContent": structured,
-                    "isError": false,
-                })
+        tool_result(outcome)
+    }
+
+    /// Stdin has closed: waits end early, the calls in progress get up to
+    /// `grace` to write their responses, then nothing more is written.
+    fn shut_down(&self, grace: Duration) {
+        self.closing.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + grace;
+        let mut calls = lock(&self.calls);
+        while !calls.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
             }
-            Err(e) => {
-                let structured = e.to_json();
-                json!({
-                    "content": [{ "type": "text", "text": format!("{} {}", e.to_text(), serde_json::to_string(&structured).expect("serialize JSON")) }],
-                    "structuredContent": structured,
-                    "isError": true,
-                })
+            calls = self
+                .call_ended
+                .wait_timeout(calls, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        for call in calls.values() {
+            call.cancel.store(true, Ordering::SeqCst);
+        }
+        drop(calls);
+        // A call still running must not write (half) a line as the process
+        // exits. A write blocked on a client that no longer reads is given
+        // up on after a moment.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match self.out.try_lock() {
+                Ok(mut out) => {
+                    out.take();
+                    return;
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    poisoned.into_inner().take();
+                    return;
+                }
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock) => return,
             }
         }
     }
-}
-
-fn error_response(id: Value, code: i64, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 /// Serves MCP on stdin / stdout until stdin closes.
 pub fn serve(client: Client, read_only: bool) -> CliResult<()> {
-    let mut tools = tools();
-    if read_only {
-        tools.retain(|t| t.read_only);
-    }
-    let server = Arc::new(Server {
-        client,
-        tools,
-        stdout: Mutex::new(std::io::stdout()),
-        cancelled: Mutex::new(HashSet::new()),
-    });
-    eprintln!(
-        "chibitempo mcp: serving {} tools for {} on stdio",
+    // --command-timeout (or CHIBITEMPO_COMMAND_TIMEOUT) bounds each tool call,
+    // not the life of the server. The client's deadline started when it was
+    // made, just now, so what is left of it is the configured timeout.
+    let call_timeout = client
+        .remaining()
+        .map(|left| Duration::from_millis(left.as_nanos().div_ceil(1_000_000) as u64));
+    let server = Server::new(client, read_only, call_timeout, Box::new(std::io::stdout()));
+    log(&format!(
+        "serving {} tools for {} on stdio",
         server.tools.len(),
         server.client.base_url()
-    );
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| CliError::transport("io", format!("reading stdin: {e}")))?;
-        if line.trim().is_empty() {
-            continue;
+    ));
+    let mut stdin = std::io::stdin().lock();
+    let mut line = Vec::new();
+    let result = loop {
+        line.clear();
+        match stdin.read_until(b'\n', &mut line) {
+            Ok(0) => break Ok(()),
+            Ok(_) => server.handle_line(&line),
+            Err(e) => break Err(CliError::transport("io", format!("reading stdin: {e}"))),
         }
-        let msg: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                server.send(&error_response(
-                    Value::Null,
-                    -32700,
-                    &format!("parse error: {e}"),
-                ));
-                continue;
-            }
-        };
-        match msg {
-            Value::Array(batch) => {
-                if batch.is_empty() {
-                    server.send(&error_response(
-                        Value::Null,
-                        -32600,
-                        "invalid request: empty batch",
-                    ));
-                    continue;
-                }
-                let responses: Vec<Value> = batch
-                    .into_iter()
-                    .filter_map(|m| server.handle(m, true))
-                    .collect();
-                if !responses.is_empty() {
-                    server.send(&Value::Array(responses));
-                }
-            }
-            msg => {
-                if let Some(resp) = server.handle(msg, false) {
-                    server.send(&resp);
-                }
-            }
-        }
-    }
-    Ok(())
+    };
+    server.shut_down(EOF_GRACE);
+    result
 }
 
 #[cfg(test)]
@@ -845,7 +1760,7 @@ mod tests {
     #[test]
     fn tools_have_schemas_and_hints() {
         let tools = tools();
-        let mut names = HashSet::new();
+        let mut names = std::collections::HashSet::new();
         for t in &tools {
             assert!(names.insert(t.name), "duplicate {}", t.name);
             let j = t.to_json();
@@ -856,6 +1771,17 @@ mod tests {
             assert!(t.description.len() > 40, "{}", t.name);
             if t.destructive {
                 assert!(!t.read_only, "{}", t.name);
+            }
+            // Plain types only (no unions), and durations are strings.
+            for (key, p) in t.properties.as_object().unwrap() {
+                assert!(!p["type"].is_array(), "{}.{key}", t.name);
+                let d = p["description"].as_str().unwrap_or_default();
+                if d.contains("A duration") {
+                    assert_eq!(p["type"], "string", "{}.{key}", t.name);
+                }
+                if p.get("type").is_none() {
+                    assert!(d.contains("do not JSON-encode"), "{}.{key}", t.name);
+                }
             }
         }
         for n in [
@@ -890,70 +1816,316 @@ mod tests {
         assert_eq!(hints("start_run")["idempotentHint"], false);
     }
 
-    fn server() -> Arc<Server> {
-        Arc::new(Server {
-            client: Client::new("http://127.0.0.1:1", None, None).expect("client"),
-            tools: tools(),
-            stdout: Mutex::new(std::io::stdout()),
-            cancelled: Mutex::new(HashSet::new()),
-        })
+    /// Output captured in memory.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Capture {
+        /// The lines written since the last call.
+        fn lines(&self) -> Vec<String> {
+            let bytes = std::mem::take(&mut *lock(&self.0));
+            String::from_utf8(bytes)
+                .expect("UTF-8 output")
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// Waits up to 10 s for a line.
+        fn next(&self) -> Value {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut all = lock(&self.0);
+                if let Some(end) = all.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = all.drain(..=end).collect();
+                    return serde_json::from_slice(&line).expect("a JSON line");
+                }
+                drop(all);
+                assert!(Instant::now() < deadline, "no output");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn server_with(read_only: bool) -> (Arc<Server>, Capture) {
+        let out = Capture::default();
+        let client = Client::new("http://127.0.0.1:1", None, None).expect("client");
+        let s = Server::new(client, read_only, None, Box::new(out.clone()));
+        (s, out)
+    }
+
+    fn server() -> (Arc<Server>, Capture) {
+        server_with(false)
+    }
+
+    /// Sends a line; returns the messages answered at once.
+    fn exchange(s: &Arc<Server>, out: &Capture, line: &str) -> Vec<Value> {
+        s.handle_line(line.as_bytes());
+        out.lines()
+            .iter()
+            .map(|l| serde_json::from_str(l).expect("JSON"))
+            .collect()
+    }
+
+    /// Sends a request answered at once; returns the response.
+    fn ask(s: &Arc<Server>, out: &Capture, msg: Value) -> Value {
+        let mut answers = exchange(s, out, &msg.to_string());
+        assert_eq!(answers.len(), 1, "{msg} -> {answers:?}");
+        answers.remove(0)
     }
 
     #[test]
     fn protocol_basics() {
-        let s = server();
-        let r = s
-            .handle(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}), true)
-            .expect("response");
+        let (s, out) = server();
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        );
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(r["result"]["serverInfo"]["name"], "chibitempo");
-        let r = s
-            .handle(json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}}), true)
-            .expect("response");
-        assert_eq!(r["result"]["protocolVersion"], PROTOCOL_VERSIONS[0]);
-        assert!(
-            s.handle(
-                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-                true
-            )
-            .is_none()
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}}),
         );
-        let r = s
-            .handle(json!({"jsonrpc": "2.0", "id": "p", "method": "ping"}), true)
-            .expect("pong");
+        assert_eq!(r["result"]["protocolVersion"], PROTOCOL_VERSIONS[0]);
+        let none = exchange(
+            &s,
+            &out,
+            r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#,
+        );
+        assert!(none.is_empty());
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": "p", "method": "ping"}),
+        );
         assert_eq!(r, json!({"jsonrpc": "2.0", "id": "p", "result": {}}));
-        let r = s
-            .handle(
-                json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}),
-                true,
-            )
-            .expect("err");
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}),
+        );
         assert_eq!(r["error"]["code"], -32601);
-        let r = s
-            .handle(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "nope"}}), true)
-            .expect("err");
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "nope"}}),
+        );
         assert_eq!(r["error"]["code"], -32602);
+        // The unknown tool error lists the tools.
+        assert!(
+            r["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("available tools: list_runs, get_run"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn envelopes_are_validated() {
+        let (s, out) = server();
+        // (message, expected error code, expected id) of invalid messages.
+        let cases: &[(&str, i64, Value)] = &[
+            (
+                r#"{"jsonrpc":"2.0","method":1,"params":"bar"}"#,
+                -32600,
+                Value::Null,
+            ),
+            ("{}", -32600, Value::Null),
+            (r#"{"foo":"bar"}"#, -32600, Value::Null),
+            ("5", -32600, Value::Null),
+            (r#""not an object""#, -32600, Value::Null),
+            (r#"{"id":15,"method":"ping"}"#, -32600, json!(15)),
+            (
+                r#"{"jsonrpc":"1.0","id":8,"method":"ping"}"#,
+                -32600,
+                json!(8),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+                -32600,
+                Value::Null,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}"#,
+                -32600,
+                Value::Null,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#,
+                -32600,
+                Value::Null,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
+                -32600,
+                Value::Null,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+                -32600,
+                Value::Null,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":9,"id":10,"method":"ping"}"#,
+                -32600,
+                Value::Null,
+            ),
+            (r#"{"jsonrpc":"2.0","id":9}"#, -32600, json!(9)),
+            (
+                r#"{"jsonrpc":"2.0","id":11,"method":"ping","params":[1]}"#,
+                -32602,
+                json!(11),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":12,"method":"initialize"}"#,
+                -32602,
+                json!(12),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":13,"method":"initialize","params":{"protocolVersion":5}}"#,
+                -32602,
+                json!(13),
+            ),
+            ("{nope", -32700, Value::Null),
+        ];
+        for (line, code, id) in cases {
+            let answers = exchange(&s, &out, line);
+            assert_eq!(answers.len(), 1, "{line}: {answers:?}");
+            let r = &answers[0];
+            assert_eq!(r["jsonrpc"], "2.0", "{line}: {r}");
+            assert_eq!(r["error"]["code"], *code, "{line}: {r}");
+            assert_eq!(r["id"], *id, "{line}: {r}");
+        }
+        // Responses (to requests this server never sends) are not answered.
+        for line in [
+            r#"{"jsonrpc":"2.0","id":999,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":"r","error":{"code":1,"message":"x"}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"result":null}"#,
+        ] {
+            assert!(exchange(&s, &out, line).is_empty(), "{line}");
+        }
+        // Notifications are not answered, even unknown ones.
+        assert!(
+            exchange(
+                &s,
+                &out,
+                r#"{"jsonrpc":"2.0","method":"notifications/whatever"}"#
+            )
+            .is_empty()
+        );
+        // Integral ids: exactly as sent, also beyond 64 bits.
+        s.handle_line(br#"{"jsonrpc":"2.0","id":18446744073709551616,"method":"ping"}"#);
+        assert_eq!(
+            out.lines(),
+            [r#"{"jsonrpc":"2.0","id":18446744073709551616,"result":{}}"#]
+        );
+        s.handle_line(br#"{"jsonrpc":"2.0","id":-3,"method":"ping"}"#);
+        assert_eq!(out.lines(), [r#"{"jsonrpc":"2.0","id":-3,"result":{}}"#]);
+        s.handle_line(br#"{"jsonrpc":"2.0","id":2.0,"method":"ping"}"#);
+        assert_eq!(out.lines(), [r#"{"jsonrpc":"2.0","id":2.0,"result":{}}"#]);
+        s.handle_line(br#"{"jsonrpc":"2.0","id":"aA","method":"ping"}"#);
+        assert_eq!(out.lines(), [r#"{"jsonrpc":"2.0","id":"aA","result":{}}"#]);
+        // Blank lines are skipped; a line that is not UTF-8 is a parse error
+        // and the server carries on.
+        assert!(exchange(&s, &out, "  \r").is_empty());
+        s.handle_line(b"{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"ping\",\"params\":{\"x\":\"\xff\xfe\"}}\n");
+        let r: Value = serde_json::from_str(&out.lines()[0]).unwrap();
+        assert_eq!(
+            (r["error"]["code"].as_i64(), r["id"].is_null()),
+            (Some(-32700), true),
+            "{r}"
+        );
+        s.handle_line(b"\xff\xfe garbage\n");
+        assert_eq!(
+            serde_json::from_str::<Value>(&out.lines()[0]).unwrap()["error"]["code"],
+            -32700
+        );
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 25, "method": "ping"}),
+        );
+        assert_eq!(r["result"], json!({}));
+    }
+
+    #[test]
+    fn tools_call_params_are_validated() {
+        let (s, out) = server();
+        let call = |params: Value| {
+            ask(
+                &s,
+                &out,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}),
+            )
+        };
+        for params in [
+            json!({"arguments": {}}),
+            json!({"name": 5, "arguments": {}}),
+        ] {
+            let r = call(params);
+            assert_eq!(r["error"]["code"], -32602);
+            assert!(
+                r["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("params.name is required and must be a string"),
+                "{r}"
+            );
+        }
+        for arguments in [json!([]), json!(5), json!("x")] {
+            let r = call(json!({"name": "get_stats", "arguments": arguments}));
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+            assert!(
+                r["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("params.arguments must be an object")
+            );
+        }
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call"}),
+        );
+        assert_eq!(r["error"]["code"], -32602);
+        assert!(lock(&s.calls).is_empty());
     }
 
     #[test]
     fn bad_arguments_are_tool_errors() {
-        let s = server();
-        let r = s
-            .handle(
-                json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                       "params": {"name": "get_run", "arguments": {"run_id": 7}}}),
-                true,
-            )
-            .expect("response");
+        let (s, out) = server();
+        s.handle_line(
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                   "params": {"name": "get_run", "arguments": {"run_id": 7}}})
+            .to_string()
+            .as_bytes(),
+        );
+        let r = out.next();
+        assert_eq!(r["id"], 5);
         assert_eq!(r["result"]["isError"], true);
         assert_eq!(r["result"]["structuredContent"]["error"]["code"], "usage");
-        let r = s
-            .handle(
-                json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
-                       "params": {"name": "get_stats", "arguments": {"bogus": 1}}}),
-                true,
-            )
-            .expect("response");
+        s.handle_line(
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                   "params": {"name": "get_stats", "arguments": {"bogus": 1}}})
+            .to_string()
+            .as_bytes(),
+        );
+        let r = out.next();
         assert_eq!(r["result"]["isError"], true);
         assert!(
             r["result"]["structuredContent"]["error"]["message"]
@@ -961,5 +2133,269 @@ mod tests {
                 .unwrap()
                 .contains("bogus")
         );
+        // Out-of-range waits are refused before anything is started.
+        for (tool, args) in [
+            ("wait_runs", json!({"run_ids": ["x"], "timeout": "2h"})),
+            ("wait_runs", json!({"run_ids": ["x"], "timeout": "1y"})),
+            (
+                "start_run",
+                json!({"workflow": "w", "wait": true, "wait_timeout": "61m"}),
+            ),
+        ] {
+            s.handle_line(
+                json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                       "params": {"name": tool, "arguments": args}})
+                .to_string()
+                .as_bytes(),
+            );
+            let r = out.next();
+            let message = r["result"]["structuredContent"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(message.contains("0s to 1h"), "{tool}: {message}");
+        }
+    }
+
+    #[test]
+    fn integers_and_durations_accept_integral_numbers() {
+        let map =
+            json!({"limit": 3.0, "big": 300.0, "frac": 1.5, "t": 300.0, "neg": -1.0, "s": "2m"});
+        let a = ToolArgs {
+            map: map.as_object().unwrap(),
+        };
+        assert_eq!(a.integer("limit").unwrap(), Some(3));
+        assert_eq!(a.integer("big").unwrap(), Some(300));
+        assert!(a.integer("frac").is_err());
+        assert_eq!(a.duration("t").unwrap(), Some(Duration::from_millis(300)));
+        assert_eq!(a.duration("s").unwrap(), Some(Duration::from_secs(120)));
+        assert!(a.duration("frac").is_err());
+        assert!(a.duration("neg").is_err());
+        assert_eq!(a.wait_timeout("missing").unwrap(), DEFAULT_WAIT);
+        let map = json!({"t": "1h", "u": "3601s", "z": "0s"});
+        let a = ToolArgs {
+            map: map.as_object().unwrap(),
+        };
+        assert_eq!(a.wait_timeout("t").unwrap(), MAX_WAIT);
+        assert_eq!(a.wait_timeout("z").unwrap(), Duration::ZERO);
+        let err = a.wait_timeout("u").unwrap_err();
+        assert!(err.message.contains("allowed range is 0s to 1h"), "{err}");
+    }
+
+    #[test]
+    fn batches_follow_the_negotiated_version() {
+        let (s, out) = server();
+        let batch = r#"[{"jsonrpc":"2.0","id":"a","method":"ping"},
+                        {"jsonrpc":"2.0","method":"notifications/initialized"},
+                        {"jsonrpc":"2.0","id":"b","method":"initialize","params":{"protocolVersion":"2025-03-26"}},
+                        {"jsonrpc":"2.0","id":"c","result":{}},
+                        {"jsonrpc":"2.0","id":"d","method":"tools/call","params":{"name":"get_run","arguments":{}}}]"#
+            .replace('\n', " ");
+        // Before initialize (and with 2025-03-26): one array with a response
+        // per request, the tool call's included.
+        s.handle_line(batch.as_bytes());
+        let r = out.next();
+        let items = r.as_array().expect("an array");
+        let ids: Vec<&Value> = items.iter().map(|i| &i["id"]).collect();
+        assert_eq!(ids, [&json!("a"), &json!("b"), &json!("d")], "{r}");
+        assert_eq!(items[1]["error"]["code"], -32600, "initialize in a batch");
+        assert_eq!(items[2]["result"]["isError"], true);
+        assert_eq!(
+            exchange(&s, &out, "[]")[0]["error"]["code"],
+            -32600,
+            "empty batch"
+        );
+        // A batch of notifications only: no answer.
+        assert!(
+            exchange(
+                &s,
+                &out,
+                r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#
+            )
+            .is_empty()
+        );
+        ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+        );
+        s.handle_line(batch.as_bytes());
+        assert!(out.next().is_array());
+        // 2025-06-18 removed batches: one error for the whole batch.
+        for version in ["2025-06-18", "2025-11-25"] {
+            ask(
+                &s,
+                &out,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": version}}),
+            );
+            let r = exchange(&s, &out, &batch);
+            assert_eq!(r.len(), 1);
+            assert_eq!(r[0]["error"]["code"], -32600, "{version}");
+            assert!(r[0]["id"].is_null());
+            assert!(r[0]["error"]["message"].as_str().unwrap().contains(version));
+        }
+        assert!(lock(&s.calls).is_empty());
+    }
+
+    #[test]
+    fn read_only_mode_tailors_instructions_and_errors() {
+        let (s, out) = server_with(true);
+        let init = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}),
+        );
+        let listed = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        );
+        let listed = listed["result"]["tools"].to_string();
+        let text = init["result"]["instructions"].as_str().unwrap();
+        assert!(text.contains("read-only"), "{text}");
+        for hidden in &s.hidden {
+            assert!(!text.contains(hidden), "{hidden} in {text}");
+            assert!(!listed.contains(hidden), "{hidden} in the read-only tools");
+        }
+        assert!(s.hidden.contains(&"start_run") && s.hidden.contains(&"cancel_run"));
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "start_run", "arguments": {"workflow": "w"}}}),
+        );
+        assert_eq!(r["error"]["code"], -32602);
+        let message = r["error"]["message"].as_str().unwrap();
+        assert!(
+            message
+                .starts_with("start_run is not available: the server was started with --read-only"),
+            "{message}"
+        );
+        // The full server's instructions mention the write tools.
+        assert!(instructions(false).contains("retry_run"));
+    }
+
+    #[test]
+    fn cancelling_unknown_ids_stores_nothing() {
+        let (s, out) = server();
+        for i in 0..1000 {
+            let line = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                              "params": {"requestId": format!("{i:01000}"), "reason": "x"}});
+            assert!(exchange(&s, &out, &line.to_string()).is_empty());
+        }
+        for params in [json!({}), json!({"requestId": null}), json!(5)] {
+            let line =
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params});
+            assert!(exchange(&s, &out, &line.to_string()).is_empty());
+        }
+        assert!(lock(&s.calls).is_empty());
+    }
+
+    #[test]
+    fn calls_in_progress_are_bounded_and_cancellable() {
+        let (s, out) = server();
+        // Fill the slots with calls that are "in progress".
+        let mut flags = Vec::new();
+        for i in 0..MAX_CALLS {
+            let call = Arc::new(Call {
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress_token: None,
+            });
+            flags.push(Arc::clone(&call.cancel));
+            lock(&s.calls).insert(format!("\"slot{i}\""), call);
+        }
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "get_stats"}}),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        let error = &r["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], "busy");
+        assert_eq!(error["retryable"], true);
+        // A second request with the id of one in progress is refused.
+        let r = ask(
+            &s,
+            &out,
+            json!({"jsonrpc": "2.0", "id": "slot3", "method": "tools/call", "params": {"name": "get_stats"}}),
+        );
+        assert_eq!(r["error"]["code"], -32600);
+        // Cancelling sets the call's flag (which its client checks).
+        exchange(
+            &s,
+            &out,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"slot3"}}"#,
+        );
+        assert!(flags[3].load(Ordering::SeqCst));
+        assert!(!flags[2].load(Ordering::SeqCst));
+        // Shutting down gives up on calls that do not end, cancels them and
+        // stops all output.
+        let started = Instant::now();
+        s.shut_down(Duration::from_millis(200));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(flags.iter().all(|f| f.load(Ordering::SeqCst)));
+        s.send(r#"{"late":true}"#);
+        assert!(out.lines().is_empty());
+    }
+
+    #[test]
+    fn shutting_down_does_not_hang_on_a_blocked_write() {
+        /// Output to a client that stopped reading: writes block until
+        /// released.
+        struct Stuck(std::sync::mpsc::Receiver<()>);
+        impl Write for Stuck {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (release, stuck) = std::sync::mpsc::channel();
+        let client = Client::new("http://127.0.0.1:1", None, None).expect("client");
+        let s = Server::new(client, false, None, Box::new(Stuck(stuck)));
+        let writer = {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || s.send(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        s.shut_down(Duration::ZERO);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(release);
+        writer.join().expect("writer");
+    }
+
+    #[test]
+    fn summaries_leave_out_input_and_stack() {
+        let mut run = json!({
+            "id": "r", "status": "failed", "input": {"big": 1},
+            "error": {"name": "Error", "message": "boom", "stack": "at x", "data": 1},
+            "output": null,
+        });
+        strip_run(&mut run);
+        assert_eq!(
+            run.to_string(),
+            r#"{"id":"r","status":"failed","error":{"name":"Error","message":"boom","data":1},"output":null}"#
+        );
+        // The SDK wraps a step's error (with its stack) in the run's error.
+        let mut run = json!({
+            "id": "r", "status": "failed", "metadata": {"stack": "kept"},
+            "error": {"name": "StepFailedError", "message": "step failed", "data": {
+                "step_key": "parse", "attempts": 2,
+                "error": {"name": "Error", "message": "bad row", "stack": "Error: bad row\n    at x"},
+                "causes": [{"stack": "at y", "n": 1}],
+            }},
+        });
+        strip_run(&mut run);
+        assert_eq!(
+            run["error"],
+            json!({"name": "StepFailedError", "message": "step failed", "data": {
+                "step_key": "parse", "attempts": 2,
+                "error": {"name": "Error", "message": "bad row"},
+                "causes": [{"n": 1}],
+            }})
+        );
+        assert_eq!(run["metadata"]["stack"], "kept");
     }
 }
