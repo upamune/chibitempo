@@ -23,6 +23,7 @@ fn main() -> ExitCode {
             }
         }
         Command::Openapi { output } => print_openapi(output),
+        Command::Healthcheck { addr, timeout } => server::healthcheck(addr, timeout),
         Command::Backup { db, dest } => server::backup(&db, &dest).map(|()| {
             eprintln!("backup written to {}", dest.display());
         }),

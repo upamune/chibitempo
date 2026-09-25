@@ -32,6 +32,16 @@ pub enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Probe a running server's `/readyz` endpoint; exits non-zero when it is not
+    /// ready. Useful as a container health check (the image has no curl).
+    Healthcheck {
+        /// Server address. `0.0.0.0` / `[::]` are probed via loopback.
+        #[arg(long, env = "CHIBITEMPO_LISTEN", default_value = "127.0.0.1:7777")]
+        addr: SocketAddr,
+        /// Give up after this long.
+        #[arg(long, default_value = "3s", value_parser = parse_duration)]
+        timeout: Duration,
+    },
     /// Write a consistent snapshot of the database (safe while the server runs).
     Backup {
         /// Database file to back up.

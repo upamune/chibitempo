@@ -1,5 +1,7 @@
 //! Process entry points: `serve` and `backup`.
 
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,5 +124,33 @@ pub fn backup(db: &Path, dest: &Path) -> anyhow::Result<()> {
         .context("destination path must be valid UTF-8")?;
     conn.execute("VACUUM INTO ?1", [dest_str])
         .with_context(|| format!("writing backup to {}", dest.display()))?;
+    Ok(())
+}
+
+/// Performs `GET /readyz` against a running server with a tiny blocking
+/// HTTP/1.1 client (keeps the binary free of an HTTP client dependency).
+pub fn healthcheck(mut addr: SocketAddr, timeout: Duration) -> anyhow::Result<()> {
+    if addr.ip().is_unspecified() {
+        addr.set_ip(match addr.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        });
+    }
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .with_context(|| format!("connecting to {addr}"))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    write!(
+        stream,
+        "GET /readyz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let status_line = response.lines().next().unwrap_or_default();
+    let ok = status_line
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|code| code == "200");
+    anyhow::ensure!(ok, "server not ready: {status_line}");
     Ok(())
 }

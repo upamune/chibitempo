@@ -17,5 +17,6 @@ ENV CHIBITEMPO_LISTEN=0.0.0.0:7777 \
 VOLUME ["/data"]
 EXPOSE 7777
 USER 65532:65532
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s CMD ["/chibitempo", "healthcheck"]
 ENTRYPOINT ["/chibitempo"]
 CMD ["serve"]
