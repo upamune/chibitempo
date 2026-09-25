@@ -249,13 +249,22 @@ TypeScript のワーカーを systemd で動かすためのテンプレートは
 
 ### Docker
 
+公開イメージ(CI の workflow を有効にすると `main` への push とタグごとに GHCR へ公開されます):
+
+```sh
+docker pull ghcr.io/upamune/chibitempo:edge     # main の最新
+docker pull ghcr.io/upamune/chibitempo:0.1.0    # リリース(タグ v0.1.0)
+```
+
+手元でビルドする場合:
+
 ```sh
 make docker   # または docker build -t chibitempo:dev .
 
 docker run -d --name chibitempo --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:7777:7777 -v chibitempo:/data \
-  -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo:dev
+  -e CHIBITEMPO_AUTH_TOKEN=change-me ghcr.io/upamune/chibitempo:edge
 ```
 
 Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compose.yaml) にあります(トークンは secret ファイルで渡し、
