@@ -21,6 +21,7 @@ export const nightlyBackup = defineWorkflow({
 - **シングルバイナリ + SQLite ファイル 1 つ。** 外部依存なし。アイドル時の RSS は約 12 MB
 - **速い。** Rust (tokio + axum)、SQLite WAL、グループコミットする単一ライタースレッド
 - **本物の durable execution。** メモ化リプレイ、リース + フェンシングトークン、durable なリトライ / sleep / シグナル / 子ワークフロー、タイムアウト、キャンセル、失敗した run の途中からの再開
+- **シェルジョブ。** シェルスクリプトのジョブを JSON で定義するだけで durable に(`chibitempo-shell`、TypeScript 不要)。コマンド単位のリトライ・タイムアウト・cron・キャンセル・中断したステップからの再開・ダッシュボード
 - **cron スケジュール**(タイムゾーン、重複実行ポリシー、停止中に逃した発火のキャッチアップ)
 - **HTTP API + OpenAPI 3.1。** 型付き TypeScript SDK をそこから自動生成(ランタイム依存ゼロ)
 - **Web UI 組み込み。** run の一覧・詳細・履歴、キャンセル / リトライ / シグナル送信、スケジュール管理。ライフサイクルを流れるパーティクル、
@@ -152,6 +153,55 @@ SDK の詳細(ステップ、リトライ、シグナル、スケジュール、
 [sdk/typescript/README.md](sdk/typescript/README.md) を参照してください。動かせるサンプルは
 [sdk/typescript/examples/](sdk/typescript/examples/) にあります(ステップ + sleep、`tar` を使うバックアップ、シグナルによる承認フロー)。
 
+### シェルスクリプトをそのまま durable に(chibitempo-shell)
+
+TypeScript を書かなくても、SDK に同梱の `chibitempo-shell` コマンドで既存のシェルスクリプトを durable なジョブにできます。
+各コマンドが 1 つのステップになり、完了したコマンドは記録され、失敗したコマンドは指数バックオフでリトライされ、
+ワーカーが落ちても中断したステップから再開します(完了済みのコマンドは再実行しません)。cron スケジュール、キャンセル、
+ダッシュボードでの確認もそのまま使えます。
+
+```json
+{
+  "jobs": [
+    {
+      "name": "nightly-backup",
+      "timeout": "4h",
+      "retry": { "maxAttempts": 4, "initialInterval": "1m" },
+      "env": { "SOURCE": "/srv/app/data", "BACKUP_DIR": "/var/backups/app" },
+      "schedules": [{ "cron": "30 3 * * *", "timezone": "Asia/Tokyo" }],
+      "steps": [
+        { "name": "archive", "timeout": "1h",
+          "run": "tar -czf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
+        { "name": "upload", "retry": { "maxAttempts": 8 },
+          "run": "rclone copy \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" offsite:backups" },
+        { "name": "prune", "continueOnError": true,
+          "run": ["find", "/var/backups/app", "-name", "data-*.tar.gz", "-mtime", "+14", "-delete"] }
+      ]
+    }
+  ]
+}
+```
+
+```sh
+chibitempo-shell validate --config jobs.json                        # 定義ファイルを検証するだけ
+chibitempo-shell --config jobs.json                                 # ワーカーとして常駐(スケジュールも登録される)
+chibitempo-shell start nightly-backup --config jobs.json --wait     # 今すぐ実行して完了を待つ(終了コードが結果を表す)
+```
+
+- `run` が文字列なら `/bin/sh -c` で、配列ならシェルを通さずに実行します。コマンドは独立したプロセスグループで動き、
+  キャンセル・タイムアウト・ワーカーの停止ではグループ全体に SIGTERM(猶予後に SIGKILL)が送られます。停止による中断は失敗として数えられず、
+  run は中断したステップから再開します。
+- 出力は 1 行ずつワーカーのログに流れ、各ステップの結果として終了コード・所要時間・stdout / stderr の末尾 4 KiB が記録されます
+  (ダッシュボードの Run 詳細で見られます)。失敗は `ShellCommandFailed` エラー(終了コード・シグナル・出力の末尾付き)としてリトライされます。
+- コマンドには `CHIBITEMPO_RUN_ID`、`CHIBITEMPO_STEP_KEY`、`CHIBITEMPO_ATTEMPT`、`CHIBITEMPO_IDEMPOTENCY_KEY` が渡されるので、
+  2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。
+- run の入力(`start -e KEY=VALUE` など)で上書きできる環境変数は、ジョブの `inputEnv` に列挙したものだけです
+  (`PATH` や `LD_PRELOAD` で固定のコマンドに任意の処理を実行させられないようにするため)。
+- TypeScript からは `import { defineShellWorkflow } from 'chibitempo/shell'` で同じことができます。
+
+定義ファイルの全フィールド、終了コード、セキュリティについては [sdk/typescript/README.md のシェルジョブの節](sdk/typescript/README.md#シェルジョブ-chibitempo-shell)、
+実践的な例(バックアップ・一時ファイルの掃除・ヘルスチェック)は [sdk/typescript/examples/jobs.json](sdk/typescript/examples/jobs.json) を参照してください。
+
 ## 概念
 
 | 用語 | 意味 |
@@ -200,7 +250,7 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
 
 | グループ | エンドポイント |
 |---|---|
-| runs | `POST /v1/runs`, `GET /v1/runs`, `GET/DELETE /v1/runs/{id}`, `GET /v1/runs/{id}/steps`, `GET /v1/runs/{id}/events`, `POST /v1/runs/{id}/cancel`, `POST /v1/runs/{id}/retry`, `POST /v1/runs/{id}/signals`, `GET /v1/runs/{id}/wait`, `POST /v1/runs/wait`(複数 run の完了をまとめて待つ) |
+| runs | `POST /v1/runs`, `GET /v1/runs`, `GET/DELETE /v1/runs/{id}`, `GET /v1/runs/{id}/summary`(input / output を含まない軽い取得), `GET /v1/runs/{id}/steps`(`?after_seq=N` で seq が N より後に確定したステップだけを seq 順に), `GET /v1/runs/{id}/events`, `POST /v1/runs/{id}/cancel`, `POST /v1/runs/{id}/retry`, `POST /v1/runs/{id}/signals`, `GET /v1/runs/{id}/wait`, `POST /v1/runs/wait`(複数 run の完了をまとめて待つ) |
 | schedules | `GET /v1/schedules`, `PUT/GET/DELETE /v1/schedules/{id}`, `POST /v1/schedules/{id}/pause`, `/resume`, `/trigger` |
 | worker | `POST /v1/worker/poll`, `POST /v1/worker/heartbeat`, `POST /v1/worker/deregister`, `POST /v1/runs/{id}/steps/{complete,fail,sleep,wait-signal,invoke}`, `POST /v1/runs/{id}/{suspend,complete,fail,release}` |
 | system | `GET /v1/workers`, `GET /v1/stats` |
@@ -268,6 +318,10 @@ sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo
 
 TypeScript のワーカーを systemd で動かすためのテンプレートは
 [deploy/systemd/chibitempo-worker@.service](deploy/systemd/chibitempo-worker@.service) です。
+
+シェルジョブ(`chibitempo-shell`)用のユニットは [deploy/systemd/chibitempo-shell.service](deploy/systemd/chibitempo-shell.service) です。
+トークンは `LoadCredential` + `CHIBITEMPO_AUTH_TOKEN_FILE` で渡し、停止時(`KillMode=mixed`)は実行中のコマンドを猶予付きで止めて
+run をサーバーに返却します。コマンドに必要なディレクトリは drop-in の `ReadWritePaths=` / `BindReadOnlyPaths=` で許可してください。
 
 ### Docker
 
@@ -378,7 +432,8 @@ sudo systemctl start chibitempo
   `--max-history-bytes`(既定 32 MiB)までです。超えるステップ結果は `413` で拒否され、ステップは失敗します。
   大きなデータはファイルやオブジェクトストレージに置き、パスや URL を渡してください。
 - 1 つの run が無限に長く続くワークフロー(continue-as-new)はサポートしていません。定期的な処理は cron スケジュールで新しい run として起動してください。
-- ワーカーの公式 SDK は TypeScript だけです(プロトコルは HTTP なので、他の言語でも実装できます)。
+- ワーカーの公式 SDK は TypeScript だけです(プロトコルは HTTP なので、他の言語でも実装できます)。シェルスクリプトは `chibitempo-shell` で動かせます。
+- `chibitempo-shell` のワーカーを `SIGKILL` で止めると、実行中のコマンドは孤児プロセスとして残ります(systemd で動かせばユニットの停止時に cgroup ごと止まります)。
 
 ## 開発
 
