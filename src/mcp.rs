@@ -488,16 +488,34 @@ fn tools() -> Vec<Tool> {
             description: "List a run's steps (durable checkpoints): key, kind (run, sleep, signal, \
                 invoke), status (completed, failed, retrying, waiting, timed_out), attempts, \
                 output, error. All steps in creation order, or with after_seq only those resolved \
-                later, in resolution order. Returns {items}.",
+                later, in resolution order; with status only those in the statuses given \
+                ([\"waiting\", \"retrying\"]: the open steps, what a suspended run waits for, \
+                without the outputs of the others). Returns {items}.",
             properties: json!({
                 "run_id": run_id(),
-                "after_seq": { "type": "integer", "minimum": 0, "description": "Only steps with a greater seq." },
+                "after_seq": { "type": "integer", "minimum": 0, "description": "Only steps with a greater seq (resolved later; open steps have none)." },
+                "status": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ops::STEP_STATUSES },
+                    "minItems": 1,
+                    "examples": [["waiting", "retrying"]],
+                    "description": "Only steps in one of these statuses, e.g. [\"waiting\", \"retrying\"] for the open ones. A single status string is accepted too.",
+                },
             }),
             required: &["run_id"],
             read_only: true,
             destructive: false,
             idempotent: true,
-            handler: |x, a| ops::list_steps(&x.c, &a.required("run_id")?, a.integer("after_seq")?),
+            handler: |x, a| {
+                let statuses = a.one_of("status", &ops::STEP_STATUSES, "step statuses")?;
+                let statuses: Vec<&str> = statuses.iter().map(String::as_str).collect();
+                ops::list_steps(
+                    &x.c,
+                    &a.required("run_id")?,
+                    a.integer("after_seq")?,
+                    &statuses,
+                )
+            },
         },
         Tool {
             name: "list_events",
@@ -1134,6 +1152,43 @@ impl ToolArgs<'_> {
             return Err(expected());
         }
         Ok(statuses)
+    }
+
+    /// Values out of `allowed`: an array of strings, or one string (several
+    /// may be separated by commas). Duplicates are dropped; absent is empty.
+    fn one_of(&self, key: &str, allowed: &[&str], what: &str) -> CliResult<Vec<String>> {
+        let expected = || {
+            CliError::usage(format!(
+                "{key}: expected an array of {what} ({}), e.g. [\"{}\"]",
+                allowed.join(", "),
+                allowed[0]
+            ))
+        };
+        let names: Vec<&str> = match self.get(key) {
+            None => return Ok(Vec::new()),
+            Some(Value::String(s)) => s.split(',').map(str::trim).collect(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| v.as_str().map(str::trim).ok_or_else(expected))
+                .collect::<CliResult<_>>()?,
+            Some(_) => return Err(expected()),
+        };
+        let mut values: Vec<String> = Vec::new();
+        for name in names {
+            if !allowed.contains(&name) {
+                return Err(CliError::usage(format!(
+                    "{key}: unknown value {name:?}; the {what} are {}",
+                    allowed.join(", ")
+                )));
+            }
+            if !values.iter().any(|s| s == name) {
+                values.push(name.to_owned());
+            }
+        }
+        if values.is_empty() {
+            return Err(expected());
+        }
+        Ok(values)
     }
 
     fn strings(&self, key: &str) -> CliResult<Vec<String>> {

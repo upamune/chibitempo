@@ -299,13 +299,18 @@ AI エージェントやスクリプトから使うことを前提に、次の�
 - JSON の引数(`--input`, `--metadata`, `--data`)はインライン、`@ファイル`、`-`(標準入力)のどれでもよく、送る前に検証します。
   CLI 自身が読み戻せない値(64 ビット浮動小数点数の範囲を超える数値、120 段より深い入れ子)は送らずに終了コード 2 にします。
   期間は `ms` / `s` / `m` / `h` / `d`(小文字)の単位付きの整数だけで、`30s` / `5m` / `1h30m` のように組み合わせられます
-  (単位の無い数値、`5M`、`1.5h`、`1y` などはエラー)。時刻は RFC 3339 です。
+  (各単位は 1 回だけ、大きい順。単位の無い数値、`5M`、`1.5h`、`1y`、`1h1h`、`30m1h` などはエラー)。時刻は RFC 3339 です。
 - 読み取り・待機・冪等な書き込みは、一時的な失敗(接続拒否、タイムアウト、408 / 429 / 502〜504)をバックオフ付きで再試行します
   (待機の再試行は残り時間だけを要求します)。
   run の開始とシグナル送信は、冪等キーが無ければ、リクエストが届いていないことが確実なとき(接続拒否)だけ再試行します。
+  待機のロングポーリングは 1 回ごとに「サーバーが保持してよい時間 + 5 秒」で打ち切るので、応答しなくなったサーバーでも
+  待機が終了予定から延びるのは最大 5 秒です。
 - 成功は 2xx だけです。リダイレクトはたどらず(トークンが別の場所へ送られるため)、`--address` に指定すべき URL を示すエラー(終了コード 6)にします。
 - 注意すべき状況は stderr の `note:` 行で知らせます: その workflow / queue をポーリングしているワーカーがいない、
   冪等キーで既存の run が返った(入力が違えばその旨)、run が別の名前のシグナルを待っている、など。
+  注記のための問い合わせは再試行せず合計 1.5 秒までで、サーバーが答えなければ注記を省きます。
+  待機の後の注記のために `--timeout` や `--command-timeout` を超えて待つことはありません。
+  suspend 中の run が何を待っているかは、未確定のステップ(`status=waiting,retrying`)だけを取得して調べます。
 - `chibitempo api` はレスポンスのボディをそのまま(整形だけして)出力するので、64 ビットを超える数値も変わりません。
   ほかのコマンドの JSON 出力は 64 ビットの数値として読み直すため、それを超える整数や 17 桁を超える小数は丸められます。
   `schedule update` は保存済みの `input` / `metadata` をバイト単位でそのまま送り返します。
@@ -324,6 +329,7 @@ chibitempo run list --unfinished                           # 実行中のもの�
 chibitempo run list -s pending,suspended                   # 状態は複数指定できる(カンマ区切りか -s の繰り返し)
 chibitempo run describe <run-id>                           # --summary で input / output を省く
 chibitempo run steps <run-id>                              # どのステップが何回失敗したか
+chibitempo run steps <run-id> -s waiting,retrying          # 未確定のステップだけ(何を待っているか)
 chibitempo run show <run-id> --follow                      # 履歴(イベント)。--follow で完了まで追う
 chibitempo run trace <run-id>                              # 子 run を含む木
 chibitempo run result <run-id> --timeout 5m                # 出力を表示。失敗 / キャンセルなら 1、時間切れなら 124
@@ -333,6 +339,7 @@ chibitempo run cancel <run-id> --reason 'wrong input'
 chibitempo run retry <run-id>                              # 失敗 / キャンセルした run を最後に完了したステップから再開
 chibitempo run cancel --workflow import --status pending --dry-run   # バッチ: 対象を確認してから --yes
 chibitempo schedule create nightly --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
+chibitempo schedule upsert nightly --cron '0 4 * * *' -w nightly-backup   # 定義全体を置き換える(一時停止の状態は --paused を付けない限りそのまま)
 chibitempo schedule pause nightly --reason 'ディスク移行'   # 理由は再開まで paused_reason に残る。再開は schedule unpause(resume でも可)
 chibitempo worker list
 chibitempo api GET '/v1/runs?status=failed&limit=5'       # 任意のエンドポイントを叩く抜け道

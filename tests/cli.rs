@@ -4,11 +4,11 @@
 
 mod cli_support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use cli_support::{BIN, Server, run_cli};
+use cli_support::{BIN, Server, http_answer, run_cli, threaded_fake_server};
 
 fn ids(v: &Value) -> Vec<String> {
     v["items"]
@@ -603,8 +603,29 @@ fn cancel_retry_delete_single_and_batch() {
     let run = out.ok().json();
     assert_eq!(run["status"], "cancelled");
     assert_eq!(run["error"]["message"], "obsolete");
-    let out = s.cli(&["run", "cancel", &a, "-o", "text"]); // idempotent
-    assert!(out.ok().stdout.contains("Cancelled run"), "{}", out.stdout);
+    // Cancelling again changes nothing (idempotent), and text says so.
+    let out = s.cli(&["run", "cancel", &a, "-o", "text"]);
+    assert_eq!(
+        out.ok().stdout.trim_end(),
+        format!("Run {a} was already cancelled; nothing changed")
+    );
+    let out = s.cli(&["run", "cancel", &a, "--reason", "again", "-o", "text"]);
+    assert_eq!(
+        out.ok().stdout.trim_end(),
+        format!("Run {a} was already cancelled; nothing changed (the reason it has is kept)")
+    );
+    let out = s.cli(&["run", "cancel", &a, "--reason", "again"]);
+    assert_eq!(out.ok().json()["error"]["message"], "obsolete");
+    let solo = s.start_run("solo");
+    let out = s.cli(&["run", "cancel", &solo, "-o", "text"]);
+    assert!(
+        out.ok()
+            .stdout
+            .contains(&format!("Cancelled run {solo}: now cancelled")),
+        "{}",
+        out.stdout
+    );
+    s.cli(&["run", "delete", &solo]).ok();
     let out = s.cli(&["run", "cancel", &done]);
     out.code(4);
     assert_eq!(out.error()["code"], "invalid_state");
@@ -2492,4 +2513,320 @@ fn output_details() {
     let batch = help.find("Batch selection").expect("heading");
     let reason = help.find("--reason").expect("--reason");
     assert!(reason < batch, "{help}");
+}
+
+// ---------------------------------------------------------------------------
+// Cheap and bounded lookups, precise messages
+// ---------------------------------------------------------------------------
+
+/// A pending run as the API describes it, for fake servers.
+fn pending_run(id: &str, status: &str) -> String {
+    json!({
+        "id": id, "workflow": "transcode", "queue": "gpu", "status": status,
+        "attempt": 1, "created_at": "2026-09-25T12:00:00.000Z",
+        "updated_at": "2026-09-25T12:00:00.000Z", "wake_at": null,
+        "input": null, "output": null, "error": null, "metadata": null,
+    })
+    .to_string()
+}
+
+/// What a suspended run waits for, and the note after a signal sent under
+/// another name, read only the open steps (`status=...`), not the whole
+/// step history with its outputs.
+#[test]
+fn notes_read_only_the_open_steps() {
+    let (url, seen) = threaded_fake_server(|line| {
+        let body = if line.starts_with("GET /v1/runs/r1/steps") {
+            json!({ "items": [{
+                "key": "gate", "kind": "signal", "status": "waiting", "signal": "decision",
+                "attempts": 0, "output": null, "error": null, "wake_at": null,
+                "child_run_id": null, "created_at": "2026-09-25T12:00:00.000Z",
+                "updated_at": "2026-09-25T12:00:00.000Z", "completed_at": null, "seq": null,
+            }] })
+            .to_string()
+        } else if line.starts_with("POST /v1/runs/r1/signals") {
+            r#"{"signal_id":1,"delivered_to_step":null,"duplicate":false}"#.to_owned()
+        } else {
+            pending_run("r1", "suspended")
+        };
+        let status = if line.starts_with("POST") {
+            "202 Accepted"
+        } else {
+            "200 OK"
+        };
+        Some(http_answer(status, "", &body))
+    });
+    let config = std::env::temp_dir().join("chibitempo-cli-test-open-steps.json");
+    let env = [("CHIBITEMPO_URL", url.as_str())];
+    let out = run_cli(
+        &["run", "describe", "r1", "-o", "text"],
+        None,
+        &env,
+        &config,
+    );
+    assert!(
+        out.ok().stdout.contains("signal \"decision\""),
+        "{}",
+        out.stdout
+    );
+    let out = run_cli(
+        &["run", "signal", "r1", "--name", "decison"],
+        None,
+        &env,
+        &config,
+    );
+    assert!(
+        out.ok()
+            .stderr
+            .contains(r#"is waiting for signal "decision", not "decison""#),
+        "{}",
+        out.stderr
+    );
+    let steps: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("/steps"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "GET /v1/runs/r1/steps?status=waiting%2Cretrying HTTP/1.1",
+            "GET /v1/runs/r1/steps?status=waiting HTTP/1.1",
+        ]
+    );
+}
+
+/// The no-worker note is advisory: when `GET /v1/workers` hangs (or
+/// fails), commands end about as soon as without it, with no note, and a
+/// wait never runs past its --timeout for it.
+#[test]
+fn advisory_lookups_do_not_delay_commands() {
+    let note = "no worker has polled";
+    for hang in [true, false] {
+        let (url, seen) = threaded_fake_server(move |line| {
+            if line.starts_with("GET /v1/workers") {
+                return (!hang).then(|| http_answer("503 Service Unavailable", "", ""));
+            }
+            if line.starts_with("POST /v1/runs/wait") {
+                // Nothing finished.
+                std::thread::sleep(Duration::from_millis(100));
+                return Some(http_answer("200 OK", "", r#"{"runs":[],"missing":[]}"#));
+            }
+            if line.starts_with("POST /v1/runs") {
+                let body = format!(
+                    r#"{{"run":{},"created":true}}"#,
+                    pending_run("r1", "pending")
+                );
+                return Some(http_answer("201 Created", "", &body));
+            }
+            Some(http_answer("200 OK", "", &pending_run("r1", "pending")))
+        });
+        let config = std::env::temp_dir().join("chibitempo-cli-test-advisory.json");
+        let env = [("CHIBITEMPO_URL", url.as_str())];
+        for args in [
+            &["run", "describe", "r1"][..],
+            &["run", "describe", "r1", "-o", "text"][..],
+            &["run", "start", "-w", "transcode", "-q", "gpu"][..],
+            &["run", "list", "-o", "text"][..],
+        ] {
+            let started = Instant::now();
+            let out = run_cli(args, None, &env, &config);
+            let took = started.elapsed();
+            out.ok();
+            assert!(!out.stderr.contains(note), "{args:?}: {}", out.stderr);
+            assert!(
+                !out.stdout.contains("no worker"),
+                "{args:?}: {}",
+                out.stdout
+            );
+            assert!(
+                took < Duration::from_secs(4),
+                "{args:?} (hang {hang}): {took:?}"
+            );
+        }
+        for args in [
+            &["run", "result", "r1", "--timeout", "1s"][..],
+            &["run", "wait", "r1", "--timeout", "1s"][..],
+            &["run", "result", "r1", "--command-timeout", "1s"][..],
+        ] {
+            let started = Instant::now();
+            let out = run_cli(args, None, &env, &config);
+            let took = started.elapsed();
+            out.code(124);
+            assert!(!out.stderr.contains(note), "{args:?}: {}", out.stderr);
+            assert!(
+                took < Duration::from_millis(1800),
+                "{args:?} (hang {hang}): {took:?}"
+            );
+        }
+        // Each lookup was sent once: no retries.
+        let workers = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("GET /v1/workers"))
+            .count();
+        assert!(workers <= 7, "{workers} worker lookups");
+    }
+}
+
+/// A long-poll the server never answers costs a wait its slice plus a few
+/// seconds of grace, not 30 s more.
+#[test]
+fn stalled_long_polls_end_soon_after_the_timeout() {
+    let (url, _) = threaded_fake_server(|line| {
+        (!line.starts_with("POST /v1/runs/wait"))
+            .then(|| http_answer("200 OK", "", &pending_run("r1", "running")))
+    });
+    let config = std::env::temp_dir().join("chibitempo-cli-test-stalled.json");
+    let env = [("CHIBITEMPO_URL", url.as_str())];
+    let started = Instant::now();
+    let out = run_cli(
+        &["run", "result", "r1", "--timeout", "1s"],
+        None,
+        &env,
+        &config,
+    );
+    let took = started.elapsed();
+    out.code(124);
+    assert_eq!(out.error()["code"], "wait_timeout");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
+/// Durations take each unit once, largest first; timeouts are reported as
+/// given (compactly); `run trace --follow` names its run on a timeout.
+#[test]
+fn durations_and_timeout_errors_are_precise() {
+    let s = Server::start();
+    for bad in ["1h1h", "30m1h", "1s1s"] {
+        let out = s.cli(&["run", "start", "-w", "x", "--delay", bad]);
+        out.code(2);
+        let message = out.error()["message"].as_str().unwrap().to_owned();
+        assert!(message.contains("at most once, largest first"), "{message}");
+    }
+    let id = s.start_run("never");
+    let out = s.cli(&[
+        "run",
+        "trace",
+        &id,
+        "--follow",
+        "--command-timeout",
+        "1500ms",
+    ]);
+    out.code(124);
+    let e = out.error();
+    assert_eq!(e["code"], "command_timeout");
+    assert_eq!(e["run_id"], id.as_str());
+    assert_eq!(e["message"], "--command-timeout 1500ms elapsed");
+    let out = s.cli(&[
+        "run",
+        "wait",
+        &id,
+        "--command-timeout",
+        "1m30s500ms",
+        "--timeout",
+        "1s",
+    ]);
+    out.code(124);
+    assert_eq!(out.error()["code"], "wait_timeout");
+}
+
+/// `run steps --status` lists only those steps.
+#[test]
+fn steps_by_status() {
+    let s = Server::start();
+    let id = s.start_run("gated");
+    let l = s.lease("gated");
+    s.complete_step(&l, "fetch", json!({ "rows": 3 }));
+    s.wait_signal(&l, "gate", "decision");
+    s.suspend(&l);
+    let keys = |args: &[&str]| -> Vec<String> {
+        let mut all = vec!["run", "steps", id.as_str()];
+        all.extend_from_slice(args);
+        s.cli(&all).ok().json()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(keys(&[]), ["fetch", "gate"]);
+    assert_eq!(keys(&["-s", "waiting,retrying"]), ["gate"]);
+    assert_eq!(
+        keys(&["--status", "completed", "--status", "timed_out"]),
+        ["fetch"]
+    );
+    let out = s.cli(&["run", "steps", &id, "-s", "pending"]);
+    out.code(2);
+}
+
+/// `schedule upsert` replaces the definition but keeps the paused state
+/// (and its reason) unless --paused is given, as documented.
+#[test]
+fn schedule_upsert_keeps_the_paused_state() {
+    let s = Server::start();
+    s.cli(&[
+        "schedule", "create", "nightly", "--cron", "@daily", "-w", "backup", "-q", "slow",
+    ])
+    .ok();
+    s.cli(&["schedule", "pause", "nightly", "--reason", "disk migration"])
+        .ok();
+    let out = s.cli(&[
+        "schedule", "upsert", "nightly", "--cron", "@hourly", "-w", "backup",
+    ]);
+    let sched = out.ok().json();
+    assert_eq!(sched["cron"], "@hourly");
+    assert_eq!(
+        sched["queue"], "default",
+        "unset options get their defaults"
+    );
+    assert_eq!(sched["paused"], true);
+    assert_eq!(sched["paused_reason"], "disk migration");
+    let help = s.cli(&["schedule", "upsert", "--help"]);
+    let help = help
+        .ok()
+        .stdout
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("the paused state is kept unless --paused is given"),
+        "{help}"
+    );
+    assert!(
+        help.contains("keeps its paused state and paused_reason"),
+        "{help}"
+    );
+}
+
+/// `chibitempo mcp --help` describes --command-timeout as the limit of a
+/// tool call, not of the command.
+#[test]
+fn mcp_help_describes_the_per_call_timeout() {
+    let out = run_cli(
+        &["mcp", "--help"],
+        None,
+        &[],
+        &std::env::temp_dir().join("chibitempo-cli-test-none.json"),
+    );
+    let help = out
+        .ok()
+        .stdout
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("--command-timeout <DURATION> Bound each tool call"),
+        "{help}"
+    );
+    assert!(!help.contains("exit 124"), "{help}");
+    let out = run_cli(
+        &["run", "--help"],
+        None,
+        &[],
+        &std::env::temp_dir().join("chibitempo-cli-test-none.json"),
+    );
+    assert!(out.ok().stdout.contains("exit 124"), "{}", out.stdout);
 }

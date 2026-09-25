@@ -99,7 +99,11 @@ Options may come before or after the command noun: `chibitempo run list -o json`
 * stdout carries results only; notes and errors go to stderr. A note is a line
   starting with `note:` (for example: no worker serves the run's workflow, an
   existing run was returned for the idempotency key, the run waits for another
-  signal name) or `warning:`. In `json`/`jsonl` mode (and `auto` when stdout is not
+  signal name) or `warning:`. The lookups behind notes (and behind the INFO
+  column of `run list`, what `run describe` says a suspended run waits for) are
+  advisory: sent once, at most 1.5 s in all, never past `--command-timeout` or,
+  after a wait, past the wait's `--timeout`; when the server does not answer
+  them in time the note is left out. In `json`/`jsonl` mode (and `auto` when stdout is not
   a terminal) an error is one line of JSON, usage errors included:
   `{"error":{"code":"not_found","status":404,"message":"run x not found","type":...,"title":...,"detail":...}}`.
   Server errors pass the RFC 9457 problem through (`code`, `run_id`, ...); client
@@ -141,7 +145,7 @@ Options may come before or after the command noun: `chibitempo run list -o json`
 | 1 | an awaited run failed or was cancelled (`run execute`, `run result`, `run wait`) |
 | 2 | invalid arguments or input, or the server rejected the request (400, 405, 413) |
 | 3 | not found (404) |
-| 4 | conflict (409 `invalid_state`, `lease_lost`, `step_conflict`, `idempotency_conflict`; `schedule create` of an existing id) |
+| 4 | conflict (409 `invalid_state`, `lease_lost`, `step_conflict`, `idempotency_conflict` (a key reused for another workflow or signal name); `schedule create` of an existing id) |
 | 5 | unauthorized or forbidden (401, 403): check the token |
 | 6 | server or transport error (5xx, 408, 429, a redirect, connection refused, timeout); with code `response_unreadable` the write DID happen, do not repeat it |
 | 124 | a wait (`wait_timeout`) or `--command-timeout` (`command_timeout`) ended first; the runs keep going |
@@ -174,6 +178,7 @@ chibitempo run list --cursor <next_cursor>              # continue a listing
 chibitempo run count --by-workflow
 chibitempo run show <run-id>                            # history events; --follow tails until done
 chibitempo run steps <run-id>                           # checkpoints with output / error
+chibitempo run steps <run-id> -s waiting,retrying       # only the open steps: what it waits for
 chibitempo run trace <run-id> --follow                  # the run and its child runs as a tree
 
 # Wait
@@ -182,7 +187,7 @@ chibitempo run wait <id1> <id2> <id3> --timeout 10m     # one connection for all
 
 # Control
 chibitempo run signal <run-id> --name approve -i '{"by":"alice"}' --idempotency-key approve:1
-chibitempo run cancel <run-id> --reason "wrong input"   # immediate; cascades to child runs
+chibitempo run cancel <run-id> --reason "wrong input"   # immediate; cascades to child runs; again: nothing changes
 chibitempo run retry <run-id>                           # failed/cancelled -> resume
 chibitempo run delete <run-id>                          # finished runs only; permanent
 
@@ -218,7 +223,7 @@ recent run of it:
 ```sh
 chibitempo schedule create nightly-backup --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
 chibitempo schedule update nightly-backup --cron '0 4 * * *'   # changes only what is given
-chibitempo schedule upsert nightly-backup --cron '0 4 * * *' -w nightly-backup  # full replace, idempotent
+chibitempo schedule upsert nightly-backup --cron '0 4 * * *' -w nightly-backup  # full replace (not the paused state), idempotent
 chibitempo schedule describe nightly-backup
 chibitempo schedule list
 chibitempo schedule pause nightly-backup               # = toggle --pause
@@ -233,10 +238,13 @@ Options of create / upsert: `--cron` (5 fields, 6 with seconds, `@daily`, ...),
 `-w/--workflow`, `--timezone/--tz` (IANA, default UTC), `-q/--queue`, `-i/--input`,
 `--input-file`, `--timeout` (of started runs; `0` = none), `--metadata`,
 `--overlap skip|allow` (default skip: no new run while one of the schedule's runs is
-unfinished), `--catchup-window` (default 1d), `--paused`. `update` takes the same
-options, each keeping its current value when not given (no defaults apply), plus
-`--paused` / `--unpaused`. `create` fails with exit 4 if the id exists; `update`
-fails with exit 3 if it does not.
+unfinished), `--catchup-window` (default 1d), `--paused`. `upsert` replaces the
+whole definition, so options not given get these defaults again, except the
+paused state: without `--paused` an existing schedule stays as it is, paused
+(with its `paused_reason`) or active; `--paused` pauses it, `schedule unpause`
+resumes it. `update` takes the same options, each keeping its current value when
+not given (no defaults apply), plus `--paused` / `--unpaused`. `create` fails
+with exit 4 if the id exists; `update` fails with exit 3 if it does not.
 
 A pause reason (1-1024 characters, no control characters) is kept in the
 schedule's `paused_reason`, shown by `describe` and `list`. Pausing again without
@@ -287,7 +295,7 @@ What each command prints with `-o json`:
 | `run list` | `{items, next_cursor}` (`jsonl`: the items; `{"next_cursor"}` on stderr) |
 | `run count` | `{total, counts: {pending, ...}, workflow?, workflows?: [{workflow, total, counts}]}` |
 | `run show` | `{items, next_after}` (events; `jsonl`: the events, `{"next_after"}` on stderr) |
-| `run steps` | `{items}` |
+| `run steps` | `{items}` (`-s waiting,retrying`: only those statuses) |
 | `run result` | the run's output value itself |
 | `run wait` | `{runs, missing, pending}` (finished runs, unknown ids, unfinished ids) |
 | `run cancel` / `retry` with one id | the Run; `run delete` with one id: `{deleted: true, run_id}` |
@@ -300,7 +308,8 @@ What each command prints with `-o json`:
 | `api` | the response body as sent (numbers untouched); with `--include` `{status, content_type, body}` |
 
 Errors of waits: `wait_timeout` and `command_timeout` carry `run_ids` (the
-unfinished runs) or, for `run execute`, `run_id`.
+unfinished runs) or, for `run execute`, `run show --follow` and `run trace
+--follow`, `run_id`.
 
 ## Recipes
 
@@ -312,7 +321,9 @@ unfinished runs) or, for `run execute`, `run_id`.
   is exit 4 (`idempotency_conflict`, the problem's `run_id` names the owner).
 * **Signal exactly once**: `run signal ... --idempotency-key <key>`. Repeating it
   returns the first delivery (`duplicate: true`, exit 0), also after the run has
-  finished; without a key a signal to a finished run is exit 4.
+  finished, and with another payload too (the first payload wins); without a key
+  a signal to a finished run is exit 4. The key names that one signal: using it
+  for a signal of another name is exit 4 (`idempotency_conflict`).
 * **Start and get the result**: `run execute ... --command-timeout 10m`, or
   `id=$(chibitempo run start -w x -o json | jq -r .run.id)` then
   `chibitempo run result "$id" --timeout 10m`.
@@ -343,7 +354,8 @@ unfinished runs) or, for `run execute`, `run_id`.
 * Exit 124 means "not finished yet", not failure: the run keeps going.
 * `run cancel` stops a run immediately (Temporal's terminate) and cancels its child
   runs; cancelling a cancelled run again changes nothing, its reason included
-  (exit 0); `run delete` cannot be undone; batch mode acts on up to 10000 runs.
+  (exit 0; text output says it was already cancelled); `run delete` cannot be
+  undone; batch mode acts on up to 10000 runs.
   In text output, steps still open when a run ended show as `abandoned`.
 * Signals: `delivered_to_step: null` means the signal was buffered because the run
   is not waiting for that name (yet); if it waits for another name, a `note:` names
@@ -351,7 +363,8 @@ unfinished runs) or, for `run execute`, `run_id`.
   same payload, it cannot be corrected or withdrawn. To recover from a wrong
   payload, cancel the run and start a new one (with a new idempotency key).
 * `schedule upsert` replaces the whole definition (unset options fall back to
-  defaults); `schedule update` keeps what you do not change.
+  defaults) but keeps the paused state unless `--paused` is given; `schedule
+  update` keeps what you do not change.
 * Child runs are retried through their parent (`run retry <child>` is exit 4 while
   the parent exists).
 * Payloads are JSON up to the server's body limit (default 4 MiB).

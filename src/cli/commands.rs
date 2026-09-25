@@ -190,42 +190,81 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// Notes on stderr for runs that are still pending because no worker
-/// serves their workflow on their queue (after a wait ended without them).
-fn note_idle_runs(c: &Client, out: &Out, run_ids: &[String]) {
-    if out.format == Format::None || run_ids.is_empty() {
-        return;
-    }
-    // The wait may have ended with --command-timeout: a few seconds more.
-    let c = c.with_deadline(Some(Duration::from_secs(3)));
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for id in run_ids.iter().take(20) {
-        let Ok(run) = ops::get_run_summary(&c, id) else {
-            return;
-        };
-        let pair = (
-            str_of(&run, "workflow").to_owned(),
-            str_of(&run, "queue").to_owned(),
-        );
-        if str_of(&run, "status") == "pending" && !pairs.contains(&pair) {
-            pairs.push(pair);
-        }
-    }
-    if pairs.is_empty() {
-        return;
-    }
-    let Ok(workers) = ops::list_workers(&c) else {
-        return;
+/// Most unfinished runs a wait looks at for its no-worker notes.
+const NOTE_LOOKUPS: usize = 20;
+
+/// Waits like [`ops::wait_runs`] and prints a `note:` for the runs left
+/// pending because no worker serves their workflow on their queue, without
+/// running past the end of the wait (`--timeout`, or `--command-timeout`
+/// when that comes first): the wait pauses a little before its end (a
+/// quarter of its time, at most [`ops::ADVISORY_TIMEOUT`]) for the advisory
+/// lookups, which may take only that long, then goes on to its end. The
+/// notes are for the runs still unfinished then.
+fn wait_with_notes(
+    c: &Client,
+    out: &Out,
+    run_ids: &[String],
+    timeout: Option<Duration>,
+) -> CliResult<ops::WaitOutcome> {
+    let start = Instant::now();
+    let until = timeout.and_then(|t| start.checked_add(t));
+    let end = [until, c.deadline()].into_iter().flatten().min();
+    let Some(end) = end.filter(|_| out.format != Format::None) else {
+        // Nothing to note: no end (the wait lasts until every run has
+        // finished) or no output.
+        return ops::wait_runs(c, run_ids, timeout);
     };
-    for (workflow, queue) in &pairs {
-        if let Some(hint) = ops::no_worker_hint_in(&workers, workflow, queue) {
+    let total = end.saturating_duration_since(start);
+    let lead = ops::ADVISORY_TIMEOUT.min(total / 4);
+    let first = ops::wait_runs(c, run_ids, Some(total - lead))?;
+    if first.pending.is_empty() {
+        return Ok(first);
+    }
+    let hints = ops::advisory(c, Some(end))
+        .map(|a| ops::idle_hints(&a, &first.pending, NOTE_LOOKUPS))
+        .unwrap_or_default();
+    let rest = until.map(|u| u.saturating_duration_since(Instant::now()));
+    let second = if rest.is_some_and(|r| r.is_zero()) {
+        // No time left (the lookups used it up, or a first long-poll that
+        // was not answered did): the first wait's outcome stands.
+        Ok(ops::WaitOutcome {
+            pending: first.pending.clone(),
+            ..ops::WaitOutcome::default()
+        })
+    } else {
+        ops::wait_runs(c, &first.pending, rest)
+    };
+    let unfinished: Vec<String> = match &second {
+        Ok(w) => w.pending.clone(),
+        Err(e) if e.code == "command_timeout" => first.pending.clone(),
+        Err(_) => Vec::new(),
+    };
+    for (ids, hint) in &hints {
+        if ids.iter().any(|id| unfinished.contains(id)) {
             out.note(format!("note: {hint}"));
         }
     }
+    let second = second?;
+    // Both waits' finished runs, in the order of the ids asked for.
+    let mut done: Vec<Value> = first.runs;
+    done.extend(second.runs);
+    let mut runs = Vec::with_capacity(done.len());
+    for id in run_ids {
+        if let Some(i) = done.iter().position(|r| id_of(r) == id) {
+            runs.push(done.swap_remove(i));
+        }
+    }
+    let mut missing = first.missing;
+    missing.extend(second.missing);
+    Ok(ops::WaitOutcome {
+        runs,
+        missing,
+        pending: second.pending,
+    })
 }
 
 /// What a suspended run is waiting for, one line per waiting step (from
-/// `GET /v1/runs/{id}/steps`).
+/// `GET /v1/runs/{id}/steps?status=waiting,retrying`).
 fn waits(out: &Out, steps: &Value) -> Vec<String> {
     items_of(steps)
         .iter()
@@ -314,7 +353,9 @@ fn run_describe(c: &Client, out: &Out, a: &DescribeArgs) -> CliResult<()> {
             }
         }
         "suspended" => {
-            let waiting = ops::list_steps(c, id_of(&run), None)
+            // Only the open steps, not the whole history with its outputs.
+            let waiting = ops::advisory(c, None)
+                .and_then(|a| ops::list_steps(&a, id_of(&run), None, &ops::OPEN_STEPS).ok())
                 .map(|steps| waits(out, &steps))
                 .unwrap_or_default();
             if !waiting.is_empty() {
@@ -392,7 +433,7 @@ fn run_list(c: &Client, out: &Out, a: &ListArgs) -> CliResult<()> {
                 && parse_time(&r["wake_at"]).is_none_or(|t| t <= out.now)
         };
         let workers = if items.iter().any(idle) {
-            ops::list_workers(c).ok()
+            ops::advisory(c, None).and_then(|a| ops::list_workers(&a).ok())
         } else {
             None
         };
@@ -768,17 +809,8 @@ fn run_show(c: &Client, out: &Out, a: &ShowArgs) -> CliResult<()> {
 }
 
 fn run_result(c: &Client, out: &Out, a: &ResultArgs) -> CliResult<()> {
-    let w = match ops::wait_runs(c, std::slice::from_ref(&a.run_id), a.timeout) {
-        Ok(w) => w,
-        Err(e) => {
-            if e.code == "command_timeout" {
-                note_idle_runs(c, out, std::slice::from_ref(&a.run_id));
-            }
-            return Err(e);
-        }
-    };
+    let w = wait_with_notes(c, out, std::slice::from_ref(&a.run_id), a.timeout)?;
     if let Some(e) = w.error() {
-        note_idle_runs(c, out, &w.pending);
         return Err(e);
     }
     let run = &w.runs[0];
@@ -790,15 +822,7 @@ fn run_result(c: &Client, out: &Out, a: &ResultArgs) -> CliResult<()> {
 }
 
 fn run_wait(c: &Client, out: &Out, a: &WaitArgs) -> CliResult<()> {
-    let w = match ops::wait_runs(c, &a.run_ids, a.timeout) {
-        Ok(w) => w,
-        Err(e) => {
-            if e.code == "command_timeout" {
-                note_idle_runs(c, out, &a.run_ids);
-            }
-            return Err(e);
-        }
-    };
+    let w = wait_with_notes(c, out, &a.run_ids, a.timeout)?;
     out.doc(&w.to_json());
     if out.is_text() {
         let mut rows: Vec<Vec<String>> = w
@@ -837,10 +861,7 @@ fn run_wait(c: &Client, out: &Out, a: &WaitArgs) -> CliResult<()> {
         out.table(&["RUN ID", "WORKFLOW", "STATUS", "RESULT"], &rows);
     }
     match w.error() {
-        Some(e) => {
-            note_idle_runs(c, out, &w.pending);
-            Err(e)
-        }
+        Some(e) => Err(e),
         None => Ok(()),
     }
 }
@@ -872,11 +893,27 @@ fn run_batch(c: &Client, out: &Out, a: &BatchArgs, action: BatchAction) -> CliRe
         )));
     }
     if a.run_ids.len() == 1 && !a.dry_run {
+        // Cancelling a cancelled run changes nothing: text output says so
+        // instead of "now cancelled" (the API answers the same either way).
+        let already_cancelled = matches!(action, BatchAction::Cancel { .. })
+            && out.is_text()
+            && ops::advisory(c, None)
+                .and_then(|x| ops::get_run_summary(&x, &a.run_ids[0]).ok())
+                .is_some_and(|r| str_of(&r, "status") == "cancelled");
         let v = action.apply(c, &a.run_ids[0])?;
         if !out.is_text() {
             out.doc(&v);
         } else if matches!(action, BatchAction::Delete) {
             out.line(format!("Deleted run {}", sanitize(&a.run_ids[0], false)));
+        } else if already_cancelled && str_of(&v, "status") == "cancelled" {
+            let kept = match &action {
+                BatchAction::Cancel { reason: Some(_) } => " (the reason it has is kept)",
+                _ => "",
+            };
+            out.line(format!(
+                "Run {} was already cancelled; nothing changed{kept}",
+                text(&v, "id")
+            ));
         } else {
             out.line(format!(
                 "{} run {}: now {}",
@@ -996,8 +1033,10 @@ fn run_signal(c: &Client, out: &Out, a: &SignalArgs, stdin: &Stdin) -> CliResult
         out.doc(&v);
     }
     // Buffered while the run waits for another name: most likely a typo.
+    // Only the waiting steps are read, not the history with its outputs.
     if out.format != Format::None && v["delivered_to_step"].is_null() && v["duplicate"] != true {
-        let awaited: Vec<String> = ops::list_steps(c, &a.run_id, None)
+        let awaited: Vec<String> = ops::advisory(c, None)
+            .and_then(|x| ops::list_steps(&x, &a.run_id, None, &["waiting"]).ok())
             .map(|steps| {
                 items_of(&steps)
                     .iter()
@@ -1021,7 +1060,8 @@ fn run_signal(c: &Client, out: &Out, a: &SignalArgs, stdin: &Stdin) -> CliResult
 }
 
 fn run_steps(c: &Client, out: &Out, a: &StepsArgs) -> CliResult<()> {
-    let v = ops::list_steps(c, &a.run_id, a.after_seq)?;
+    let statuses = a.statuses();
+    let v = ops::list_steps(c, &a.run_id, a.after_seq, &statuses)?;
     let items = items_of(&v);
     out.list(&v, items);
     if !out.is_text() {
@@ -1032,8 +1072,8 @@ fn run_steps(c: &Client, out: &Out, a: &StepsArgs) -> CliResult<()> {
         return Ok(());
     }
     // Steps still open when the run ended were abandoned with it.
-    let ended = ops::get_run_summary(c, &a.run_id)
-        .ok()
+    let ended = ops::advisory(c, None)
+        .and_then(|x| ops::get_run_summary(&x, &a.run_id).ok())
         .map(|r| str_of(&r, "status").to_owned())
         .filter(|s| ops::is_terminal(s));
     let rows: Vec<Vec<String>> = items
@@ -1174,7 +1214,18 @@ fn tree_signature(node: &Value, sig: &mut Vec<(String, String)>) {
     }
 }
 
+/// `run trace`; a `command_timeout` error names the run (`run_id`).
 fn run_trace(c: &Client, out: &Out, a: &TraceArgs) -> CliResult<()> {
+    draw_trace(c, out, a).map_err(|e| {
+        if e.code == "command_timeout" {
+            e.with("run_id", a.run_id.as_str())
+        } else {
+            e
+        }
+    })
+}
+
+fn draw_trace(c: &Client, out: &Out, a: &TraceArgs) -> CliResult<()> {
     let mut drawn_lines = 0;
     let mut last_sig = Vec::new();
     let ids = [a.run_id.clone()];
@@ -1219,7 +1270,7 @@ fn run_trace(c: &Client, out: &Out, a: &TraceArgs) -> CliResult<()> {
         }
         let wait = pause.min(c.remaining().unwrap_or(pause));
         if wait.is_zero() {
-            return Err(c.deadline_error().with("run_id", a.run_id.as_str()));
+            return Err(c.deadline_error());
         }
         let w = ops::poll_runs(c, &ids, Some(Instant::now() + wait))?.unwrap_or(Value::Null);
         // The root finished: give the tree a moment, it is re-read next.

@@ -1311,9 +1311,21 @@ key, and filter flags replace the query language.
   as `response_unreadable` with the created id if one can be found, and a
   message not to repeat it. Copies of a client share the agent: the MCP
   server derives one per tool call with its own deadline
-  (`Client::with_deadline`) and cancel flag (`Client::with_cancel`: requests,
-  back-offs and waits check it and fail with `cancelled`; long-polls are cut
-  into slices of at most 5 s so that cancelling takes effect within that).
+  (`Client::with_deadline`) and cancel flag (`Client::with_cancel`: checked
+  before every attempt, during back-offs and between the slices of a wait,
+  failing with `cancelled`; long-polls are cut into slices of at most 5 s. A
+  request already sent is not interrupted: it ends by its answer or its own
+  timeout). `Client::once` makes a copy that never retries.
+* **Advisory lookups.** The reads behind notes and hints (`ops::advisory`):
+  whether a worker serves a pending run (`ops::no_worker_hint`,
+  `ops::idle_hints`), what a suspended run waits for, the step a signal was
+  meant for, the INFO column of `run list`, whether `run steps` shows
+  abandoned steps, whether `run cancel` found the run cancelled already. They
+  go through a copy of the client that sends each request once and gives all
+  of them 1.5 s in all, never past the command's deadline or a limit the
+  caller names; on failure or when time runs out the note is left out. A
+  server whose `/v1/workers` hangs or fails so costs a command at most
+  1.5 s, not five attempts of 30 s each.
 * **Connection.** `--address` (`--url`), `--token`, `--token-file` given on
   the command line win; else the named environment of `--env` /
   `CHIBITEMPO_ENV`, which replaces the variables as a unit; else
@@ -1362,7 +1374,10 @@ key, and filter flags replace the query language.
   `warning:`) and errors to stderr: no worker serves a started, described or
   awaited pending run (`ops::no_worker_hint`, from `GET /v1/workers`); an
   existing run was returned for the idempotency key, with other input than
-  given; a signal was buffered while the run waits for another name. Output
+  given; a signal was buffered while the run waits for another name. What a
+  suspended run waits for and the name a run waits for come from `GET
+  /v1/runs/{id}/steps?status=waiting,retrying` (`status=waiting`), not from
+  the whole step history with its outputs. Output
   is written without panicking: a closed stdout (EPIPE) ends the command
   quietly with exit 0, another write error with `io` and exit 6.
 * **Errors and exit codes.** In the JSON formats an error is one line
@@ -1393,11 +1408,18 @@ key, and filter flags replace the query language.
   when `--command-timeout` ends the wait first, the error is
   `command_timeout` with the unfinished `run_ids`. An early empty answer (a
   yielding or shutting-down server) is followed by a short growing pause.
+  The no-worker note after such a wait never makes the command run past the
+  wait's end (`--timeout`, or `--command-timeout` when that comes first): the
+  wait stops a quarter of its time, at most 1.5 s, before that end, looks the
+  pending runs up (advisory, bounded by the end), then waits on for what is
+  left (unless nothing is), and notes only the runs still unfinished.
   `run execute` and `run show --follow` print the events
   after the last one seen, then wait for the run with a short `waitRuns`
   timeout (250 ms, doubling to 2 s while nothing happens), which returns at
   once when the run finishes; the remaining events are printed before the
-  result. `run trace --follow` re-reads the tree of child runs
+  result. A `command_timeout` of `run execute`, `run show --follow` and
+  `run trace --follow` carries the `run_id`. `run trace --follow` re-reads
+  the tree of child runs
   (`parent_run_id` filter, one request per run, at most 1000 runs) after
   waiting for the root the same way for 1 s plus 10 ms per run (at most
   10 s), until every run in it is finished, redrawing it in place on a
@@ -1425,7 +1447,11 @@ key, and filter flags replace the query language.
   overlays the given options and writes the whole definition back, its
   `input` and `metadata` byte for byte, keeping its paused state unless
   `--paused` / `--unpaused` is given; both are a read followed by
-  `upsertSchedule`, not atomic. `upsert` replaces the definition. `pause` /
+  `upsertSchedule`, not atomic. `upsert` replaces the definition: options
+  not given get their defaults, but `paused` is sent only with `--paused`,
+  so an existing schedule keeps its paused state and `paused_reason`
+  otherwise (the API's contract for an omitted `paused`; `unpause` resumes
+  it). `pause` /
   `unpause` (`resume`) are `toggle --pause` / `--unpause`. `--reason` goes
   with a pause as `{reason}` and is stored in `paused_reason`, which
   `describe` shows as a card row and `list` as a last column (only when a
@@ -1433,10 +1459,21 @@ key, and filter flags replace the query language.
   anything is sent.
 * **Durations** (`--delay`, `--timeout`, `--command-timeout`, the MCP tools'
   duration strings) are whole numbers with the units `ms`, `s`, `m`, `h`,
-  `d`, lower case and compound (`1h30m`); `0` where none is allowed. A bare
-  number, another unit (`5M`, `1y`, `1w`) or a fraction is refused, as is a
-  duration beyond 2^64 ms or a `--command-timeout` the clock cannot add
-  (usage errors, never a panic). The server's own flags keep their parser.
+  `d`, lower case and compound with each unit at most once, largest first
+  (`1h30m`, `1s500ms`); `0` where none is allowed. A bare number, another
+  unit (`5M`, `1y`, `1w`), a fraction, a repeated or out-of-order unit
+  (`1h1h`, `30m1h`) is refused, as is a duration beyond 2^64 ms or a
+  `--command-timeout` the clock cannot add (usage errors, never a panic).
+  Messages write durations compactly in the same syntax
+  (`input::format_duration`: `1h30m`, `3500ms` below a minute, else every
+  unit down to `ms`). The server's own flags keep their parser.
+* **Other details.** `run steps -s/--status` lists only steps in the given
+  statuses (the API's filter). Text `run cancel` of a run that was already
+  cancelled says so ("nothing changed") instead of "now cancelled".
+  `chibitempo mcp --help` describes `--command-timeout` as the limit of a
+  tool call. A usage error of `help` with options points to `chibitempo help
+  <command>` / `chibitempo <command> --help` instead of clap's usage line of
+  `help`.
 * **`server start-dev`.** `serve` with a loopback address, the dashboard,
   `--log warn`, and a database in a new 0700 temporary directory that is
   removed on exit (unless `--db`); other settings, e.g. an auth token, come

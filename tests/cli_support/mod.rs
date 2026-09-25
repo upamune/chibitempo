@@ -378,6 +378,60 @@ pub fn fake_server(
     (url, seen)
 }
 
+/// An HTTP server on 127.0.0.1 that serves each connection on a thread of
+/// its own: `answer(request line)` is the raw response, or `None` to keep
+/// the connection open without ever answering (a server that hangs). The
+/// request lines are recorded.
+pub fn threaded_fake_server(
+    answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let answer = Arc::new(answer);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let (answer, log) = (Arc::clone(&answer), Arc::clone(&log));
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(conn.try_clone().expect("clone"));
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    return;
+                }
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = reader.read_exact(&mut body);
+                let line = line.trim().to_owned();
+                log.lock().expect("lock").push(line.clone());
+                match answer(&line) {
+                    Some(response) => {
+                        let _ = conn.write_all(response.as_bytes());
+                    }
+                    // Held open, never answered, until the process ends.
+                    None => loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    },
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
 /// A raw HTTP response with a JSON content type.
 pub fn http_answer(status: &str, headers: &str, body: &str) -> String {
     format!(

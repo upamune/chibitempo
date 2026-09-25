@@ -133,6 +133,29 @@ impl RunStatusArg {
     }
 }
 
+/// A step status (`run steps --status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StepStatusArg {
+    Completed,
+    Failed,
+    Retrying,
+    Waiting,
+    #[value(name = "timed_out")]
+    TimedOut,
+}
+
+impl StepStatusArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StepStatusArg::Completed => "completed",
+            StepStatusArg::Failed => "failed",
+            StepStatusArg::Retrying => "retrying",
+            StepStatusArg::Waiting => "waiting",
+            StepStatusArg::TimedOut => "timed_out",
+        }
+    }
+}
+
 /// Run filters (combined with AND).
 #[derive(Debug, Clone, Default, Args)]
 pub struct RunFilterArgs {
@@ -422,6 +445,30 @@ pub struct StepsArgs {
     /// Only steps resolved after this seq, in seq order.
     #[arg(long, value_name = "N")]
     pub after_seq: Option<i64>,
+    /// Only steps in one of these statuses: repeat the option or separate
+    /// them with commas (-s waiting,retrying: the open steps, what a
+    /// suspended run waits for).
+    #[arg(
+        short = 's',
+        long,
+        value_enum,
+        value_name = "STATUS",
+        value_delimiter = ','
+    )]
+    pub status: Vec<StepStatusArg>,
+}
+
+impl StepsArgs {
+    /// The statuses asked for, without duplicates (empty: all).
+    pub fn statuses(&self) -> Vec<&'static str> {
+        let mut statuses: Vec<&'static str> = Vec::new();
+        for s in &self.status {
+            if !statuses.contains(&s.as_str()) {
+                statuses.push(s.as_str());
+            }
+        }
+        statuses
+    }
 }
 
 #[derive(Debug, Args)]
@@ -467,7 +514,9 @@ pub enum ScheduleSub {
     /// Change settings of an existing schedule (others are kept); fails
     /// (exit 3) if it does not exist.
     Update(ScheduleUpdateArgs),
-    /// Create or replace a schedule (idempotent).
+    /// Create a schedule or replace its whole definition (idempotent):
+    /// options not given get their defaults, but the paused state is kept
+    /// unless --paused is given.
     Upsert(ScheduleCreateArgs),
     /// Show a schedule.
     #[command(alias = "get")]
@@ -622,8 +671,9 @@ pub struct ScheduleOpts {
     /// [default: 1d].
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     pub catchup_window: Option<Duration>,
-    /// Create the schedule paused (upsert: pause it; without, an existing
-    /// schedule keeps its state).
+    /// Create the schedule paused. With upsert: pause it; without --paused
+    /// an existing schedule keeps its paused state and paused_reason
+    /// (`schedule unpause` resumes it).
     #[arg(long)]
     pub paused: bool,
 }
@@ -658,6 +708,11 @@ pub struct ToggleArgs {
 // ---------------------------------------------------------------------------
 // chibitempo worker / server / api / env / mcp / guide / commands
 // ---------------------------------------------------------------------------
+
+/// `--command-timeout` of `chibitempo mcp`, which bounds each tool call.
+const MCP_CALL_TIMEOUT_HELP: &str = "Bound each tool call to this long (e.g. 30s, 10m): a longer \
+     call fails with command_timeout, a wait ends just before it with the runs still unfinished. \
+     Not a limit on the server, which runs until stdin closes";
 
 /// Inspect workers.
 #[derive(Debug, Args)]
@@ -817,6 +872,7 @@ pub enum EnvKey {
 
 /// Serve the Model Context Protocol over stdio, for AI agents.
 #[derive(Debug, Args)]
+#[command(mut_arg("command_timeout", |a| a.help(MCP_CALL_TIMEOUT_HELP)))]
 #[command(after_help = "\
 The server runs until stdin closes; --command-timeout bounds each tool call, not the server.
 
@@ -1289,10 +1345,29 @@ pub fn usage_error(args: &[String], err: &clap::Error) -> Option<String> {
         message = format!("METHOD missing: did you mean `chibitempo api GET {only}`?");
     }
     let usage = cmd.clone().render_usage().to_string();
-    let usage = squash(usage.trim_start_matches("Usage:"));
+    let mut usage = Some(squash(usage.trim_start_matches("Usage:")));
+    // `help` takes command names only; its own usage line and `help run
+    // --help` would only confuse.
+    if path.first().is_some_and(|p| p == "help") {
+        let target = path[1..].join(" ");
+        let (help, flag) = if target.is_empty() {
+            ("chibitempo help".to_owned(), "chibitempo --help".to_owned())
+        } else {
+            (
+                format!("chibitempo help {target}"),
+                format!("chibitempo {target} --help"),
+            )
+        };
+        tips = vec![format!(
+            "help takes command names only, no options: `{help}` or `{flag}`"
+        )];
+        usage = None;
+    }
     if json {
         let mut hint = tips.clone();
-        hint.push(format!("usage: {usage}; see `{name} --help`"));
+        if let Some(usage) = &usage {
+            hint.push(format!("usage: {usage}; see `{name} --help`"));
+        }
         let e = CliError::usage(message).with("hint", hint.join("; "));
         return Some(serde_json::to_string(&e.to_json()).expect("serialize JSON"));
     }
@@ -1309,10 +1384,12 @@ pub fn usage_error(args: &[String], err: &clap::Error) -> Option<String> {
     if !tips.is_empty() {
         text.push('\n');
     }
-    text.push_str(&format!(
-        "\nUsage: {usage}\n\nFor more information, try '--help'."
-    ));
-    Some(text)
+    if let Some(usage) = usage {
+        text.push_str(&format!(
+            "\nUsage: {usage}\n\nFor more information, try '--help'."
+        ));
+    }
+    Some(text.trim_end().to_owned())
 }
 
 #[cfg(test)]
@@ -1567,6 +1644,39 @@ mod tests {
             text.starts_with("error: METHOD missing: did you mean `chibitempo api GET /v1/stats`?"),
             "{text}"
         );
+    }
+
+    /// `help` with options: a hint that names the right commands, not the
+    /// usage line of `help run`.
+    #[test]
+    fn help_with_options_points_to_plain_help() {
+        for args in [
+            &["chibitempo", "-o", "json", "help", "run"][..],
+            &["chibitempo", "help", "run", "-o", "json"][..],
+        ] {
+            let e = json_report(args);
+            let hint = e["hint"].as_str().unwrap();
+            assert_eq!(
+                hint,
+                "help takes command names only, no options: `chibitempo help run` or \
+                 `chibitempo run --help`",
+                "{args:?}"
+            );
+        }
+        let e = json_report(&["chibitempo", "-o", "json", "help"]);
+        assert!(
+            e["hint"]
+                .as_str()
+                .unwrap()
+                .contains("`chibitempo help` or `chibitempo --help`"),
+            "{e}"
+        );
+        let text = report(&["chibitempo", "help", "run", "-o", "text"]).expect("text");
+        assert!(
+            text.contains("tip: help takes command names only"),
+            "{text}"
+        );
+        assert!(!text.contains("Usage:"), "{text}");
     }
 
     #[test]

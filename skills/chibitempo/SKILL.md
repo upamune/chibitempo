@@ -42,7 +42,8 @@ starts a throwaway one (it blocks; run it in the background).
   the user before `--yes` unless they asked for exactly that. Signals cannot be
   taken back: check the name the run waits for (`run describe`) before sending.
 * JSON arguments: inline, `@file` or `-` (stdin). Durations: numbers with `ms`,
-  `s`, `m`, `h`, `d` only (`30s`, `5m`, `1h30m`; `5M` is an error).
+  `s`, `m`, `h`, `d` only, each unit once, largest first (`30s`, `5m`, `1h30m`;
+  `5M` and `1h1h` are errors).
 * Input shape of a workflow: look at a recent run (`run list -w <name> --limit 1`,
   then `run describe <id>`).
 * Exact big numbers: only `chibitempo api GET /v1/...` prints the server's JSON
@@ -63,6 +64,7 @@ chibitempo run list --unfinished
 chibitempo run list --status failed --limit 10
 chibitempo run describe <run-id>                       # .error
 chibitempo run steps <run-id>                          # failed step, attempts, error
+chibitempo run steps <run-id> -s waiting,retrying      # only what a suspended run waits for
 chibitempo run show <run-id>                           # history events
 chibitempo run trace <run-id>                          # child runs
 
@@ -70,7 +72,7 @@ chibitempo run trace <run-id>                          # child runs
 chibitempo run retry <run-id>
 
 # Control
-chibitempo run signal <run-id> --name approve -i '{"ok":true}' --idempotency-key approve:<run-id>   # a retry returns duplicate:true
+chibitempo run signal <run-id> --name approve -i '{"ok":true}' --idempotency-key approve:<run-id>   # a retry returns duplicate:true; the key names this signal (another name: exit 4)
 chibitempo run cancel <run-id> --reason "..."
 chibitempo run cancel --workflow import --status pending --dry-run   # then --yes
 

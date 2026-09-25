@@ -22,6 +22,9 @@ const EVENT_PAGE: usize = 1000;
 pub const MAX_POLL: Duration = Duration::from_secs(60);
 /// Most runs `trace` collects.
 pub const TRACE_CAP: usize = 1000;
+/// How long the advisory lookups of one note or hint may take in all (see
+/// [`advisory`]).
+pub const ADVISORY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Run statuses after which nothing changes (unless the run is retried).
 pub fn is_terminal(status: &str) -> bool {
@@ -41,6 +44,24 @@ pub fn is_run_status(s: &str) -> bool {
 
 fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// A copy of `c` for advisory lookups, the reads behind a `note:` or `hint`
+/// (no worker for a pending run, what a suspended run waits for, a signal
+/// sent under another name): every request is sent once (no retries), and
+/// all of them must be done within [`ADVISORY_TIMEOUT`] from now, never
+/// after `until` or `c`'s own deadline. `None` when no time is left. A
+/// lookup that fails or runs out of time is skipped, so a server that hangs
+/// or refuses them costs the command at most that long, not the retries of
+/// every request.
+pub fn advisory(c: &Client, until: Option<Instant>) -> Option<Client> {
+    let now = Instant::now();
+    let end = [until, c.deadline()]
+        .into_iter()
+        .flatten()
+        .fold(now + ADVISORY_TIMEOUT, Instant::min);
+    let left = end.saturating_duration_since(now);
+    (!left.is_zero()).then(|| c.once().with_deadline(Some(left)))
 }
 
 // ---------------------------------------------------------------------------
@@ -468,11 +489,32 @@ pub fn send_signal(
     c.call(&Request::post(format!("/v1/runs/{}/signals", encode(run_id)), Some(body)).retry(retry))
 }
 
-/// `GET /v1/runs/{id}/steps` (`{items}`).
-pub fn list_steps(c: &Client, run_id: &str, after_seq: Option<i64>) -> CliResult<Value> {
+/// The step statuses (`--status` of `run steps`).
+pub const STEP_STATUSES: [&str; 5] = ["completed", "failed", "retrying", "waiting", "timed_out"];
+
+/// The statuses of open steps: what a suspended run waits for.
+pub const OPEN_STEPS: [&str; 2] = ["waiting", "retrying"];
+
+/// Whether `s` is a step status.
+pub fn is_step_status(s: &str) -> bool {
+    STEP_STATUSES.contains(&s)
+}
+
+/// `GET /v1/runs/{id}/steps` (`{items}`): all steps, or with `after_seq`
+/// those resolved later, only those in `statuses` unless it is empty (sent
+/// as the API's comma-separated `status`).
+pub fn list_steps(
+    c: &Client,
+    run_id: &str,
+    after_seq: Option<i64>,
+    statuses: &[&str],
+) -> CliResult<Value> {
     c.get(with_query(
         &format!("/v1/runs/{}/steps", encode(run_id)),
-        &[("after_seq", after_seq.map(|n| n.to_string()))],
+        &[
+            ("after_seq", after_seq.map(|n| n.to_string())),
+            ("status", (!statuses.is_empty()).then(|| statuses.join(","))),
+        ],
     ))
 }
 
@@ -1035,12 +1077,49 @@ pub fn server_status(c: &Client) -> (Value, Option<CliError>) {
 }
 
 /// None when a worker seen recently serves `workflow` on `queue` (or when
-/// the worker list cannot be fetched); otherwise a one-sentence hint, e.g.
-/// "no worker has polled queue \"gpu\" for workflow \"transcode\" recently;
-/// the run stays pending until one does".
+/// the worker list cannot be fetched: an [`advisory`] lookup); otherwise a
+/// one-sentence hint, e.g. "no worker has polled queue \"gpu\" for workflow
+/// \"transcode\" recently; the run stays pending until one does".
 pub fn no_worker_hint(c: &Client, workflow: &str, queue: &str) -> Option<String> {
-    let workers = list_workers(c).ok()?;
+    let workers = list_workers(&advisory(c, None)?).ok()?;
     no_worker_hint_in(&workers, workflow, queue)
+}
+
+/// The no-worker hints for the pending runs among the first `max` of
+/// `run_ids`: one per workflow and queue that no recent worker serves, with
+/// the ids of its pending runs. Every request goes through `c` as it is
+/// (callers pass an [`advisory`] client); when one fails, the gathering
+/// stops with what it has (no hints without the worker list).
+pub fn idle_hints(c: &Client, run_ids: &[String], max: usize) -> Vec<(Vec<String>, String)> {
+    let mut pending: Vec<((String, String), Vec<String>)> = Vec::new();
+    for id in run_ids.iter().take(max) {
+        let Ok(run) = get_run_summary(c, id) else {
+            break;
+        };
+        if str_field(&run, "status") != "pending" {
+            continue;
+        }
+        let pair = (
+            str_field(&run, "workflow").to_owned(),
+            str_field(&run, "queue").to_owned(),
+        );
+        match pending.iter_mut().find(|(p, _)| *p == pair) {
+            Some((_, ids)) => ids.push(id.clone()),
+            None => pending.push((pair, vec![id.clone()])),
+        }
+    }
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let Ok(workers) = list_workers(c) else {
+        return Vec::new();
+    };
+    pending
+        .into_iter()
+        .filter_map(|((workflow, queue), ids)| {
+            no_worker_hint_in(&workers, &workflow, &queue).map(|hint| (ids, hint))
+        })
+        .collect()
 }
 
 /// [`no_worker_hint`] for a `GET /v1/workers` answer already at hand.
@@ -1245,6 +1324,74 @@ mod tests {
         // Unreachable server: no hint rather than a wrong one.
         let c = Client::new("http://127.0.0.1:1", None, None).expect("client");
         assert_eq!(no_worker_hint(&c, "greet", "default"), None);
+    }
+
+    /// Advisory lookups are sent once and end within their own short
+    /// deadline, never after the command's: a server that hangs or fails
+    /// costs a note at most that long.
+    #[test]
+    fn advisory_lookups_are_quick_and_quiet() {
+        use crate::cli::client::testing::{answer, fake_server};
+        use std::net::TcpListener;
+        let (url, seen) = fake_server(vec![answer("503 Service Unavailable", "", "")]);
+        let c = Client::new(&url, None, None).expect("client");
+        assert_eq!(no_worker_hint(&c, "greet", "default"), None);
+        assert_eq!(seen.lock().unwrap().len(), 1, "not retried");
+        // A server that never answers: the hint gives up after the
+        // advisory deadline.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming() {
+                held.push(conn);
+            }
+        });
+        let c = Client::new(&url, None, None).expect("client");
+        let started = Instant::now();
+        assert_eq!(no_worker_hint(&c, "greet", "default"), None);
+        let took = started.elapsed();
+        assert!(
+            took >= ADVISORY_TIMEOUT - Duration::from_millis(100)
+                && took < ADVISORY_TIMEOUT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        let ids = vec!["r1".to_owned(), "r2".to_owned()];
+        let started = Instant::now();
+        let adv = advisory(&c, None).expect("time left");
+        assert!(idle_hints(&adv, &ids, 10).is_empty());
+        assert!(started.elapsed() < ADVISORY_TIMEOUT + Duration::from_secs(1));
+        // Never past the caller's limit or the command's deadline.
+        assert!(advisory(&c, Some(Instant::now())).is_none());
+        let soon = Instant::now() + Duration::from_millis(200);
+        let left = advisory(&c, Some(soon)).expect("some").remaining().unwrap();
+        assert!(left <= Duration::from_millis(200), "{left:?}");
+        let short = Client::new(&url, None, Some(Duration::from_millis(100))).expect("client");
+        let left = advisory(&short, None).expect("some").remaining().unwrap();
+        assert!(left <= Duration::from_millis(100), "{left:?}");
+    }
+
+    #[test]
+    fn step_filters_become_query_strings() {
+        use crate::cli::client::testing::{answer, fake_server};
+        let (url, seen) = fake_server(vec![answer("200 OK", "", r#"{"items":[]}"#)]);
+        let c = Client::new(&url, None, None).expect("client");
+        list_steps(&c, "r1", None, &OPEN_STEPS).expect("steps");
+        list_steps(&c, "r1", Some(3), &[]).expect("steps");
+        let lines: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.line.clone())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "GET /v1/runs/r1/steps?status=waiting%2Cretrying HTTP/1.1",
+                "GET /v1/runs/r1/steps?after_seq=3 HTTP/1.1",
+            ]
+        );
+        assert!(is_step_status("timed_out") && !is_step_status("pending"));
     }
 
     /// Exactly `cap` matching runs are all of them; one more is truncation.
