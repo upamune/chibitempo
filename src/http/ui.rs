@@ -1,29 +1,90 @@
 //! Embedded web dashboard (a single self-contained HTML file).
+//!
+//! The page is compiled in twice: as is, and gzip-compressed by `build.rs`,
+//! which also derives its entity tags from a hash of its content. Clients that
+//! accept gzip get the compressed copy. Every response carries a strong `ETag`
+//! and `Cache-Control: no-cache`, so a reload revalidates and costs a 304.
 
-use axum::http::header;
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
+const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
+/// Strong entity tag of the uncompressed page.
+const ETAG: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html.etag"));
+/// Strong entity tag of the gzip representation (RFC 9110 §8.8.3: a content
+/// coding makes a different representation, so it needs its own tag).
+const ETAG_GZIP: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html.gz.etag"));
 
-pub async fn index() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
-            ),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        INDEX_HTML,
-    )
+const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
+
+pub async fn index(headers: HeaderMap) -> Response {
+    let gzip = accepts_gzip(&headers);
+    let etag = if gzip { ETAG_GZIP } else { ETAG };
+    // Sent with 304 responses too (RFC 9110 §15.4.5).
+    let common = [
+        (header::ETAG, etag),
+        (header::CACHE_CONTROL, "no-cache"),
+        (header::VARY, "Accept-Encoding"),
+        (header::CONTENT_SECURITY_POLICY, CSP),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ];
+    if none_match_fails(&headers, etag) {
+        return (StatusCode::NOT_MODIFIED, common).into_response();
+    }
+    let content_type = (header::CONTENT_TYPE, "text/html; charset=utf-8");
+    if gzip {
+        let parts = [content_type, (header::CONTENT_ENCODING, "gzip")];
+        (common, parts, INDEX_HTML_GZ).into_response()
+    } else {
+        (common, [content_type], INDEX_HTML).into_response()
+    }
+}
+
+/// Whether `If-None-Match` lists `etag` (weak comparison, RFC 9110 §13.1.2) or `*`.
+fn none_match_fails(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+}
+
+/// Whether `Accept-Encoding` allows gzip: listed (or covered by `*`) with a
+/// non-zero quality value. No header means identity only.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let (mut gzip, mut any) = (None, None);
+    let items = headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','));
+    for item in items {
+        let mut params = item.split(';');
+        let coding = params.next().unwrap_or_default().trim();
+        let q = params
+            .filter_map(|p| {
+                let (k, v) = p.split_once('=')?;
+                k.trim().eq_ignore_ascii_case("q").then(|| v.trim())
+            })
+            .next()
+            // A malformed weight disables the coding rather than guessing.
+            .map_or(1.0, |v| v.parse::<f32>().unwrap_or(0.0));
+        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            gzip = Some(q > 0.0);
+        } else if coding == "*" {
+            any = Some(q > 0.0);
+        }
+    }
+    gzip.or(any).unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
-    //! Checks of the dashboard's colour tokens: text must keep the WCAG AA
-    //! contrast ratio (4.5:1) against its background in both themes.
+    //! Checks of the dashboard: its colour tokens keep the WCAG AA contrast
+    //! ratio (4.5:1) for text in both themes, and it loads nothing from elsewhere.
 
     use super::INDEX_HTML;
     use std::collections::HashMap;
@@ -138,7 +199,37 @@ mod tests {
                 ("muted text".to_owned(), get("muted"), surface),
                 ("muted text on page".to_owned(), get("muted"), get("bg")),
                 ("body text".to_owned(), get("text"), surface),
+                ("body text on page".to_owned(), get("text"), get("bg")),
+                // Table headers, hovered rows, code blocks, the navigation track.
+                (
+                    "muted text on surface-2".to_owned(),
+                    get("muted"),
+                    get("surface-2"),
+                ),
+                (
+                    "body text on surface-2".to_owned(),
+                    get("text"),
+                    get("surface-2"),
+                ),
+                ("link text".to_owned(), get("accent"), surface),
+                ("link text on page".to_owned(), get("accent"), get("bg")),
+                // The selected status chip.
+                (
+                    "accent on accent-soft".to_owned(),
+                    get("accent"),
+                    get("accent-soft"),
+                ),
             ]);
+            // Status coloured text on the surface (error names, history event
+            // types). Contrast is symmetric, so this also covers the step
+            // stations, which draw the surface colour on a solid status colour.
+            for s in STATUSES {
+                pairs.push((
+                    format!("{s} text on surface"),
+                    get(&format!("{s}-f")),
+                    surface,
+                ));
+            }
             for (what, fg, bg) in pairs {
                 let ratio = contrast(fg, bg);
                 if ratio < AA {
@@ -147,6 +238,23 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "below WCAG AA contrast: {failures:?}");
+    }
+
+    #[test]
+    fn page_loads_nothing_from_elsewhere() {
+        // The CSP allows inline code, same-origin requests and data: images only.
+        let html = INDEX_HTML.replace("http://www.w3.org/2000/svg", "");
+        for needle in [
+            "http://",
+            "https://",
+            "src=\"//",
+            "href=\"//",
+            "@import",
+            "<script src",
+            "rel=\"stylesheet",
+        ] {
+            assert!(!html.contains(needle), "external reference: {needle}");
+        }
     }
 
     #[test]

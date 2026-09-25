@@ -63,6 +63,7 @@ RUN mkdir src \
  && cargo auditable build --release --locked --target "$(cat /rust-target)" \
  && rm -rf src
 
+COPY build.rs ./
 COPY src ./src
 COPY ui ./ui
 RUN target="$(cat /rust-target)" \

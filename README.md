@@ -368,6 +368,7 @@ make check     # CI と同じ一式
 | `tests/` | HTTP 経由の適合テスト、クラッシュ耐性テスト、ストレステスト、ベンチマーク |
 | `sdk/typescript/` | TypeScript SDK(生成クライアント + ワーカーランタイム) |
 | `ui/index.html` | Web UI(サーバーに埋め込まれる単一ファイル) |
+| `build.rs` | Web UI をビルド時に gzip 圧縮し、内容のハッシュから ETag を作る |
 | `deploy/` | systemd ユニット、Docker Compose の設定、GitHub Actions のワークフロー |
 | `docs/DESIGN.md` | 設計とセマンティクスの仕様 |
 

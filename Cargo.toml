@@ -34,6 +34,11 @@ uuid = { version = "1", features = ["v7", "v4"] }
 # Raising RLIMIT_NOFILE at startup; already a dependency of tokio.
 libc = "0.2"
 
+[build-dependencies]
+# Pre-compresses the embedded dashboard at build time (see build.rs); not linked
+# into the server.
+flate2 = "1"
+
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["io-util"] }

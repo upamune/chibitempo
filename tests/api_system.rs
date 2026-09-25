@@ -203,6 +203,164 @@ async fn ui_can_be_disabled() {
         .assert_problem(StatusCode::NOT_FOUND, "not_found");
 }
 
+/// CRC-32 (IEEE 802.3), to check a gzip trailer against the uncompressed data.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn header(r: &Resp, name: header::HeaderName) -> &str {
+    r.headers
+        .get(&name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_else(|| panic!("{name} header missing"))
+}
+
+#[tokio::test]
+async fn ui_is_served_gzip_compressed_with_strong_etags() {
+    let app = TestApp::new().await;
+    let get = |uri: &str, headers: &[(&str, &str)]| browser(Method::GET, uri, headers, "");
+
+    // No Accept-Encoding: the page as is.
+    let plain = app.send(get("/", &[])).await;
+    plain.assert_status(StatusCode::OK);
+    assert!(plain.headers.get(header::CONTENT_ENCODING).is_none());
+    assert!(plain.body.starts_with(b"<!doctype html>"));
+    let etag = header(&plain, header::ETAG).to_owned();
+    assert!(
+        etag.len() > 2 && etag.starts_with('"') && etag.ends_with('"'),
+        "a strong entity tag: {etag}"
+    );
+    assert_eq!(header(&plain, header::CACHE_CONTROL), "no-cache");
+    assert_eq!(header(&plain, header::VARY), "Accept-Encoding");
+    assert_eq!(header(&plain, header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+    assert!(header(&plain, header::CONTENT_SECURITY_POLICY).contains("connect-src 'self'"));
+    assert!(header(&plain, header::CONTENT_TYPE).starts_with("text/html"));
+
+    // Accepting gzip: the pre-compressed copy, with its own tag.
+    let gz = app
+        .send(get("/", &[("accept-encoding", "gzip, deflate, br")]))
+        .await;
+    gz.assert_status(StatusCode::OK);
+    assert_eq!(header(&gz, header::CONTENT_ENCODING), "gzip");
+    assert!(header(&gz, header::CONTENT_TYPE).starts_with("text/html"));
+    assert_eq!(header(&gz, header::VARY), "Accept-Encoding");
+    assert!(gz.headers.contains_key(header::CONTENT_SECURITY_POLICY));
+    let gz_etag = header(&gz, header::ETAG).to_owned();
+    assert!(gz_etag.starts_with('"') && gz_etag != etag, "{gz_etag}");
+    let (body, html) = (&gz.body, &plain.body);
+    assert_eq!(&body[..3], &[0x1f, 0x8b, 8], "gzip member, deflate");
+    assert!(
+        body.len() * 2 < html.len(),
+        "{} vs {}",
+        body.len(),
+        html.len()
+    );
+    // The gzip trailer: CRC-32 and length of the uncompressed page.
+    let n = body.len();
+    let crc = u32::from_le_bytes(body[n - 8..n - 4].try_into().expect("4 bytes"));
+    let size = u32::from_le_bytes(body[n - 4..].try_into().expect("4 bytes"));
+    assert_eq!(size as usize, html.len());
+    assert_eq!(crc, crc32(html));
+    // `/ui` is the same page.
+    let ui = app.send(get("/ui", &[("accept-encoding", "gzip")])).await;
+    assert_eq!(header(&ui, header::ETAG), gz_etag);
+    assert_eq!(&ui.body, body);
+
+    // Content negotiation.
+    for (accept, gzip) in [
+        ("gzip", true),
+        ("GZIP;q=0.5", true),
+        ("x-gzip", true),
+        ("*", true),
+        ("br;q=1, *;q=0.1", true),
+        ("gzip;q=0", false),
+        ("gzip;q=0.000, *", false),
+        ("*;q=0", false),
+        ("identity", false),
+        ("br, deflate", false),
+        ("gzip;q=oops", false),
+    ] {
+        let r = app.send(get("/", &[("accept-encoding", accept)])).await;
+        r.assert_status(StatusCode::OK);
+        assert_eq!(
+            r.headers.get(header::CONTENT_ENCODING).is_some(),
+            gzip,
+            "Accept-Encoding: {accept}"
+        );
+        assert_eq!(
+            header(&r, header::ETAG),
+            if gzip {
+                gz_etag.as_str()
+            } else {
+                etag.as_str()
+            },
+            "{accept}"
+        );
+    }
+
+    // Revalidation: a matching If-None-Match gets 304 without a body.
+    let weak_gz = format!("W/{gz_etag}");
+    let listed = format!("\"other\", {etag}");
+    for (accept, inm, tag) in [
+        ("gzip", gz_etag.as_str(), &gz_etag),
+        ("", etag.as_str(), &etag),
+        ("gzip", weak_gz.as_str(), &gz_etag),
+        ("", listed.as_str(), &etag),
+        ("gzip", "*", &gz_etag),
+    ] {
+        let mut h = vec![("if-none-match", inm)];
+        if !accept.is_empty() {
+            h.push(("accept-encoding", accept));
+        }
+        let r = app.send(get("/", &h)).await;
+        r.assert_status(StatusCode::NOT_MODIFIED);
+        assert!(r.body.is_empty(), "{inm}");
+        assert_eq!(header(&r, header::ETAG), tag.as_str());
+        assert_eq!(header(&r, header::CACHE_CONTROL), "no-cache");
+        assert_eq!(header(&r, header::VARY), "Accept-Encoding");
+        assert!(r.headers.get(header::CONTENT_ENCODING).is_none());
+    }
+    // A tag of another version, or of the other representation, gets the page.
+    for (accept, inm) in [
+        ("gzip", "\"0123\""),
+        ("gzip", etag.as_str()),
+        ("", gz_etag.as_str()),
+    ] {
+        let mut h = vec![("if-none-match", inm)];
+        if !accept.is_empty() {
+            h.push(("accept-encoding", accept));
+        }
+        let r = app.send(get("/", &h)).await;
+        r.assert_status(StatusCode::OK);
+        assert!(!r.body.is_empty());
+    }
+
+    // HEAD: the headers of GET, no body.
+    let head = app
+        .send(browser(
+            Method::HEAD,
+            "/",
+            &[("accept-encoding", "gzip")],
+            "",
+        ))
+        .await;
+    head.assert_status(StatusCode::OK);
+    assert_eq!(header(&head, header::CONTENT_ENCODING), "gzip");
+    assert_eq!(header(&head, header::ETAG), gz_etag);
+    assert!(head.body.is_empty());
+}
+
 #[tokio::test]
 async fn unknown_routes_are_problem_json() {
     let app = TestApp::new().await;
