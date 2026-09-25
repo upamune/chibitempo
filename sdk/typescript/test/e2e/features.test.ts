@@ -1,0 +1,232 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+  type AnyWorkflow,
+  ChildRunFailedError,
+  type Client,
+  createConsoleLogger,
+  defineWorkflow,
+  Worker,
+  type WorkerOptions,
+} from '../../src/index.js';
+import { delay, serverAvailable, TestServer, waitFor } from './harness.js';
+
+describe.skipIf(!serverAvailable)('features (real server)', () => {
+  let server: TestServer;
+  let client: Client;
+  const workers: Worker[] = [];
+
+  function startWorker(workflows: AnyWorkflow[], options: Partial<WorkerOptions> = {}): Worker {
+    const worker = new Worker({
+      client,
+      workflows,
+      handleSignals: false,
+      leaseMs: 5_000,
+      pollWaitMs: 1_000,
+      shutdownGraceMs: 2_000,
+      logger: createConsoleLogger({ level: 'warn' }),
+      ...options,
+    });
+    workers.push(worker);
+    void worker.run();
+    return worker;
+  }
+
+  beforeAll(async () => {
+    server = await TestServer.start();
+    client = server.client();
+  });
+
+  afterEach(async () => {
+    await Promise.all(workers.splice(0).map((w) => w.shutdown()));
+  });
+
+  afterAll(async () => {
+    await server?.dispose();
+  });
+
+  it('runs a basic workflow and records its history', async () => {
+    const wf = defineWorkflow({
+      name: 'e2e-basic',
+      async run(ctx, input: { a: number; b: number }) {
+        const sum = await ctx.step('add', () => input.a + input.b);
+        const doubled = await ctx.step('double', () => sum * 2);
+        return { sum, doubled };
+      },
+    });
+    startWorker([wf]);
+    const handle = await client.start(wf, { a: 2, b: 3 }, { metadata: { source: 'e2e' } });
+    expect(handle.created).toBe(true);
+    await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ sum: 5, doubled: 10 });
+
+    const run = await client.runs.get(handle.id);
+    expect(run).toMatchObject({ status: 'completed', input: { a: 2, b: 3 }, metadata: { source: 'e2e' }, attempt: 1 });
+    const steps = await client.runs.steps(handle.id);
+    expect(steps.map((s) => [s.key, s.status, s.output])).toEqual([
+      ['add', 'completed', 5],
+      ['double', 'completed', 10],
+    ]);
+    const events = await client.runs.events(handle.id);
+    const types = events.items.map((e) => e.type);
+    expect(types[0]).toBe('run.created');
+    expect(types).toContain('run.started');
+    expect(types.at(-1)).toBe('run.completed');
+
+    const listed: string[] = [];
+    for await (const summary of client.runs.iterate({ workflow: 'e2e-basic', pageSize: 1 })) {
+      listed.push(summary.id);
+    }
+    expect(listed).toEqual([handle.id]);
+  });
+
+  it('de-duplicates starts with an idempotency key', async () => {
+    const first = await client.start('e2e-idempotent', { n: 1 }, { idempotencyKey: 'e2e:order-42' });
+    const second = await client.start('e2e-idempotent', { n: 2 }, { idempotencyKey: 'e2e:order-42' });
+    expect(second.id).toBe(first.id);
+    expect([first.created, second.created]).toEqual([true, false]);
+    expect((await second.describe()).input).toEqual({ n: 1 });
+    await first.cancel();
+  });
+
+  describe('signals', () => {
+    const approval = defineWorkflow({
+      name: 'e2e-approval',
+      async run(ctx, input: { timeoutMs?: number }) {
+        const decision = await ctx.waitForSignal<{ approved: boolean }>(
+          'decision',
+          input.timeoutMs === undefined ? {} : { timeout: input.timeoutMs },
+        );
+        return decision === null ? 'timed out' : decision.approved ? 'approved' : 'rejected';
+      },
+    });
+
+    it('delivers a signal sent before the workflow waits', async () => {
+      const handle = await client.start(approval, {}, { delay: '500ms' });
+      const sent = await handle.signal('decision', { approved: true });
+      expect(sent.delivered_to_step).toBeNull();
+      startWorker([approval]);
+      await expect(handle.result({ timeout: '30s' })).resolves.toBe('approved');
+    });
+
+    it('wakes a suspended run when the signal arrives', async () => {
+      startWorker([approval]);
+      const handle = await client.start(approval, {});
+      await waitFor(async () => (await handle.describe()).status === 'suspended', 20_000, 'suspension');
+      const sent = await handle.signal('decision', { approved: false }, { idempotencyKey: 'once' });
+      expect(sent.delivered_to_step).toBe('signal:decision');
+      await expect(handle.result({ timeout: '30s' })).resolves.toBe('rejected');
+    });
+
+    it('returns null when the wait times out', async () => {
+      startWorker([approval]);
+      const handle = await client.start(approval, { timeoutMs: 500 });
+      await expect(handle.result({ timeout: '30s' })).resolves.toBe('timed out');
+      const [step] = await client.runs.steps(handle.id);
+      expect(step?.status).toBe('timed_out');
+    });
+  });
+
+  describe('child workflows', () => {
+    const child = defineWorkflow({
+      name: 'e2e-child',
+      async run(ctx, input: { n: number }) {
+        if (input.n < 0) {
+          throw new RangeError('n must not be negative');
+        }
+        return ctx.step('square', () => input.n * input.n);
+      },
+    });
+    const parent = defineWorkflow({
+      name: 'e2e-parent',
+      async run(ctx, input: { n: number }) {
+        try {
+          const squared = await ctx.invoke('child', child, { n: input.n });
+          return { ok: squared };
+        } catch (err) {
+          if (err instanceof ChildRunFailedError) {
+            return { failed: err.childError?.message ?? err.message };
+          }
+          throw err;
+        }
+      },
+    });
+
+    it('returns the child output', async () => {
+      startWorker([parent, child], { concurrency: 2 });
+      const handle = await client.start(parent, { n: 7 });
+      await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ ok: 49 });
+      const children = await client.runs.list({ parentRunId: handle.id });
+      expect(children.items).toHaveLength(1);
+      expect(children.items[0]).toMatchObject({ workflow: 'e2e-child', status: 'completed', parent_step_key: 'child' });
+    });
+
+    it('surfaces child failures as ChildRunFailedError', async () => {
+      startWorker([parent, child], { concurrency: 2 });
+      const handle = await client.start(parent, { n: -1 });
+      await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ failed: 'n must not be negative' });
+    });
+  });
+
+  it('fires cron schedules declared on a workflow', async () => {
+    const ticks: number[] = [];
+    const tick = defineWorkflow({
+      name: 'e2e-tick',
+      schedules: [{ id: 'e2e-every-second', cron: '* * * * * *', input: { from: 'cron' } }],
+      async run(ctx, input: { from: string }) {
+        expect(input.from).toBe('cron');
+        ticks.push(await ctx.step('tick', () => Date.now()));
+      },
+    });
+    startWorker([tick]);
+    try {
+      await waitFor(() => ticks.length >= 2, 20_000, 'two schedule firings');
+      const schedule = await client.schedules.get('e2e-every-second');
+      expect(schedule).toMatchObject({ workflow: 'e2e-tick', cron: '* * * * * *', paused: false });
+      const runs = await client.runs.list({ scheduleId: 'e2e-every-second' });
+      expect(runs.items.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      await client.schedules.delete('e2e-every-second');
+    }
+  });
+
+  it('enforces worker and per-workflow concurrency limits', async () => {
+    const probe = { limited: 0, limitedMax: 0, all: 0, allMax: 0 };
+    const busy = async (limited: boolean): Promise<void> => {
+      probe.all++;
+      probe.allMax = Math.max(probe.allMax, probe.all);
+      if (limited) {
+        probe.limited++;
+        probe.limitedMax = Math.max(probe.limitedMax, probe.limited);
+      }
+      await delay(150);
+      probe.all--;
+      if (limited) {
+        probe.limited--;
+      }
+    };
+    const serial = defineWorkflow({
+      name: 'e2e-serial',
+      concurrency: 1,
+      run: (ctx) => ctx.step('w', () => busy(true)),
+    });
+    const free = defineWorkflow({ name: 'e2e-free', run: (ctx) => ctx.step('w', () => busy(false)) });
+    startWorker([serial, free], { concurrency: 3 });
+    const handles = await Promise.all([
+      ...Array.from({ length: 4 }, () => client.start(serial)),
+      ...Array.from({ length: 6 }, () => client.start(free)),
+    ]);
+    await Promise.all(handles.map((h) => h.result({ timeout: '30s' })));
+    expect(probe.limitedMax).toBe(1);
+    expect(probe.allMax).toBeLessThanOrEqual(3);
+    expect(probe.allMax).toBeGreaterThan(1);
+  });
+
+  it('lists the worker and reports stats', async () => {
+    const wf = defineWorkflow({ name: 'e2e-stats', run: () => 'ok' });
+    const worker = startWorker([wf]);
+    await expect((await client.start(wf)).result({ timeout: '30s' })).resolves.toBe('ok');
+    const workersSeen = await client.workers();
+    expect(workersSeen.map((w) => w.worker_id)).toContain(worker.workerId);
+    const stats = await client.stats();
+    expect(stats.runs.completed).toBeGreaterThanOrEqual(1);
+  });
+});
