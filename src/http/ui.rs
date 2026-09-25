@@ -150,6 +150,25 @@ mod tests {
     }
 
     #[test]
+    fn uri_decoding_cannot_throw_out_of_the_router() {
+        // `decodeURIComponent` throws on a malformed escape such as
+        // `#/runs/abc%zz` (a hand-edited or truncated link); unguarded, that
+        // leaves the page blank.
+        for (i, _) in INDEX_HTML.match_indices("decodeURIComponent(") {
+            let start = INDEX_HTML[..i].rfind('\n').map_or(0, |n| n + 1);
+            let end = INDEX_HTML[i..]
+                .find('\n')
+                .map_or(INDEX_HTML.len(), |n| i + n);
+            let line = &INDEX_HTML[start..end];
+            assert!(
+                line.contains("try {"),
+                "decodeURIComponent outside try: {}",
+                line.trim()
+            );
+        }
+    }
+
+    #[test]
     fn solid_danger_button_uses_its_foreground_token() {
         assert!(INDEX_HTML.contains(
             ".btn.danger.solid { background: var(--danger); border-color: var(--danger); color: var(--danger-fg); }"
