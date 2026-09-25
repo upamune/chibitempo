@@ -1,0 +1,77 @@
+//! Engine level errors. The HTTP layer maps these onto RFC 9457 problems.
+
+use crate::model::ErrorCode;
+
+pub type Result<T, E = EngineError> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    /// The request is syntactically fine but semantically invalid (bad cron,
+    /// empty workflow name, mutually exclusive fields, ...). HTTP 400.
+    #[error("{0}")]
+    InvalidRequest(String),
+
+    /// The addressed resource does not exist. HTTP 404.
+    #[error("{kind} {id} not found")]
+    NotFound { kind: &'static str, id: String },
+
+    /// The caller's lease is missing, expired and taken over, or the run is no
+    /// longer running (cancelled, timed out, finished, deleted). HTTP 409.
+    #[error("lease lost: {0}")]
+    LeaseLost(String),
+
+    /// The operation is not allowed in the current state (e.g. retrying a
+    /// completed run, signalling a finished run). HTTP 409.
+    #[error("{0}")]
+    InvalidState(String),
+
+    /// A step key was reused with a different step kind (non-deterministic
+    /// workflow code). HTTP 409.
+    #[error("{0}")]
+    StepConflict(String),
+
+    /// The server is shutting down. HTTP 503.
+    #[error("server is shutting down")]
+    Unavailable,
+
+    /// Anything unexpected (I/O, SQLite, bugs). HTTP 500.
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+impl EngineError {
+    pub fn not_found(kind: &'static str, id: impl Into<String>) -> Self {
+        EngineError::NotFound {
+            kind,
+            id: id.into(),
+        }
+    }
+
+    pub fn invalid(msg: impl Into<String>) -> Self {
+        EngineError::InvalidRequest(msg.into())
+    }
+
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            EngineError::InvalidRequest(_) => ErrorCode::InvalidRequest,
+            EngineError::NotFound { .. } => ErrorCode::NotFound,
+            EngineError::LeaseLost(_) => ErrorCode::LeaseLost,
+            EngineError::InvalidState(_) => ErrorCode::InvalidState,
+            EngineError::StepConflict(_) => ErrorCode::StepConflict,
+            EngineError::Unavailable => ErrorCode::Unavailable,
+            EngineError::Internal(_) => ErrorCode::Internal,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for EngineError {
+    fn from(e: rusqlite::Error) -> Self {
+        EngineError::Internal(e.into())
+    }
+}
+
+impl From<serde_json::Error> for EngineError {
+    fn from(e: serde_json::Error) -> Self {
+        EngineError::Internal(e.into())
+    }
+}

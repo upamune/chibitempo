@@ -1,0 +1,172 @@
+//! Command line interface and configuration. Every flag can also be set through
+//! a `CHIBITEMPO_*` environment variable.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use crate::engine::{EngineConfig, SyncMode};
+use crate::http::HttpConfig;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "chibitempo",
+    version,
+    about = "A tiny, single-node durable execution engine backed by SQLite",
+    propagate_version = true
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the server.
+    Serve(Box<ServeArgs>),
+    /// Print the OpenAPI document (JSON) to stdout or a file.
+    Openapi {
+        /// Write to this file instead of stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Write a consistent snapshot of the database (safe while the server runs).
+    Backup {
+        /// Database file to back up.
+        #[arg(long, env = "CHIBITEMPO_DB", default_value = "chibitempo.db")]
+        db: PathBuf,
+        /// Destination file (must not exist).
+        dest: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// Address to listen on.
+    #[arg(long, env = "CHIBITEMPO_LISTEN", default_value = "127.0.0.1:7777")]
+    pub listen: SocketAddr,
+
+    /// SQLite database file (created if missing).
+    #[arg(long, env = "CHIBITEMPO_DB", default_value = "chibitempo.db")]
+    pub db: PathBuf,
+
+    /// Require `Authorization: Bearer <token>` on the API.
+    #[arg(long, env = "CHIBITEMPO_AUTH_TOKEN", hide_env_values = true)]
+    pub auth_token: Option<String>,
+
+    /// Read the auth token from a file (e.g. a systemd credential).
+    #[arg(long, env = "CHIBITEMPO_AUTH_TOKEN_FILE", conflicts_with = "auth_token")]
+    pub auth_token_file: Option<PathBuf>,
+
+    /// SQLite `synchronous` mode: `full` survives power loss, `normal` is faster.
+    #[arg(long, env = "CHIBITEMPO_SYNCHRONOUS", value_enum, default_value_t = SyncMode::Full)]
+    pub synchronous: SyncMode,
+
+    /// SQLite page cache per connection, in KiB.
+    #[arg(long, env = "CHIBITEMPO_CACHE_SIZE_KIB", default_value_t = 4096)]
+    pub cache_size_kib: u32,
+
+    /// SQLite memory-mapped I/O size in MiB (0 disables).
+    #[arg(long, env = "CHIBITEMPO_MMAP_SIZE_MIB", default_value_t = 0)]
+    pub mmap_size_mib: u64,
+
+    /// Number of read-only SQLite connections.
+    #[arg(long, env = "CHIBITEMPO_READ_CONNECTIONS", default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=64))]
+    pub read_connections: u16,
+
+    /// Async runtime worker threads.
+    #[arg(long, env = "CHIBITEMPO_THREADS", default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=256))]
+    pub threads: u16,
+
+    /// Default lease duration handed to workers (e.g. `30s`).
+    #[arg(long, env = "CHIBITEMPO_LEASE_TIMEOUT", default_value = "30s", value_parser = parse_duration)]
+    pub lease_timeout: Duration,
+
+    /// Delete terminal runs older than this (e.g. `30d`, `12h`); `0` keeps them forever.
+    #[arg(long, env = "CHIBITEMPO_RETENTION", default_value = "30d", value_parser = parse_duration)]
+    pub retention: Duration,
+
+    /// Maximum HTTP request body size in bytes.
+    #[arg(long, env = "CHIBITEMPO_MAX_BODY_BYTES", default_value_t = 4 * 1024 * 1024)]
+    pub max_body_bytes: usize,
+
+    /// Disable the embedded web UI.
+    #[arg(long, env = "CHIBITEMPO_NO_UI")]
+    pub no_ui: bool,
+
+    /// Log format.
+    #[arg(long, env = "CHIBITEMPO_LOG_FORMAT", value_enum, default_value_t = LogFormat::Text)]
+    pub log_format: LogFormat,
+
+    /// Log filter (tracing `EnvFilter` syntax, e.g. `info` or `chibitempo=debug`).
+    #[arg(long, env = "CHIBITEMPO_LOG", default_value = "info")]
+    pub log: String,
+}
+
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    if s.trim() == "0" {
+        return Ok(Duration::ZERO);
+    }
+    humantime::parse_duration(s).map_err(|e| e.to_string())
+}
+
+impl ServeArgs {
+    pub fn engine_config(&self) -> EngineConfig {
+        EngineConfig {
+            db_path: self.db.clone(),
+            synchronous: self.synchronous,
+            cache_size_kib: self.cache_size_kib,
+            mmap_size_bytes: self.mmap_size_mib * 1024 * 1024,
+            read_connections: self.read_connections as usize,
+            default_lease: self.lease_timeout.max(Duration::from_secs(1)),
+            retention: (!self.retention.is_zero()).then_some(self.retention),
+        }
+    }
+
+    pub fn http_config(&self) -> anyhow::Result<HttpConfig> {
+        let auth_token = match (&self.auth_token, &self.auth_token_file) {
+            (Some(t), _) => Some(t.trim().to_owned()),
+            (None, Some(path)) => {
+                let t = std::fs::read_to_string(path)
+                    .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+                Some(t.trim().to_owned())
+            }
+            (None, None) => None,
+        };
+        if let Some(t) = &auth_token {
+            anyhow::ensure!(!t.is_empty(), "auth token must not be empty");
+        }
+        Ok(HttpConfig {
+            auth_token,
+            max_body_bytes: self.max_body_bytes,
+            enable_ui: !self.no_ui,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("30d").unwrap(), Duration::from_secs(30 * 86400));
+        assert_eq!(parse_duration("1500ms").unwrap(), Duration::from_millis(1500));
+        assert!(parse_duration("soon").is_err());
+    }
+}

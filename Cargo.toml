@@ -1,0 +1,40 @@
+[package]
+name = "chibitempo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A tiny, single-node durable execution engine (Temporal-style) backed by SQLite"
+license = "MIT"
+repository = "https://github.com/upamune/chibitempo"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "macros"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+croner = "4"
+humantime = "2"
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tower = { version = "0.5", default-features = false }
+tower-http = { version = "0.7", features = ["trace", "limit", "catch-panic", "timeout"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+utoipa = { version = "5.4", features = ["axum_extras", "chrono", "preserve_order", "preserve_path_order"] }
+utoipa-axum = "0.2"
+uuid = { version = "1", features = ["v7", "v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

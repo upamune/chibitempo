@@ -1,0 +1,566 @@
+# chibitempo — design
+
+chibitempo is a single-node durable execution engine in the spirit of Temporal,
+sized for a hobby server: one static-ish binary, one SQLite file, a few MB of
+RAM. Clients start **runs** of named **workflows**; **workers** (usually the
+TypeScript SDK) long-poll for runs, execute the workflow function and
+checkpoint every **step** through the HTTP API. A run interrupted by a crash,
+deploy or reboot resumes from its last completed step.
+
+This document is the implementation contract. `src/model.rs` (wire types) and
+`openapi.json` (generated from `src/http/*`) are normative for shapes; this
+document is normative for behaviour.
+
+---------------------------------------------------------------------------
+
+## 1. Architecture
+
+```
+               +---------------------------- chibitempo (Rust) ---------------------------+
+ clients  ---> | axum HTTP  --->  Engine  ---> writer thread (1 conn, group commit)  ---> | SQLite
+ workers  ---> | (/v1/*)          |   ^   ---> reader pool (N read-only conns)        ---> | (WAL)
+ browser  ---> | UI, /metrics     |   |                                                  |
+               |                  v   |                                                  |
+               |       notifiers (per queue / per run), timer loop, worker registry     |
+               +---------------------------------------------------------------------------+
+```
+
+* **Language / runtime**: Rust, tokio (2 worker threads by default), axum 0.8,
+  rusqlite with bundled SQLite. Chosen for the smallest memory footprint and
+  highest throughput per watt.
+* **Single writer, group commit.** All mutations run on one dedicated OS thread
+  owning the only read-write connection. The thread takes a job from its
+  channel, then drains up to 255 more that are already queued, and executes
+  them in one `BEGIN IMMEDIATE … COMMIT`, each job inside its own
+  `SAVEPOINT` so one failing job cannot poison the others. Results are sent
+  back to the async callers **only after COMMIT succeeded** (if COMMIT fails,
+  every job in the batch receives the error). Under load this amortises
+  `fsync` over many operations; idle latency is a single transaction.
+* **Readers.** A small pool of read-only connections (`query_only=ON`) serves
+  GET endpoints via `spawn_blocking`. WAL gives readers snapshot isolation and
+  they never block the writer.
+* **Notifications are in-memory**, state is not. After a commit, the engine
+  wakes long-polls of the affected queue and `wait_run` waiters of the affected
+  run. On restart nothing is lost because pollers always re-query the DB.
+
+### SQLite configuration (write connection; readers the same where applicable)
+
+```
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL | NORMAL;     -- --synchronous, default FULL
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -<cache_size_kib>;
+PRAGMA mmap_size = <mmap_size_bytes>;
+PRAGMA journal_size_limit = 67108864;   -- keep the WAL file bounded (64 MiB)
+PRAGMA wal_autocheckpoint = 1000;
+PRAGMA auto_vacuum = INCREMENTAL;       -- only effective on a new DB, set before creating tables
+```
+
+Use `prepare_cached` for every statement (statement cache capacity ~64).
+Run `PRAGMA optimize` on shutdown and every 6 hours; run
+`PRAGMA incremental_vacuum(1000)` after retention deletes.
+
+Migrations: `PRAGMA user_version` + ordered list of SQL scripts embedded in the
+binary, applied in a transaction at startup.
+
+---------------------------------------------------------------------------
+
+## 2. Data model
+
+All timestamps are `INTEGER` milliseconds since the Unix epoch (UTC). JSON
+payloads are stored as `TEXT` exactly as received (validated JSON, never
+re-serialised). IDs are UUIDv7 strings (lower-case, hyphenated); they sort
+lexicographically in creation order, which the list endpoints rely on
+(generate with `uuid::Uuid::now_v7()`, which is monotonic within the process).
+
+```sql
+CREATE TABLE runs (
+  id               TEXT PRIMARY KEY,
+  workflow         TEXT NOT NULL,
+  queue            TEXT NOT NULL,
+  status           TEXT NOT NULL,          -- pending|running|suspended|completed|failed|cancelled
+  input            TEXT,                   -- JSON or NULL
+  output           TEXT,                   -- JSON or NULL
+  error            TEXT,                   -- ErrorInfo JSON or NULL
+  metadata         TEXT,                   -- JSON or NULL
+  idempotency_key  TEXT,
+  parent_run_id    TEXT,
+  parent_step_key  TEXT,
+  schedule_id      TEXT,
+  attempt          INTEGER NOT NULL DEFAULT 0,
+  wake_at          INTEGER,                -- NOT NULL <=> claimable at/after this time
+  wake_pending     INTEGER NOT NULL DEFAULT 0, -- something resolved while running; wake on suspend
+  timeout_ms       INTEGER,
+  deadline_at      INTEGER,                -- NULL once terminal
+  lease_id         TEXT,
+  lease_ms         INTEGER,
+  lease_expires_at INTEGER,
+  worker_id        TEXT,
+  created_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL,
+  started_at       INTEGER,
+  completed_at     INTEGER
+);
+CREATE UNIQUE INDEX runs_idempotency ON runs(idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX runs_ready     ON runs(queue, wake_at)          WHERE wake_at IS NOT NULL;
+CREATE INDEX runs_lease     ON runs(lease_expires_at)        WHERE status = 'running';
+CREATE INDEX runs_deadline  ON runs(deadline_at)             WHERE deadline_at IS NOT NULL;
+CREATE INDEX runs_status    ON runs(status, id);
+CREATE INDEX runs_workflow  ON runs(workflow, id);
+CREATE INDEX runs_parent    ON runs(parent_run_id)           WHERE parent_run_id IS NOT NULL;
+CREATE INDEX runs_schedule  ON runs(schedule_id, id)         WHERE schedule_id IS NOT NULL;
+CREATE INDEX runs_finished  ON runs(completed_at)            WHERE completed_at IS NOT NULL;
+
+CREATE TABLE steps (
+  id            INTEGER PRIMARY KEY,       -- creation order
+  run_id        TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  key           TEXT NOT NULL,
+  kind          TEXT NOT NULL,             -- run|sleep|signal|invoke
+  status        TEXT NOT NULL,             -- completed|failed|retrying|waiting|timed_out
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  output        TEXT,
+  error         TEXT,
+  wake_at       INTEGER,
+  signal        TEXT,
+  child_run_id  TEXT,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  completed_at  INTEGER,
+  UNIQUE (run_id, key)
+);
+
+CREATE TABLE signals (
+  id               INTEGER PRIMARY KEY,
+  run_id           TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  name             TEXT NOT NULL,
+  payload          TEXT,
+  idempotency_key  TEXT,
+  consumed_by_step TEXT,                   -- NULL while buffered
+  created_at       INTEGER NOT NULL,
+  consumed_at      INTEGER
+);
+CREATE INDEX signals_buffered ON signals(run_id, name, id) WHERE consumed_by_step IS NULL;
+CREATE UNIQUE INDEX signals_idempotency ON signals(run_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE events (
+  id        INTEGER PRIMARY KEY,
+  run_id    TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  type      TEXT NOT NULL,
+  step_key  TEXT,
+  data      TEXT,
+  at        INTEGER NOT NULL
+);
+CREATE INDEX events_run ON events(run_id, id);
+
+CREATE TABLE schedules (
+  id                 TEXT PRIMARY KEY,
+  cron               TEXT NOT NULL,
+  timezone           TEXT NOT NULL,
+  workflow           TEXT NOT NULL,
+  queue              TEXT NOT NULL,
+  input              TEXT,
+  timeout_ms         INTEGER,
+  metadata           TEXT,
+  overlap_policy     TEXT NOT NULL,        -- skip|allow
+  catchup_window_ms  INTEGER NOT NULL,
+  paused             INTEGER NOT NULL DEFAULT 0,
+  next_fire_at       INTEGER,              -- NULL while paused
+  last_fire_at       INTEGER,
+  last_run_id        TEXT,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
+CREATE INDEX schedules_due ON schedules(next_fire_at) WHERE next_fire_at IS NOT NULL;
+```
+
+The schema may be refined by the implementer (extra columns / indexes) as
+long as the invariants below hold.
+
+### Run invariants
+
+| status      | wake_at                         | lease_* / worker_id | completed_at | deadline_at        |
+|-------------|---------------------------------|---------------------|--------------|--------------------|
+| pending     | NOT NULL (may be in the future) | lease NULL          | NULL         | as configured      |
+| running     | NULL                            | NOT NULL            | NULL         | as configured      |
+| suspended   | NULL (wait forever) or NOT NULL | lease NULL          | NULL         | as configured      |
+| completed / failed / cancelled | NULL         | lease NULL          | NOT NULL     | NULL               |
+
+`worker_id` is kept after the lease ends (shows the last worker).
+`wake_at IS NOT NULL` is *exactly* the set of claimable runs, which makes the
+`runs_ready` partial index tiny and the claim query a single index range scan.
+
+### Step semantics by kind
+
+| kind     | statuses                               | meaning of `wake_at`          | `output`             |
+|----------|----------------------------------------|-------------------------------|----------------------|
+| `run`    | `retrying` → `completed` / `failed`    | next retry time (retrying)    | step return value    |
+| `sleep`  | `waiting` → `completed`                | wake-up time                  | `null`               |
+| `signal` | `waiting` → `completed` / `timed_out`  | timeout (NULL = none)         | signal payload       |
+| `invoke` | `waiting` → `completed` / `failed`     | NULL                          | child output         |
+
+A `run` step that succeeds on the first attempt is inserted directly as
+`completed` (steps are only persisted when something durable happens; there
+is no "started" record — this halves writes per step).
+
+---------------------------------------------------------------------------
+
+## 3. Execution model (what the SDK does)
+
+A workflow is an async function `(ctx, input) => output`. On every lease the
+worker **re-executes the function from the top**; `ctx.step(key, fn)` returns
+the memoized result for keys already `completed` in `Task.steps`, so only new
+work actually runs. Therefore:
+
+* Workflow code outside steps must be deterministic with respect to the step
+  keys it produces (same keys, same kinds, in any order). Side effects belong
+  in steps.
+* Steps execute **at least once** (a worker can crash after doing the work but
+  before `completeStep` commits). Results are recorded **exactly once** (the
+  first `completeStep` wins; later ones return the stored step).
+* Reusing a key with a different kind is detected and rejected with
+  `409 step_conflict`.
+
+Step outcomes seen by the SDK when replaying `Task.steps`:
+
+* `completed` → return `output` (for `signal`, the payload; for `invoke`, the child output).
+* `failed` → throw `StepFailedError` (for `invoke`: `ChildRunFailedError`) — the
+  workflow may catch it and compensate.
+* `timed_out` (`signal`) → resolve to `null`.
+* `retrying` with `wake_at <= Task.server_time` → execute the step again (attempt `attempts + 1`).
+* `retrying` with a future `wake_at`, or `waiting` → the branch is **blocked**.
+
+When the workflow function cannot make progress — no step function is
+executing, no API call is in flight and at least one branch is blocked — the
+SDK calls `suspendRun` and discards the execution. When the function returns
+or throws, the SDK waits for any in-flight steps and calls `completeRun` /
+`failRun`.
+
+---------------------------------------------------------------------------
+
+## 4. Operations (Engine methods ⇄ HTTP endpoints)
+
+Validation common to all operations (→ `400 invalid_request`):
+
+* names (`workflow`, `queue`, signal `name`): 1–256 chars, no ASCII control chars.
+* step `key`: 1–512 chars, no ASCII control chars.
+* `idempotency_key`: 1–512 chars.
+* schedule id: 1–128 chars of `[A-Za-z0-9._:-]`.
+* `worker_id`: 1–256 chars.
+* numeric ranges as documented in `model.rs` (`limit`, `wait_ms`, `lease_ms`, …);
+  negative `delay_ms` / `timeout_ms` are invalid.
+* JSON payloads must be valid JSON (guaranteed by `RawValue`); size is limited
+  by the HTTP body limit (`--max-body-bytes`, default 4 MiB).
+
+Every successful mutation writes the listed history events (table `events`)
+in the same transaction and bumps the relevant `Metrics` counters.
+
+`now` below is the server clock in ms at the start of the write job.
+
+### 4.1 Client operations
+
+**start_run** (`POST /v1/runs`)
+1. Validate. `start_at` and `delay_ms` are mutually exclusive. `queue` defaults to `default`.
+2. If `idempotency_key` is set and a run with that key exists → return it with
+   `created: false` (no writes). Must be race-free: do the lookup inside the
+   write job (the unique index is the final guard).
+3. Insert run: `status=pending`, `wake_at = start_at | now + delay_ms | now`
+   (a past `start_at` means now), `deadline_at = wake_at + timeout_ms` if
+   `timeout_ms`, `attempt=0`. Event `run.created` `{workflow, queue, wake_at}`.
+4. After commit: notify the queue; notify the timer loop if a deadline was set.
+   Metric `runs_created`.
+
+**get_run / list_runs / list_steps / list_events** — reader pool. `list_runs`
+is newest first (`ORDER BY id DESC`), `limit` default 50 (1–500), cursor = the
+last returned id (opaque to clients; reject malformed cursors with 400),
+`next_cursor` only when more rows exist (fetch `limit + 1`). `list_steps`
+returns all steps ordered by `steps.id`; 404 if the run does not exist.
+`list_events` ascending by id, `after` exclusive, `limit` default 100 (1–1000),
+`next_after` = last id when more rows exist; 404 if the run does not exist.
+
+**cancel_run** (`POST /v1/runs/{id}/cancel`)
+* not found → 404. Already `cancelled` → return it unchanged (idempotent).
+  `completed` / `failed` → `409 invalid_state`.
+* Otherwise: `status=cancelled`, `error = {name:"RunCancelled", message: reason ?? "cancelled"}`,
+  `completed_at=now`, clear `wake_at`, lease fields, `deadline_at`. Event `run.cancelled` `{reason}`.
+* Cascade: every non-terminal descendant (children of children …) is cancelled
+  the same way (reason `"parent run cancelled"`).
+* Parent propagation (see 4.4) for every cancelled run that has a parent.
+* A worker holding the lease learns about it via `heartbeat` (`ok: false`) or a
+  `409 lease_lost` on its next call.
+
+**retry_run** (`POST /v1/runs/{id}/retry`)
+* Only `failed` or `cancelled` → else `409 invalid_state`.
+* Delete steps with `status='failed'` (any kind) so they run again. Keep everything else.
+* `status=pending`, `wake_at=now`, clear `output`, `error`, `completed_at`;
+  `deadline_at = now + timeout_ms` if `timeout_ms`. Event `run.retried`. Notify queue.
+
+**delete_run** — only terminal runs (`409 invalid_state` otherwise). Deletes
+steps, signals and events (FK cascade).
+
+**send_signal** (`POST /v1/runs/{id}/signals`)
+* 404 if the run does not exist; `409 invalid_state` if terminal.
+* If `idempotency_key` matches an existing signal of this run → return
+  `{signal_id, delivered_to_step, duplicate: true}` without changes.
+* Find the oldest step with `kind='signal' AND status='waiting' AND signal=name`.
+  - found: insert the signal as consumed by that step, mark the step
+    `completed` with `output = payload`, `completed_at=now`, and **wake the run** (4.4).
+    Events `signal.received` `{name, delivered_to_step}` and `step.completed`.
+  - not found: insert the signal as buffered. Event `signal.received` `{name}`.
+* Metric `signals_received`.
+
+**wait_run** (`GET /v1/runs/{id}/wait`) — subscribe to run changes *before*
+reading the run; return immediately if terminal; otherwise wait until notified
+that it became terminal or the timeout / shutdown elapses, then return the
+current run (re-read). 404 if missing.
+
+### 4.2 Worker operations
+
+**poll** (`POST /v1/worker/poll`)
+1. Validate (`workflows` non-empty, unique names; `max_tasks` 1–100 default 1;
+   `wait_ms` 0–60000 default 30000; `lease_ms` 1000–3600000 default config).
+   Record the worker in the in-memory registry (`queue`, workflow names, last seen).
+2. Loop until `deadline = now + wait_ms`:
+   a. Register interest in the queue's notifier (`Notify::notified()` +
+      `enable()`) **before** querying, so no wake-up is lost.
+   b. Claim job (writer): select up to `max_tasks` runs
+      `WHERE queue=? AND wake_at IS NOT NULL AND wake_at <= now AND workflow IN (...)`
+      `ORDER BY wake_at, id`, honouring per-workflow `max_tasks`. For each:
+      * `status=running`, `wake_at=NULL`, `wake_pending=0`, `attempt=attempt+1`,
+        `lease_id = new UUID`, `lease_ms`, `lease_expires_at = now + lease_ms`,
+        `worker_id`, `started_at = COALESCE(started_at, now)`.
+      * Resolve due timers of this run: `sleep` steps `waiting` with
+        `wake_at <= now` → `completed`; `signal` steps `waiting` with
+        `wake_at <= now` → `timed_out` (events `step.completed` / `step.timed_out`).
+      * Event `run.started` `{attempt, worker_id}`. Metric `runs_leased`.
+      * Load the full run and all its steps → `Task` with `server_time = now`.
+      If nothing was claimable, the job instead returns the earliest future
+      `wake_at` for this queue + workflows (or none).
+   c. Tasks found → return them. Otherwise wait for: the queue notification,
+      the earliest `wake_at`, the deadline, or shutdown — whichever is first — and loop.
+3. **Lost responses**: if the HTTP request is dropped (client disconnected)
+   after runs were claimed but before the response is produced, those runs
+   must be released again (status `pending`, `wake_at=now`, event
+   `run.released` `{reason:"poll aborted"}`), e.g. run the claim in a spawned
+   task that hands the result to the request through a oneshot and releases
+   the leases if the receiver is gone.
+4. During shutdown: return an empty task list immediately.
+Metric `polls`.
+
+**Lease check** (all following operations take a `lease_id`): the run must exist
+(else 404 `not_found`), be `running` and have the same `lease_id`
+(else `409 lease_lost`). Note: an expired lease that has not been reaped yet is
+still valid. A successful lease-authenticated call extends the lease to
+`max(lease_expires_at, now + lease_ms)`.
+
+**heartbeat** — for each `LeaseRef`: if valid, extend and report
+`ok: true, lease_expires_at`; otherwise `ok: false` with the run's status
+(`null` if gone). Updates the worker registry (`active_leases` = number of
+leases in the request). Batched in a single write job.
+
+**complete_step** — lease check. Look up `(run_id, key)`:
+* none → insert `kind=run, status=completed, attempts=1, output`.
+* exists, kind ≠ `run` → `409 step_conflict`.
+* `completed` → return it unchanged (idempotent; caller must use the stored output).
+* `retrying` → `completed`, `attempts+1`, `output`, clear `error`/`wake_at`.
+* `failed` → `409 invalid_state`.
+Event `step.completed`. Metric `steps_completed`.
+
+**fail_step** — lease check. `attempt` is the 1-based attempt being reported.
+* existing step with kind ≠ `run` → `409 step_conflict`; `completed`/`failed` → `409 invalid_state`.
+* if the existing `attempts >= attempt` → duplicate report, return the step unchanged.
+* else `attempts = attempt`, `error`;
+  with `retry_delay_ms`: `status=retrying`, `wake_at = now + retry_delay_ms`,
+  event `step.retry_scheduled` `{attempt, error, wake_at}`, metric `steps_retried`;
+  without: `status=failed`, `completed_at=now`, event `step.failed` `{attempt, error}`,
+  metric `steps_failed`.
+
+**sleep_step** — lease check. Exactly one of `duration_ms` / `until`.
+Existing step: kind ≠ `sleep` → `409 step_conflict`, else return it unchanged.
+New: `wake = until | now + duration_ms`; if `wake <= now` insert `completed`
+(immediately), else `waiting` with `wake_at = wake`. Event `step.sleeping` `{wake_at}`
+(or `step.completed`).
+
+**wait_signal_step** — lease check. Existing step: kind ≠ `signal` → 409, else
+return it unchanged. New: if a buffered signal named `signal` exists (oldest
+first), consume it (`consumed_by_step = key`) and insert the step `completed`
+with `output = payload` (event `step.completed`); else insert `waiting` with
+`signal`, `wake_at = now + timeout_ms` (NULL if no timeout) — event
+`step.waiting_signal` `{signal, timeout_at}`.
+
+**invoke_step** — lease check. Existing step: kind ≠ `invoke` → 409, else
+return it. New: create the child run exactly like `start_run` (queue default
+`default`, `parent_run_id`, `parent_step_key = key`, no idempotency key) and
+insert the step `waiting` with `child_run_id`. Events `step.child_started`
+`{child_run_id, workflow}` on the parent and `run.created` on the child.
+Notify the child's queue.
+
+**suspend_run** — lease check. Compute the wake-up time:
+* `wake_pending = 1` → `now`.
+* else the minimum `wake_at` over this run's steps with status `waiting` or
+  `retrying` (NULL ones ignored).
+* if there is no such timer and no `waiting` step without `wake_at`
+  (signal / invoke waits) → `409 invalid_state` ("nothing to wait for").
+Set `status=suspended`, `wake_at = computed` (possibly NULL = wait for an
+external event), clear lease fields, `wake_pending=0`. Event `run.suspended`
+`{wake_at}`. Notify the queue if `wake_at` is set.
+
+**complete_run** / **fail_run** — lease check. Set terminal status, `output` /
+`error`, `completed_at=now`, clear `wake_at`, lease fields and `deadline_at`.
+Events `run.completed` / `run.failed`. Cancel non-terminal children
+(reason `"parent run finished"`). Parent propagation (4.4). Notify run waiters.
+Metrics.
+
+**release_run** — lease check. `status=pending`, `wake_at = now + delay_ms`,
+clear lease fields (keep `worker_id`). Event `run.released`. Notify the queue.
+
+### 4.3 Timer loop (background task)
+
+One tokio task sleeps until the earliest of: next lease expiry
+(`MIN(lease_expires_at) WHERE status='running'`), next run deadline, next
+schedule fire, next retention sweep; capped at 30 s; also woken by an
+in-memory `Notify` whenever something may have moved one of these earlier
+(new run with a timeout, schedule upserts / resumes, claims). On wake-up it
+processes, each in bounded batches (≤ 500 rows per write job):
+
+1. **Lease expiry**: `running` runs with `lease_expires_at <= now` → `pending`,
+   `wake_at = now`, lease cleared, event `run.lease_expired` `{worker_id}`,
+   metric `leases_expired`, notify queue.
+2. **Run timeouts**: non-terminal runs with `deadline_at <= now` → `failed`
+   with `error = {name:"RunTimedOut", message:"run exceeded its timeout of <timeout_ms> ms"}`,
+   event `run.timed_out`, children cancelled, parent propagation, waiters
+   notified, metric `runs_timed_out` (+ `runs_failed`).
+3. **Schedules**: see 4.5.
+4. **Retention** (hourly, if configured): delete terminal runs with
+   `completed_at < now - retention` in batches of 500 (cascade), metric
+   `runs_purged`, then `PRAGMA incremental_vacuum`.
+
+### 4.4 Waking runs and parent propagation
+
+*Wake a run* (used by signals and child completion), depending on its status:
+* `suspended` → `wake_at = now` (claimable), notify its queue.
+* `running` → `wake_pending = 1` (its next `suspend_run` returns immediately).
+* `pending` → nothing. Terminal → nothing.
+
+*Parent propagation* when a run with `parent_run_id` becomes terminal:
+update the parent's step `(parent_run_id, parent_step_key)` if it is still
+`waiting` — `completed` with `output = child output`, or `failed` with
+`error = {name:"ChildRunFailed" | "ChildRunCancelled", message:…, data:{child_run_id, error: <child error>}}`
+(events `step.completed` / `step.failed` on the parent). The step is updated
+even when the parent is already terminal (so a later `retry_run` of the parent
+sees the failure and re-invokes); the parent is only *woken* if non-terminal.
+
+### 4.5 Schedules
+
+* **upsert_schedule**: validate id, cron (5 or 6 fields or `@macro`, parsed
+  with `croner`, seconds optional), timezone (`chrono_tz::Tz`, default `UTC`),
+  names. Defaults: queue `default`, `overlap_policy=skip`,
+  `catchup_window_ms=86400000`, `paused=false` for new schedules. On update,
+  `paused: null` keeps the stored value. `next_fire_at` is recomputed from
+  `now` if the schedule is new, `cron`/`timezone` changed, or it was
+  unpaused; otherwise the stored value is kept (re-declaring an unchanged
+  schedule on every worker start must not skip or duplicate fires). Paused
+  schedules have `next_fire_at = NULL`. Returns `(schedule, created)`. Notify
+  the timer loop.
+* **pause / resume**: pause sets `paused=1, next_fire_at=NULL`; resume sets
+  `paused=0` and `next_fire_at` = next occurrence after now (missed fires while
+  paused are not caught up). Both idempotent.
+* **Firing** (timer loop) for each schedule with `next_fire_at <= now`:
+  1. `latest` = the most recent occurrence `<= now` (≥ `next_fire_at`).
+  2. If `now - latest > catchup_window_ms` → skip (metric `schedule_skips`).
+  3. Else if `overlap_policy = skip` and `last_run_id` refers to a
+     non-terminal run → skip (metric `schedule_skips`).
+  4. Else start a run exactly like `start_run` with
+     `idempotency_key = "schedule:<id>:<latest_ms>"`, `schedule_id = id`, the
+     schedule's queue / input / timeout / metadata. Set `last_fire_at = latest`,
+     `last_run_id`. Metric `schedule_fires`.
+  5. `next_fire_at` = next occurrence strictly after `now`.
+  All of it in one write job per schedule (so a crash cannot double-fire; the
+  idempotency key guards the rest).
+* **trigger_schedule**: start a run now from the definition (no idempotency
+  key, ignores paused / overlap); updates `last_run_id` only. Returns
+  `StartRunResponse` (`created: true`).
+* **delete_schedule**: 404 if missing; runs already started keep their `schedule_id`.
+
+### 4.6 System
+
+* **Worker registry** (in memory): updated by `poll` and `heartbeat`; entries
+  not seen for 5 minutes are dropped. `list_workers` sorted by `worker_id`.
+* **stats**: counts per status overall and per workflow
+  (`SELECT workflow, status, COUNT(*) … GROUP BY 1, 2`), schedule count,
+  worker count, version (`CARGO_PKG_VERSION`), uptime.
+* **gauges**: run counts per status, workers, current number of waiting
+  long-polls, DB and WAL file sizes.
+* **ready**: `SELECT 1` on a reader.
+
+### 4.7 Shutdown
+
+`initiate_shutdown()` flips a flag and wakes every poll / `wait_run` waiter;
+they return immediately (empty tasks / current run). New polls return empty
+immediately. `shutdown()` then stops the timer loop, lets the writer drain its
+queue, runs `PRAGMA optimize`, and closes connections. Operations after
+`shutdown()` fail with `EngineError::Unavailable`.
+
+---------------------------------------------------------------------------
+
+## 5. Error mapping
+
+| EngineError      | HTTP | `code`            |
+|------------------|------|-------------------|
+| InvalidRequest   | 400  | `invalid_request` |
+| (auth)           | 401  | `unauthorized`    |
+| NotFound         | 404  | `not_found`       |
+| LeaseLost        | 409  | `lease_lost`      |
+| InvalidState     | 409  | `invalid_state`   |
+| StepConflict     | 409  | `step_conflict`   |
+| (body too large) | 413  | `payload_too_large` |
+| Internal         | 500  | `internal`        |
+| Unavailable      | 503  | `unavailable`     |
+
+Bodies are RFC 9457 problems: `{type, title, status, detail, code}`.
+
+---------------------------------------------------------------------------
+
+## 6. TypeScript SDK (package `chibitempo`, directory `sdk/typescript`)
+
+* `src/gen/` — generated with `@hey-api/openapi-ts` (fetch client, zero runtime
+  dependencies) from `../../openapi.json`; never edited by hand;
+  `npm run generate` regenerates it; CI checks it is up to date.
+* Hand-written layer on top:
+  * `new Client({ baseUrl?, token?, fetch?, headers? })` —
+    `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
+    `client.getHandle(runId)`, `client.runs.{get,list,iterate,cancel,retry,signal,wait,steps,events,delete}`,
+    `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`,
+    `client.workers()`, `client.stats()`, and `client.api` (the raw generated SDK).
+  * `RunHandle<Out>`: `id`, `result({timeout?})` (loops `waitRun`, throws
+    `RunFailedError` / `RunCancelledError`), `describe()`, `cancel(reason?)`,
+    `retry()`, `signal(name, payload?)`.
+  * `defineWorkflow<In, Out>({ name, queue?, concurrency?, retry?, timeout?, schedules?, run })`
+    returns a typed workflow definition usable by `client.start` and `ctx.invoke`.
+  * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, workerId?, logger?, handleSignals? })`
+    with `run()` / `shutdown()`: one poll loop requesting `min(free slots)` tasks
+    and per-workflow `max_tasks` for workflow-level concurrency; one heartbeat
+    loop every `leaseMs / 3` for all active leases; graceful shutdown on
+    SIGINT/SIGTERM (stop polling, wait up to `shutdownGraceMs` for runs, then
+    abort their `AbortSignal`s and `releaseRun` whatever is left); upserts
+    declared schedules on start.
+  * `WorkflowContext`: `runId`, `workflow`, `attempt`, `signal` (AbortSignal
+    fired on cancellation / lost lease / shutdown), `log`,
+    `step(key, fn)` / `step(key, opts, fn)` (fn receives `{attempt, signal, runId, stepKey, idempotencyKey}`),
+    `sleep(key, duration)`, `sleepUntil(key, date)`,
+    `waitForSignal<T>(name, { key?, timeout? })` (`null` on timeout),
+    `invoke(key, workflow, input, opts?)`.
+    Duplicate keys within one execution get `#2`, `#3`, … suffixes
+    (deterministic, call order based).
+  * Step retry policy: `{ maxAttempts = 3, initialInterval = "1s", backoffCoefficient = 2,
+    maxInterval = "5m", nonRetryableErrors?: string[] }`, jittered ±10 %; throwing
+    `NonRetryableError` fails immediately. Retries are durable (the step becomes
+    `retrying`, the run is suspended and resumed at `wake_at`).
+  * Durations accept milliseconds or strings like `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`, `"1h30m"`.
+  * Errors: `ChibitempoError` (base), `ApiError` (status, code, problem),
+    `StepFailedError`, `ChildRunFailedError`, `RunFailedError`,
+    `RunCancelledError`, `NonRetryableError`, `LeaseLostError`,
+    `NonDeterminismError` (409 `step_conflict`).
+  * Transient API failures (network errors, 5xx, 503) are retried with
+    exponential back-off; `409 lease_lost` / 404 abort the execution silently.
