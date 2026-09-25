@@ -802,7 +802,7 @@ impl Engine {
             })
             .transpose()?;
         let filter = reads::RunFilter {
-            status: params.status,
+            statuses: reads::status_set(params.status.unwrap_or_default()),
             workflow: params.workflow,
             queue: params.queue,
             schedule_id: params.schedule_id,

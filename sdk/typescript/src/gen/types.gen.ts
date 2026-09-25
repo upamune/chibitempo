@@ -832,9 +832,10 @@ export type ListRunsData = {
     path?: never;
     query?: {
         /**
-         * Only runs in this status.
+         * Only runs in one of these statuses: one status, or several separated
+         * by commas (`pending,running,suspended` lists the unfinished runs).
          */
-        status?: RunStatus;
+        status?: Array<RunStatus>;
         /**
          * Only runs of this workflow.
          */

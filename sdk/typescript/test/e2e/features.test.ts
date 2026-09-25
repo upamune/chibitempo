@@ -82,6 +82,10 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       listed.push(summary.id);
     }
     expect(listed).toEqual([handle.id]);
+    const finished = await client.runs.list({ workflow: 'e2e-basic', status: ['completed', 'failed'] });
+    expect(finished.items.map((r) => r.id)).toEqual([handle.id]);
+    const unfinished = await client.runs.list({ workflow: 'e2e-basic', status: ['pending', 'running', 'suspended'] });
+    expect(unfinished.items).toEqual([]);
   });
 
   it('runs parallel branches with Promise.all while one branch sleeps durably', async () => {

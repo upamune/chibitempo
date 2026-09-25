@@ -22,11 +22,16 @@
           {
             "name": "status",
             "in": "query",
-            "description": "Only runs in this status.",
+            "description": "Only runs in one of these statuses: one status, or several separated\nby commas (`pending,running,suspended` lists the unfinished runs).",
             "required": false,
             "schema": {
-              "$ref": "#/components/schemas/RunStatus"
-            }
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/RunStatus"
+              }
+            },
+            "style": "form",
+            "explode": false
           },
           {
             "name": "workflow",

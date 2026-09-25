@@ -113,6 +113,7 @@ class HttpError extends Error {
 }
 
 const TERMINAL: ReadonlySet<RunStatus> = new Set(['completed', 'failed', 'cancelled']);
+const STATUSES: ReadonlySet<string> = new Set(['pending', 'running', 'suspended', ...TERMINAL]);
 const RESOLVED: ReadonlySet<StepStatus> = new Set(['completed', 'failed', 'timed_out']);
 
 /** The fake server. Use {@link FakeServer.fetch} as the client's `fetch`. */
@@ -531,14 +532,19 @@ export class FakeServer {
   private opListRuns(query: URLSearchParams): { status: number; body: unknown } {
     const limit = Number(query.get('limit') ?? 50);
     const cursor = query.get('cursor');
+    // One status or several, comma-separated (like the real server).
+    const statuses = query.get('status')?.split(',');
+    if (statuses?.some((s) => !STATUSES.has(s))) {
+      throw new HttpError(400, 'invalid_request', `unknown status in ${query.get('status')}`);
+    }
     const filters: Array<[string, (r: FakeRun) => unknown]> = [
-      ['status', (r) => r.status],
       ['workflow', (r) => r.workflow],
       ['queue', (r) => r.queue],
       ['schedule_id', (r) => r.schedule_id],
       ['parent_run_id', (r) => r.parent_run_id],
     ];
     const items = [...this.runs.values()]
+      .filter((r) => statuses === undefined || statuses.includes(r.status))
       .filter((r) => filters.every(([name, field]) => query.get(name) === null || field(r) === query.get(name)))
       .sort((x, y) => (x.id < y.id ? 1 : -1))
       .filter((r) => (cursor ? r.id < cursor : true));

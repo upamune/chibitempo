@@ -65,6 +65,7 @@ export class ChibitempoApi extends HeyApiClient {
      */
     public listRuns<ThrowOnError extends boolean = false>(options?: Options<ListRunsData, ThrowOnError>): RequestResult<ListRunsResponses, ListRunsErrors, ThrowOnError> {
         return (options?.client ?? this.client).get<ListRunsResponses, ListRunsErrors, ThrowOnError>({
+            querySerializer: { parameters: { status: { array: { explode: false } } } },
             security: [{ scheme: 'bearer', type: 'http' }],
             url: '/v1/runs',
             ...options

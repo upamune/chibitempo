@@ -3718,7 +3718,7 @@ async fn list_runs_pagination_and_filters() {
     h.claim("a").await;
     assert_eq!(
         list(ListRunsParams {
-            status: Some(RunStatus::Running),
+            status: Some(vec![RunStatus::Running]),
             ..Default::default()
         })
         .await,
@@ -3726,7 +3726,7 @@ async fn list_runs_pagination_and_filters() {
     );
     assert_eq!(
         list(ListRunsParams {
-            status: Some(RunStatus::Pending),
+            status: Some(vec![RunStatus::Pending]),
             workflow: Some("a".to_owned()),
             queue: Some(DEFAULT_QUEUE.to_owned()),
             ..Default::default()
@@ -3761,6 +3761,81 @@ async fn list_runs_pagination_and_filters() {
             ErrorCode::InvalidRequest
         );
     }
+}
+
+#[tokio::test]
+async fn list_runs_with_several_statuses() {
+    let h = manual().await;
+    let completed = h.start("x").await.summary.id;
+    let task = h.claim("x").await;
+    h.complete_run(&task, "1").await.expect("complete");
+    let suspended = h.start("y").await.summary.id;
+    let task = h.claim("y").await;
+    h.wait_signal(&task, "w", "go", None).await.expect("wait");
+    h.suspend(&task).await.expect("suspend");
+    let failed = h.start("x").await.summary.id;
+    let task = h.claim("x").await;
+    h.fail_run(&task).await.expect("fail");
+    let running = h.start("x").await.summary.id;
+    h.claim("x").await;
+    let cancelled = h.start("y").await.summary.id;
+    h.cancel(&cancelled, None).await.expect("cancel");
+    let pending_x = h.start("x").await.summary.id;
+    let pending_y = h.start("y").await.summary.id;
+
+    use RunStatus::*;
+    let list =
+        |status: Vec<RunStatus>, workflow: Option<&str>, limit: u32, cursor: Option<String>| {
+            let engine = h.engine.clone();
+            let workflow = workflow.map(str::to_owned);
+            async move {
+                let page = engine
+                    .list_runs(ListRunsParams {
+                        status: Some(status),
+                        workflow,
+                        limit: Some(limit),
+                        cursor,
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("list");
+                let ids: Vec<String> = page.items.into_iter().map(|r| r.id).collect();
+                (ids, page.next_cursor)
+            }
+        };
+    // The unfinished runs, newest first, paged across the statuses.
+    let unfinished = vec![Suspended, Pending, Running];
+    let (page, cursor) = list(unfinished.clone(), None, 2, None).await;
+    assert_eq!(page, [pending_y.clone(), pending_x.clone()]);
+    assert_eq!(cursor.as_deref(), Some(pending_x.as_str()));
+    let (page, cursor) = list(unfinished.clone(), None, 2, cursor).await;
+    assert_eq!(page, [running.clone(), suspended.clone()]);
+    assert_eq!(cursor, None);
+    let (page, _) = list(unfinished, Some("x"), 50, None).await;
+    assert_eq!(page, [pending_x.clone(), running.clone()]);
+    let (page, _) = list(vec![Completed, Failed, Cancelled], None, 50, None).await;
+    assert_eq!(page, [cancelled.clone(), failed.clone(), completed.clone()]);
+    // Duplicates are harmless; every status is no filter at all.
+    let (page, _) = list(vec![Pending, Pending], None, 50, None).await;
+    assert_eq!(page, [pending_y.clone(), pending_x.clone()]);
+    let (page, _) = list(
+        [RunStatus::ALL.as_slice(), &[Failed]].concat(),
+        None,
+        50,
+        None,
+    )
+    .await;
+    assert_eq!(
+        page,
+        [
+            pending_y, pending_x, cancelled, running, failed, suspended, completed
+        ]
+    );
+    assert_eq!(reads::status_set(RunStatus::ALL.to_vec()), []);
+    assert_eq!(
+        reads::status_set(vec![Suspended, Pending, Suspended]),
+        [Pending, Suspended]
+    );
 }
 
 #[tokio::test]
@@ -3965,10 +4040,37 @@ async fn list_runs_queries_use_their_indexes() {
         (&["parent_run_id = ?"], "runs_parent (parent_run_id=?)"),
     ];
     for (conditions, expected) in cases {
-        let sql = reads::list_runs_sql(conditions);
+        let sql = reads::list_runs_sql(conditions, 1);
         let plan = query_plan(&h, sql.clone()).await;
         assert!(plan.contains(expected), "{sql}\n{plan}");
         // Rows come out of the index already in `id DESC` order.
+        assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+    }
+    // Several statuses: one arm per status, merged without sorting, each
+    // arm walking its index in id order (e.g. the unfinished runs).
+    let cases: [(&[&str], &str); 5] = [
+        (&["status = ?"], "runs_status (status=?)"),
+        (&["status = ?", "id < ?"], "runs_status (status=? AND id<?)"),
+        // Either index serves this one in id order.
+        (
+            &["status = ?", "workflow = ?"],
+            "SEARCH runs USING INDEX runs_",
+        ),
+        (
+            &["status = ?", "queue = ?", "id < ?"],
+            "runs_queue (queue=? AND id<?)",
+        ),
+        (
+            &["status = ?", "schedule_id = ?"],
+            "runs_schedule (schedule_id=?)",
+        ),
+    ];
+    for (conditions, expected) in cases {
+        let sql = reads::list_runs_sql(conditions, 3);
+        let plan = query_plan(&h, sql.clone()).await;
+        assert!(plan.contains("MERGE (UNION ALL)"), "{sql}\n{plan}");
+        assert_eq!(plan.matches(expected).count(), 3, "{sql}\n{plan}");
+        assert!(!plan.contains("SCAN"), "{sql}\n{plan}");
         assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
     }
 }

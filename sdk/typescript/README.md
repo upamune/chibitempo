@@ -597,6 +597,7 @@ await client.runs.get(runId);
 await client.runs.summary(runId);              // input / output を含まない軽い取得(状態のポーリング向け)
 await client.runs.list({ status, workflow, queue, scheduleId, parentRunId, limit, cursor });
 for await (const run of client.runs.iterate({ status: 'failed' })) { /* 全ページを遅延取得 */ }
+await client.runs.list({ status: ['pending', 'running', 'suspended'] }); // status は配列でも指定可(この例は未完了の run)
 await client.runs.cancel(runId, reason);
 await client.runs.retry(runId);
 await client.runs.signal(runId, name, payload);

@@ -434,6 +434,40 @@ describe('runs API', () => {
     expect(h.server.callsOf('listRuns')).toHaveLength(3);
   });
 
+  it('lists runs in one or several statuses', async () => {
+    const urls: string[] = [];
+    const client = new Client({
+      baseUrl: 'http://chibitempo.test',
+      fetch: (input, init) => {
+        urls.push(input instanceof Request ? input.url : String(input));
+        return h.server.fetch(input, init);
+      },
+    });
+    const byStatus = Object.fromEntries(
+      (['pending', 'running', 'suspended', 'completed', 'failed'] as const).map((status) => [
+        status,
+        h.server.startRun('x', null, { status }).id,
+      ]),
+    );
+    const unfinished = await client.runs.list({ status: ['pending', 'running', 'suspended'] });
+    expect(unfinished.items.map((r) => r.id)).toEqual([
+      byStatus['suspended'],
+      byStatus['running'],
+      byStatus['pending'],
+    ]);
+    // Sent comma-separated, as the server expects (OpenAPI `explode: false`).
+    expect(new URL(urls[0] ?? '').search).toBe('?status=pending,running,suspended');
+    const failed = await client.runs.list({ status: 'failed', limit: 5 });
+    expect(failed.items.map((r) => r.id)).toEqual([byStatus['failed']]);
+    expect(new URL(urls[1] ?? '').search).toBe('?status=failed&limit=5');
+    const ids: string[] = [];
+    for await (const run of client.runs.iterate({ status: ['completed', 'failed'] as const, pageSize: 1 })) {
+      ids.push(run.id);
+    }
+    expect(ids).toEqual([byStatus['failed'], byStatus['completed']]);
+    expect(() => client.runs.list({ status: [] })).toThrow(RangeError);
+  });
+
   it('sends signals with idempotency keys', async () => {
     const handle = await h.client.start('x');
     const first = await h.client.runs.signal(handle.id, 'go', { n: 1 }, { idempotencyKey: 'once' });

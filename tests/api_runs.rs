@@ -512,6 +512,26 @@ async fn list_runs_filters() {
             .json()),
         [id_of(&c)]
     );
+    // Several statuses, comma-separated (also percent-encoded); duplicates
+    // are harmless.
+    for uri in [
+        "/v1/runs?status=pending,cancelled",
+        "/v1/runs?status=cancelled%2Cpending",
+        "/v1/runs?status=pending,running,cancelled,pending",
+    ] {
+        assert_eq!(
+            ids(app.get(uri).await.json()),
+            [id_of(&c), id_of(&b), id_of(&a)],
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        ids(app
+            .get("/v1/runs?status=pending,running,suspended&queue=q2")
+            .await
+            .json()),
+        [id_of(&c)]
+    );
     assert!(ids(app.get("/v1/runs?workflow=zzz").await.json()).is_empty());
     assert!(ids(app.get("/v1/runs?status=running").await.json()).is_empty());
     assert!(ids(app.get("/v1/runs?schedule_id=nope").await.json()).is_empty());
@@ -543,6 +563,10 @@ async fn list_runs_validation() {
         "/v1/runs?limit=-1",
         "/v1/runs?limit=abc",
         "/v1/runs?status=bogus",
+        "/v1/runs?status=pending,bogus",
+        "/v1/runs?status=",
+        "/v1/runs?status=pending,",
+        "/v1/runs?status=pending&status=running",
         "/v1/runs?cursor=garbage",
         "/v1/runs?cursor=",
         "/v1/runs?cursor=%00%01",

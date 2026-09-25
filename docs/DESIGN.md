@@ -423,7 +423,15 @@ reader pool. `get_run_summary` (`GET /v1/runs/{id}/summary`) returns the
 cheap polling; 404 if missing. `list_runs`
 is newest first (`ORDER BY id DESC`), `limit` default 50 (1–500), cursor = the
 last returned id (opaque to clients; reject malformed cursors with 400),
-`next_cursor` only when more rows exist (fetch `limit + 1`). `list_steps`
+`next_cursor` only when more rows exist (fetch `limit + 1`). Its filters
+(`status`, `workflow`, `queue`, `schedule_id`, `parent_run_id`) combine with
+AND; `status` takes one status or several separated by commas
+(`status=pending,running,suspended`: the unfinished runs; OpenAPI `style:
+form, explode: false`), every value must be a status (else 400), duplicates
+are ignored and all six mean no filter. Several statuses are queried as one
+`UNION ALL` arm per status merged in id order (each arm walks an index in id
+order), not as `status IN (…)`, which would read and sort every matching run
+for each page. `list_steps`
 returns all steps ordered by `steps.id` (creation order; `seq` gives the
 resolution order); with `after_seq` (≥ 0, else 400) only the steps with
 `seq > after_seq`, ordered by `seq` (a range scan of `steps_seq`; open steps

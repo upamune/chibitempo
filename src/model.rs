@@ -280,8 +280,11 @@ pub struct StartRunResponse {
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListRunsParams {
-    /// Only runs in this status.
-    pub status: Option<RunStatus>,
+    /// Only runs in one of these statuses: one status, or several separated
+    /// by commas (`pending,running,suspended` lists the unfinished runs).
+    #[serde(default, deserialize_with = "run_statuses")]
+    #[param(value_type = Option<Vec<RunStatus>>, style = Form, explode = false)]
+    pub status: Option<Vec<RunStatus>>,
     /// Only runs of this workflow.
     pub workflow: Option<String>,
     /// Only runs on this queue.
@@ -295,6 +298,25 @@ pub struct ListRunsParams {
     pub limit: Option<u32>,
     /// Opaque cursor from a previous page's `next_cursor`.
     pub cursor: Option<String>,
+}
+
+/// A comma-separated list of run statuses (`pending,running`); every value
+/// must be a status.
+fn run_statuses<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<RunStatus>>, D::Error> {
+    let list = String::deserialize(d)?;
+    list.split(',')
+        .map(|value| {
+            RunStatus::parse(value.trim()).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "unknown status {value:?}: expected pending, running, suspended, \
+                     completed, failed or cancelled (several separated by commas)"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 /// A page of runs, newest first.
