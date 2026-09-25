@@ -3096,6 +3096,65 @@ async fn runs_over_the_history_limit_fail_instead_of_being_claimed() {
     assert!(h.events(&id).await.contains(&RunEventType::RunFailed));
 }
 
+/// An oversized parent and its ready child in the same poll: failing the
+/// parent cancels the child, which must then be neither leased nor break the
+/// claim (whichever of the two comes first in claim order).
+async fn oversized_parent_with_ready_child(child_first: bool) {
+    let h = manual_with(|c| c.max_history_bytes = 10_000).await;
+    let parent = h.start("p").await;
+    let pid = parent.summary.id.clone();
+    let task = h.claim("p").await;
+    h.invoke(&task, "child", "c").await.expect("invoke");
+    h.wait_signal(&task, "s", "blob", None).await.expect("wait");
+    h.suspend(&task).await.expect("suspend");
+    let child = h.claim("c").await;
+    let cid = child.run.summary.id.clone();
+    let blob = format!("\"{}\"", "y".repeat(20_000));
+    let release = || async {
+        h.engine
+            .release_run(
+                &cid,
+                ReleaseRunRequest {
+                    lease_id: child.lease_id.clone(),
+                    delay_ms: None,
+                },
+            )
+            .await
+            .expect("release");
+    };
+    if child_first {
+        release().await;
+        h.advance(5);
+        h.signal(&pid, "blob", &blob, None).await.expect("signal");
+    } else {
+        h.signal(&pid, "blob", &blob, None).await.expect("signal");
+        h.advance(5);
+        release().await;
+    }
+    let other = h.start("c").await;
+
+    let tasks = h.poll(&["p", "c"], 10).await;
+    let ids: Vec<_> = tasks.iter().map(|t| t.run.summary.id.clone()).collect();
+    assert_eq!(ids, [other.summary.id.clone()]);
+    assert_eq!(h.run(&pid).await.summary.status, RunStatus::Failed);
+    assert_eq!(h.run(&cid).await.summary.status, RunStatus::Cancelled);
+    assert!(
+        !h.events(&cid).await[2..].contains(&RunEventType::RunStarted),
+        "the cancelled child was not leased again"
+    );
+    assert_derived_counters(&h).await;
+}
+
+#[tokio::test]
+async fn an_oversized_parent_before_its_ready_child_does_not_break_the_poll() {
+    oversized_parent_with_ready_child(false).await;
+}
+
+#[tokio::test]
+async fn an_oversized_parent_after_its_ready_child_does_not_lease_the_child() {
+    oversized_parent_with_ready_child(true).await;
+}
+
 #[tokio::test]
 async fn a_poll_stops_leasing_once_its_response_is_large() {
     let h = manual().await;

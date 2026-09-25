@@ -474,10 +474,12 @@ costs server memory and counts against `--max-connections`).
         order, the order in which they fell due.
       * Event `run.started` `{attempt, worker_id}`. Metric `runs_leased`.
       * Load the full run and all its steps → `Task` with `server_time = now`.
-      * Before leasing a run: if its `history_bytes` exceeds
-        `--max-history-bytes` it is failed instead (`error.name =
+      * Before leasing anything, every selected run whose `history_bytes`
+        exceeds `--max-history-bytes` is failed instead (`error.name =
         "HistoryLimitExceeded"`, event `run.failed`, children cancelled) and
-        the queue is notified.
+        the queue is notified. Only then are the rest leased, skipping any
+        that this just cancelled (a descendant of a failed run may be in the
+        same selection, before or after it).
       * Stop leasing further runs once the tasks gathered so far carry 16 MiB
         of input and history (at least one task is always returned); the
         rest stays claimable for the next poll.
