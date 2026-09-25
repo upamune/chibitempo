@@ -46,6 +46,38 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, ErrorCode::Forbidden, detail)
     }
 
+    /// The request body stopped arriving (`RequestBodyTimeoutLayer`).
+    pub fn request_timeout() -> Self {
+        Self::new(
+            StatusCode::REQUEST_TIMEOUT,
+            ErrorCode::RequestTimeout,
+            "the request body stopped arriving before it was complete",
+        )
+    }
+
+    /// Maps a rejection of a body extractor: a stalled body is `408`, a
+    /// body over the limit `413`, anything else `400`.
+    pub fn body_rejection<R>(
+        rejection: R,
+        status: StatusCode,
+        text: impl FnOnce(R) -> String,
+    ) -> Self
+    where
+        R: std::error::Error + 'static,
+    {
+        if body_timed_out(&rejection) {
+            ApiError::request_timeout()
+        } else if status == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::PayloadTooLarge,
+                "request body too large",
+            )
+        } else {
+            ApiError::invalid(text(rejection))
+        }
+    }
+
     pub fn problem(&self) -> Problem {
         let code = serde_json::to_value(self.code)
             .ok()
@@ -76,6 +108,7 @@ impl From<EngineError> for ApiError {
             | ErrorCode::StepConflict
             | ErrorCode::IdempotencyConflict => StatusCode::CONFLICT,
             ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         };
@@ -98,18 +131,22 @@ impl From<EngineError> for ApiError {
     }
 }
 
+/// Whether `err` (or its cause) is the timeout of `RequestBodyTimeoutLayer`.
+fn body_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(err);
+    while let Some(e) = next {
+        if e.is::<tower_http::timeout::TimeoutError>() {
+            return true;
+        }
+        next = e.source();
+    }
+    false
+}
+
 impl From<JsonRejection> for ApiError {
     fn from(r: JsonRejection) -> Self {
-        match r {
-            JsonRejection::BytesRejection(b) if b.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-                ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    ErrorCode::PayloadTooLarge,
-                    "request body too large",
-                )
-            }
-            other => ApiError::invalid(other.body_text()),
-        }
+        let status = r.status();
+        ApiError::body_rejection(r, status, |r| r.body_text())
     }
 }
 
@@ -142,6 +179,11 @@ impl IntoResponse for ApiError {
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static(WWW_AUTHENTICATE_BEARER),
             );
+        }
+        if self.status == StatusCode::REQUEST_TIMEOUT {
+            // The rest of the body may still arrive; never parse it as the
+            // next request.
+            headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
         res
     }
@@ -186,6 +228,16 @@ pub struct Forbidden(Problem);
 )]
 #[allow(dead_code)]
 pub struct PayloadTooLarge(Problem);
+
+/// The request body stopped arriving before it was complete
+/// (`request_timeout`); the request was not processed and can be retried.
+#[derive(ToResponse)]
+#[response(
+    description = "Request timeout",
+    content_type = "application/problem+json"
+)]
+#[allow(dead_code)]
+pub struct RequestTimeout(Problem);
 
 /// The server is shutting down (`unavailable`); retry later.
 #[derive(ToResponse)]

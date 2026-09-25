@@ -1159,6 +1159,9 @@ pub enum ErrorCode {
     IdempotencyConflict,
     /// Request body too large (413).
     PayloadTooLarge,
+    /// The request body stopped arriving before it was complete; the request
+    /// was not processed and can be retried (408, connection closed).
+    RequestTimeout,
     /// Unexpected server error (500).
     Internal,
     /// Server is shutting down (503).

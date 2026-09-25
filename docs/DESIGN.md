@@ -743,16 +743,20 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
 | LeaseLost        | 409  | `lease_lost`      |
 | InvalidState     | 409  | `invalid_state`   |
 | StepConflict     | 409  | `step_conflict`   |
+| IdempotencyConflict | 409 | `idempotency_conflict` |
+| (request body stalled, 30 s) | 408 | `request_timeout` |
 | PayloadTooLarge / (body too large) | 413 | `payload_too_large` |
 | Internal         | 500  | `internal`        |
 | Unavailable      | 503  | `unavailable`     |
 
 Bodies are RFC 9457 problems: `{type, title, status, detail, code}`. A 401
 carries `WWW-Authenticate: Bearer realm="chibitempo"` (the `Bearer` scheme is
-matched case-insensitively); a 405 carries `Allow`. The OpenAPI document lists
-401, 403, 500 and 503 on every operation, plus 400 and 413 wherever
-parameters or a body are parsed; a post-processing pass adds them so they
-cannot drift from the handlers.
+matched case-insensitively); a 405 carries `Allow`; a 408 carries
+`Connection: close` (the request was not processed; clients retry it, unlike
+a 400). The OpenAPI document lists 401, 403, 500 and 503 on every operation,
+plus 400 wherever parameters or a body are parsed and 408 and 413 wherever a
+body is; a post-processing pass adds them so they cannot drift from the
+handlers.
 
 ### HTTP server
 
@@ -760,7 +764,8 @@ cannot drift from the handlers.
   timer and thereby disables hyper's header timeout): a request head must
   arrive within 15 s of the connection becoming ready for one (this also
   closes idle keep-alive connections; handler time, e.g. long-polls, does not
-  count), a request body may not stall for more than 30 s between chunks, and
+  count), a request body may not stall for more than 30 s between chunks
+  (`408 request_timeout`), and
   at most `--max-connections` (default 256) connections are served at once.
   One connection accepted beyond that waits for a slot (the rest wait in the
   listen backlog); while one waits, every response is sent with
