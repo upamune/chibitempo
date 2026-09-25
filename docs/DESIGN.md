@@ -685,15 +685,16 @@ cannot drift from the handlers.
   to retry. Shutdown stops accepting, closes idle connections, drains
   in-flight requests for up to 10 s, then closes the engine.
 * **Connections and file descriptors** (operator notes). An open connection
-  costs a task, hyper's buffers and a file descriptor, plus kernel socket
-  buffers — measured about 20 KiB of server RSS per idle keep-alive
-  connection. Clients should therefore not hold one long-poll per awaited
-  run: the SDK multiplexes all awaited runs of a `Client` onto a few
-  `wait_runs` requests, and a worker needs roughly one connection per
+  costs a task, hyper's buffers and a file descriptor — measured about
+  11 KiB of server RSS per connection, idle or long-polling — plus kernel
+  socket buffers. Clients should therefore not hold one long-poll per
+  awaited run: the SDK multiplexes all awaited runs of a `Client` onto a
+  few `wait_runs` requests, and a worker needs roughly one connection per
   concurrently executing run plus its polls and heartbeats. The default of
   256 serves several busy workers and clients on a small host. At the limit
   nothing fails, but clients reconnect for almost every request, so size it
-  for the sum of all workers' concurrency plus a margin. At startup the server raises its soft `RLIMIT_NOFILE` to the hard
+  for the sum of all workers' concurrency plus a margin. At startup the
+  server raises its soft `RLIMIT_NOFILE` to the hard
   limit (Linux; the effective limit is logged at debug level) and lowers
   `--max-connections` to the soft limit minus 64 (descriptors for SQLite,
   the listener and the runtime), with a warning if it had to. Under
