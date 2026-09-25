@@ -361,6 +361,8 @@ JSON のラッパー: `run start` / `schedule trigger` は `{run, created, dashb
 
 HTTPS(TLS 終端のリバースプロキシの後ろのサーバー)に接続するには `cargo build --release --features tls` でビルドしてください。
 既定のビルドは平文の HTTP だけです(TLS を入れるとバイナリが約 1.4 MB 増えるため。静的リンクのビルドでも使えます)。
+`localhost` は名前解決せずにループバックアドレスへ接続します。それ以外のホスト名は OS の名前解決を使うので、
+静的リンク版を NSS の無い環境(Docker イメージの中など)で使うときは IP アドレスか `localhost` を指定してください。
 
 ### Temporal CLI との対応
 

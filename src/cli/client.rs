@@ -11,10 +11,16 @@
 //!   appears in output, errors or `Debug`.
 //! * Proxy environment variables are ignored (like the SDK): the client
 //!   connects to the server directly.
+//! * `localhost` and `*.localhost` resolve to the loopback addresses without
+//!   a lookup (RFC 6761), so they work in the static build where there are no
+//!   NSS modules to look names up with (the container image).
 
+use std::net::{Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use super::error::{CliError, CliResult, Exit};
 
@@ -194,7 +200,7 @@ impl Client {
         if let Some(t) = &token {
             check_token(t)?;
         }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .proxy(None)
             .max_redirects(0)
@@ -204,8 +210,9 @@ impl Client {
             // Below the server's 15 s idle timeout, so a pooled connection is
             // never one the server is closing.
             .max_idle_age(Duration::from_secs(5))
-            .build()
-            .into();
+            .build();
+        let agent =
+            ureq::Agent::with_parts(config, DefaultConnector::new(), LoopbackResolver::default());
         Ok(Client {
             base,
             token,
@@ -391,6 +398,16 @@ impl Client {
         if failure.timeout {
             return CliError::transport("timeout", format!("{what}: {}", failure.message));
         }
+        if !failure.maybe_sent && failure.message.contains("lookup address") {
+            return CliError::transport(
+                "connection_failed",
+                format!(
+                    "cannot resolve the host name of {} ({}); a static build needs the \
+                     system's name service, use an IP address instead",
+                    self.base, failure.message
+                ),
+            );
+        }
         if !failure.maybe_sent {
             return CliError::transport(
                 "connection_failed",
@@ -402,6 +419,50 @@ impl Client {
             );
         }
         CliError::transport("transport_error", format!("{what}: {}", failure.message))
+    }
+}
+
+/// Resolves `localhost` and `*.localhost` to 127.0.0.1 (the server's default
+/// address) and then ::1 (only if the host has IPv6: connecting to it would
+/// fail the whole request, not just that address) without a lookup; other
+/// names go to the system resolver.
+#[derive(Debug, Default)]
+struct LoopbackResolver(DefaultResolver);
+
+/// Whether this host has an IPv6 loopback address (checked once).
+fn ipv6_loopback() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok())
+}
+
+/// Whether `host` is a loopback name (RFC 6761 §6.3).
+fn is_localhost(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+impl Resolver for LoopbackResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        match uri.host() {
+            Some(host) if is_localhost(host) => {
+                let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+                    Some("https") => 443,
+                    _ => 80,
+                });
+                let mut addrs = self.empty();
+                addrs.push(SocketAddr::from(([127, 0, 0, 1], port)));
+                if ipv6_loopback() {
+                    addrs.push(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+                }
+                Ok(addrs)
+            }
+            _ => self.0.resolve(uri, config, timeout),
+        }
     }
 }
 
@@ -425,8 +486,16 @@ impl From<ureq::Error> for Failure {
             Error::ConnectionFailed => (false, true, false),
             Error::Timeout(Timeout::Connect | Timeout::Resolve) => (false, true, true),
             Error::Timeout(_) => (true, true, true),
+            // A failed name lookup (getaddrinfo) happens before connecting.
+            Error::Io(io) if io.to_string().contains("lookup address") => (false, false, false),
+            // No connection could be made: the request was not sent.
+            #[cfg(unix)]
+            Error::Io(io) if io.raw_os_error() == Some(libc::EAFNOSUPPORT) => (false, true, false),
             Error::Io(io) => match io.kind() {
-                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable => (false, true, false),
+                ErrorKind::ConnectionRefused
+                | ErrorKind::AddrNotAvailable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable => (false, true, false),
                 ErrorKind::TimedOut | ErrorKind::WouldBlock => (true, true, true),
                 ErrorKind::ConnectionReset
                 | ErrorKind::ConnectionAborted
@@ -613,6 +682,21 @@ mod tests {
         assert_eq!(Request::put("/x", "{}".into()).retry, Retry::Safe);
         assert_eq!(Request::post("/x", None).retry, Retry::Unsafe);
         assert_eq!(Request::delete("/x").retry, Retry::Unsafe);
+    }
+
+    #[test]
+    fn localhost_names_are_loopback() {
+        assert!(is_localhost("localhost"));
+        assert!(is_localhost("LocalHost."));
+        assert!(is_localhost("api.localhost"));
+        assert!(!is_localhost("localhost.example.com"));
+        assert!(!is_localhost("mylocalhost"));
+        // Resolved without a lookup: refused by the loopback interface.
+        let c = Client::new("http://localhost:1", None, None).expect("ok");
+        let err = c
+            .call(&Request::get("/v1/stats").retry(Retry::Never))
+            .expect_err("refused");
+        assert_eq!(err.code, "connection_failed", "{err}");
     }
 
     #[test]

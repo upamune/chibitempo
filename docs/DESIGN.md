@@ -1238,7 +1238,10 @@ key, and filter flags replace the query language.
   ring, Mozilla roots via webpki-roots; about 1.4 MB more, which is why it
   is not on by default for a server usually reached over loopback); it
   works with the static glibc build. Proxy variables are ignored, like the
-  SDK. Connect timeout 5 s; a request may take 30 s plus the time the server
+  SDK. `localhost` and `*.localhost` resolve to 127.0.0.1 and (if the host
+  has IPv6) ::1 without a lookup: a static glibc binary looks names up
+  through NSS modules it must load at run time, which the container image
+  does not have; other names are looked up normally. Connect timeout 5 s; a request may take 30 s plus the time the server
   may hold it (long-polls); `--command-timeout` bounds the whole command
   (exit 124). Retries (5 attempts, 250 ms doubling to 2 s, ±20 % jitter):
   requests that are safe to repeat (GET, PUT, `POST /v1/runs/wait`, cancel,

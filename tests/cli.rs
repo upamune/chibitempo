@@ -1157,6 +1157,13 @@ fn workers_status_and_the_api_escape_hatch() {
     assert_eq!(status["auth"], "ok");
     assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(status["workers"], 1);
+    // localhost resolves to loopback without a name lookup.
+    let local = s.url.replace("127.0.0.1", "localhost");
+    let status = s
+        .cli(&["server", "status", "--address", &local])
+        .ok()
+        .json();
+    assert_eq!(status["url"], local.as_str());
     let text = s.cli(&["server", "status", "-o", "text"]);
     assert!(
         text.ok().stdout.contains("no token needed"),
