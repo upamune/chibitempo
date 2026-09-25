@@ -105,6 +105,92 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(readLines(channel).filter((l) => l === 'one')).toHaveLength(1);
   });
 
+  it('keeps the lease of a step that runs longer than the lease with heartbeats', async () => {
+    const wf = defineWorkflow({
+      name: 'e2e-long-step',
+      async run(ctx) {
+        return ctx.step('slow', async () => {
+          note('long-step', 'start');
+          await delay(3_500);
+          return 'finished';
+        });
+      },
+    });
+    startWorker([wf]);
+    const handle = await client.start(wf);
+    await expect(handle.result({ timeout: '30s' })).resolves.toBe('finished');
+    // Leased once (1 s lease, 3.5 s step): no expiry, no second execution.
+    expect(lines('long-step')).toEqual(['start']);
+    const run = await handle.describe();
+    expect(run.attempt).toBe(1);
+    const events = await client.runs.events(handle.id);
+    expect(events.items.map((e) => e.type)).not.toContain('run.lease_expired');
+  });
+
+  it('lets executing runs finish during a graceful shutdown', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const wf = defineWorkflow({
+      name: 'e2e-graceful',
+      async run(ctx) {
+        return ctx.step('work', async () => {
+          note('graceful', 'started');
+          await gate;
+          return 'done';
+        });
+      },
+    });
+    const worker = startWorker([wf], { shutdownGraceMs: 20_000 });
+    const handle = await client.start(wf);
+    await waitFor(() => lines('graceful').includes('started'), 20_000, 'step start');
+    const stopped = worker.shutdown();
+    release();
+    await stopped;
+    const run = await handle.describe();
+    expect(run).toMatchObject({ status: 'completed', output: 'done', attempt: 1 });
+    expect(worker.activeRuns).toBe(0);
+  });
+
+  it('releases runs still executing when the shutdown grace period ends', async () => {
+    const wf = defineWorkflow({
+      name: 'e2e-grace-over',
+      async run(ctx) {
+        const first = await ctx.step('first', () => {
+          note('grace-over', 'first');
+          return 1;
+        });
+        return ctx.step('stuck', ({ signal, attempt }) => {
+          note('grace-over', `stuck ${attempt}`);
+          if (lines('grace-over').filter((l) => l.startsWith('stuck')).length > 1) {
+            return first + 1;
+          }
+          return new Promise<number>((_, reject) =>
+            signal.addEventListener('abort', () => {
+              note('grace-over', `aborted: ${(signal.reason as Error).name}`);
+              reject(signal.reason);
+            }),
+          );
+        });
+      },
+    });
+    const worker = startWorker([wf], { shutdownGraceMs: 300, leaseMs: 30_000 });
+    const handle = await client.start(wf);
+    await waitFor(() => lines('grace-over').includes('stuck 1'), 20_000, 'step start');
+    await worker.shutdown();
+    // Released right away (not left to the 30 s lease) and the aborted attempt is not recorded as a failure.
+    const released = await handle.describe();
+    expect(released).toMatchObject({ status: 'pending', lease_expires_at: null });
+    const events = await client.runs.events(handle.id);
+    expect(events.items.map((e) => e.type)).toContain('run.released');
+    expect((await client.runs.steps(handle.id)).map((s) => [s.key, s.status])).toEqual([['first', 'completed']]);
+
+    startWorker([wf]);
+    await expect(handle.result({ timeout: '30s' })).resolves.toBe(2);
+    expect(lines('grace-over')).toEqual(['first', 'stuck 1', 'aborted: WorkerShutdownError', 'stuck 1']);
+  });
+
   it('survives a server crash while a step is executing', async () => {
     let restarted = false;
     const wf = defineWorkflow({
@@ -131,9 +217,9 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(lines('server-crash')).toEqual(['before', 'during', 'after']);
   });
 
-  it('resumes a durable sleep across a server restart', async () => {
+  it.each(['SIGTERM', 'SIGKILL'] as const)('resumes a durable sleep across a server restart (%s)', async (signal) => {
     const wf = defineWorkflow({
-      name: 'e2e-sleep-restart',
+      name: `e2e-sleep-restart-${signal}`,
       async run(ctx) {
         await ctx.step('before', () => note('sleep-restart', 'before'));
         await ctx.sleep('nap', '1500ms');
@@ -144,7 +230,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     startWorker([wf]);
     const handle = await client.start(wf);
     await waitFor(async () => (await handle.describe()).status === 'suspended', 20_000, 'suspension');
-    await server.restart('SIGTERM');
+    await server.restart(signal);
     await expect(handle.result({ timeout: '30s' })).resolves.toBe('awake');
     expect(lines('sleep-restart')).toEqual(['before', 'after']);
   });
@@ -241,15 +327,24 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
         });
       },
     });
-    startWorker([wf]);
+    const next = defineWorkflow({ name: 'e2e-after-cancel', run: () => 'still working' });
+    const worker = startWorker([wf, next], { concurrency: 1 });
     const handle = await client.start(wf);
     await waitFor(() => lines('cancel').includes('started'), 20_000, 'step start');
     await handle.cancel('changed my mind');
     const err = await handle.result().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(RunCancelledError);
     expect((err as RunCancelledError).info.message).toBe('changed my mind');
+    // The next heartbeat reports the lost lease and aborts the step.
     await waitFor(() => lines('cancel').length === 2, 10_000, 'abort');
     expect(lines('cancel')[1]).toBe('aborted: LeaseLostError');
+    await waitFor(() => worker.activeRuns === 0, 10_000, 'the worker slot to be freed');
+    // Nothing was reported for the aborted step, and the run stays cancelled.
+    expect(await client.runs.steps(handle.id)).toEqual([]);
+    expect((await handle.describe()).status).toBe('cancelled');
+
+    // The worker's only slot is free again for other runs.
+    await expect((await client.start(next)).result({ timeout: '30s' })).resolves.toBe('still working');
   });
 
   it('fails a run that exceeds its timeout', async () => {
@@ -265,5 +360,91 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     const err = await handle.result({ timeout: '30s' }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(RunFailedError);
     expect((err as RunFailedError).info.name).toBe('RunTimedOut');
+  });
+
+  it('aborts the executing step when the run times out', async () => {
+    const wf = defineWorkflow({
+      name: 'e2e-timeout-running',
+      timeout: '1s',
+      async run(ctx) {
+        await ctx.step('endless', ({ signal }) => {
+          note('timeout-running', 'started');
+          return new Promise((_, reject) =>
+            signal.addEventListener('abort', () => {
+              note('timeout-running', `aborted: ${(signal.reason as Error).name}`);
+              reject(signal.reason);
+            }),
+          );
+        });
+      },
+    });
+    const worker = startWorker([wf]);
+    const handle = await client.start(wf);
+    const err = await handle.result({ timeout: '30s' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RunFailedError);
+    expect((err as RunFailedError).info.name).toBe('RunTimedOut');
+    await waitFor(() => lines('timeout-running').length === 2, 10_000, 'abort');
+    expect(lines('timeout-running')).toEqual(['started', 'aborted: LeaseLostError']);
+    await waitFor(() => worker.activeRuns === 0, 10_000, 'the worker slot to be freed');
+    expect(await client.runs.steps(handle.id)).toEqual([]);
+  });
+
+  it('resumes at once when a signal arrives while the run is executing another branch', async () => {
+    let signalSent = false;
+    const wf = defineWorkflow({
+      name: 'e2e-signal-while-busy',
+      async run(ctx) {
+        const [decision, work] = await Promise.all([
+          ctx.waitForSignal<string>('go'),
+          ctx.step('busy', async () => {
+            note('busy', 'started');
+            await waitFor(() => signalSent, 20_000, 'the signal to be sent');
+            return 'worked';
+          }),
+        ]);
+        return `${decision} ${work}`;
+      },
+    });
+    startWorker([wf]);
+    const handle = await client.start(wf);
+    await waitFor(() => lines('busy').includes('started'), 20_000, 'step start');
+    // The signal step is already waiting, so the signal completes it while the run holds a lease.
+    const sent = await handle.signal('go', 'yes');
+    expect(sent.delivered_to_step).toBe('signal:go');
+    signalSent = true;
+    await expect(handle.result({ timeout: '30s' })).resolves.toBe('yes worked');
+    expect(lines('busy')).toEqual(['started']);
+    const run = await handle.describe();
+    expect(run.attempt).toBe(2);
+    // Suspended with an immediate wake-up because the signal arrived during the lease.
+    const events = await client.runs.events(handle.id);
+    const suspended = events.items.find((e) => e.type === 'run.suspended');
+    const wakeAt = (suspended?.data as { wake_at?: unknown } | null | undefined)?.wake_at;
+    expect(typeof wakeAt).toBe('string');
+    expect(Date.parse(wakeAt as string)).toBe(Date.parse(suspended?.at ?? ''));
+  });
+
+  it('fails the run with NonDeterminismError when a replay uses a step key with another kind', async () => {
+    let executions = 0;
+    const wf = defineWorkflow({
+      name: 'e2e-non-determinism',
+      async run(ctx) {
+        executions++;
+        if (executions === 1) {
+          await ctx.step('fetch', () => 'data');
+          await ctx.sleep('nap', '100ms');
+        } else {
+          // A code change between executions turned the step into a sleep.
+          await ctx.sleep('fetch', '100ms');
+        }
+        return 'unreachable';
+      },
+    });
+    startWorker([wf]);
+    const handle = await client.start(wf);
+    const err = await handle.result({ timeout: '30s' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RunFailedError);
+    expect((err as RunFailedError).info.name).toBe('NonDeterminismError');
+    expect(executions).toBe(2);
   });
 });

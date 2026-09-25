@@ -411,6 +411,7 @@ npm run format      # Biome でフォーマット
 - ユニットテスト(`test/unit/`)は HTTP API のインメモリ実装(`test/support/fake-server.ts`)に対して動き、
   サーバーは不要です。
 - E2E テスト(`test/e2e/`)は `CHIBITEMPO_BIN`(既定 `../../target/debug/chibitempo`)のバイナリを空きポートと
-  一時 DB で起動し、ワーカーの `kill -9`、サーバーの再起動、durable sleep、シグナル、リトライ、キャンセル、
-  子ワークフロー、cron、同時実行数制限、タイムアウトなどを検証します。バイナリが無い場合はスキップされます。
-  先に `cargo build` してください。
+  一時 DB で起動し、ワーカーの `kill -9`、サーバーの再起動(SIGTERM / SIGKILL)、durable sleep、
+  `Promise.all` による並列ステップ、シグナル、リトライ、キャンセル、子ワークフロー、cron スケジュール、
+  同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズ上限などを検証します。
+  バイナリが無い場合はスキップされます。先に `cargo build` してください。

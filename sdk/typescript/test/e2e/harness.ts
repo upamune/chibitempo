@@ -13,7 +13,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Client } from '../../src/index.js';
+import { Client, type ClientOptions } from '../../src/index.js';
 
 const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -65,17 +65,23 @@ export class TestServer {
   readonly dir: string;
   readonly port: number;
   readonly url: string;
+  private readonly extraArgs: ReadonlyArray<string>;
   private child: ChildProcess | undefined;
 
-  private constructor(dir: string, port: number) {
+  private constructor(dir: string, port: number, extraArgs: ReadonlyArray<string>) {
     this.dir = dir;
     this.port = port;
     this.url = `http://127.0.0.1:${port}`;
+    this.extraArgs = extraArgs;
   }
 
-  /** Starts a fresh server (new temporary directory, free port). */
-  static async start(): Promise<TestServer> {
-    const server = new TestServer(mkdtempSync(join(tmpdir(), 'chibitempo-e2e-')), await freePort());
+  /**
+   * Starts a fresh server (new temporary directory, free port).
+   *
+   * @param extraArgs Additional `serve` flags, kept across restarts (e.g. `['--auth-token', 's3cret']`).
+   */
+  static async start(extraArgs: ReadonlyArray<string> = []): Promise<TestServer> {
+    const server = new TestServer(mkdtempSync(join(tmpdir(), 'chibitempo-e2e-')), await freePort(), extraArgs);
     await server.spawn();
     return server;
   }
@@ -85,8 +91,8 @@ export class TestServer {
   }
 
   /** A client for this server. */
-  client(): Client {
-    return new Client({ baseUrl: this.url });
+  client(options: Omit<ClientOptions, 'baseUrl'> = {}): Client {
+    return new Client({ ...options, baseUrl: this.url });
   }
 
   /** Stops the server (`SIGTERM` = graceful, `SIGKILL` = crash). */
@@ -130,7 +136,17 @@ export class TestServer {
     const log = openSync(join(this.dir, 'server.log'), 'a');
     const child = spawn(
       SERVER_BIN,
-      ['serve', '--listen', `127.0.0.1:${this.port}`, '--db', this.dbPath, '--log', 'warn', '--no-ui'],
+      [
+        'serve',
+        '--listen',
+        `127.0.0.1:${this.port}`,
+        '--db',
+        this.dbPath,
+        '--log',
+        'warn',
+        '--no-ui',
+        ...this.extraArgs,
+      ],
       { stdio: ['ignore', log, log], env: serverEnv() },
     );
     this.child = child;

@@ -5,6 +5,7 @@ import {
   type Client,
   createConsoleLogger,
   defineWorkflow,
+  RunCancelledError,
   Worker,
   type WorkerOptions,
 } from '../../src/index.js';
@@ -76,6 +77,51 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       listed.push(summary.id);
     }
     expect(listed).toEqual([handle.id]);
+  });
+
+  it('runs parallel branches with Promise.all while one branch sleeps durably', async () => {
+    const executions: string[] = [];
+    const wf = defineWorkflow({
+      name: 'e2e-parallel',
+      async run(ctx, input: { items: number[] }) {
+        const [squares, waited, label] = await Promise.all([
+          Promise.all(
+            input.items.map((n) =>
+              ctx.step(`square-${n}`, () => {
+                executions.push(`square-${n}`);
+                return n * n;
+              }),
+            ),
+          ),
+          ctx.sleep('cool-down', '1s').then(() => 'slept'),
+          ctx.step('label', async () => {
+            executions.push('label');
+            await delay(50);
+            return 'squares';
+          }),
+        ]);
+        const total = await ctx.step('sum', () => {
+          executions.push('sum');
+          return squares.reduce((a, b) => a + b, 0);
+        });
+        return { [label]: squares, total, waited };
+      },
+    });
+    startWorker([wf]);
+    const handle = await client.start(wf, { items: [1, 2, 3] });
+    // The other branches finish first; then the run waits for the sleep without holding a worker slot.
+    await waitFor(async () => (await handle.describe()).status === 'suspended', 20_000, 'suspension');
+    await expect(handle.result({ timeout: '30s' })).resolves.toEqual({
+      squares: [1, 4, 9],
+      total: 14,
+      waited: 'slept',
+    });
+    // Every step ran exactly once although the workflow function was executed twice.
+    expect(executions.sort()).toEqual(['label', 'square-1', 'square-2', 'square-3', 'sum']);
+    expect((await handle.describe()).attempt).toBe(2);
+    const steps = await client.runs.steps(handle.id);
+    expect(steps.map((s) => s.key).sort()).toEqual(['cool-down', 'label', 'square-1', 'square-2', 'square-3', 'sum']);
+    expect(steps.every((s) => s.status === 'completed')).toBe(true);
   });
 
   it('de-duplicates starts with an idempotency key', async () => {
@@ -163,7 +209,74 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       startWorker([parent, child], { concurrency: 2 });
       const handle = await client.start(parent, { n: -1 });
       await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ failed: 'n must not be negative' });
+      const children = await client.runs.list({ parentRunId: handle.id });
+      expect(children.items[0]).toMatchObject({ workflow: 'e2e-child', status: 'failed' });
     });
+
+    it('cancels the child when the waiting parent is cancelled', async () => {
+      // Only the parent's workflow is served, so the child stays pending.
+      startWorker([parent]);
+      const handle = await client.start(parent, { n: 3 });
+      await waitFor(async () => (await handle.describe()).status === 'suspended', 20_000, 'parent suspension');
+      const [pending] = (await client.runs.list({ parentRunId: handle.id })).items;
+      expect(pending?.status).toBe('pending');
+
+      await handle.cancel('no longer needed');
+      await expect(handle.result()).rejects.toBeInstanceOf(RunCancelledError);
+      const cancelledChild = await client.runs.get(pending?.id ?? '');
+      expect(cancelledChild.status).toBe('cancelled');
+      expect(cancelledChild.error?.message).toBe('parent run cancelled');
+    });
+  });
+
+  it('fires, pauses, resumes and triggers a schedule managed with the client', async () => {
+    const fired: string[] = [];
+    const report = defineWorkflow({
+      name: 'e2e-report',
+      run: (ctx, input: { kind: string }) => {
+        fired.push(ctx.runId);
+        return `${input.kind} report`;
+      },
+    });
+    startWorker([report]);
+    const id = 'e2e-client-schedule';
+    try {
+      const created = await client.schedules.upsert(id, {
+        workflow: report,
+        cron: '* * * * * *',
+        input: { kind: 'hourly' },
+        timezone: 'Asia/Tokyo',
+      });
+      expect(created).toMatchObject({ id, workflow: 'e2e-report', timezone: 'Asia/Tokyo', paused: false });
+      expect(created.next_fire_at).not.toBeNull();
+      await waitFor(() => fired.length >= 1, 20_000, 'first firing');
+
+      const paused = await client.schedules.pause(id);
+      expect(paused).toMatchObject({ paused: true, next_fire_at: null });
+      // A run fired just before the pause may still be queued or executing.
+      await waitFor(
+        async () => {
+          const runs = await client.runs.list({ scheduleId: id });
+          return runs.items.every((r) => r.status === 'completed');
+        },
+        10_000,
+        'scheduled runs to finish',
+      );
+      const firedBefore = fired.length;
+
+      const triggered = await client.schedules.trigger<string>(id);
+      await expect(triggered.result({ timeout: '30s' })).resolves.toBe('hourly report');
+      expect(fired).toHaveLength(firedBefore + 1);
+      expect((await client.schedules.get(id)).last_run_id).toBe(triggered.id);
+
+      const resumed = await client.schedules.resume(id);
+      expect(resumed.paused).toBe(false);
+      await waitFor(() => fired.length >= firedBefore + 2, 20_000, 'a firing after resume');
+      expect((await client.schedules.list()).map((s) => s.id)).toContain(id);
+    } finally {
+      await client.schedules.delete(id);
+    }
+    await expect(client.schedules.get(id)).rejects.toMatchObject({ status: 404, code: 'not_found' });
   });
 
   it('fires cron schedules declared on a workflow', async () => {

@@ -3,7 +3,7 @@
  * timeout and a cron schedule.
  *
  *   BACKUP_SOURCE=$HOME/notes BACKUP_DIR=/tmp/backups node examples/backup.ts
- *   node examples/backup.ts --now        # also trigger one run right away
+ *   node examples/backup.ts --now        # also start one backup right away
  *
  * The worker upserts the schedule on start; stop it with Ctrl-C (a running
  * backup gets up to 30 s to finish, then is handed back to the server).
@@ -23,6 +23,13 @@ interface BackupInput {
   keep: number;
 }
 
+/** Input of the nightly run (and of `--now`). */
+const nightly: BackupInput = {
+  source: process.env['BACKUP_SOURCE'] ?? process.cwd(),
+  destination: process.env['BACKUP_DIR'] ?? '/tmp/chibitempo-backups',
+  keep: 7,
+};
+
 export const backup = defineWorkflow({
   name: 'example-backup',
   timeout: '2h',
@@ -32,11 +39,7 @@ export const backup = defineWorkflow({
       id: 'example-nightly-backup',
       cron: '0 3 * * *',
       timezone: 'Asia/Tokyo',
-      input: {
-        source: process.env['BACKUP_SOURCE'] ?? process.cwd(),
-        destination: process.env['BACKUP_DIR'] ?? '/tmp/chibitempo-backups',
-        keep: 7,
-      },
+      input: nightly,
     },
   ],
   async run(ctx, input: BackupInput) {
@@ -74,11 +77,10 @@ const client = new Client();
 const worker = new Worker({ client, workflows: [backup] });
 
 if (process.argv.includes('--now')) {
-  const handle = await client.schedules.trigger('example-nightly-backup').catch(async () => {
-    // The schedule does not exist yet on the very first start; start directly.
-    const input = backup.schedules[0]?.input;
-    return client.start(backup, input ?? { source: process.cwd(), destination: '/tmp/chibitempo-backups', keep: 7 });
-  });
+  // Start a run directly rather than with `client.schedules.trigger()`: the
+  // worker upserts the schedule only once it runs, so the stored definition
+  // may still be missing or out of date at this point.
+  const handle = await client.start(backup, nightly);
   void handle.result().then(
     (result) => console.log('backup finished:', result),
     (err: unknown) => console.error('backup failed:', err),
