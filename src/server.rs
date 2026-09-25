@@ -1,4 +1,5 @@
-//! Process entry points: `serve` and `backup`.
+//! Process entry points: `serve`, `server start-dev`, `healthcheck`, `backup`
+//! and `restore`.
 
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -79,6 +80,12 @@ pub fn init_logging(format: LogFormat, explicit: Option<&str>) -> anyhow::Result
 
 /// Runs the server until SIGINT / SIGTERM.
 pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
+    serve_with(args, |_| {}).await
+}
+
+/// Runs the server until SIGINT / SIGTERM; `ready` is called with the
+/// address the server listens on once it accepts connections.
+pub async fn serve_with(args: ServeArgs, ready: impl FnOnce(SocketAddr)) -> anyhow::Result<()> {
     let http_cfg = args.http_config()?;
     check_exposure(
         args.listen,
@@ -96,8 +103,9 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let listener = TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
+    let local = listener.local_addr().unwrap_or(args.listen);
     info!(
-        listen = %args.listen,
+        listen = %local,
         db = %engine_cfg.db_path.display(),
         auth = http_cfg.auth_token.is_some(),
         version = env!("CARGO_PKG_VERSION"),
@@ -108,6 +116,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             "listening on a non-loopback address without an auth token (--insecure-no-auth); anyone who can reach this port controls the server"
         );
     }
+    ready(local);
 
     let shutdown_engine = engine.clone();
     let shutdown = async move {
@@ -139,6 +148,96 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     engine.shutdown().await;
     info!("shutdown complete");
     Ok(())
+}
+
+/// `chibitempo server start-dev`: a server for development on loopback with
+/// the dashboard, on a temporary database (deleted on exit) unless `--db` is
+/// given. Every other setting comes from `serve`'s defaults and `CHIBITEMPO_*`
+/// variables (so `CHIBITEMPO_AUTH_TOKEN` still enables authentication).
+pub fn start_dev(dev: &crate::cli::StartDevArgs) -> anyhow::Result<()> {
+    use clap::{Args as _, FromArgMatches as _};
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let (db, temp_dir) = match &dev.db {
+        Some(path) => (path.clone(), None),
+        None => {
+            let dir = std::env::temp_dir()
+                .join(format!("chibitempo-dev-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
+            (dir.join("dev.db"), Some(dir))
+        }
+    };
+    let mut argv = vec![
+        "serve".to_owned(),
+        "--listen".to_owned(),
+        SocketAddr::new(dev.ip, dev.port).to_string(),
+        "--db".to_owned(),
+        db.display().to_string(),
+        "--log".to_owned(),
+        dev.log.clone(),
+    ];
+    if dev.headless {
+        argv.push("--no-ui".to_owned());
+    }
+    let result = (|| {
+        let matches =
+            ServeArgs::augment_args(clap::Command::new("serve")).try_get_matches_from(argv)?;
+        let args = ServeArgs::from_arg_matches(&matches)?;
+        init_logging(args.log_format, args.log.as_deref())?;
+        let has_token = args.auth_token.is_some() || args.auth_token_file.is_some();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(args.threads as usize)
+            .thread_name("chibitempo")
+            .enable_all()
+            .build()?;
+        let db_note = if temp_dir.is_some() {
+            format!(
+                "{} (temporary, deleted on exit; keep data with --db)",
+                db.display()
+            )
+        } else {
+            db.display().to_string()
+        };
+        let headless = dev.headless;
+        runtime.block_on(serve_with(args, move |addr| {
+            print!("{}", dev_banner(addr, headless, &db_note, has_token));
+            let _ = std::io::stdout().flush();
+        }))
+    })();
+    if let Some(dir) = temp_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    result
+}
+
+/// What `server start-dev` prints once it listens.
+fn dev_banner(addr: SocketAddr, headless: bool, db: &str, has_token: bool) -> String {
+    let url = format!("http://{addr}");
+    let mut s = format!(
+        "chibitempo {} development server\n  API        {url}\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    if !headless {
+        s.push_str(&format!("  Dashboard  {url}/\n"));
+    }
+    s.push_str(&format!("  Database   {db}\n"));
+    s.push_str(&format!(
+        "  Auth       {}\n\n",
+        if has_token {
+            "token required (CHIBITEMPO_AUTH_TOKEN / CHIBITEMPO_AUTH_TOKEN_FILE)"
+        } else {
+            "none (loopback only)"
+        }
+    ));
+    if url != crate::cli::client::DEFAULT_URL {
+        s.push_str(&format!("  export CHIBITEMPO_URL={url}\n"));
+    }
+    s.push_str("  chibitempo run start -w hello -i '{\"name\":\"world\"}'\n");
+    s.push_str("  chibitempo guide\n\nPress Ctrl+C to stop.\n");
+    s
 }
 
 /// File descriptors kept free for the database files, the listener and the
