@@ -117,6 +117,42 @@ impl Server {
         run_cli(args, stdin, &all_env, &self.path("cli-config.json"))
     }
 
+    /// The CLI as a [`Command`] set up like [`Server::cli`], to spawn and
+    /// drive by hand.
+    pub fn cli_command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.args(args);
+        for k in CLEARED {
+            cmd.env_remove(k);
+        }
+        cmd.env("CHIBITEMPO_CONFIG_FILE", self.path("cli-config.json"))
+            .env("CHIBITEMPO_URL", &self.url);
+        if let Some(t) = &self.token {
+            cmd.env("CHIBITEMPO_AUTH_TOKEN", t);
+        }
+        cmd
+    }
+
+    /// Sends a request with a raw body; returns the status and the raw body
+    /// (numbers exactly as the server wrote them).
+    pub fn http_raw(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .build()
+            .into();
+        let url = format!("{}{path}", self.url);
+        let result = match method {
+            "GET" => agent.get(&url).call(),
+            "PUT" => agent.put(&url).content_type("application/json").send(body),
+            "POST" => agent.post(&url).content_type("application/json").send(body),
+            other => panic!("unsupported {other}"),
+        };
+        let mut resp = result.expect("request");
+        let status = resp.status().as_u16();
+        (status, resp.body_mut().read_to_string().expect("body"))
+    }
+
     // ----- a curl-like client and worker -------------------------------------
 
     /// Sends a request to the API; returns the status and the JSON body.
@@ -285,6 +321,70 @@ impl Drop for Server {
 pub struct Lease {
     pub run_id: String,
     pub lease_id: String,
+}
+
+/// A request a [`fake_server`] received.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    /// `GET /v1/runs?limit=50`
+    pub line: String,
+    /// The `Authorization` header, if any.
+    pub authorization: Option<String>,
+}
+
+/// An HTTP server on 127.0.0.1 that answers every request with
+/// `answer(request line)` (a raw HTTP response) and records what it got.
+pub fn fake_server(
+    answer: impl Fn(&str) -> String + Send + 'static,
+) -> (String, Arc<std::sync::Mutex<Vec<Seen>>>) {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let mut reader = BufReader::new(conn.try_clone().expect("clone"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let (mut len, mut authorization) = (0usize, None);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "content-length" => len = v.trim().parse().unwrap_or(0),
+                        "authorization" => authorization = Some(v.trim().to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = reader.read_exact(&mut body);
+            let line = line.trim().to_owned();
+            let response = answer(&line);
+            log.lock().expect("lock").push(Seen {
+                line,
+                authorization,
+            });
+            let _ = conn.write_all(response.as_bytes());
+        }
+    });
+    (url, seen)
+}
+
+/// A raw HTTP response with a JSON content type.
+pub fn http_answer(status: &str, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 /// What a CLI invocation produced.

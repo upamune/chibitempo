@@ -14,6 +14,21 @@ use crate::cli;
 use crate::engine::{DEFAULT_MAX_HISTORY_BYTES, EngineConfig, SyncMode};
 use crate::http::HttpConfig;
 
+/// The command line definition as `main` parses it: `--help` shows `[env:
+/// NAME=value]` only for variables that are set, `[env: NAME]` otherwise
+/// (clap would print `NAME=` for an unset variable, as if it were set to
+/// an empty value).
+pub fn command() -> clap::Command {
+    fn hide_unset(cmd: clap::Command) -> clap::Command {
+        cmd.mut_args(|a| match a.get_env() {
+            Some(var) if std::env::var_os(var).is_none() => a.hide_env_values(true),
+            _ => a,
+        })
+        .mut_subcommands(hide_unset)
+    }
+    hide_unset(<Cli as clap::CommandFactory>::command())
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "chibitempo",
@@ -257,6 +272,25 @@ mod tests {
     fn cli_parses() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+        command().debug_assert();
+    }
+
+    /// Unset variables are not shown as set to "" in help.
+    #[test]
+    fn help_shows_unset_variables_without_a_value() {
+        let mut cmd = command();
+        cmd.build();
+        let retry = cmd
+            .find_subcommand("run")
+            .and_then(|r| r.find_subcommand("retry"))
+            .expect("run retry");
+        let help = retry.clone().render_long_help().to_string();
+        for var in ["CHIBITEMPO_ENV", "CHIBITEMPO_AUTH_TOKEN_FILE"] {
+            if std::env::var_os(var).is_none() {
+                assert!(help.contains(&format!("[env: {var}]")), "{var}: {help}");
+                assert!(!help.contains(&format!("{var}=]")), "{var}: {help}");
+            }
+        }
     }
 
     #[test]

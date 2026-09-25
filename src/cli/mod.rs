@@ -19,6 +19,8 @@ pub mod input;
 pub mod ops;
 pub mod output;
 
+use std::ffi::OsString;
+use std::io::IsTerminal as _;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -32,7 +34,7 @@ pub use input::{parse_duration, parse_timestamp};
 use output::{ColorArg, Out, OutputArg, TimeFormat};
 
 use crate::config::Command;
-use client::{Client, DEFAULT_URL};
+use client::{Client, DEFAULT_URL, same_server};
 use error::{CliError, CliResult};
 
 /// The guide for agents (`chibitempo guide`).
@@ -52,7 +54,8 @@ const OUTPUT: &str = "Output options";
 /// `CHIBITEMPO_*` environment variables.
 #[derive(Debug, Clone, Args)]
 pub struct ConnOpts {
-    /// Server URL [default: http://127.0.0.1:7777].
+    /// Server URL [default: http://127.0.0.1:7777]. A token from --env or the
+    /// variables is sent to it only if it is that token's own URL.
     #[arg(long = "address", visible_alias = "url", value_name = "URL", env = "CHIBITEMPO_URL",
           global = true, help_heading = CONNECTION)]
     pub address: Option<String>,
@@ -212,6 +215,8 @@ pub enum RunSub {
     /// Wait for one or more runs to finish (one connection for all).
     Wait(WaitArgs),
     /// Cancel runs (and their child runs), by id or by filters with --yes.
+    /// Stops them at once, like Temporal's terminate.
+    #[command(alias = "terminate")]
     Cancel(CancelArgs),
     /// Resume failed or cancelled runs from their last completed step, by id
     /// or by filters with --yes.
@@ -245,7 +250,8 @@ pub struct StartArgs {
     #[arg(long, value_name = "PATH", conflicts_with = "input")]
     pub input_file: Option<PathBuf>,
     /// Start at most one run per key: the same command again returns the
-    /// existing run instead of starting another (safe to retry).
+    /// existing run instead of starting another (safe to retry). Plays the
+    /// part of Temporal's workflow id; the run id is assigned by the server.
     #[arg(long, visible_alias = "id", value_name = "KEY")]
     pub idempotency_key: Option<String>,
     /// Do not start before this delay has passed (e.g. 5m).
@@ -311,9 +317,10 @@ pub struct ShowArgs {
     /// Only events after this event id.
     #[arg(long, value_name = "N")]
     pub after: Option<i64>,
-    /// Print at most this many events.
-    #[arg(long, value_name = "N", conflicts_with = "follow")]
-    pub limit: Option<usize>,
+    /// Print at most this many events (1-10000; default: all, up to 10000).
+    #[arg(long, value_name = "N", conflicts_with = "follow",
+          value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -354,11 +361,14 @@ pub struct BatchArgs {
 
 #[derive(Debug, Args)]
 pub struct CancelArgs {
-    #[command(flatten)]
-    pub batch: BatchArgs,
-    /// Reason, stored in the run's error message.
+    /// Reason, stored in the run's error message (cancelling a cancelled
+    /// run changes nothing, its reason included).
     #[arg(long, value_name = "TEXT")]
     pub reason: Option<String>,
+    // After `reason`: the flattened filters set the help heading of the
+    // options that follow them.
+    #[command(flatten)]
+    pub batch: BatchArgs,
 }
 
 #[derive(Debug, Args)]
@@ -408,7 +418,8 @@ const SCHEDULE_EXAMPLES: &str = "\
 Examples:
   chibitempo schedule create nightly-backup --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
   chibitempo schedule update nightly-backup --cron '0 4 * * *'
-  chibitempo schedule toggle nightly-backup --pause --reason 'disk migration'
+  chibitempo schedule pause nightly-backup
+  chibitempo schedule unpause nightly-backup
   chibitempo schedule trigger nightly-backup";
 
 /// Manage cron schedules that start runs.
@@ -442,6 +453,12 @@ pub enum ScheduleSub {
     Delete(ScheduleIdArgs),
     /// Pause or unpause a schedule.
     Toggle(ToggleArgs),
+    /// Pause a schedule (the same as toggle --pause).
+    Pause(PauseArgs),
+    /// Unpause a schedule; occurrences missed while paused are not caught up
+    /// (the same as toggle --unpause).
+    #[command(alias = "resume")]
+    Unpause(ScheduleIdArgs),
     /// Start a run from the schedule now (ignores paused and overlap).
     Trigger(ScheduleIdArgs),
 }
@@ -450,6 +467,15 @@ pub enum ScheduleSub {
 pub struct ScheduleIdArgs {
     /// Schedule id.
     pub schedule_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct PauseArgs {
+    /// Schedule id.
+    pub schedule_id: String,
+    /// Why (shown in text output; the server does not store it).
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -477,7 +503,67 @@ pub struct ScheduleUpdateArgs {
     #[arg(short = 'w', long, value_name = "NAME")]
     pub workflow: Option<String>,
     #[command(flatten)]
-    pub opts: ScheduleOpts,
+    pub opts: ScheduleUpdateOpts,
+}
+
+/// The settings `schedule update` can change; each one not given keeps its
+/// current value.
+#[derive(Debug, Args)]
+pub struct ScheduleUpdateOpts {
+    /// New IANA time zone of the cron expression.
+    #[arg(long, visible_alias = "tz", value_name = "ZONE")]
+    pub timezone: Option<String>,
+    /// New queue of started runs.
+    #[arg(short = 'q', long, value_name = "NAME")]
+    pub queue: Option<String>,
+    /// New input of started runs: inline JSON, @file or - (null for none).
+    #[arg(short = 'i', long, value_name = "JSON")]
+    pub input: Option<String>,
+    /// Read the new input of started runs from this JSON file.
+    #[arg(long, value_name = "PATH", conflicts_with = "input")]
+    pub input_file: Option<PathBuf>,
+    /// New timeout of started runs; 0 for none.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub timeout: Option<Duration>,
+    /// New metadata of started runs: inline JSON, @file or -.
+    #[arg(long, value_name = "JSON")]
+    pub metadata: Option<String>,
+    /// New overlap policy: skip or allow.
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub overlap: Option<OverlapArg>,
+    /// New catch-up window.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub catchup_window: Option<Duration>,
+    /// Pause the schedule.
+    #[arg(long, conflicts_with = "unpaused")]
+    pub paused: bool,
+    /// Unpause the schedule (missed occurrences are not caught up).
+    #[arg(long)]
+    pub unpaused: bool,
+}
+
+impl ScheduleUpdateOpts {
+    /// The settings as [`ScheduleOpts`], and the paused state to set (None:
+    /// keep).
+    pub fn split(self) -> (ScheduleOpts, Option<bool>) {
+        let paused = match (self.paused, self.unpaused) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        };
+        let opts = ScheduleOpts {
+            timezone: self.timezone,
+            queue: self.queue,
+            input: self.input,
+            input_file: self.input_file,
+            timeout: self.timeout,
+            metadata: self.metadata,
+            overlap: self.overlap,
+            catchup_window: self.catchup_window,
+            paused: false,
+        };
+        (opts, paused)
+    }
 }
 
 /// Settings of a schedule besides cron and workflow.
@@ -509,7 +595,8 @@ pub struct ScheduleOpts {
     /// [default: 1d].
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     pub catchup_window: Option<Duration>,
-    /// Create the schedule paused (update: pause it).
+    /// Create the schedule paused (upsert: pause it; without, an existing
+    /// schedule keeps its state).
     #[arg(long)]
     pub paused: bool,
 }
@@ -534,7 +621,7 @@ pub struct ToggleArgs {
     /// Resume the schedule (missed occurrences are not caught up).
     #[arg(long)]
     pub unpause: bool,
-    /// Why (shown in the output; the server does not store it).
+    /// Why (shown in text output; the server does not store it).
     #[arg(long, value_name = "TEXT")]
     pub reason: Option<String>,
 }
@@ -600,7 +687,8 @@ pub struct StartDevArgs {
     pub log: String,
 }
 
-/// Send any request to the API (an escape hatch).
+/// Send any request to the API (an escape hatch). The response body is
+/// printed as the server sent it (JSON re-indented, numbers untouched).
 #[derive(Debug, Args)]
 #[command(after_help = "\
 Examples:
@@ -618,7 +706,7 @@ pub struct ApiArgs {
     /// Request body: inline JSON, @file or - (stdin).
     #[arg(short = 'd', long, value_name = "JSON")]
     pub data: Option<String>,
-    /// Print {status, body} instead of the body alone.
+    /// Print {status, content_type, body} instead of the body alone.
     #[arg(long)]
     pub include: bool,
     #[command(flatten)]
@@ -631,10 +719,12 @@ pub struct ApiArgs {
 #[derive(Debug, Args)]
 #[command(after_help = "\
 Examples:
-  chibitempo env set prod --url https://jobs.example.com --token-file /etc/chibitempo/token
+  chibitempo env set prod --url http://10.0.0.5:7777 --token-file /etc/chibitempo/token
   chibitempo run list --env prod
   CHIBITEMPO_ENV=prod chibitempo run list
 
+An environment's token is sent only to its own URL (not to another --address).
+https:// URLs need a build with --features tls (the release binaries have it).
 The file is $CHIBITEMPO_CONFIG_FILE, else $XDG_CONFIG_HOME/chibitempo/cli.json,
 else ~/.config/chibitempo/cli.json (mode 0600).")]
 pub struct EnvCommand {
@@ -732,47 +822,40 @@ pub struct CommandsArgs {
 // Dispatch
 // ---------------------------------------------------------------------------
 
-/// Runs a client command; returns the process exit code.
+/// Runs a client command; returns the process exit code. Output goes
+/// through [`output::write_stdout`]: when the reader of stdout goes away
+/// (`chibitempo run list | head`) the command stops quietly with exit 0.
 pub fn run(command: Command, matches: &ArgMatches) -> ExitCode {
-    // Like other Unix tools, stop quietly when the reader of stdout goes
-    // away (`chibitempo run list | head`), except in the MCP server which
-    // reports it.
-    #[cfg(unix)]
-    if !matches!(command, Command::Mcp(_)) {
-        // SAFETY: restoring the default disposition of SIGPIPE before any
-        // other thread exists.
-        unsafe {
-            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        }
-    }
     let leaf = leaf_matches(matches);
     let (out, result) = match command {
         Command::Run(cmd) => {
             let out = cmd.out.out();
-            let r = connect(&cmd.conn, leaf).and_then(|c| commands::run(&c, &out, cmd.command));
+            let r =
+                connected(&cmd.conn, leaf, &out).and_then(|c| commands::run(&c, &out, cmd.command));
             (out, r)
         }
         Command::Schedule(cmd) => {
             let out = cmd.out.out();
-            let r =
-                connect(&cmd.conn, leaf).and_then(|c| commands::schedule(&c, &out, cmd.command));
+            let r = connected(&cmd.conn, leaf, &out)
+                .and_then(|c| commands::schedule(&c, &out, cmd.command));
             (out, r)
         }
         Command::Worker(cmd) => {
             let out = cmd.out.out();
-            let r = connect(&cmd.conn, leaf).and_then(|c| match cmd.command {
+            let r = connected(&cmd.conn, leaf, &out).and_then(|c| match cmd.command {
                 WorkerSub::List => commands::worker_list(&c, &out),
             });
             (out, r)
         }
         Command::Server(ServerSub::Status(args)) => {
             let out = args.out.out();
-            let r = connect(&args.conn, leaf).and_then(|c| commands::server_status(&c, &out));
+            let r =
+                connected(&args.conn, leaf, &out).and_then(|c| commands::server_status(&c, &out));
             (out, r)
         }
         Command::Api(args) => {
             let out = args.out.out();
-            let r = connect(&args.conn, leaf).and_then(|c| commands::api(&c, &out, &args));
+            let r = connected(&args.conn, leaf, &out).and_then(|c| commands::api(&c, &out, &args));
             (out, r)
         }
         Command::Env(cmd) => {
@@ -782,11 +865,12 @@ pub fn run(command: Command, matches: &ArgMatches) -> ExitCode {
         }
         Command::Mcp(args) => {
             let out = Out::new(OutputArg::Text, TimeFormat::Raw, ColorArg::Never);
-            let r = connect(&args.conn, leaf).and_then(|c| crate::mcp::serve(c, args.read_only));
+            let r = connected(&args.conn, leaf, &out)
+                .and_then(|c| crate::mcp::serve(c, args.read_only));
             (out, r)
         }
         Command::Guide(args) => {
-            print!("{}", if args.skill { SKILL } else { GUIDE });
+            output::write_stdout(if args.skill { SKILL } else { GUIDE }, false);
             return ExitCode::SUCCESS;
         }
         Command::Commands(args) => {
@@ -827,14 +911,29 @@ fn from_command_line(m: &ArgMatches, id: &str) -> bool {
         && m.value_source(id) == Some(ValueSource::CommandLine)
 }
 
+/// [`connect`], then a warning on stderr if the token would travel in clear
+/// text to another host.
+fn connected(conn: &ConnOpts, m: &ArgMatches, out: &Out) -> CliResult<Client> {
+    let c = connect(conn, m)?;
+    if let Some(w) = c.plain_http_warning() {
+        out.note(format!("warning: {w}"));
+    }
+    Ok(c)
+}
+
 /// Resolves where to connect and with which token:
 /// 1. `--address` / `--token` / `--token-file` given on the command line;
 /// 2. else the environment named by `--env` / `CHIBITEMPO_ENV`, if any;
 /// 3. else `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`, `CHIBITEMPO_AUTH_TOKEN_FILE`;
 /// 4. else `http://127.0.0.1:7777` without a token.
+///
+/// A token that was not given on the command line belongs to a URL: that of
+/// its named environment, or `CHIBITEMPO_URL` (the default URL when unset)
+/// for the variables. With `--address` pointing at another server it is not
+/// sent, and a 401 says why ([`Client::with_token_note`]).
 pub fn connect(conn: &ConnOpts, m: &ArgMatches) -> CliResult<Client> {
     let named = match &conn.env {
-        Some(name) => Some(envconfig::lookup(name)?.0),
+        Some(name) => Some((name.as_str(), envconfig::lookup(name)?.0)),
         None => None,
     };
     let flag_url = from_command_line(m, "address");
@@ -847,100 +946,342 @@ pub fn connect(conn: &ConnOpts, m: &ArgMatches) -> CliResult<Client> {
     }
     let url = if flag_url {
         conn.address.clone()
-    } else if let Some(env) = &named {
+    } else if let Some((_, env)) = &named {
         env.url.clone()
     } else {
         conn.address.clone()
     }
     .unwrap_or_else(|| DEFAULT_URL.to_owned());
-    let token = if flag_token {
-        conn.token.clone()
-    } else if flag_token_file {
-        conn.token_file
+    if flag_token {
+        return Client::new(&url, conn.token.clone(), conn.command_timeout);
+    }
+    if flag_token_file {
+        let token = conn
+            .token_file
             .as_deref()
             .map(envconfig::read_token_file)
-            .transpose()?
-    } else if let Some(env) = &named {
-        match (&env.token, &env.token_file) {
-            (Some(t), _) => Some(t.clone()),
-            (None, Some(p)) => Some(envconfig::read_token_file(p)?),
-            (None, None) => None,
-        }
-    } else {
-        match (&conn.token, &conn.token_file) {
-            (Some(t), _) => Some(t.trim().to_owned()),
-            (None, Some(p)) => Some(envconfig::read_token_file(p)?),
-            (None, None) => None,
-        }
+            .transpose()?;
+        return Client::new(&url, token, conn.command_timeout);
+    }
+    // The configured token (a file is read only if the token is sent), where
+    // it came from and the URL it belongs to.
+    let (inline, file, source, home) = match &named {
+        Some((name, env)) => (
+            env.token.clone(),
+            env.token_file.as_deref(),
+            format!("the token of environment {name:?}"),
+            env.url.clone().unwrap_or_else(|| DEFAULT_URL.to_owned()),
+        ),
+        None => (
+            conn.token.as_deref().map(|t| t.trim().to_owned()),
+            conn.token_file.as_deref(),
+            format!(
+                "the token from {}",
+                if conn.token.is_some() {
+                    "CHIBITEMPO_AUTH_TOKEN"
+                } else {
+                    "CHIBITEMPO_AUTH_TOKEN_FILE"
+                }
+            ),
+            std::env::var("CHIBITEMPO_URL")
+                .ok()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_URL.to_owned()),
+        ),
+    };
+    let configured = inline.is_some() || file.is_some();
+    if flag_url && configured && !same_server(&url, &home) {
+        let note = format!(
+            "{source} is sent only to {home} (its own server), not to {url} given with \
+             --address; pass --token-file or --token for that server"
+        );
+        return Ok(Client::new(&url, None, conn.command_timeout)?.with_token_note(note));
+    }
+    let token = match (inline, file) {
+        (Some(t), _) => Some(t),
+        (None, Some(p)) => Some(envconfig::read_token_file(p)?),
+        (None, None) => None,
     };
     Client::new(&url, token, conn.command_timeout)
 }
 
-/// Names of the top-level commands that are client commands (their usage
-/// errors are reported as JSON when the output is JSON).
-pub const CLIENT_COMMANDS: &[&str] = &[
-    "run",
-    "runs",
-    "schedule",
-    "schedules",
-    "worker",
-    "workers",
-    "server",
-    "api",
+/// Client options that take a value (long names without the dashes);
+/// `-o` is the one short form.
+const CLIENT_VALUE_OPTIONS: &[&str] = &[
+    "address",
+    "url",
+    "token",
+    "token-file",
     "env",
-    "mcp",
-    "guide",
-    "commands",
+    "command-timeout",
+    "output",
+    "time-format",
+    "color",
 ];
 
-/// Reports a command line parse error of a client command as JSON when the
-/// output would be JSON (`-o json|jsonl`, `CHIBITEMPO_OUTPUT`, or `auto`
-/// with stdout not a terminal); `None` leaves it to clap.
-pub fn usage_error_json(args: &[String], err: &clap::Error) -> Option<String> {
-    use clap::error::ErrorKind;
-    if matches!(
-        err.kind(),
-        ErrorKind::DisplayHelp
-            | ErrorKind::DisplayVersion
-            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-    ) {
-        return None;
+/// Whether `arg` is a client option, and if so whether its value is the next
+/// argument (`-o json`, `--address URL`) rather than attached (`-ojson`,
+/// `--output=json`).
+fn client_option(arg: &str) -> Option<bool> {
+    if let Some(long) = arg.strip_prefix("--") {
+        let (name, attached) = match long.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (long, false),
+        };
+        return CLIENT_VALUE_OPTIONS.contains(&name).then_some(!attached);
     }
-    let first = args.iter().skip(1).find(|a| !a.starts_with('-'))?;
-    if !CLIENT_COMMANDS.contains(&first.as_str())
-        || first == "server" && !args.iter().any(|a| a == "status")
-    {
-        return None;
+    match arg.strip_prefix("-o") {
+        Some("") => Some(true),
+        Some(_) => Some(false),
+        None => None,
     }
-    let mut output = std::env::var("CHIBITEMPO_OUTPUT").ok();
-    let mut it = args.iter();
+}
+
+/// Moves client options written before the command noun (`chibitempo -o
+/// json run list`, `chibitempo --address URL --token-file F run list`) to
+/// just after it (after `server status`), where clap expects them. The
+/// server commands (`serve`, `backup`, `server start-dev`, ...) are left
+/// alone, so client options before them stay errors: `chibitempo --token x
+/// serve` must not start a server without authentication.
+pub fn normalize_args(args: Vec<OsString>) -> Vec<OsString> {
+    let word = |i: usize| args.get(i).and_then(|a| a.to_str());
+    let mut i = 1;
+    while let Some(a) = word(i) {
+        match client_option(a) {
+            Some(true) => i += 2,
+            Some(false) => i += 1,
+            None => break,
+        }
+    }
+    if i == 1 || i >= args.len() {
+        return args;
+    }
+    let after = match word(i).unwrap_or_default() {
+        "run" | "runs" | "schedule" | "schedules" | "worker" | "workers" | "api" | "env"
+        | "mcp" | "commands" => i + 1,
+        "server" if word(i + 1) == Some("status") => i + 2,
+        _ => return args,
+    };
+    let mut moved = Vec::with_capacity(args.len());
+    moved.push(args[0].clone());
+    moved.extend_from_slice(&args[i..after]);
+    moved.extend_from_slice(&args[1..i]);
+    moved.extend_from_slice(&args[after..]);
+    moved
+}
+
+/// Where a command line leads: the subcommands it names (`["run",
+/// "start"]`), the innermost command, and the words that are neither
+/// options, option values nor subcommands.
+fn walk<'a>(
+    root: &'a clap::Command,
+    args: &[String],
+) -> (Vec<String>, &'a clap::Command, Vec<String>) {
+    let takes_value = |cmd: &clap::Command, token: &str| -> bool {
+        if client_option(token) == Some(true) {
+            return true;
+        }
+        if token.contains('=') {
+            return false;
+        }
+        let arg = if let Some(long) = token.strip_prefix("--") {
+            cmd.get_arguments().find(|a| {
+                a.get_long() == Some(long)
+                    || a.get_all_aliases()
+                        .is_some_and(|aliases| aliases.contains(&long))
+            })
+        } else {
+            let mut shorts = token.trim_start_matches('-').chars();
+            match (shorts.next(), shorts.next()) {
+                (Some(c), None) => cmd.get_arguments().find(|a| a.get_short() == Some(c)),
+                _ => None,
+            }
+        };
+        arg.is_some_and(|a| a.get_action().takes_values())
+    };
+    let mut cmd = root;
+    let (mut path, mut words) = (Vec::new(), Vec::new());
+    let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
+        if a == "--" {
+            words.extend(it.cloned());
+            break;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            if takes_value(cmd, a) {
+                it.next();
+            }
+            continue;
+        }
+        if words.is_empty()
+            && let Some(sub) = cmd.find_subcommand(a)
+        {
+            cmd = sub;
+            path.push(sub.get_name().to_owned());
+            continue;
+        }
+        words.push(a.clone());
+    }
+    (path, cmd, words)
+}
+
+/// Whether errors of this command line are reported as JSON: `-o json|jsonl`
+/// (or `CHIBITEMPO_OUTPUT`), or `auto` (also an invalid format) with stdout
+/// not a terminal.
+fn errors_as_json(args: &[String]) -> bool {
+    let mut output = std::env::var("CHIBITEMPO_OUTPUT").ok();
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--" {
+            break;
+        }
         if a == "-o" || a == "--output" {
             output = it.next().cloned();
-        } else if let Some(v) = a.strip_prefix("--output=").or_else(|| a.strip_prefix("-o"))
-            && !v.is_empty()
+        } else if let Some(v) = a.strip_prefix("--output=") {
+            output = Some(v.to_owned());
+        } else if !a.starts_with("--")
+            && let Some(v) = a.strip_prefix("-o")
         {
             output = Some(v.trim_start_matches('=').to_owned());
         }
     }
-    use std::io::IsTerminal as _;
-    let json = match output.as_deref() {
+    match output.as_deref().map(str::trim) {
         Some("json" | "jsonl") => true,
-        Some("auto") | None => !std::io::stdout().is_terminal(),
-        _ => false,
-    };
-    if !json {
+        Some("text" | "none") => false,
+        _ => !std::io::stdout().is_terminal(),
+    }
+}
+
+/// Where to look for a mistyped top-level command.
+fn command_hint(word: &str) -> Option<String> {
+    let w = word.to_ascii_lowercase();
+    Some(match w.as_str() {
+        "status" | "stats" | "health" | "ping" | "info" => {
+            "the server's status and run counts: `chibitempo server status` (or `chibitempo api \
+             GET /v1/stats`)"
+                .to_owned()
+        }
+        "workflow" | "workflows" | "wf" | "job" | "jobs" | "execution" | "executions" => {
+            "an execution of a workflow is a run: `chibitempo run list`, `chibitempo run start \
+             -w <workflow>`"
+                .to_owned()
+        }
+        "start" | "execute" | "describe" | "get" | "list" | "ls" | "show" | "result" | "wait"
+        | "cancel" | "terminate" | "retry" | "delete" | "signal" | "steps" | "trace" | "count" => {
+            format!("did you mean `chibitempo run {w}`?")
+        }
+        "task-queue" | "queue" | "queues" | "poller" | "pollers" => {
+            "workers and the queues they poll: `chibitempo worker list`".to_owned()
+        }
+        "cron" | "crons" => "cron schedules: `chibitempo schedule list`".to_owned(),
+        "version" => "`chibitempo --version`".to_owned(),
+        "config" | "login" | "context" => {
+            "server URLs and tokens by name: `chibitempo env set <name> --url <url>`".to_owned()
+        }
+        _ => return None,
+    })
+}
+
+/// Reports a command line parse error. `Some(text)`: print it on stderr and
+/// exit 2. That is one JSON line (`{"error": {"code": "usage", ...}}`) when
+/// the output would be JSON, else clap's report with a usage line naming
+/// only what the command requires (clap's own counts options set through
+/// the environment, such as `--address <URL>`). `None` leaves the error to
+/// clap: help and version, `chibitempo` alone, and the server commands.
+pub fn usage_error(args: &[String], err: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if matches!(
+        err.kind(),
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+    ) || args.len() <= 1
+    {
         return None;
     }
-    let rendered = err.render().to_string();
-    let (message, rest) = match rendered.find("\nUsage:") {
-        Some(i) => rendered.split_at(i),
-        None => (rendered.as_str(), ""),
+    let mut root = <crate::config::Cli as clap::CommandFactory>::command();
+    root.build();
+    let (path, cmd, words) = walk(&root, args);
+    let server = match path.first().map(String::as_str) {
+        Some("serve" | "openapi" | "healthcheck" | "backup" | "restore") => true,
+        Some("server") => path.get(1).is_some_and(|p| p == "start-dev"),
+        _ => false,
     };
+    let json = errors_as_json(args);
+    let missing_command = err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand;
+    if server || (missing_command && !json) {
+        return None;
+    }
+    let name = std::iter::once("chibitempo")
+        .chain(path.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
     let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let message = squash(message.trim_start_matches("error:"));
-    let e = CliError::usage(message).with("hint", squash(rest));
-    Some(serde_json::to_string(&e.to_json()).expect("serialize JSON"))
+    // clap's report: the message, tips, its usage line, a pointer to --help.
+    let (mut message, mut tips) = (String::new(), Vec::new());
+    if missing_command {
+        let subs: Vec<&str> = cmd
+            .get_subcommands()
+            .map(|s| s.get_name())
+            .filter(|s| *s != "help")
+            .collect();
+        message = format!("`{name}` needs a command: {}", subs.join(", "));
+    } else {
+        let rendered = err.render().to_string();
+        for (i, section) in rendered.split("\n\n").enumerate() {
+            let s = section.trim();
+            if i == 0 {
+                message = squash(s.trim_start_matches("error:"));
+            } else if !s.is_empty()
+                && !s.starts_with("Usage:")
+                && !s.starts_with("For more information")
+            {
+                tips.extend(
+                    s.lines()
+                        .map(|l| squash(l.trim().trim_start_matches("tip:")))
+                        .filter(|l| !l.is_empty()),
+                );
+            }
+        }
+    }
+    // Better advice than clap's for the common slips.
+    if err.kind() == ErrorKind::InvalidSubcommand
+        && path.is_empty()
+        && let Some(ContextValue::String(word)) = err.get(ContextKind::InvalidSubcommand)
+        && let Some(hint) = command_hint(word)
+    {
+        tips.insert(0, hint);
+    }
+    if path == ["api"]
+        && err.kind() == ErrorKind::MissingRequiredArgument
+        && let [only] = words.as_slice()
+        && only.starts_with('/')
+    {
+        message = format!("METHOD missing: did you mean `chibitempo api GET {only}`?");
+    }
+    let usage = cmd.clone().render_usage().to_string();
+    let usage = squash(usage.trim_start_matches("Usage:"));
+    if json {
+        let mut hint = tips.clone();
+        hint.push(format!("usage: {usage}; see `{name} --help`"));
+        let e = CliError::usage(message).with("hint", hint.join("; "));
+        return Some(serde_json::to_string(&e.to_json()).expect("serialize JSON"));
+    }
+    let color = std::io::stderr().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let mut text = if color {
+        format!("\x1b[1;31merror:\x1b[0m {message}\n")
+    } else {
+        format!("error: {message}\n")
+    };
+    for tip in &tips {
+        text.push_str(&format!("\n  tip: {tip}"));
+    }
+    if !tips.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "\nUsage: {usage}\n\nFor more information, try '--help'."
+    ));
+    Some(text)
 }
 
 #[cfg(test)]
@@ -1073,37 +1414,274 @@ mod tests {
         }
     }
 
+    /// The report of a command line that does not parse (after
+    /// normalization, as `main` does it).
+    fn report(args: &[&str]) -> Option<String> {
+        let args = normalize_args(args.iter().map(OsString::from).collect());
+        let err = Cli::command()
+            .try_get_matches_from(&args)
+            .expect_err("invalid");
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        usage_error(&args, &err)
+    }
+
+    fn json_report(args: &[&str]) -> serde_json::Value {
+        let text = report(args).expect("reported");
+        assert!(!text.contains('\n'), "one line: {text}");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        v["error"].clone()
+    }
+
     #[test]
     fn usage_errors_become_json_when_asked() {
-        let args: Vec<String> = ["chibitempo", "run", "describe", "-o", "json"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let err = Cli::command()
-            .try_get_matches_from(&args)
-            .expect_err("missing id");
-        let json = usage_error_json(&args, &err).expect("json");
-        let v: serde_json::Value = serde_json::from_str(&json).expect("valid");
-        assert_eq!(v["error"]["code"], "usage");
+        let e = json_report(&["chibitempo", "run", "describe", "-o", "json"]);
+        assert_eq!(e["code"], "usage");
+        assert!(e["message"].as_str().unwrap().contains("RUN_ID"), "{e}");
+        let text = report(&["chibitempo", "run", "describe", "-o", "text"]).expect("text");
+        assert!(text.starts_with("error: "), "{text}");
+        assert!(text.contains("Usage: chibitempo run describe"), "{text}");
+        assert!(report(&["chibitempo", "serve", "--bogus", "-o", "json"]).is_none());
+        assert!(report(&["chibitempo", "-o", "json", "serve"]).is_none());
+        assert!(report(&["chibitempo", "--token", "x", "server", "start-dev"]).is_none());
+        assert!(report(&["chibitempo", "run", "--help"]).is_none());
+    }
+
+    /// Messages carry no clap boilerplate, hints are never empty, and the
+    /// usage line shows what the command requires (not options that were
+    /// merely set in the environment).
+    #[test]
+    fn usage_errors_are_clean() {
+        let e = json_report(&[
+            "chibitempo",
+            "run",
+            "start",
+            "-w",
+            "x",
+            "--delay",
+            "15",
+            "-o",
+            "json",
+        ]);
+        let message = e["message"].as_str().unwrap();
+        assert!(message.contains("has no unit"), "{e}");
+        assert!(!message.contains("For more information"), "{e}");
+        let hint = e["hint"].as_str().expect("a hint");
         assert!(
-            v["error"]["message"].as_str().unwrap().contains("RUN_ID"),
-            "{v}"
+            hint.contains("usage: chibitempo run start [OPTIONS] --workflow <NAME>"),
+            "{hint}"
         );
-        let args: Vec<String> = ["chibitempo", "run", "describe", "-o", "text"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let err = Cli::command()
-            .try_get_matches_from(&args)
-            .expect_err("missing id");
-        assert!(usage_error_json(&args, &err).is_none());
-        let args: Vec<String> = ["chibitempo", "serve", "--bogus"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let err = Cli::command()
-            .try_get_matches_from(&args)
-            .expect_err("bogus");
-        assert!(usage_error_json(&args, &err).is_none());
+        assert!(!hint.contains("--address"), "{hint}");
+        let e = json_report(&[
+            "chibitempo",
+            "run",
+            "start",
+            "-w",
+            "x",
+            "--delay",
+            "1m",
+            "--start-at",
+            "2030-01-01T00:00:00Z",
+            "--address",
+            "http://h:1",
+            "-o",
+            "json",
+        ]);
+        assert!(
+            e["message"]
+                .as_str()
+                .unwrap()
+                .contains("cannot be used with"),
+            "{e}"
+        );
+        assert!(!e["hint"].as_str().unwrap().contains("--address"), "{e}");
+        let e = json_report(&["chibitempo", "run", "list", "-o", "yaml", "-o", "json"]);
+        assert!(e["message"].as_str().unwrap().contains("yaml"), "{e}");
+    }
+
+    #[test]
+    fn top_level_mistakes_get_json_errors_and_advice() {
+        let e = json_report(&["chibitempo", "stats", "-o", "json"]);
+        assert!(e["message"].as_str().unwrap().contains("stats"), "{e}");
+        assert!(
+            e["hint"]
+                .as_str()
+                .unwrap()
+                .contains("chibitempo server status"),
+            "{e}"
+        );
+        let e = json_report(&["chibitempo", "workflow", "list", "-o", "jsonl"]);
+        assert!(
+            e["hint"].as_str().unwrap().contains("chibitempo run list"),
+            "{e}"
+        );
+        let e = json_report(&["chibitempo", "--bogus", "run", "list", "-o", "json"]);
+        assert!(e["message"].as_str().unwrap().contains("--bogus"), "{e}");
+        let e = json_report(&["chibitempo", "api", "/v1/stats", "-o", "json"]);
+        assert_eq!(
+            e["message"],
+            "METHOD missing: did you mean `chibitempo api GET /v1/stats`?"
+        );
+        let e = json_report(&["chibitempo", "run", "-o", "json"]);
+        assert!(
+            e["message"].as_str().unwrap().contains("start, execute"),
+            "{e}"
+        );
+        let e = json_report(&["chibitempo", "schedule", "pauze", "x", "-o", "json"]);
+        assert!(e["hint"].as_str().unwrap().contains("pause"), "{e}");
+        let text = report(&["chibitempo", "api", "/v1/stats", "-o", "text"]).expect("text");
+        assert!(
+            text.starts_with("error: METHOD missing: did you mean `chibitempo api GET /v1/stats`?"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn client_options_before_the_noun_are_moved_after_it() {
+        let norm = |args: &[&str]| -> Vec<String> {
+            normalize_args(args.iter().map(OsString::from).collect())
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            norm(&["chibitempo", "-o", "json", "run", "list"]),
+            ["chibitempo", "run", "-o", "json", "list"]
+        );
+        assert_eq!(
+            norm(&[
+                "chibitempo",
+                "--address",
+                "http://h:1",
+                "--token-file",
+                "/t",
+                "--output=json",
+                "-ojsonl",
+                "run",
+                "list",
+                "-w",
+                "x",
+            ]),
+            [
+                "chibitempo",
+                "run",
+                "--address",
+                "http://h:1",
+                "--token-file",
+                "/t",
+                "--output=json",
+                "-ojsonl",
+                "list",
+                "-w",
+                "x",
+            ]
+        );
+        assert_eq!(
+            norm(&["chibitempo", "--env", "prod", "server", "status"]),
+            ["chibitempo", "server", "status", "--env", "prod"]
+        );
+        // Left alone: server commands, unknown options, nothing to move.
+        for args in [
+            &["chibitempo", "--token", "x", "serve"][..],
+            &[
+                "chibitempo",
+                "--address",
+                "http://h:1",
+                "server",
+                "start-dev",
+            ][..],
+            &["chibitempo", "--bogus", "run", "list"][..],
+            &["chibitempo", "run", "list", "-o", "json"][..],
+            &["chibitempo", "-o"][..],
+            &["chibitempo", "-o", "run", "list"][..],
+        ] {
+            assert_eq!(norm(args), args, "{args:?}");
+        }
+        // The moved options parse as if written after the noun.
+        for args in [
+            &["chibitempo", "-o", "json", "run", "list"][..],
+            &["chibitempo", "--output=json", "run", "list"][..],
+            &["chibitempo", "-ojson", "--url", "http://h:1", "runs", "ls"][..],
+        ] {
+            let m = Cli::command()
+                .try_get_matches_from(normalize_args(args.iter().map(OsString::from).collect()))
+                .expect("parses");
+            let cli = Cli::from_arg_matches(&m).expect("matches");
+            let Command::Run(cmd) = cli.command else {
+                panic!("run")
+            };
+            assert_eq!(cmd.out.output, OutputArg::Json, "{args:?}");
+        }
+        // Still an error before a server command.
+        assert!(
+            Cli::command()
+                .try_get_matches_from(normalize_args(
+                    ["chibitempo", "--token", "x", "serve"]
+                        .iter()
+                        .map(OsString::from)
+                        .collect()
+                ))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn schedule_update_keeps_what_is_not_given() {
+        let (cli, _) = parse(&["chibitempo", "schedule", "update", "s", "--unpaused"]);
+        let Command::Schedule(cmd) = cli.command else {
+            panic!("schedule")
+        };
+        let ScheduleSub::Update(a) = cmd.command else {
+            panic!("update")
+        };
+        let (opts, paused) = a.opts.split();
+        assert_eq!(paused, Some(false));
+        assert!(opts.timezone.is_none() && opts.queue.is_none() && opts.overlap.is_none());
+        assert!(
+            Cli::command()
+                .try_get_matches_from([
+                    "chibitempo",
+                    "schedule",
+                    "update",
+                    "s",
+                    "--paused",
+                    "--unpaused"
+                ])
+                .is_err()
+        );
+        // Its help shows no creation defaults.
+        let mut root = Cli::command();
+        root.build();
+        let update = root
+            .find_subcommand("schedule")
+            .and_then(|s| s.find_subcommand("update"))
+            .expect("update");
+        let help = update.clone().render_help().to_string();
+        for option in ["--timezone", "--queue", "--overlap", "--catchup-window"] {
+            let line = help.lines().find(|l| l.contains(option)).expect(option);
+            assert!(!line.contains("default"), "{line}");
+        }
+        assert!(help.contains("--unpaused"), "{help}");
+    }
+
+    #[test]
+    fn cancel_reason_is_a_general_option() {
+        let mut root = Cli::command();
+        root.build();
+        let cancel = root
+            .find_subcommand("run")
+            .and_then(|s| s.find_subcommand("cancel"))
+            .expect("cancel");
+        let reason = cancel
+            .get_arguments()
+            .find(|a| a.get_id() == "reason")
+            .expect("reason");
+        assert_eq!(reason.get_help_heading(), None);
+        parse(&["chibitempo", "run", "terminate", "r1"]);
+        parse(&["chibitempo", "schedule", "pause", "s", "--reason", "why"]);
+        parse(&["chibitempo", "schedule", "resume", "s"]);
+        parse(&["chibitempo", "schedule", "unpause", "s"]);
     }
 }

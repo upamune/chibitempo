@@ -162,10 +162,10 @@ fn warn_if_readable_by_others(path: &Path) {
     if let Ok(meta) = std::fs::metadata(path)
         && meta.permissions().mode() & 0o077 != 0
     {
-        eprintln!(
+        super::output::write_stderr(&format!(
             "warning: {} holds a token but is readable by other users; run chmod 600 on it",
             path.display()
-        );
+        ));
     }
 }
 

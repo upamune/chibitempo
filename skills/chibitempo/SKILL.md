@@ -18,24 +18,35 @@ chibitempo worker list          # which workflows have workers (none: runs stay 
 
 Connection comes from `CHIBITEMPO_URL` (default `http://127.0.0.1:7777`) and
 `CHIBITEMPO_AUTH_TOKEN` / `CHIBITEMPO_AUTH_TOKEN_FILE`, or `--address`,
-`--token-file`, `--env <name>`. Never print or echo the token. With no server
-running, `chibitempo server start-dev` starts a throwaway one (it blocks; run it in
-the background).
+`--token-file`, `--env <name>`. A token is sent only to its own server: with
+`--address` to another one, pass `--token-file` too (a 401 `hint` says so). Never
+print or echo the token. With no server running, `chibitempo server start-dev`
+starts a throwaway one (it blocks; run it in the background).
 
 ## Rules
 
 * Output is JSON whenever stdout is not a terminal; errors are one JSON line on
-  stderr: `{"error":{"code","status","message",...}}`. Branch on the exit code:
-  0 ok, 1 run failed/cancelled, 2 bad arguments, 3 not found, 4 conflict,
-  5 auth, 6 server/connection, 124 wait timed out (the run keeps going).
+  stderr: `{"error":{"code","status","message","hint"?,...}}`; other stderr lines
+  starting with `note:` matter (no worker for the run, the run waits for another
+  signal name, an existing run returned for the idempotency key). Branch on the
+  exit code: 0 ok, 1 run failed/cancelled, 2 bad arguments, 3 not found,
+  4 conflict, 5 auth, 6 server/connection (code `response_unreadable`: it
+  happened, do not repeat), 124 wait timed out (the run keeps going).
 * Starting something that must not happen twice: always `--idempotency-key`.
 * Waiting: `run result --timeout`, `run wait ... --timeout` or `run execute`
-  (with `--command-timeout`), never a loop of `run describe`. Keep waits shorter
-  than your tool-call timeout and wait again on exit 124.
+  (with `--command-timeout`; `-o jsonl` to see events live), never a loop of
+  `run describe`. Keep waits shorter than your tool-call timeout and wait again
+  on exit 124.
 * Destructive: `run cancel`, `run delete`, `schedule delete`, and every batch
   operation (filters + `--yes`). Run batches with `--dry-run` first and confirm with
-  the user before `--yes` unless they asked for exactly that.
-* JSON arguments: inline, `@file` or `-` (stdin). Durations: `30s`, `5m`, `1h30m`.
+  the user before `--yes` unless they asked for exactly that. Signals cannot be
+  taken back: check the name the run waits for (`run describe`) before sending.
+* JSON arguments: inline, `@file` or `-` (stdin). Durations: numbers with `ms`,
+  `s`, `m`, `h`, `d` only (`30s`, `5m`, `1h30m`; `5M` is an error).
+* Input shape of a workflow: look at a recent run (`run list -w <name> --limit 1`,
+  then `run describe <id>`).
+* Exact big numbers: only `chibitempo api GET /v1/...` prints the server's JSON
+  unchanged; other commands round numbers beyond 64 bits.
 
 ## Common tasks
 
@@ -63,7 +74,7 @@ chibitempo run cancel --workflow import --status pending --dry-run   # then --ye
 # Schedules
 chibitempo schedule list
 chibitempo schedule create nightly --cron '0 3 * * *' --tz Asia/Tokyo -w nightly-backup
-chibitempo schedule toggle nightly --pause
+chibitempo schedule pause nightly                      # schedule unpause nightly
 chibitempo schedule trigger nightly
 ```
 

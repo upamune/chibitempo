@@ -9,14 +9,23 @@
 //!
 //! Errors always go to stderr: `{"error": {...}}` in the JSON formats, one
 //! line of text otherwise.
+//!
+//! Strings from the server (worker ids, error messages, anything a worker
+//! or its users chose) have their control characters escaped before text
+//! output ([`sanitize`], [`text`], [`error_text`], [`compact`],
+//! [`payload`]): an escape sequence could otherwise rewrite the terminal.
+//!
+//! Writing never panics: a reader that went away (`| head`) ends the command
+//! quietly with exit 0, other write errors with exit 6.
 
+use std::borrow::Cow;
 use std::io::{IsTerminal as _, Write as _};
 
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 use clap::ValueEnum;
 use serde_json::Value;
 
-use super::error::{CliError, truncate};
+use super::error::{CliError, Exit, truncate};
 
 /// `--output`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -130,16 +139,28 @@ impl Out {
         matches!(self.format, Format::Json | Format::Jsonl)
     }
 
+    /// Writes `s` and a newline to stdout, whatever the format (see
+    /// [`write_stdout`]).
+    pub fn println(&self, s: impl AsRef<str>) {
+        let s = s.as_ref();
+        let mut line = String::with_capacity(s.len() + 1);
+        line.push_str(s);
+        line.push('\n');
+        write_stdout(&line, self.is_json());
+    }
+
+    /// Writes `s` to stdout as it is, whatever the format.
+    pub fn print(&self, s: &str) {
+        write_stdout(s, self.is_json());
+    }
+
     /// Prints a JSON document (json: pretty, jsonl: one line).
     pub fn doc(&self, v: &Value) {
         match self.format {
             Format::Json => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(v).expect("serialize JSON")
-                )
+                self.println(serde_json::to_string_pretty(v).expect("serialize JSON"));
             }
-            Format::Jsonl => println!("{}", serde_json::to_string(v).expect("serialize JSON")),
+            Format::Jsonl => self.println(serde_json::to_string(v).expect("serialize JSON")),
             Format::Text | Format::None => {}
         }
     }
@@ -159,38 +180,53 @@ impl Out {
     /// Prints a line of text output.
     pub fn line(&self, s: impl AsRef<str>) {
         if self.is_text() {
-            println!("{}", s.as_ref());
+            self.println(s);
         }
     }
 
     /// Flushes stdout (for streams).
     pub fn flush(&self) {
-        let _ = std::io::stdout().flush();
+        if let Err(e) = std::io::stdout().flush() {
+            stdout_failed(e, self.is_json());
+        }
     }
 
     /// An informational note on stderr (not in `none` mode).
     pub fn note(&self, s: impl AsRef<str>) {
         if self.format != Format::None {
-            let text = s.as_ref();
+            let text = sanitize(s.as_ref(), true);
             if self.err_color {
-                eprintln!("\x1b[2m{text}\x1b[0m");
+                write_stderr(&format!("\x1b[2m{text}\x1b[0m"));
             } else {
-                eprintln!("{text}");
+                write_stderr(&text);
             }
         }
     }
 
-    /// Prints an error to stderr.
+    /// A value for a machine on stderr (not in `none` mode): one compact
+    /// JSON line, e.g. `{"next_cursor": ...}` after a `jsonl` list.
+    pub fn note_json(&self, v: &Value) {
+        if self.format != Format::None {
+            write_stderr(&serde_json::to_string(v).expect("serialize JSON"));
+        }
+    }
+
+    /// Prints an error to stderr; in text mode its `hint`, if any, on a
+    /// second line.
     pub fn error(&self, e: &CliError) {
         if self.is_json() {
-            eprintln!(
-                "{}",
-                serde_json::to_string(&e.to_json()).expect("serialize JSON")
-            );
-        } else if self.err_color {
-            eprintln!("\x1b[1;31merror:\x1b[0m {}", e.to_text());
+            write_stderr(&serde_json::to_string(&e.to_json()).expect("serialize JSON"));
+            return;
+        }
+        let raw = e.to_text();
+        let text = sanitize(&raw, true);
+        if self.err_color {
+            write_stderr(&format!("\x1b[1;31merror:\x1b[0m {text}"));
         } else {
-            eprintln!("error: {}", e.to_text());
+            write_stderr(&format!("error: {text}"));
+        }
+        if let Some(hint) = e.details.get("hint").and_then(Value::as_str) {
+            write_stderr(&format!("hint: {}", sanitize(hint, true)));
         }
     }
 
@@ -240,23 +276,19 @@ impl Out {
         }
     }
 
-    /// A timestamp field (`null` → `-`) as `--time-format` asks.
+    /// A timestamp field (`null` → `-`) as `--time-format` asks (`iso`
+    /// keeps the milliseconds, which order events within a second).
     pub fn time(&self, v: &Value) -> String {
         let Some(s) = v.as_str() else {
             return "-".to_owned();
         };
-        match self.time {
-            TimeFormat::Raw => s.to_owned(),
-            TimeFormat::Iso => match DateTime::parse_from_rfc3339(s) {
-                Ok(t) => t
-                    .with_timezone(&Local)
-                    .to_rfc3339_opts(SecondsFormat::Secs, true),
-                Err(_) => s.to_owned(),
-            },
-            TimeFormat::Relative => match DateTime::parse_from_rfc3339(s) {
-                Ok(t) => relative(t.with_timezone(&Utc), self.now),
-                Err(_) => s.to_owned(),
-            },
+        let parsed = DateTime::parse_from_rfc3339(s);
+        match (self.time, parsed) {
+            (TimeFormat::Iso, Ok(t)) => t
+                .with_timezone(&Local)
+                .to_rfc3339_opts(SecondsFormat::Millis, true),
+            (TimeFormat::Relative, Ok(t)) => relative(t.with_timezone(&Utc), self.now),
+            _ => sanitize(s, false).into_owned(),
         }
     }
 
@@ -303,9 +335,9 @@ impl Out {
             }
             line.trim_end().to_owned()
         };
-        println!("{}", render(headers.iter().map(|h| self.bold(h)).collect()));
+        self.println(render(headers.iter().map(|h| self.bold(h)).collect()));
         for row in rows {
-            println!("{}", render(row.clone()));
+            self.println(render(row.clone()));
         }
     }
 
@@ -323,12 +355,145 @@ impl Out {
             let pad = " ".repeat(width - label.chars().count() + 2);
             let mut lines = value.lines();
             let first = lines.next().unwrap_or_default();
-            println!("{}{pad}{first}", self.bold(label));
+            self.println(format!("{}{pad}{first}", self.bold(label)));
             for more in lines {
-                println!("{}{more}", " ".repeat(width + 2));
+                self.println(format!("{}{more}", " ".repeat(width + 2)));
             }
         }
     }
+}
+
+/// Writes to stdout without panicking: a reader that went away (EPIPE, as
+/// in `chibitempo run list | head -1`) ends the command quietly with exit 0;
+/// another failure (a full disk) with an error on stderr and exit 6.
+pub fn write_stdout(s: &str, json_errors: bool) {
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_all(s.as_bytes()) {
+        drop(out);
+        stdout_failed(e, json_errors);
+    }
+}
+
+fn stdout_failed(e: std::io::Error, json_errors: bool) -> ! {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    let err = CliError::transport("io", format!("writing to standard output: {e}"));
+    if json_errors {
+        write_stderr(&serde_json::to_string(&err.to_json()).expect("serialize JSON"));
+    } else {
+        write_stderr(&format!("error: {}", err.to_text()));
+    }
+    std::process::exit(i32::from(Exit::Server.code()));
+}
+
+/// Writes a line to stderr, ignoring failures (there is nowhere left to
+/// report them).
+pub fn write_stderr(line: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(line.as_bytes());
+    let _ = err.write_all(b"\n");
+}
+
+/// Escapes control characters (C0, DEL, C1) in a string from the server as
+/// `\u{1b}`, so that it cannot move the cursor, recolor or retitle the
+/// terminal; with `multiline`, newlines and tabs stay.
+pub fn sanitize(s: &str, multiline: bool) -> Cow<'_, str> {
+    let bad = |c: char| c.is_control() && !(multiline && matches!(c, '\n' | '\t'));
+    if !s.chars().any(bad) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        if bad(c) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// JSON text from serde_json with DEL and C1 characters escaped too
+/// (serde_json escapes only C0); the JSON means the same.
+pub fn json_text(s: String) -> String {
+    let bad = |c: char| c == '\u{7f}' || ('\u{80}'..='\u{9f}').contains(&c);
+    if !s.chars().any(bad) {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        if bad(c) {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Re-indents valid JSON text without parsing its values, so that numbers
+/// come out exactly as the server wrote them: `pretty` like serde_json's
+/// pretty printer (two spaces), else compact (no insignificant whitespace).
+pub fn reindent(raw: &str, pretty: bool) -> String {
+    let mut out = String::with_capacity(raw.len() + raw.len() / 4);
+    let mut depth = 0usize;
+    let newline = |out: &mut String, depth: usize| {
+        if pretty {
+            out.push('\n');
+            for _ in 0..depth {
+                out.push_str("  ");
+            }
+        }
+    };
+    let mut chars = raw.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => {
+                let mut end = raw.len();
+                let mut escaped = false;
+                for (j, d) in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                    } else if d == '\\' {
+                        escaped = true;
+                    } else if d == '"' {
+                        end = j + 1;
+                        break;
+                    }
+                }
+                out.push_str(&raw[i..end]);
+            }
+            '{' | '[' => {
+                while chars.next_if(|(_, d)| d.is_ascii_whitespace()).is_some() {}
+                out.push(c);
+                if chars.next_if(|(_, d)| matches!(d, '}' | ']')).is_some() {
+                    out.push(if c == '{' { '}' } else { ']' });
+                } else {
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(',');
+                newline(&mut out, depth);
+            }
+            ':' => {
+                out.push(':');
+                if pretty {
+                    out.push(' ');
+                }
+            }
+            c if c.is_ascii_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Visible width of a string with ANSI color codes.
@@ -400,22 +565,30 @@ pub fn span_ms(from: &Value, to: &Value) -> Option<i64> {
 
 /// A JSON value on one line, cut to `max` characters.
 pub fn compact(v: &Value, max: usize) -> String {
-    truncate(&serde_json::to_string(v).expect("serialize JSON"), max)
+    truncate(
+        &json_text(serde_json::to_string(v).expect("serialize JSON")),
+        max,
+    )
 }
 
 /// A JSON value for a card: compact when short, pretty otherwise.
 pub fn payload(v: &Value) -> String {
-    let line = serde_json::to_string(v).expect("serialize JSON");
+    let line = json_text(serde_json::to_string(v).expect("serialize JSON"));
     if line.chars().count() <= 100 {
         line
     } else {
-        serde_json::to_string_pretty(v).expect("serialize JSON")
+        pretty(v)
     }
 }
 
-/// `name: message` of an `ErrorInfo`, or `-`.
+/// A JSON value pretty-printed for text output.
+pub fn pretty(v: &Value) -> String {
+    json_text(serde_json::to_string_pretty(v).expect("serialize JSON"))
+}
+
+/// `name: message` of an `ErrorInfo` on one line, or `-`.
 pub fn error_text(v: &Value) -> String {
-    match (
+    let text = match (
         v.get("name").and_then(Value::as_str),
         v.get("message").and_then(Value::as_str),
     ) {
@@ -423,12 +596,13 @@ pub fn error_text(v: &Value) -> String {
         (Some(n), None) => n.to_owned(),
         (None, Some(m)) => m.to_owned(),
         _ => "-".to_owned(),
-    }
+    };
+    sanitize(&text, false).into_owned()
 }
 
-/// A string field or `-`.
-pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or("-")
+/// A string field on one line, or `-`.
+pub fn text<'a>(v: &'a Value, key: &str) -> Cow<'a, str> {
+    sanitize(v.get(key).and_then(Value::as_str).unwrap_or("-"), false)
 }
 
 #[cfg(test)]
@@ -503,8 +677,11 @@ mod tests {
         out.time = TimeFormat::Raw;
         assert_eq!(out.time(&v), "2026-09-25T11:55:00.000Z");
         out.time = TimeFormat::Iso;
-        let iso = out.time(&v);
-        assert!(DateTime::parse_from_rfc3339(&iso).is_ok(), "{iso}");
+        let iso = out.time(&Value::from("2026-09-25T11:55:00.250Z"));
+        let back = DateTime::parse_from_rfc3339(&iso).expect(&iso);
+        assert_eq!(back.timestamp_subsec_millis(), 250, "{iso}");
+        assert!(iso.contains(".250"), "milliseconds are kept: {iso}");
+        assert_eq!(out.time(&Value::from("soon\x1b[2J")), "soon\\u{1b}[2J");
         out.time = TimeFormat::Relative;
         let origin = DateTime::parse_from_rfc3339("2026-09-25T11:54:58.750Z")
             .unwrap()
@@ -536,5 +713,61 @@ mod tests {
             "E: m"
         );
         assert_eq!(error_text(&Value::Null), "-");
+    }
+
+    /// Escape sequences from the server reach no terminal: ESC, BEL, CR,
+    /// DEL and C1 (U+009B is CSI) are shown escaped in text output.
+    #[test]
+    fn control_characters_from_the_server_are_escaped() {
+        let evil = "evil\x1b]0;PWNED\x07\x1b[31mRED\r\u{7f}\u{9b}2J";
+        assert_eq!(
+            sanitize(evil, false),
+            "evil\\u{1b}]0;PWNED\\u{7}\\u{1b}[31mRED\\u{d}\\u{7f}\\u{9b}2J"
+        );
+        assert!(matches!(sanitize("plain text", false), Cow::Borrowed(_)));
+        assert_eq!(sanitize("a\nb\tc", true), "a\nb\tc");
+        assert_eq!(sanitize("a\nb\tc", false), "a\\u{a}b\\u{9}c");
+        let v = serde_json::json!({
+            "worker_id": evil,
+            "error": {"name": "Error", "message": "boom\x1b[2J\nline 2"},
+        });
+        for shown in [
+            text(&v, "worker_id").into_owned(),
+            error_text(&v["error"]),
+            compact(&v, 500),
+            payload(&v),
+            pretty(&v),
+        ] {
+            assert!(
+                !shown.chars().any(|c| c.is_control() && c != '\n'),
+                "{shown:?}"
+            );
+        }
+        // JSON stays JSON with the same meaning.
+        let back: Value = serde_json::from_str(&compact(&v, 500)).expect("json");
+        assert_eq!(back, v);
+        let mut out = Out::plain(Format::Text);
+        out.time = TimeFormat::Raw;
+        assert_eq!(out.time(&Value::from("\u{9b}6n")), "\\u{9b}6n");
+    }
+
+    #[test]
+    fn reindenting_keeps_numbers_verbatim() {
+        let raw = r#" {"a" : [1, 2.50, 12345678901234567890123, 1e400],"s":"x, \"y\": [z]","e":{ },"f":[ ],"n":null,"o":{"k":true}} "#;
+        let pretty = reindent(raw, true);
+        let expected = "{\n  \"a\": [\n    1,\n    2.50,\n    12345678901234567890123,\n    1e400\n  ],\n  \"s\": \"x, \\\"y\\\": [z]\",\n  \"e\": {},\n  \"f\": [],\n  \"n\": null,\n  \"o\": {\n    \"k\": true\n  }\n}";
+        assert_eq!(pretty, expected);
+        assert_eq!(
+            reindent(raw, false),
+            r#"{"a":[1,2.50,12345678901234567890123,1e400],"s":"x, \"y\": [z]","e":{},"f":[],"n":null,"o":{"k":true}}"#
+        );
+        // The same layout as serde_json's pretty printer.
+        let v = serde_json::json!({"a": [1, {"b": []}], "c": {}, "d": "é\\\""});
+        let compact = serde_json::to_string(&v).unwrap();
+        assert_eq!(
+            reindent(&compact, true),
+            serde_json::to_string_pretty(&v).unwrap()
+        );
+        assert_eq!(reindent("42", true), "42");
     }
 }

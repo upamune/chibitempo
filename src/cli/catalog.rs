@@ -189,8 +189,8 @@ pub fn catalog() -> Value {
         "commands": commands,
         "shared_options": shared,
         "value_types": {
-            "duration": "e.g. 500ms, 30s, 5m, 1h30m, 2d; 0 for none where allowed; a bare number is an error",
-            "json": "inline JSON, @path to read a file, or - to read standard input",
+            "duration": "whole numbers with the units ms, s, m, h, d (lower case), compound allowed: 500ms, 30s, 5m, 1h30m, 2d; 0 for none where allowed; a bare number or any other unit is an error",
+            "json": "inline JSON, @path to read a file, or - to read standard input; numbers must fit a 64-bit float and nesting is limited to 120 levels",
             "timestamp": "RFC 3339, e.g. 2026-09-25T09:00:00Z",
             "integer": "a whole number",
             "enum": "one of possible_values",
@@ -200,10 +200,10 @@ pub fn catalog() -> Value {
             "auto": "text on a terminal, json otherwise (the default)",
             "text": "tables and cards for people",
             "json": "the API's JSON or a documented wrapper, pretty-printed",
-            "jsonl": "one compact JSON value per line: list items, stream events, else one document",
+            "jsonl": "one compact JSON value per line: list items, stream events, else one document; where to continue a list as one JSON line on stderr ({\"next_cursor\"} / {\"next_after\"})",
             "none": "nothing on stdout; use the exit code",
         },
-        "errors": "on stderr; in json/jsonl: {\"error\": {\"code\", \"status\", \"message\", ...}}",
+        "errors": "on stderr; in json/jsonl (and auto with stdout not a terminal, usage errors included): one line {\"error\": {\"code\", \"status\", \"message\", \"hint\"?, ...}}; notes are other stderr lines starting with note: or warning:",
         "exit_codes": Exit::TABLE
             .iter()
             .map(|(e, meaning)| json!({ "code": e.code(), "meaning": meaning }))
@@ -324,6 +324,8 @@ mod tests {
             "chibitempo schedule list",
             "chibitempo schedule delete",
             "chibitempo schedule toggle",
+            "chibitempo schedule pause",
+            "chibitempo schedule unpause",
             "chibitempo schedule trigger",
             "chibitempo worker list",
             "chibitempo server status",

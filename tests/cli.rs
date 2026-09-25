@@ -1605,3 +1605,775 @@ fn start_dev_serves_on_a_temporary_database() {
     assert!(status.success(), "{status:?}");
     assert!(!std::path::Path::new(&db).exists(), "{db} was kept");
 }
+
+// ---------------------------------------------------------------------------
+// Regressions: options, errors, waits, output safety
+// ---------------------------------------------------------------------------
+
+/// Client options before the noun work (they are moved after it); before a
+/// server command they stay an error. Top-level mistakes are one JSON line
+/// with advice when stdout is not a terminal.
+#[test]
+fn options_before_the_noun_and_top_level_usage_errors() {
+    let s = Server::start();
+    s.start_run("greet");
+    let v = s.cli(&["-o", "json", "run", "list"]).ok().json();
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    let out = s.cli(&["-o", "jsonl", "--address", &s.url, "run", "list"]);
+    assert_eq!(out.ok().jsonl().len(), 1);
+    let out = s.cli(&["--output=text", "--color=never", "runs", "ls"]);
+    assert!(out.ok().stdout.starts_with("RUN ID"), "{}", out.stdout);
+    let out = s.cli(&["-otext", "server", "status"]);
+    assert!(out.ok().stdout.contains("Server"), "{}", out.stdout);
+    let out = s.cli(&["--token", "x", "serve"]);
+    out.code(2);
+    assert!(out.stderr.contains("--token"), "{}", out.stderr);
+
+    for (args, needle) in [
+        (&["stats"][..], "chibitempo server status"),
+        (&["status"][..], "chibitempo server status"),
+        (&["run", "list", "-o", "yaml"][..], "possible values"),
+        (&["--bogus", "run", "list"][..], "--bogus"),
+        (&["api", "/v1/stats"][..], "chibitempo api GET /v1/stats"),
+        (&["run"][..], "start, execute"),
+        (&["schedule", "resum", "x"][..], "resume"),
+        (
+            &["run", "start", "-w", "x", "--delay", "15"][..],
+            "ms, s, m, h, d",
+        ),
+        (
+            &["run", "start", "-w", "x", "--delay", "5M"][..],
+            "ms, s, m, h or d",
+        ),
+        (&["run", "start", "-i", "{}"][..], "--workflow"),
+    ] {
+        let out = s.cli(args);
+        out.code(2);
+        assert_eq!(out.stderr.lines().count(), 1, "{args:?}: {}", out.stderr);
+        let e = out.error();
+        assert_eq!(e["code"], "usage", "{args:?}");
+        let message = e["message"].as_str().unwrap();
+        let hint = e["hint"].as_str().expect("a hint");
+        assert!(!hint.is_empty(), "{e}");
+        assert!(
+            format!("{message} {hint}").contains(needle),
+            "{args:?}: {e}"
+        );
+        assert!(!message.contains("For more information"), "{e}");
+        // CHIBITEMPO_URL is set, which is no reason to show --address.
+        assert!(!hint.contains("--address"), "{args:?}: {e}");
+    }
+    let out = s.cli(&["run", "start", "-i", "{}", "-o", "text"]);
+    out.code(2);
+    assert!(
+        out.stderr
+            .contains("Usage: chibitempo run start [OPTIONS] --workflow <NAME>"),
+        "{}",
+        out.stderr
+    );
+    assert!(!out.stderr.contains("--address <URL>"), "{}", out.stderr);
+    // Help shows unset variables without a value.
+    let help = s.cli(&["run", "retry", "--help"]);
+    let help = &help.ok().stdout;
+    assert!(help.contains("[env: CHIBITEMPO_ENV]"), "{help}");
+    assert!(!help.contains("CHIBITEMPO_ENV=]"), "{help}");
+    assert!(
+        help.contains(&format!("[env: CHIBITEMPO_URL={}]", s.url)),
+        "{help}"
+    );
+}
+
+/// Arguments the client could not read back are refused before anything
+/// is sent, and so are durations with units other than ms, s, m, h, d.
+#[test]
+fn arguments_are_checked_before_sending() {
+    let s = Server::start();
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["run", "start", "-w", "x", "-i", r#"{"x":1e400}"#],
+            "64-bit float",
+        ),
+        (
+            vec!["run", "start", "-w", "x", "--metadata", &deep],
+            "nested 200 levels",
+        ),
+        (
+            vec![
+                "api",
+                "POST",
+                "/v1/runs",
+                "-d",
+                r#"{"workflow":"x","input":-1e999}"#,
+            ],
+            "64-bit float",
+        ),
+        (
+            vec!["run", "start", "-w", "x", "--timeout", "1y"],
+            "ms, s, m, h or d",
+        ),
+        (
+            vec!["run", "start", "-w", "x", "--delay", "1.5h"],
+            "ms, s, m, h or d",
+        ),
+        (
+            vec!["run", "list", "--command-timeout", "99999999999999999999d"],
+            "too large",
+        ),
+        (vec!["run", "show", "r1", "--limit", "0"], "--limit"),
+    ];
+    for (args, needle) in &cases {
+        let out = s.cli(args);
+        out.code(2);
+        let e = out.error();
+        assert_eq!(e["code"], "usage", "{args:?}");
+        assert!(
+            e["message"].as_str().unwrap().contains(needle),
+            "{args:?}: {e}"
+        );
+    }
+    assert_eq!(s.cli(&["run", "count"]).ok().json()["total"], 0);
+}
+
+/// `schedule update` sends the stored input and metadata back byte for
+/// byte; `api` prints bodies without touching their numbers.
+#[test]
+fn payloads_survive_update_and_api_verbatim() {
+    let s = Server::start();
+    let input = r#"{"account":12345678901234567890123,"ratio":0.1000000000000000055511151231257827,"n":18446744073709551616}"#;
+    let meta = r#"{"trace":99999999999999999999}"#;
+    s.cli(&[
+        "schedule",
+        "create",
+        "big",
+        "--cron",
+        "0 3 * * *",
+        "-w",
+        "greet",
+        "-i",
+        input,
+        "--metadata",
+        meta,
+    ])
+    .ok();
+    s.cli(&["schedule", "update", "big", "--cron", "0 4 * * *"])
+        .ok();
+    let (status, raw) = s.http_raw("GET", "/v1/schedules/big", "");
+    assert_eq!(status, 200);
+    assert!(raw.contains(&format!(r#""input":{input}"#)), "{raw}");
+    assert!(raw.contains(&format!(r#""metadata":{meta}"#)), "{raw}");
+    assert!(raw.contains(r#""cron":"0 4 * * *""#), "{raw}");
+    // --paused / --unpaused on update; everything else is kept.
+    let paused = s
+        .cli(&["schedule", "update", "big", "--paused"])
+        .ok()
+        .json();
+    assert_eq!(paused["paused"], true);
+    let active = s
+        .cli(&["schedule", "update", "big", "--unpaused"])
+        .ok()
+        .json();
+    assert_eq!(active["paused"], false);
+    let (_, raw) = s.http_raw("GET", "/v1/schedules/big", "");
+    assert!(raw.contains(&format!(r#""input":{input}"#)), "{raw}");
+    for format in ["json", "jsonl", "text"] {
+        let out = s.cli(&["api", "GET", "/v1/schedules/big", "-o", format]);
+        let stdout = &out.ok().stdout;
+        for number in [
+            "12345678901234567890123",
+            "0.1000000000000000055511151231257827",
+            "18446744073709551616",
+            "99999999999999999999",
+        ] {
+            assert!(stdout.contains(number), "{format}: {stdout}");
+        }
+    }
+    assert_eq!(
+        s.cli(&["api", "GET", "/v1/schedules/big", "-o", "jsonl"])
+            .stdout
+            .lines()
+            .count(),
+        1
+    );
+    let out = s.cli(&["api", "GET", "/v1/schedules/big", "--include"]);
+    let wrapped = &out.ok().stdout;
+    assert!(wrapped.contains("\"status\": 200"), "{wrapped}");
+    assert!(wrapped.contains("12345678901234567890123"), "{wrapped}");
+}
+
+/// A redirect is an error naming its target (exit 6), never a success.
+#[test]
+fn redirects_are_errors() {
+    use cli_support::{fake_server, http_answer};
+    let (url, seen) = fake_server(|_| {
+        http_answer(
+            "308 Permanent Redirect",
+            "location: https://jobs.example.com/v1/runs/abc\r\n",
+            "",
+        )
+    });
+    let config = std::env::temp_dir().join("chibitempo-cli-test-redirect.json");
+    for args in [
+        &["run", "delete", "abc"][..],
+        &["run", "list"][..],
+        &["run", "start", "-w", "x"][..],
+        &["run", "result", "abc", "--timeout", "2s"][..],
+        &["schedule", "delete", "s1"][..],
+        &["schedule", "create", "s1", "--cron", "@daily", "-w", "x"][..],
+        &["api", "DELETE", "/v1/runs/abc"][..],
+    ] {
+        let out = run_cli(args, None, &[("CHIBITEMPO_URL", &url)], &config);
+        out.code(6);
+        let e = out.error();
+        assert_eq!(
+            (e["code"].as_str(), e["status"].as_i64()),
+            (Some("redirect"), Some(308)),
+            "{args:?}: {e}"
+        );
+        assert!(
+            e["message"]
+                .as_str()
+                .unwrap()
+                .contains("https://jobs.example.com"),
+            "{e}"
+        );
+        assert_eq!(out.stdout, "", "{args:?}");
+    }
+    let out = run_cli(
+        &["run", "delete", "abc"],
+        None,
+        &[("CHIBITEMPO_URL", &url)],
+        &config,
+    );
+    assert!(
+        out.error()["message"]
+            .as_str()
+            .unwrap()
+            .contains("use https://jobs.example.com as --address"),
+        "{:?}",
+        out.error()
+    );
+    assert!(seen.lock().unwrap().len() >= 7);
+}
+
+/// A token belongs to the URL it was configured with: `--address` to
+/// another server does not take it along unless given on the command line.
+#[test]
+fn tokens_stay_with_their_server() {
+    use cli_support::{fake_server, http_answer};
+    let empty = || http_answer("200 OK", "", r#"{"items":[],"next_cursor":null}"#);
+    let (a, a_seen) = fake_server(move |_| empty());
+    let (b, b_seen) = fake_server(move |_| empty());
+    let dir = tempfile::tempdir().expect("dir");
+    let config = dir.path().join("cli.json");
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, "FILETOKEN\n").expect("write");
+    let tf = token_file.to_str().unwrap();
+    run_cli(
+        &["env", "set", "prod", "--url", &a, "--token", "PRODTOKEN"],
+        None,
+        &[],
+        &config,
+    )
+    .ok();
+    let auth = |seen: &std::sync::Mutex<Vec<cli_support::Seen>>| {
+        seen.lock()
+            .unwrap()
+            .last()
+            .expect("a request")
+            .authorization
+            .clone()
+    };
+    // Not sent to another server...
+    for (args, env) in [
+        (
+            &["run", "list", "--env", "prod", "--address", &b][..],
+            &[][..],
+        ),
+        (
+            &["run", "list", "--address", &b][..],
+            &[("CHIBITEMPO_ENV", "prod")][..],
+        ),
+        (
+            &["run", "list", "--address", &b][..],
+            &[
+                ("CHIBITEMPO_URL", a.as_str()),
+                ("CHIBITEMPO_AUTH_TOKEN", "EXPORTED"),
+            ][..],
+        ),
+        (
+            &["run", "list", "--address", &b][..],
+            &[("CHIBITEMPO_AUTH_TOKEN", "EXPORTED")][..],
+        ),
+        (
+            &["api", "GET", "/v1/runs", "--address", &b][..],
+            &[
+                ("CHIBITEMPO_URL", a.as_str()),
+                ("CHIBITEMPO_AUTH_TOKEN_FILE", tf),
+            ][..],
+        ),
+        // A withheld token's file is not even read.
+        (
+            &["run", "list", "--address", &b][..],
+            &[("CHIBITEMPO_AUTH_TOKEN_FILE", "/nonexistent/token")][..],
+        ),
+    ] {
+        run_cli(args, None, env, &config).ok();
+        assert_eq!(auth(&b_seen), None, "{args:?} {env:?}");
+    }
+    // ...unless given on the command line.
+    run_cli(
+        &["run", "list", "--address", &b, "--token", "FLAG"],
+        None,
+        &[],
+        &config,
+    )
+    .ok();
+    assert_eq!(auth(&b_seen).as_deref(), Some("Bearer FLAG"));
+    run_cli(
+        &[
+            "run",
+            "list",
+            "--env",
+            "prod",
+            "--address",
+            &b,
+            "--token-file",
+            tf,
+        ],
+        None,
+        &[],
+        &config,
+    )
+    .ok();
+    assert_eq!(auth(&b_seen).as_deref(), Some("Bearer FILETOKEN"));
+    // The token's own server, however spelled, gets it.
+    run_cli(&["run", "list", "--env", "prod"], None, &[], &config).ok();
+    assert_eq!(auth(&a_seen).as_deref(), Some("Bearer PRODTOKEN"));
+    run_cli(
+        &[
+            "run",
+            "list",
+            "--env",
+            "prod",
+            "--address",
+            &format!("{a}/"),
+        ],
+        None,
+        &[],
+        &config,
+    )
+    .ok();
+    assert_eq!(auth(&a_seen).as_deref(), Some("Bearer PRODTOKEN"));
+    let exported = [
+        ("CHIBITEMPO_URL", a.as_str()),
+        ("CHIBITEMPO_AUTH_TOKEN", "EXPORTED"),
+    ];
+    run_cli(&["run", "list"], None, &exported, &config).ok();
+    assert_eq!(auth(&a_seen).as_deref(), Some("Bearer EXPORTED"));
+    run_cli(&["run", "list", "--address", &a], None, &exported, &config).ok();
+    assert_eq!(auth(&a_seen).as_deref(), Some("Bearer EXPORTED"));
+
+    // A 401 from a server the token was withheld from says why.
+    let s = Server::start_with(Some(TOKEN));
+    run_cli(
+        &["env", "set", "local", "--url", &s.url, "--token", TOKEN],
+        None,
+        &[],
+        &config,
+    )
+    .ok();
+    let other_spelling = s.url.replace("127.0.0.1", "localhost");
+    let out = run_cli(
+        &[
+            "run",
+            "list",
+            "--env",
+            "local",
+            "--address",
+            &other_spelling,
+        ],
+        None,
+        &[],
+        &config,
+    );
+    out.code(5);
+    let hint = out.error()["hint"].as_str().expect("hint").to_owned();
+    assert!(
+        hint.contains("environment \"local\"") && hint.contains("--token-file"),
+        "{hint}"
+    );
+    let out = run_cli(
+        &["run", "list", "--address", &other_spelling, "-o", "text"],
+        None,
+        &[
+            ("CHIBITEMPO_URL", s.url.as_str()),
+            ("CHIBITEMPO_AUTH_TOKEN", TOKEN),
+        ],
+        &config,
+    );
+    out.code(5);
+    assert!(
+        out.stderr
+            .contains("hint: the token from CHIBITEMPO_AUTH_TOKEN"),
+        "{}",
+        out.stderr
+    );
+    assert!(!out.stderr.contains(TOKEN), "{}", out.stderr);
+}
+
+/// A token sent in clear text to a host that is not loopback is warned
+/// about, once, on stderr.
+#[test]
+fn plain_http_tokens_are_warned_about() {
+    let config = std::env::temp_dir().join("chibitempo-cli-test-plain.json");
+    let out = run_cli(
+        &[
+            "server",
+            "status",
+            "--address",
+            "http://192.0.2.1:9",
+            "--token",
+            "x",
+            "--command-timeout",
+            "300ms",
+        ],
+        None,
+        &[],
+        &config,
+    );
+    assert_eq!(
+        out.stderr.matches("unencrypted").count(),
+        1,
+        "{}",
+        out.stderr
+    );
+    let out = run_cli(
+        &[
+            "run",
+            "list",
+            "--address",
+            "http://127.0.0.1:1",
+            "--token",
+            "x",
+        ],
+        None,
+        &[],
+        &config,
+    );
+    assert!(!out.stderr.contains("unencrypted"), "{}", out.stderr);
+}
+
+/// Escape sequences in server strings (error messages, worker ids) are
+/// shown escaped in text output, never sent to the terminal.
+#[test]
+fn control_characters_do_not_reach_the_terminal() {
+    let s = Server::start();
+    let evil = "boom\u{1b}]0;PWNED\u{7}\u{1b}[2J\u{9b}31m";
+    let id = s.start_run("escdemo");
+    let l = s.lease("escdemo");
+    s.fail_step(&l, "work", evil);
+    s.fail(&l, evil);
+    let (status, _) = s.http(
+        "POST",
+        "/v1/worker/poll",
+        Some(json!({
+            "worker_id": format!("w{evil}"), "workflows": [{ "name": "other" }], "wait_ms": 0,
+        })),
+    );
+    let mut commands = vec![
+        vec!["run", "describe", &id, "-o", "text"],
+        vec!["run", "list", "-o", "text"],
+        vec!["run", "result", &id, "-o", "text"],
+        vec!["run", "show", &id, "-o", "text"],
+        vec!["run", "steps", &id, "-o", "text"],
+        vec!["run", "wait", &id, "-o", "text"],
+        vec!["run", "trace", &id, "-o", "text"],
+    ];
+    if status == 200 {
+        commands.push(vec!["worker", "list", "-o", "text"]);
+    }
+    for args in &commands {
+        let out = s.cli(args);
+        for c in ['\u{1b}', '\u{7}', '\u{9b}'] {
+            assert!(
+                !out.stdout.contains(c) && !out.stderr.contains(c),
+                "{args:?}: {out:?}"
+            );
+        }
+        if args[1] != "trace" {
+            assert!(
+                out.stdout.contains("\\u{1b}") || out.stderr.contains("\\u{1b}"),
+                "{args:?}: {out:?}"
+            );
+        }
+    }
+}
+
+/// A reader that goes away ends the command quietly with exit 0; other
+/// write errors are reported with exit 6, never a panic.
+#[test]
+fn closed_stdout_ends_quietly() {
+    use std::io::BufRead as _;
+    use std::process::Stdio;
+    let s = Server::start();
+    for _ in 0..400 {
+        s.start_run("bulk");
+    }
+    for format in ["jsonl", "text", "json"] {
+        let mut child = s
+            .cli_command(&["run", "list", "--all", "-o", format])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut first = String::new();
+        std::io::BufReader::new(stdout)
+            .read_line(&mut first)
+            .expect("first line");
+        assert!(!first.is_empty());
+        let out = child.wait_with_output().expect("wait");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{format}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{format}: {stderr}");
+    }
+    if std::path::Path::new("/dev/full").exists() {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("/dev/full");
+        let out = s
+            .cli_command(&["run", "list", "-o", "json"])
+            .stdout(full)
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(6), "{stderr}");
+        assert!(!stderr.contains("panicked"), "{stderr}");
+        let e: Value = serde_json::from_str(stderr.lines().last().unwrap()).expect("JSON error");
+        assert_eq!(e["error"]["code"], "io");
+    }
+}
+
+/// A pending run that no worker serves is pointed out: after start, in
+/// describe and list, and when a wait for it ends.
+#[test]
+fn pending_runs_without_a_worker_are_flagged() {
+    let s = Server::start();
+    let note = r#"no worker has polled queue "gpu" for workflow "transcode" recently"#;
+    let out = s.cli(&["run", "start", "-w", "transcode", "-q", "gpu"]);
+    let id = out.ok().json()["run"]["id"].as_str().unwrap().to_owned();
+    assert!(out.stderr.contains(note), "{}", out.stderr);
+    let text = s.cli(&["run", "describe", &id, "-o", "text"]);
+    assert!(
+        text.ok().stdout.contains(note) && text.stdout.contains("for a worker"),
+        "{}",
+        text.stdout
+    );
+    let out = s.cli(&["run", "describe", &id]);
+    assert_eq!(out.ok().json()["id"], id.as_str());
+    assert!(out.stderr.contains(note), "{}", out.stderr);
+    let list = s.cli(&["run", "list", "-o", "text"]);
+    assert!(list.ok().stdout.contains("no worker"), "{}", list.stdout);
+    for args in [
+        &["run", "result", &id, "--timeout", "300ms"][..],
+        &["run", "wait", &id, "--timeout", "300ms"][..],
+    ] {
+        let out = s.cli(args);
+        out.code(124);
+        assert_eq!(out.error()["code"], "wait_timeout");
+        assert!(out.stderr.contains(note), "{args:?}: {}", out.stderr);
+        assert!(
+            !out.error()["message"]
+                .as_str()
+                .unwrap()
+                .contains("keep running")
+        );
+    }
+    // Only --command-timeout: command_timeout, with the run ids.
+    let out = s.cli(&["run", "result", &id, "--command-timeout", "500ms"]);
+    out.code(124);
+    assert_eq!(out.error()["code"], "command_timeout");
+    assert_eq!(out.error()["run_ids"], json!([id]));
+    assert!(out.stderr.contains(note), "{}", out.stderr);
+    let out = s.cli(&[
+        "run",
+        "execute",
+        "-w",
+        "transcode",
+        "-q",
+        "gpu",
+        "--command-timeout",
+        "1s",
+    ]);
+    out.code(124);
+    assert_eq!(out.error()["code"], "command_timeout");
+    assert!(out.error()["run_id"].is_string(), "{:?}", out.error());
+    assert!(out.stderr.contains(note), "{}", out.stderr);
+    // With a worker for it: no note.
+    s.post(
+        "/v1/worker/poll",
+        json!({ "worker_id": "w1", "queue": "gpu", "workflows": [{ "name": "resize" }], "wait_ms": 0 }),
+    );
+    let out = s.cli(&["run", "start", "-w", "resize", "-q", "gpu"]);
+    assert!(!out.ok().stderr.contains("no worker"), "{}", out.stderr);
+}
+
+/// Signals sent under a name the run is not waiting for, reused
+/// idempotency keys with other input, and what a suspended run waits for.
+#[test]
+fn signals_keys_and_waits_are_explained() {
+    let s = Server::start();
+    let id = s.start_run("approval");
+    let l = s.lease("approval");
+    s.wait_signal(&l, "gate", "decision");
+    s.suspend(&l);
+    let text = s.cli(&["run", "describe", &id, "-o", "text"]);
+    assert!(
+        text.ok().stdout.contains("Waiting for") && text.stdout.contains("signal \"decision\""),
+        "{}",
+        text.stdout
+    );
+    let out = s.cli(&["run", "signal", &id, "--name", "decison"]);
+    assert!(out.ok().json()["delivered_to_step"].is_null());
+    assert!(
+        out.stderr
+            .contains(r#"is waiting for signal "decision", not "decison""#),
+        "{}",
+        out.stderr
+    );
+    let out = s.cli(&["run", "signal", &id, "--name", "decision"]);
+    assert_eq!(out.ok().json()["delivered_to_step"], "gate");
+    assert_eq!(out.stderr, "");
+
+    let start = |input: &str, format: &str| {
+        s.cli(&[
+            "run",
+            "start",
+            "-w",
+            "greet",
+            "-i",
+            input,
+            "--idempotency-key",
+            "greet:Ada",
+            "-o",
+            format,
+        ])
+    };
+    start(r#"{"name":"Ada"}"#, "json").ok();
+    let out = start(r#"{"name":"Bob"}"#, "json");
+    assert_eq!(out.ok().json()["created"], false);
+    assert!(out.stderr.contains("another input"), "{}", out.stderr);
+    // The same input written differently: no such note. Text mode: the note
+    // is on stderr, the card on stdout.
+    let out = start(r#"{ "name": "Ada" }"#, "text");
+    assert!(!out.ok().stderr.contains("another input"), "{}", out.stderr);
+    assert!(out.stderr.contains("existing run"), "{}", out.stderr);
+    assert!(out.stdout.starts_with("Existing run"), "{}", out.stdout);
+    assert!(!out.stdout.contains("idempotency"), "{}", out.stdout);
+}
+
+/// Finished runs, paging in jsonl, trace JSON, ISO times, batch reports,
+/// schedule pause / unpause.
+#[test]
+fn output_details() {
+    let s = Server::start();
+    // A run cancelled while sleeping: its open step is abandoned.
+    let id = s.start_run("napper");
+    let l = s.lease("napper");
+    s.post(
+        &format!("/v1/runs/{id}/steps/sleep"),
+        json!({ "lease_id": l.lease_id, "key": "nap", "duration_ms": 3_600_000 }),
+    );
+    s.suspend(&l);
+    s.cli(&["run", "cancel", &id]).ok();
+    let steps = s.cli(&["run", "steps", &id, "-o", "text"]);
+    assert!(
+        steps.ok().stdout.contains("abandoned") && steps.stdout.contains("run cancelled"),
+        "{}",
+        steps.stdout
+    );
+    assert!(!steps.stdout.contains("until in"), "{}", steps.stdout);
+    assert_eq!(
+        s.cli(&["run", "steps", &id]).ok().json()["items"][0]["status"],
+        "waiting",
+        "JSON unchanged"
+    );
+    // trace JSON: no truncated member unless cut.
+    let tree = s.cli(&["run", "trace", &id]).ok().json();
+    assert!(tree.get("truncated").is_none(), "{tree}");
+    // ISO times keep milliseconds.
+    let show = s.cli(&["run", "show", &id, "-o", "text", "--time-format", "iso"]);
+    let first = show
+        .ok()
+        .stdout
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        first
+            .split_whitespace()
+            .next()
+            .is_some_and(|t| t.len() > 20 && t.contains('.')),
+        "{first}"
+    );
+    // jsonl paging: the cursor as one JSON line on stderr.
+    s.start_run("more");
+    s.start_run("more");
+    let out = s.cli(&["run", "list", "--limit", "1", "-o", "jsonl"]);
+    assert_eq!(out.ok().jsonl().len(), 1);
+    let cursor: Value = serde_json::from_str(out.stderr.trim()).expect("JSON line");
+    assert!(cursor["next_cursor"].is_string(), "{cursor}");
+    let out = s.cli(&["run", "show", &id, "--limit", "1", "-o", "jsonl"]);
+    let after: Value = serde_json::from_str(out.ok().stderr.trim()).expect("JSON line");
+    assert!(after["next_after"].is_i64(), "{after}");
+    // Batch reports: dry runs say ok; several ids show their workflow.
+    let a = s.start_run("stale");
+    let b = s.start_run("stale");
+    let report = s.cli(&["run", "cancel", &a, &b, "--dry-run"]).ok().json();
+    assert_eq!(report["results"][0]["ok"], true, "{report}");
+    let out = s.cli(&["run", "cancel", &a, &b, "-o", "text"]);
+    assert_eq!(
+        out.ok().stdout.matches("stale").count(),
+        2,
+        "{}",
+        out.stdout
+    );
+    // `run terminate` is cancel.
+    let c = s.start_run("stale");
+    assert_eq!(
+        s.cli(&["run", "terminate", &c]).ok().json()["status"],
+        "cancelled"
+    );
+    // schedule pause / unpause / resume.
+    s.cli(&[
+        "schedule", "create", "nightly", "--cron", "@daily", "-w", "x",
+    ])
+    .ok();
+    assert_eq!(
+        s.cli(&["schedule", "pause", "nightly"]).ok().json()["paused"],
+        true
+    );
+    assert_eq!(
+        s.cli(&["schedule", "unpause", "nightly"]).ok().json()["paused"],
+        false
+    );
+    s.cli(&["schedule", "pause", "nightly", "--reason", "migration"])
+        .ok();
+    let out = s.cli(&["schedule", "resume", "nightly", "-o", "text"]);
+    assert!(
+        out.ok().stdout.contains("Unpaused schedule"),
+        "{}",
+        out.stdout
+    );
+    // --reason of run cancel is not a batch option.
+    let help = s.cli(&["run", "cancel", "--help"]);
+    let help = &help.ok().stdout;
+    let batch = help.find("Batch selection").expect("heading");
+    let reason = help.find("--reason").expect("--reason");
+    assert!(reason < batch, "{help}");
+}

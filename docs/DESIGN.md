@@ -1236,15 +1236,19 @@ Temporal workflow id becomes a server-assigned run id plus an idempotency
 key, and filter flags replace the query language.
 
 * **Command tree.** `run start | execute | describe (get) | list (ls) |
-  count | show (events) | result | wait | cancel | retry | delete | signal |
-  steps | trace`; `schedule create | update | upsert | describe (get) | list
-  | delete | toggle | trigger`; `worker list`; `server status | start-dev`;
-  `api <METHOD> <PATH>`; `env list | get | set | delete`; `mcp`; `guide`;
-  `commands`. The nouns also answer to their plurals (`runs`, `schedules`,
-  `workers`). Connection and output options are global within each noun
-  (`run list -o json` and `run -o json list`) and never accepted by `serve`
-  or the maintenance commands, so `serve --token` cannot silently start a
-  server without authentication.
+  count | show (events) | result | wait | cancel (terminate) | retry | delete
+  | signal | steps | trace`; `schedule create | update | upsert | describe
+  (get) | list | delete | toggle | pause | unpause (resume) | trigger`;
+  `worker list`; `server status | start-dev`; `api <METHOD> <PATH>`; `env
+  list | get | set | delete`; `mcp`; `guide`; `commands`. The nouns also
+  answer to their plurals (`runs`, `schedules`, `workers`). Connection and
+  output options are global within each noun (`run list -o json` and `run -o
+  json list`); written before a client noun (`chibitempo -o json run list`,
+  also `--output=json`, `-ojson`, `--address URL`), `main` moves them to just
+  after it (after `server status`) before clap parses. They are never
+  accepted by `serve`, `server start-dev` or the maintenance commands, and
+  are not moved there, so `chibitempo --token x serve` stays an error and
+  cannot silently start a server without authentication.
 * **Layers.** `cli::ops` has one function per API operation that returns the
   server's JSON (`serde_json::Value`; the model types stay Serialize-only),
   or a documented wrapper where the API answers 204 or several calls are
@@ -1252,7 +1256,15 @@ key, and filter flags replace the query language.
   following, batches and rendering) and by the MCP tools. Request bodies
   carry user JSON (`input`, `metadata`, payloads) as `RawValue`s, validated
   locally and sent as the user wrote them. serde_json's `preserve_order`
-  keeps the API's key order in printed JSON.
+  keeps the API's key order in printed JSON. Responses are read into
+  `Value`s without `arbitrary_precision` (a crate-wide feature the server
+  does not want), so numbers beyond 64 bits come out rounded; the
+  exceptions are lossless: `api` prints the body's text, only re-indented,
+  and `schedule update` reads `input` / `metadata` as `RawValue`s and sends
+  them back byte for byte. JSON arguments are validated with the limits of
+  that parser, so that anything sent can be read back: numbers must fit an
+  f64 and nesting is limited to 120 levels (responses embed arguments up to
+  four levels below serde_json's 127); others are refused with exit 2.
 * **HTTP client.** ureq 3, blocking, default features off: plain HTTP adds
   about 0.3 MB to the binary. The `tls` cargo feature adds HTTPS (rustls,
   ring, Mozilla roots via webpki-roots; about 1.4 MB more, which is why it
@@ -1267,20 +1279,47 @@ key, and filter flags replace the query language.
   requests that are safe to repeat (GET, PUT, `POST /v1/runs/wait`, cancel,
   pause / resume, start and signal with an idempotency key) on connection
   errors, timeouts, 408, 429, 502, 503 and 504; other writes only when the
-  connection was refused (the request cannot have arrived).
+  connection was refused (the request cannot have arrived). A long-poll
+  (`Client::long_poll`) rebuilds its body for every attempt with the time
+  left then, and never backs off past its own deadline or
+  `--command-timeout`: it then answers "nothing in time" and the wait ends
+  as a timeout (exit 124), not as a transport error. Only 2xx answers are
+  successes; redirects are not followed (the token would go along) but
+  reported as `redirect` (exit 6) with the `Location` and the base URL to
+  use as `--address`. Answers are read up to 64 MiB (`response_too_large`
+  beyond): the server's largest, a run's steps, are bounded by the 32 MiB
+  step history, and parsing costs a multiple of the size in memory. A
+  write whose 2xx answer cannot be parsed happened anyway: it is reported
+  as `response_unreadable` with the created id if one can be found, and a
+  message not to repeat it. Copies of a client share the agent: the MCP
+  server derives one per tool call with its own deadline
+  (`Client::with_deadline`) and cancel flag (`Client::with_cancel`: requests,
+  back-offs and waits check it and fail with `cancelled`; long-polls are cut
+  into slices of at most 5 s so that cancelling takes effect within that).
 * **Connection.** `--address` (`--url`), `--token`, `--token-file` given on
   the command line win; else the named environment of `--env` /
-  `CHIBITEMPO_ENV`, which replaces the variables as a unit (so a token
-  exported for one server is never sent to another); else
+  `CHIBITEMPO_ENV`, which replaces the variables as a unit; else
   `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`, `CHIBITEMPO_AUTH_TOKEN_FILE`
-  (the SDK's variables); else `http://127.0.0.1:7777` without a token.
-  Named environments live in `CHIBITEMPO_CONFIG_FILE`, else
+  (the SDK's variables); else `http://127.0.0.1:7777` without a token. A
+  token not given on the command line belongs to a server: a named
+  environment's to its URL, the variables' to `CHIBITEMPO_URL` (the default
+  URL when that is unset). When `--address` names another server (compared
+  after normalization, scheme and host case-insensitively), that token is
+  not sent (not even read from its file); a 401 then carries a `hint` that
+  says whose token was withheld and to pass `--token-file` / `--token`, or
+  to set `CHIBITEMPO_URL` instead. So a token is never sent to a server it
+  was not configured for, while `CHIBITEMPO_URL=... CHIBITEMPO_AUTH_TOKEN=...
+  chibitempo run list` and explicit flags work as before. Named
+  environments live in `CHIBITEMPO_CONFIG_FILE`, else
   `$XDG_CONFIG_HOME/chibitempo/cli.json`, else `~/.config/chibitempo/cli.json`
   (`{"environments": {name: {url, token_file, token}}}`), written
   atomically with mode 0600 in a 0700 directory; a token is stored only when
   given explicitly to `env set --token`. The token is sent only to the base
   URL (no redirects are followed) and appears in no output, error or
-  `Debug`; URLs with credentials are refused.
+  `Debug`; URLs with credentials are refused. Sending a token over `http://`
+  to a host that is not a loopback address or `localhost` prints one
+  `warning:` line on stderr (TLS stays opt-in: `--features tls`, which the
+  release tarball is built with).
 * **Output.** `-o auto | text | json | jsonl | none` (`auto`: text on a
   terminal, JSON otherwise). JSON is the API's body or a wrapper:
   `{run, created, dashboard_url}` (start, trigger), `{runs, missing,
@@ -1289,29 +1328,54 @@ key, and filter flags replace the query language.
   `{total, counts, workflow?, workflows?}` (count), the status probe; `run
   result` prints the run's output value itself. Lists are `{items,
   next_cursor}`; `--limit` pages through 500-run pages, `--all` goes up to
-  10000 runs. `jsonl` prints list items and stream events one per line.
-  Text uses aligned tables and key/value cards with `--time-format relative
-  | iso | raw` and `--color auto | always | never` (`NO_COLOR`), and links
-  runs to the dashboard (`<base>/#/runs/<id>`). Results go to stdout, notes
-  and errors to stderr. A closed stdout ends the command like SIGPIPE does.
+  10000 runs. `jsonl` prints list items and stream events one per line, and
+  where to continue as one JSON line on stderr (`{"next_cursor"}`,
+  `{"next_after"}`). Text uses aligned tables and key/value cards with
+  `--time-format relative | iso | raw` (`iso` keeps milliseconds) and
+  `--color auto | always | never` (`NO_COLOR`), and links runs to the
+  dashboard (`<base>/#/runs/<id>`). Strings from the server are rendered
+  with control characters (C0, DEL, C1) escaped as `\u{1b}`: worker ids and
+  error messages are chosen by workers and their users, and an escape
+  sequence could retitle, clear or rewrite the operator's terminal (JSON
+  output is escaped by serde_json; the text renderings of JSON escape DEL
+  and C1 too). Text output also explains: what a suspended run waits for
+  (from its steps), that a pending run has no worker, and steps left open
+  by a finished run as `abandoned`. Results go to stdout, notes (`note:`,
+  `warning:`) and errors to stderr: no worker serves a started, described or
+  awaited pending run (`ops::no_worker_hint`, from `GET /v1/workers`); an
+  existing run was returned for the idempotency key, with other input than
+  given; a signal was buffered while the run waits for another name. Output
+  is written without panicking: a closed stdout (EPIPE) ends the command
+  quietly with exit 0, another write error with `io` and exit 6.
 * **Errors and exit codes.** In the JSON formats an error is one line
   `{"error": {"code", "status", "message", ...}}` on stderr: server errors
   pass the RFC 9457 problem through (`type`, `title`, `detail`, `run_id`),
   client errors have `status: null` and a client code (`usage`, `config`,
   `connection_failed`, `timeout`, `transport_error`, `invalid_response`,
-  `http_error`, `run_failed`, `run_cancelled`, `wait_timeout`,
-  `command_timeout`, `already_exists`). Command line parse errors of client
-  commands are reported the same way when the output is JSON. Exit codes:
+  `response_unreadable`, `response_too_large`, `redirect`, `http_error`,
+  `io`, `run_failed`, `run_cancelled`, `wait_timeout`, `command_timeout`,
+  `already_exists`; `cancelled` in the MCP server), and a `hint` member only
+  when there is one. Command line parse errors are reported the same way
+  whenever the output would be JSON (`-o json|jsonl`, or `auto` or an
+  invalid format with stdout not a terminal), for every command but the
+  server ones: the message without clap's boilerplate, and a hint with
+  clap's tips, advice for common slips (`chibitempo stats` → `server
+  status`, `api /v1/stats` → `api GET /v1/stats`) and the command's own
+  usage line (clap's names the options it saw, which includes ones set
+  through the environment, such as `--address <URL>`). In text mode they
+  keep clap's layout with that usage line. Exit codes:
   0 ok; 1 an awaited run failed or was cancelled; 2 usage, 400, 405, 413;
   3 404; 4 409, or `schedule create` of an existing id; 5 401 / 403; 6 5xx,
-  408, 429, transport errors; 124 a wait or `--command-timeout` ended first.
-  `run wait` reports missing runs (3) before unfinished ones (124) before
-  failed ones (1).
+  408, 429, redirects, transport errors; 124 a wait or `--command-timeout`
+  ended first. `run wait` reports missing runs (3) before unfinished ones
+  (124) before failed ones (1).
 * **Waiting and following.** `run result` and `run wait` loop over
   `POST /v1/runs/wait` long-polls of at most 60 s until every run is
-  terminal or missing, or the wait's `--timeout` elapses; an early empty
-  answer (a yielding or shutting-down server) is followed by a short
-  growing pause. `run execute` and `run show --follow` print the events
+  terminal or missing, or the wait's `--timeout` elapses (`wait_timeout`);
+  when `--command-timeout` ends the wait first, the error is
+  `command_timeout` with the unfinished `run_ids`. An early empty answer (a
+  yielding or shutting-down server) is followed by a short growing pause.
+  `run execute` and `run show --follow` print the events
   after the last one seen, then wait for the run with a short `waitRuns`
   timeout (250 ms, doubling to 2 s while nothing happens), which returns at
   once when the run finishes; the remaining events are printed before the
@@ -1323,17 +1387,27 @@ key, and filter flags replace the query language.
 * **Batches.** `run cancel | retry | delete` take run ids, or filters
   (`--status`, `--workflow`, `--queue`, `--schedule`, `--parent`) that select
   the runs the action applies to (unfinished for cancel, failed / cancelled
-  for retry, finished for delete; at most 10000). Filter mode never prompts:
-  without `--yes` it fails with exit 2 and the number of matching runs;
-  `--dry-run` lists them. Runs are processed one request each; one failure
-  does not stop the others, and the command exits with the first failure's
+  for retry, finished for delete; at most 10000, listing on until one more
+  is found so that exactly 10000 is not reported as `truncated`). Filter
+  mode never prompts: without `--yes` it fails with exit 2 and the number
+  of matching runs; `--dry-run` lists them (`ok` says whether the action
+  applies to each). Runs are processed one request each; one failure does
+  not stop the others, and the command exits with the first failure's
   code. One run id prints the API's answer; several print the batch report.
 * **`schedule create / update`.** `create` reads the schedule first and
   fails with exit 4 if it exists; `update` reads it (exit 3 if missing),
-  overlays the given options and writes the whole definition back (keeping
-  its paused state); both are a read followed by `upsertSchedule`, not
-  atomic. `upsert` replaces the definition. `toggle --reason` is only
-  echoed: the API has no field for it.
+  overlays the given options and writes the whole definition back, its
+  `input` and `metadata` byte for byte, keeping its paused state unless
+  `--paused` / `--unpaused` is given; both are a read followed by
+  `upsertSchedule`, not atomic. `upsert` replaces the definition. `pause` /
+  `unpause` (`resume`) are `toggle --pause` / `--unpause`; their `--reason`
+  is only echoed in text output: the API has no field for it.
+* **Durations** (`--delay`, `--timeout`, `--command-timeout`, the MCP tools'
+  duration strings) are whole numbers with the units `ms`, `s`, `m`, `h`,
+  `d`, lower case and compound (`1h30m`); `0` where none is allowed. A bare
+  number, another unit (`5M`, `1y`, `1w`) or a fraction is refused, as is a
+  duration beyond 2^64 ms or a `--command-timeout` the clock cannot add
+  (usage errors, never a panic). The server's own flags keep their parser.
 * **`server start-dev`.** `serve` with a loopback address, the dashboard,
   `--log warn`, and a database in a new 0700 temporary directory that is
   removed on exit (unless `--db`); other settings, e.g. an auth token, come
