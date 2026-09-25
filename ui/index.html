@@ -611,6 +611,8 @@ table.steps tfoot td:last-child { border-bottom-right-radius: calc(var(--radius)
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
+  /* Drawn checks are revealed by their animation: without it they show at once. */
+  .badge .bcheck, .stn .ckd { stroke-dashoffset: 0; }
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
 }
 @media (max-width: 400px) {
@@ -854,6 +856,20 @@ function timeEl(iso) {
   if (!iso) return h('span', { class: 'muted' }, '—');
   const t = Date.parse(iso);
   return h('time', { datetime: iso, title: fmtAbs(t), 'data-rel': t }, fmtRel(t));
+}
+
+/**
+ * Points a `timeEl` at another time in place. Values that move without a
+ * change worth re-rendering for (heartbeats, polls) are patched this way, so
+ * the rest of the row or card, and a focus inside it, stays as it is.
+ */
+function setTimeEl(el, iso) {
+  if (!el || !iso || el.getAttribute('datetime') === iso) return;
+  const t = Date.parse(iso);
+  el.setAttribute('datetime', iso);
+  el.title = fmtAbs(t);
+  el.dataset.rel = t;
+  el.textContent = fmtRel(t);
 }
 
 /** Elapsed time from `fromIso` to `toIso`, ticking live while `toIso` is null. */
@@ -1647,12 +1663,24 @@ let statsDue = 0;
 const TEMPO_BUCKET = 20e3, TEMPO_BUCKETS = 30;
 /** `[time, runs finished since the previous sample]`, oldest first. */
 const tempoSamples = [];
+/**
+ * `Date.now()` after which the next stats are late: refreshes were skipped
+ * (Live off, a hidden tab, an open dialog) and what finished meanwhile cannot
+ * be placed in time.
+ */
+let tempoLateAt = Infinity;
 
-function recordTempo(prev, s) {
+/** Adds a sample; `every` is the interval in which the next stats are due. */
+function recordTempo(prev, s, every) {
   const t = Date.now();
+  // After a gap the difference would count everything that finished during
+  // it as finished just now (a spike of runs per minute that never
+  // happened): the measurement starts over, as on page load.
+  if (!prev || t > tempoLateAt) tempoSamples.length = 0;
   let n = 0;
-  if (prev) for (const k of ['completed', 'failed', 'cancelled']) n += Math.max(0, s.runs[k] - prev.runs[k]);
+  if (prev && tempoSamples.length) for (const k of ['completed', 'failed', 'cancelled']) n += Math.max(0, s.runs[k] - prev.runs[k]);
   tempoSamples.push([t, n]);
+  tempoLateAt = t + 2 * every;
   while (tempoSamples.length && tempoSamples[0][0] < t - TEMPO_BUCKET * (TEMPO_BUCKETS + 1)) tempoSamples.shift();
 }
 
@@ -1691,8 +1719,9 @@ async function refreshStats(force) {
   if (!force && t0 < statsDue) return false;
   const took = stopwatch();
   const s = await api('GET', '/v1/stats');
+  const every = backoff(took(), (current && current.view.statsMs) || STATS_MS);
   // Half a tick of slack: stats due "at" the next tick are not put off by one more.
-  statsDue = t0 + backoff(took(), (current && current.view.statsMs) || STATS_MS) - REFRESH_MS / 2;
+  statsDue = t0 + every - REFRESH_MS / 2;
   const prev = state.stats;
   state.prevStats = prev;
   state.stats = s;
@@ -1703,7 +1732,8 @@ async function refreshStats(force) {
   setText(versionEl, `v${s.version}`);
   setText(uptimeEl, fmtDur(s.uptime_ms));
   if (!$stats.childElementCount) $stats.append(...[...statBadges.values()].map((b) => b.a), statsMeta);
-  recordTempo(prev, s);
+  // The next stats come with the first refresh after they are due.
+  recordTempo(prev, s, every + liveMs);
   onStatsMood(prev, s);
   return true;
 }
@@ -1788,26 +1818,59 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) { st
 // ---- List rendering helpers ----
 
 /**
- * Keyed DOM reconciliation: re-renders only items whose JSON changed and keeps
- * existing nodes (and their focus / expanded state) otherwise. Children of
- * `parent` without `data-key` (e.g. `<thead>`) are left alone; keyed children
- * are placed after `anchor` (or at the start).
+ * Describes the focused element inside `root` (null when the focus is
+ * elsewhere), so that `refocus` can find its counterpart after `root`'s
+ * content was rebuilt.
  */
-function reconcile(parent, list, key, render, anchor = null) {
+function focusMark(root) {
+  const a = document.activeElement;
+  if (!a || a === document.body || !root.contains(a)) return null;
+  return { tag: a.tagName, href: a.getAttribute('href'), label: a.getAttribute('aria-label'), text: a.textContent };
+}
+
+/** Focuses the element in `root` that matches `mark`, if the rebuild dropped the focus. */
+function refocus(root, mark) {
+  if (!mark || (document.activeElement && document.activeElement !== document.body)) return;
+  for (const el of root.querySelectorAll(mark.tag)) {
+    if (el.getAttribute('href') === mark.href && el.getAttribute('aria-label') === mark.label && el.textContent === mark.text) {
+      el.focus({ preventScroll: true });
+      return;
+    }
+  }
+}
+
+/**
+ * Keyed DOM reconciliation: re-renders only items whose signature changed and
+ * keeps existing nodes (and their focus / expanded state) otherwise. The
+ * signature is the item's JSON, or `opts.sig(item)`: leaving out values that
+ * move on their own (heartbeat times) keeps a live row in place, and
+ * `opts.patch(el, item)` then updates them in the kept node. A re-rendered row
+ * that held the focus hands it to its counterpart in the new row. Children of
+ * `parent` without `data-key` (e.g. `<thead>`) are left alone; keyed children
+ * are placed after `opts.anchor` (or at the start).
+ */
+function reconcile(parent, list, key, render, opts = {}) {
+  const { anchor = null, sig: sigOf = JSON.stringify, patch } = opts;
   let changed = 0;
   const old = new Map();
   for (const el of parent.children) if (el.dataset.key) old.set(el.dataset.key, el);
   let prev = anchor;
   for (const item of list) {
-    const k = key(item), sig = JSON.stringify(item);
+    const k = key(item), sig = sigOf(item);
     let el = old.get(k);
     if (!el || el.$sig !== sig) {
       const n = render(item);
       n.dataset.key = k;
       n.$sig = sig;
-      if (el) el.replaceWith(n);
+      if (el) {
+        const mark = focusMark(el);
+        el.replaceWith(n);
+        refocus(n, mark);
+      }
       el = n;
       changed++;
+    } else if (patch) {
+      patch(el, item);
     }
     old.delete(k);
     const want = prev ? prev.nextSibling : parent.firstChild;
@@ -1919,14 +1982,27 @@ const LOOPING = new Set(['running', 'suspended', 'waiting', 'retrying']);
 
 /**
  * Status badge: a glyph per status plus the text. `fresh` marks a status the
- * page just saw change: failed shakes once, completed draws its check.
+ * page just saw change: failed shakes once, completed draws its check. With
+ * reduced motion there is nothing to play, so the plain badge is shown (the
+ * drawn check would stay invisible without its animation).
  */
 function badge(status, cls = '', fresh = false) {
+  fresh &&= !reduced;
   const el = h('span', { class: `badge ${cls}${fresh ? ' fresh' : ''}`, 'data-s': status });
   if (fresh && status === 'completed') el.append(h('svg:svg', { class: 'bcheck', viewBox: '0 0 12 12', 'aria-hidden': 'true' }, h('svg:path', { d: 'M2.5 6.4l2.3 2.3 4.7-5', pathLength: 1 })));
   el.append(status.replace('_', ' '));
   if (LOOPING.has(status)) whenVisible(el);
   return el;
+}
+
+/**
+ * Row signature of a run in a list: every field but the ones heartbeats and
+ * step results move (`updated_at`, `lease_expires_at`), so a live row is not
+ * rebuilt, and does not lose the focus, on every refresh.
+ */
+function runRowSig(r) {
+  const { updated_at: _u, lease_expires_at: _l, ...rest } = r;
+  return JSON.stringify(rest);
 }
 
 function td(label, ...kids) { return h('td', { 'data-label': label }, kids); }
@@ -2080,16 +2156,29 @@ const FLOW_NODES = ['pending', 'running', 'suspended', 'completed', 'failed', 'c
 const FLOW_ICON = { pending: 'dots', running: 'play', suspended: 'moon', completed: 'check', failed: 'x', cancelled: 'stop' };
 const FLOW_TO = { in: 'pending', start: 'running', suspend: 'suspended', resume: 'running', complete: 'completed', fail: 'failed', cancel: 'cancelled' };
 const FLOW_MAIN = new Set(['in', 'start', 'complete']);
-const FLOW_LAYOUT = {
-  wide: {
-    w: 1000, h: 184,
-    at: { pending: [110, 60], running: [430, 60], suspended: [430, 142], completed: [860, 31], failed: [860, 93], cancelled: [860, 155] },
+/**
+ * Horizontal layout, 1000 units wide. The nodes have a fixed size in pixels
+ * while the stage scales with its width, so on a narrower stage the rows are
+ * spread further apart in units: `gap` is the distance between the finished
+ * states (62 when the stage is wide enough), `edge` the margin above the
+ * first and below the last row.
+ */
+function wideLayout(gap, edge) {
+  const top = edge, main = Math.round(top + gap / 2) - 2, sus = top + 2 * gap - 13, bottom = top + 2 * gap;
+  const at = { pending: [110, main], running: [430, main], suspended: [430, sus], completed: [860, top], failed: [860, top + gap], cancelled: [860, bottom] };
+  const k = Math.round((sus - main) * .34);
+  const to = (y) => `M430 ${main}C640 ${main} 650 ${y} 860 ${y}`;
+  return {
+    w: 1000, h: bottom + edge - 2, at,
     paths: {
-      in: 'M-14 60H110', start: 'M110 60H430',
-      suspend: 'M408 60C370 88 370 114 408 142', resume: 'M452 142C490 114 490 88 452 60',
-      complete: 'M430 60C640 60 650 31 860 31', fail: 'M430 60C640 60 650 93 860 93', cancel: 'M430 60C640 60 650 155 860 155',
+      in: `M-14 ${main}H110`, start: `M110 ${main}H430`,
+      suspend: `M408 ${main}C370 ${main + k} 370 ${sus - k} 408 ${sus}`, resume: `M452 ${sus}C490 ${sus - k} 490 ${main + k} 452 ${main}`,
+      complete: to(top), fail: to(top + gap), cancel: to(bottom),
     },
-  },
+  };
+}
+
+const FLOW_LAYOUT = {
   narrow: {
     w: 360, h: 258,
     at: { pending: [90, 32], running: [90, 118], suspended: [270, 118], completed: [60, 224], failed: [180, 224], cancelled: [300, 224] },
@@ -2100,6 +2189,8 @@ const FLOW_LAYOUT = {
     },
   },
 };
+/** Height of a node of the horizontal layout in pixels: its 34px ring, 7px padding and 1px border (see `.fnode`). */
+const FNODE_H = 50;
 /** Particles in flight at most, and per path per stats refresh. */
 const MAX_PARTS = 48, MAX_PARTS_EDGE = 6;
 const LUT_N = 48;
@@ -2144,13 +2235,23 @@ function flowHero() {
   const el = h('section', { class: 'card flow', 'aria-labelledby': titleId },
     h('div', { class: 'flow-head' }, h('h2', { class: 'flow-title', id: titleId }, icon('runs'), 'Run lifecycle'), tempo, toggle), stage);
 
-  // Layout: horizontal on wide screens, stacked on narrow ones.
+  // Layout: horizontal on wide screens, stacked on narrow ones. The
+  // horizontal one keeps its rows at least a node's height (plus a margin)
+  // apart in pixels, so the nodes never overlap on a mid-sized stage.
   let layout = null, paths = {}, luts = {};
+  function layoutFor(cardWidth) {
+    if (cardWidth < 620) return 'narrow';
+    const px = Math.max(1, cardWidth - 28) / 1000; // stage pixels per unit (the stage has 14px margins)
+    const gap = Math.max(62, Math.ceil((FNODE_H + 12) / px / 4) * 4);
+    const edge = Math.max(31, Math.ceil((FNODE_H / 2 + 4) / px / 4) * 4);
+    return `wide:${gap}:${edge}`;
+  }
   function setLayout(name) {
     if (layout === name) return;
     layout = name;
-    const L = FLOW_LAYOUT[name];
-    stage.classList.toggle('compact', name === 'narrow');
+    const [kind, gap, edge] = name.split(':');
+    const L = kind === 'wide' ? wideLayout(+gap, +edge) : FLOW_LAYOUT[kind];
+    stage.classList.toggle('compact', kind === 'narrow');
     stage.style.aspectRatio = `${L.w} / ${L.h}`;
     svg.setAttribute('viewBox', `0 0 ${L.w} ${L.h}`);
     for (const [st, [x, y]] of Object.entries(L.at)) {
@@ -2161,9 +2262,9 @@ function flowHero() {
     luts = {};
     gPaths.replaceChildren(...Object.entries(L.paths).map(([id, d]) => (paths[id] = h('svg:path', { class: `fpath${FLOW_MAIN.has(id) ? ' main' : ''}`, 'data-s': FLOW_TO[id], d }))));
   }
-  setLayout(innerWidth < 700 ? 'narrow' : 'wide');
+  setLayout(innerWidth < 700 ? 'narrow' : 'wide:62:31');
   if (typeof ResizeObserver === 'function') {
-    new ResizeObserver(([e]) => { if (e.contentRect.width) setLayout(e.contentRect.width < 620 ? 'narrow' : 'wide'); }).observe(el);
+    new ResizeObserver(([e]) => { if (e.contentRect.width) setLayout(layoutFor(e.contentRect.width)); }).observe(el);
   }
 
   /** Points along a path, sampled once per layout (no geometry queries per frame). */
@@ -2416,6 +2517,8 @@ function RunsView(q) {
   function row(r) {
     const done = TERMINAL.has(r.status);
     const was = seen.get(r.id);
+    const upd = timeEl(r.updated_at);
+    upd.dataset.upd = '';
     const fresh = animateRows && was !== r.status ? (was ? 'changed' : 'enter') : null;
     const tr = h('tr', null,
       td('Run', runLink(r.id)),
@@ -2424,7 +2527,7 @@ function RunsView(q) {
       h('td', { class: 'num', 'data-label': 'Attempt' }, r.attempt),
       td('Created', timeEl(r.created_at)),
       td('Duration', h('span', null, r.started_at ? durEl(r.started_at, done ? r.completed_at : null) : h('span', { class: 'muted' }, 'not started'),
-        h('span', { class: 'sub' }, 'updated ', timeEl(r.updated_at)))));
+        h('span', { class: 'sub' }, 'updated ', upd))));
     return flag(navRow(tr, `#/runs/${enc(r.id)}`), fresh);
   }
 
@@ -2439,7 +2542,7 @@ function RunsView(q) {
     const items = list.items;
     loading.hidden = true;
     animateRows = animate && seen.size > 0;
-    reconcile(tbody, items, (r) => r.id, row);
+    reconcile(tbody, items, (r) => r.id, row, { sig: runRowSig, patch: (tr, r) => setTimeEl(tr.querySelector('time[data-upd]'), r.updated_at) });
     seen = new Map(items.map((r) => [r.id, r.status]));
     tbl.hidden = !items.length;
     empty.hidden = !!items.length;
@@ -2605,12 +2708,17 @@ function RunView(id) {
     set(bDelete, terminal, 'Only finished runs can be deleted; cancel it first');
   }
 
-  /** Replaces `node`'s content via `render` only when `data` changed. */
+  /**
+   * Replaces `node`'s content via `render` only when `data` changed. A focus
+   * inside goes to the counterpart of the focused element in the new content.
+   */
   function section(name, node, data, render) {
     const sig = JSON.stringify(data);
     if (sigs[name] === sig) return false;
     sigs[name] = sig;
+    const mark = focusMark(node);
     node.replaceChildren(...[render()].flat().filter(Boolean));
+    refocus(node, mark);
     stir();
     return true;
   }
@@ -2626,16 +2734,32 @@ function RunView(id) {
     add('Created', full(r.created_at));
     add('Started', full(r.started_at));
     if (r.completed_at) add('Completed', full(r.completed_at));
-    else add('Updated', full(r.updated_at));
+    else add('Updated', h('span', { 'data-live': 'updated_at' }, full(r.updated_at)));
     add('Duration', durEl(r.started_at, r.completed_at));
     if (r.status === 'pending' || r.status === 'suspended') add('Wakes', r.wake_at ? timeEl(r.wake_at) : awaited());
     if (r.timeout_ms != null) add('Timeout', fmtDur(r.timeout_ms), r.deadline_at && h('div', { class: 'muted small' }, 'deadline ', timeEl(r.deadline_at)));
     add(r.status === 'running' ? 'Worker' : 'Last worker', r.worker_id ? h('code', null, r.worker_id) : h('span', { class: 'muted' }, '—'));
-    if (r.status === 'running') add('Lease expires', timeEl(r.lease_expires_at));
+    if (r.status === 'running') add('Lease expires', h('span', { 'data-live': 'lease_expires_at' }, timeEl(r.lease_expires_at)));
     if (r.idempotency_key) add('Idempotency key', h('code', null, r.idempotency_key), ' ', copyBtn(r.idempotency_key, 'Copy idempotency key'));
     if (r.parent_run_id) add('Parent run', runLink(r.parent_run_id), r.parent_step_key && h('div', { class: 'muted small' }, 'via step ', h('code', null, r.parent_step_key)));
     if (r.schedule_id) add('Schedule', h('a', { href: `#/schedules?id=${enc(r.schedule_id)}` }, r.schedule_id), h('div', { class: 'small' }, h('a', { href: `#/runs?schedule_id=${enc(r.schedule_id)}` }, 'all runs from this schedule')));
     return rows;
+  }
+
+  /**
+   * Heartbeats and step results move `updated_at` and `lease_expires_at`
+   * without an event. They are left out of the summary's signature and
+   * updated here in place, so the card (its links and copy button, and a
+   * focus on them) is rebuilt only when something else changed.
+   */
+  function patchSummary() {
+    const full = (iso) => [timeEl(iso), iso && h('div', { class: 'muted small' }, fmtAbs(Date.parse(iso)))];
+    for (const slot of summary.querySelectorAll('[data-live]')) {
+      const iso = run[slot.dataset.live];
+      if (slot.firstElementChild?.getAttribute('datetime') === iso) continue;
+      if (slot.dataset.live === 'updated_at') slot.replaceChildren(...full(iso).filter(Boolean));
+      else slot.replaceChildren(timeEl(iso));
+    }
   }
 
   /** Open signal / invoke waits without a timeout: what a timer-less suspended run waits for. */
@@ -2650,7 +2774,7 @@ function RunView(id) {
   }
 
   function renderPayloads() {
-    const r = run, cards = [jsonCard('Input', r.input)];
+    const r = fullRun, cards = [jsonCard('Input', r.input)];
     if (r.status === 'completed' || r.output !== null) cards.push(jsonCard('Output', r.output));
     if (r.metadata !== null) cards.push(jsonCard('Metadata', r.metadata, false));
     return cards;
@@ -2777,8 +2901,9 @@ function RunView(id) {
       failed: ['Run failed', r.error ? `${r.error.name}: ${r.error.message}` : steps],
       cancelled: ['Run cancelled', r.error ? r.error.message : steps],
       running: ['On its way — a worker is executing the workflow', r.worker_id ? `worker ${r.worker_id}` : steps],
-      suspended: ['Waiting at a station', r.wake_at ? `wakes ${fmtRel(Date.parse(r.wake_at))}` : 'until a signal or child run arrives'],
-      pending: ['Queued — waiting for a worker', r.wake_at && Date.parse(r.wake_at) > now() ? `starts ${fmtRel(Date.parse(r.wake_at))}` : steps],
+      // Self-updating times: the line is only re-rendered when the run changes.
+      suspended: ['Waiting at a station', r.wake_at ? ['wakes ', timeEl(r.wake_at)] : 'until a signal or child run arrives'],
+      pending: ['Queued — waiting for a worker', r.wake_at && Date.parse(r.wake_at) > now() ? ['starts ', timeEl(r.wake_at)] : steps],
     }[s];
     termText.replaceChildren(line[0], h('span', { class: 'sub ellipsis', style: 'max-width:100%' }, line[1]));
   }
@@ -2848,7 +2973,7 @@ function RunView(id) {
       const s = ordered[i];
       shown.push({ ...s, $i: created.get(s.key), $first: i === 0, $child: s.child_run_id ? kids.get(s.child_run_id) || null : undefined });
     }
-    reconcile(stepsTable.table, shown, (s) => s.key, stepRow, stepsTable.thead);
+    reconcile(stepsTable.table, shown, (s) => s.key, stepRow, { anchor: stepsTable.thead });
     // The frontier: the first station not resolved yet.
     let front = false;
     for (const tb of stepsTable.table.tBodies) {
@@ -2864,7 +2989,7 @@ function RunView(id) {
   /** Re-renders the steps when they, or the statuses of child runs (shown by invoke stations), changed. */
   function stepsIfChanged() {
     if (!run) return;
-    const sig = JSON.stringify([lastSteps, children.items.map((c) => c.status)]);
+    const sig = JSON.stringify([stepsVer, children.items.map((c) => c.status)]);
     if (sigs.steps !== sig) { sigs.steps = sig; renderSteps(lastSteps); }
   }
 
@@ -2878,7 +3003,7 @@ function RunView(id) {
     const items = children.items;
     childrenCard.hidden = !items.length;
     setText(childCount, `${items.length.toLocaleString()}${children.hasMore ? '+' : ''}`);
-    reconcile(childBody, items, (r) => r.id, childRow);
+    reconcile(childBody, items, (r) => r.id, childRow, { sig: runRowSig });
     childFoot.hidden = !children.hasMore;
   }
 
@@ -2958,12 +3083,11 @@ function RunView(id) {
     renderHistoryBar();
   }
 
-  /** Appends events newer than the newest one shown. Resolves true when there were any. */
+  /** Appends events newer than the newest one shown. Resolves to those events. */
   async function syncEvents() {
-    if (!hist.ready) { await initEvents(); return true; }
     const res = await api('GET', eventsUrl, { query: { after: hist.last || undefined, limit: EVENT_PAGE_MAX } });
     const fresh = res.items.filter((ev) => ev.id > hist.last);
-    if (!fresh.length) return false;
+    if (!fresh.length) return fresh;
     stir();
     if (!hist.n) hist.t0 = Date.parse(fresh[0].at);
     for (const ev of fresh) countEvent(ev);
@@ -2974,7 +3098,7 @@ function RunView(id) {
       hist.shownFrom++;
     }
     renderHistoryBar();
-    return true;
+    return fresh;
   }
 
   async function loadEarlierEvents() {
@@ -2991,33 +3115,71 @@ function RunView(id) {
   // ---- Refresh ----
 
   /**
+   * Events after which the steps are read in full: a step that starts to
+   * wait or to retry has no `seq`, so `after_seq` does not return it, and
+   * `run.retried` renumbers the steps it keeps.
+   */
+  const OPEN_STEP_EVENTS = new Set(['step.sleeping', 'step.waiting_signal', 'step.retry_scheduled', 'step.child_started', 'run.retried']);
+  /** The run with its payloads, as last read in full; `sigs.full` says for which status. */
+  let fullRun = null;
+  /** Bumped whenever `lastSteps` changes (cheaper than comparing the steps). */
+  let stepsVer = 0;
+  /** Highest `seq` in `lastSteps`: the steps resolved since are read with `after_seq`. */
+  let maxSeq = 0;
+  /** What the payload cards depend on: the output only changes with these. */
+  const payloadSig = (r) => JSON.stringify([r.status, r.completed_at]);
+
+  function setSteps(items) {
+    lastSteps = items;
+    maxSeq = items.reduce((m, s) => Math.max(m, s.seq ?? 0), 0);
+    stepsVer++;
+  }
+
+  /** Merges steps resolved since `maxSeq` into `lastSteps` (by key; unknown ones go last). */
+  function mergeSteps(items) {
+    if (!items.length) return;
+    const at = new Map(lastSteps.map((s, i) => [s.key, i]));
+    const next = lastSteps.slice();
+    for (const s of items) {
+      const i = at.get(s.key);
+      if (i === undefined) { at.set(s.key, next.length); next.push(s); } else next[i] = s;
+    }
+    setSteps(next);
+  }
+
+  /**
    * Loads what may have changed. The history is read first: every change to
    * the run's status or steps is recorded as an event (and a deleted run
-   * answers 404), so new events reload the run, its steps and child runs.
-   * Without new events only a running run changes, its lease (heartbeats
-   * extend it): the run is re-read when the shown expiry is about to pass, and
-   * every RUN_RELOAD_MS as a safety net while it is unfinished. The run's
-   * input and output can be megabytes and its steps tens of megabytes, so a
-   * finished run is otherwise left alone (except for child runs still in
-   * progress), and the steps are re-read only on new events, on `force`, or
-   * when a re-read shows the run changed in more than its lease.
+   * answers 404), so new events re-read the run and its steps. Without new
+   * events only a running run changes, its lease (heartbeats extend it): the
+   * run is re-read when the shown expiry is about to pass, and every
+   * RUN_RELOAD_MS as a safety net while it is unfinished.
+   *
+   * Re-reads are cheap. The run is read without its input and output, which
+   * can be megabytes (`/summary`), and in full only when the page opens and
+   * when its status or completion time changed (the output comes with
+   * those). Of the steps (tens of megabytes at worst) only the ones resolved
+   * since the last read are fetched (`after_seq`) and merged by key; all of
+   * them only on `force`, after events of steps that started to wait or to
+   * retry, and when a re-read without events shows the run changed in more
+   * than its lease. A finished run is otherwise left alone (except for child
+   * runs still in progress).
    */
   async function refreshAll(force) {
     const runUrl = `/v1/runs/${enc(id)}`;
-    let r, reload;
+    let r, fresh = null;
     try {
       if (hist.ready) {
-        const changed = await syncEvents();
+        fresh = await syncEvents();
         const t = performance.now();
-        reload = force || changed || !run;
-        if (reload || (!TERMINAL.has(run.status) && t >= Math.min(reloadDue, leaseDue))) r = await api('GET', runUrl);
+        if (force || fresh.length || !run || (!TERMINAL.has(run.status) && t >= Math.min(reloadDue, leaseDue))) r = await api('GET', `${runUrl}/summary`);
         if (r) reloadDue = t + RUN_RELOAD_MS;
       } else {
         // First load: read the history alongside the run.
-        [, r] = await Promise.all([syncEvents(), api('GET', runUrl)]);
-        reload = true;
+        [, r] = await Promise.all([initEvents(), api('GET', runUrl)]);
         reloadDue = performance.now() + RUN_RELOAD_MS;
       }
+      if (r && !('input' in r) && payloadSig(r) !== sigs.full) r = await api('GET', runUrl);
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) { showNotFound(); return; }
       throw e;
@@ -3026,21 +3188,23 @@ function RunView(id) {
       if (children.items.some((c) => !TERMINAL.has(c.status))) { await children.refresh(); renderChildren(); stepsIfChanged(); }
       return;
     }
-    // Everything but the payloads, which can be large and never change on their own.
+    if ('input' in r) { fullRun = r; sigs.full = payloadSig(r); }
+    // Everything but the payloads.
     const meta = { ...r };
     delete meta.input;
     delete meta.output;
     // Lease extensions move these without an event; they do not touch the steps.
     const { updated_at: _u, lease_expires_at: _l, ...stable } = meta;
     const runSig = JSON.stringify(stable);
-    const loadSteps = reload || runSig !== sigs.run || !sigs.steps;
+    const full = force || !fresh || !sigs.steps || fresh.some((ev) => OPEN_STEP_EVENTS.has(ev.type)) || (!fresh.length && runSig !== sigs.run);
+    const since = !full && fresh.length > 0;
     sigs.run = runSig;
     leaseDue = r.status === 'running' && r.lease_expires_at
       ? performance.now() + (Date.parse(r.lease_expires_at) - now()) - LEASE_LEAD_MS
       : Infinity;
     const [steps] = await Promise.all([
-      loadSteps ? api('GET', `${runUrl}/steps`) : null,
-      loadSteps || children.items.some((c) => !TERMINAL.has(c.status)) ? children.refresh() : null,
+      full ? api('GET', `${runUrl}/steps`) : since ? api('GET', `${runUrl}/steps`, { query: { after_seq: maxSeq } }) : null,
+      full || since || children.items.some((c) => !TERMINAL.has(c.status)) ? children.refresh() : null,
     ]);
     const was = run && !notFound ? run.status : null;
     run = r;
@@ -3050,13 +3214,14 @@ function RunView(id) {
     setText(titleText, r.workflow);
     section('status', statusSlot, r.status, () => badge(r.status, 'lg', !!was));
     section('err', errSlot, r.error, () => errorBox(r.error, r.status === 'cancelled'));
-    if (steps) lastSteps = steps.items;
+    if (full) setSteps(steps.items); else if (since) mergeSteps(steps.items);
     stepsIfChanged();
     const termSig = JSON.stringify([r.status, r.error, r.wake_at, r.worker_id, r.completed_at, lastSteps.length]);
     if (sigs.term !== termSig) { sigs.term = termSig; renderTerminus(); placeTrain(); }
-    section('summary', summary, [meta, openWaits()], renderSummary);
+    section('summary', summary, [stable, openWaits()], renderSummary);
+    patchSummary();
     // Input and metadata never change; the output only with the status.
-    section('payloads', payloads, [r.status, r.completed_at], renderPayloads);
+    section('payloads', payloads, sigs.full, renderPayloads);
     renderChildren();
     setActions();
     document.title = `${r.workflow} ${shortId(id)} · chibitempo`;
@@ -3326,12 +3491,33 @@ const WORKER_STALE_MS = 90e3;
 /** One heartbeat per 62 px tile; three tiles so the strip can loop seamlessly. */
 const EKG_PATH = `M0 14${'h14l2-2.5 2 2.5h2l2.5-9 3 16 2.5-10.5 2 3.5h8l2.5-2.5 3 2.5h18.5'.repeat(3)}`;
 
+/** Period of the heartbeat trace: faster with more active leases. */
+const ekgBeat = (w) => `${Math.max(.7, 1.5 - w.active_leases * .08).toFixed(2)}s`;
+
 /** A scrolling heartbeat trace: faster with more active leases, flat when the worker is stale. */
 function ekg(w) {
-  const el = h('span', { class: 'ekg', 'aria-hidden': 'true', 'data-stale': w.$stale,
-    style: `--beat:${Math.max(.7, 1.5 - w.active_leases * .08).toFixed(2)}s` },
-  h('svg:svg', { class: 'ekg-s', viewBox: '0 0 186 28' }, h('svg:path', { class: 'beat', d: EKG_PATH }), h('svg:path', { class: 'flat', d: 'M0 14H186' })));
+  const el = h('span', { class: 'ekg', 'aria-hidden': 'true', 'data-stale': w.$stale, style: `--beat:${ekgBeat(w)}` },
+    h('svg:svg', { class: 'ekg-s', viewBox: '0 0 186 28' }, h('svg:path', { class: 'beat', d: EKG_PATH }), h('svg:path', { class: 'flat', d: 'M0 14H186' })));
   return w.$stale ? el : whenVisible(el);
+}
+
+/**
+ * Row signature of a worker: `last_seen_at` moves with every poll and
+ * heartbeat, `active_leases` with every claim; both are patched in place
+ * (`patchWorker`), so the trace keeps scrolling instead of starting over.
+ */
+function workerSig(w) {
+  const { last_seen_at: _s, active_leases: _a, ...rest } = w;
+  return JSON.stringify(rest);
+}
+
+function patchWorker(tr, w) {
+  setTimeEl(tr.querySelector('time[data-seen]'), w.last_seen_at);
+  const leases = tr.querySelector('td[data-leases]');
+  if (leases) setText(leases, String(w.active_leases));
+  const trace = tr.querySelector('.ekg');
+  const beat = ekgBeat(w);
+  if (trace && trace.style.getPropertyValue('--beat') !== beat) trace.style.setProperty('--beat', beat);
 }
 
 function WorkersView() {
@@ -3347,14 +3533,16 @@ function WorkersView() {
   tbl.hidden = true;
 
   function row(w) {
+    const seen = timeEl(w.last_seen_at);
+    seen.dataset.seen = '';
     return h('tr', null,
       td('Worker', h('span', null, h('code', null, w.worker_id), w.$stale && h('span', { class: 'sub' }, `not seen for over ${WORKER_STALE_MS / 1000} seconds`))),
       td('Pulse', h('span', { class: 'pulse-cell' }, ekg(w), h('span', { class: `lbl${w.$stale ? ' stale' : ''}` }, w.$stale ? 'stale' : 'alive'))),
       td('Queue', h('code', null, w.queue)),
       td('Workflows', h('span', { class: 'wfs' }, w.workflows.map((n) => h('a', { class: 'tag', href: `#/runs?workflow=${enc(n)}` }, n)))),
-      h('td', { class: 'num', 'data-label': 'Active leases' }, w.active_leases),
+      h('td', { class: 'num', 'data-label': 'Active leases', 'data-leases': '' }, w.active_leases),
       td('First seen', timeEl(w.first_seen_at)),
-      td('Last seen', timeEl(w.last_seen_at)));
+      td('Last seen', seen));
   }
 
   async function refreshList() {
@@ -3362,7 +3550,7 @@ function WorkersView() {
     // Staleness is part of the row's data, so a row is re-rendered when it
     // changes over time (or once the server clock offset is known).
     const items = res.items.map((w) => ({ ...w, $stale: now() - Date.parse(w.last_seen_at) > WORKER_STALE_MS }));
-    reconcile(tbody, items, (w) => w.worker_id, row);
+    reconcile(tbody, items, (w) => w.worker_id, row, { sig: workerSig, patch: patchWorker });
     tbl.hidden = !res.items.length;
     empty.hidden = !!res.items.length;
     if (empty.firstChild !== emptyNone) { empty.className = 'empty'; empty.replaceChildren(emptyNone); }

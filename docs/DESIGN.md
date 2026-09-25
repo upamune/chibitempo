@@ -435,6 +435,14 @@ range, both computed from record headers without reading payloads. If the
 budget has no room, the call waits for a release and tries again (503 once
 shutdown begins); an empty list reserves nothing and never waits. The
 reservation is held until the response has been serialized.
+
+The dashboard's run page polls this way: it follows the run's events and,
+when they show a change, reads the summary and the steps `after_seq`
+(merged by key). It reads the whole run only when the page opens and when
+the status or `completed_at` changes, and all steps only when the page
+opens, on a forced refresh (the refresh button, an action, a return to
+the tab) and after events of steps that start to wait or to retry (`waiting` /
+`retrying` steps have no `seq`) or `run.retried` (which renumbers them).
 `list_events` ascending by id, `after` exclusive, `limit` default 100 (1–1000),
 `next_after` = last id when more rows exist; 404 if the run does not exist.
 
