@@ -19,14 +19,14 @@
 :root {
   --bg: #f6f6f8; --surface: #fff; --surface-2: #f1f1f4; --border: #e3e3e8; --border-strong: #cfcfd8;
   --text: #17171c; --muted: #676774; --accent: #4f46e5; --accent-fg: #fff; --accent-soft: #eef0ff;
-  --danger: #dc2626; --shadow: 0 1px 2px rgb(0 0 0 / .04), 0 4px 16px rgb(0 0 0 / .06);
+  --danger: #dc2626; --danger-fg: #fff; --shadow: 0 1px 2px rgb(0 0 0 / .04), 0 4px 16px rgb(0 0 0 / .06);
   --pending-f: #52525b; --pending-b: #ececef;
   --running-f: #1d4ed8; --running-b: #dbe7fe;
   --suspended-f: #7e22ce; --suspended-b: #f1e4fe;
-  --completed-f: #15803d; --completed-b: #d9f7e3;
+  --completed-f: #166534; --completed-b: #d9f7e3;
   --failed-f: #b91c1c; --failed-b: #fde2e2;
-  --cancelled-f: #a16207; --cancelled-b: #fbf0c9;
-  --retrying-f: #c2410c; --retrying-b: #feead7;
+  --cancelled-f: #854d0e; --cancelled-b: #fbf0c9;
+  --retrying-f: #9a3412; --retrying-b: #feead7;
   --j-key: #1d4ed8; --j-str: #15803d; --j-num: #b45309; --j-lit: #9333ea;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --radius: 10px;
@@ -35,7 +35,7 @@
 :root[data-theme=dark] {
   --bg: #0d0d11; --surface: #16161c; --surface-2: #1d1d25; --border: #2a2a34; --border-strong: #3a3a46;
   --text: #ececf2; --muted: #9d9dab; --accent: #8b93ff; --accent-fg: #0d0d11; --accent-soft: #23244a;
-  --danger: #f87171; --shadow: 0 1px 2px rgb(0 0 0 / .3), 0 8px 24px rgb(0 0 0 / .35);
+  --danger: #f87171; --danger-fg: #0d0d11; --shadow: 0 1px 2px rgb(0 0 0 / .3), 0 8px 24px rgb(0 0 0 / .35);
   --pending-f: #d4d4dc; --pending-b: #2a2a33;
   --running-f: #93c5fd; --running-b: rgb(59 130 246 / .2);
   --suspended-f: #d8b4fe; --suspended-b: rgb(168 85 247 / .2);
@@ -101,7 +101,7 @@ code, .mono, pre, textarea.code { font-family: var(--mono); font-size: 12.5px; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
 .btn.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
 .btn.danger { color: var(--danger); }
-.btn.danger.solid { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn.danger.solid { background: var(--danger); border-color: var(--danger); color: var(--danger-fg); }
 .btn.sm { height: 28px; padding: 0 9px; font-size: 13px; }
 .btn.icon { width: 32px; padding: 0; }
 .btn.ghost { border-color: transparent; background: transparent; }
@@ -191,6 +191,7 @@ td .sub.err { color: var(--failed-f); }
 .wfs { display: flex; flex-wrap: wrap; gap: 4px; }
 tr.detail > td { background: var(--surface-2); padding: 12px 16px; }
 .acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.winbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 8px 16px; border-bottom: 1px solid var(--border); font-size: 13px; }
 .ellipsis { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
 
 /* Key/value summary */
@@ -329,7 +330,21 @@ details.more > div { display: flex; flex-direction: column; gap: 14px; }
 
 const STATUSES = ['pending', 'running', 'suspended', 'completed', 'failed', 'cancelled'];
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
+/** Live refresh interval while the server answers quickly. */
 const REFRESH_MS = 2000;
+/**
+ * Automatic refreshes may keep the server busy for at most 1/COST_FACTOR of the
+ * time: when requests get slow (a very large database, a filter without a
+ * matching index) the interval grows instead of pinning a read connection and
+ * a core, up to MAX_REFRESH_MS.
+ */
+const COST_FACTOR = 10;
+const MAX_REFRESH_MS = 60000;
+/**
+ * `/v1/stats` counts every run, so it is fetched less often than the view
+ * except where its counts are the content (the runs list status chips).
+ */
+const STATS_MS = 10000;
 const PAGE = 50;
 const K_TOKEN = 'chibitempo.token', K_THEME = 'chibitempo.theme', K_LIVE = 'chibitempo.live';
 const SVGNS = 'http://www.w3.org/2000/svg';
@@ -443,13 +458,14 @@ function durEl(fromIso, toIso) {
   return h('span', { 'data-from': from }, fmtDur(now() - from));
 }
 
-/** Refreshes every relative time / live duration on the page. */
+/** Refreshes every relative time / live duration in the current view. */
 function tickTimes() {
-  for (const el of document.querySelectorAll('[data-rel]')) {
+  if (document.hidden) return;
+  for (const el of $main.querySelectorAll('[data-rel]')) {
     const s = fmtRel(+el.dataset.rel);
     if (el.textContent !== s) el.textContent = s;
   }
-  for (const el of document.querySelectorAll('[data-from]')) {
+  for (const el of $main.querySelectorAll('[data-from]')) {
     const s = fmtDur(now() - +el.dataset.from);
     if (el.textContent !== s) el.textContent = s;
   }
@@ -544,16 +560,26 @@ function jsonBlock(v) {
 
 /** Collapsible card holding a JSON payload. */
 function jsonCard(title, v, open = true) {
-  return h('details', { class: 'card', open },
-    h('summary', null, title, h('span', { class: 'right muted small' }, jsonSummary(v))),
-    h('div', { class: 'body' }, jsonBlock(v)));
+  return lazyDetails({ class: 'card' }, [title, h('span', { class: 'right muted small' }, jsonSummary(v))],
+    () => h('div', { class: 'body' }, jsonBlock(v)), open);
 }
 
 /** Compact one-line JSON, expandable to the pretty form when long or nested. */
 function jsonInline(v) {
   const compact = JSON.stringify(v) ?? 'null';
   if (compact.length <= 100 && !/[{[].*[{[]/.test(compact)) return h('div', { class: 'ev-data' }, h('code', null, compact));
-  return h('details', { class: 'ev-data' }, h('summary', null, compact.length > 160 ? `${compact.slice(0, 160)}…` : compact), jsonBlock(v));
+  return lazyDetails({ class: 'ev-data' }, compact.length > 160 ? `${compact.slice(0, 160)}…` : compact, () => jsonBlock(v));
+}
+
+/**
+ * `<details>` whose body is built by `build()` only when it is first opened,
+ * so long lists of collapsed payloads cost one node each.
+ */
+function lazyDetails(props, summary, build, open = false) {
+  const d = h('details', props, h('summary', null, summary), open && build());
+  d.open = open;
+  d.addEventListener('toggle', () => { if (d.open && d.childElementCount === 1) d.append(build()); });
+  return d;
 }
 
 // ---- Clipboard & toasts ----
@@ -625,6 +651,14 @@ function encodeBody(obj) {
   return `{${parts.join(',')}}`;
 }
 
+/**
+ * What a bearer token may contain: printable ASCII (the server compares the
+ * header value byte for byte). `fetch` refuses header values with characters
+ * above U+00FF, and invisible characters such as U+200B, which often come
+ * along when a token is copied from a chat or a web page, would never match.
+ */
+const TOKEN_RE = /^[\x20-\x7e]+$/;
+
 let authPrompt = null;
 /** Set when the user dismissed the token prompt, so background refreshes stop re-opening it. */
 let authDismissed = false;
@@ -645,7 +679,9 @@ async function api(method, path, { query, body } = {}) {
   for (let attempt = 0; ; attempt++) {
     const headers = { Accept: 'application/json' };
     const token = store.get(K_TOKEN);
-    if (token) headers.Authorization = `Bearer ${token}`;
+    // A token saved by an older version may not be sendable; leaving it out
+    // turns the failure into a 401 and a token prompt instead of a network error.
+    if (token && TOKEN_RE.test(token)) headers.Authorization = `Bearer ${token}`;
     const init = { method, headers, cache: 'no-store' };
     if (body !== undefined) { headers['Content-Type'] = 'application/json'; init.body = encodeBody(body); }
     let res;
@@ -800,6 +836,8 @@ async function act(btn, fn) {
 // ---- Shared state: header, stats, theme, live refresh, token ----
 
 const state = { stats: null, live: store.get(K_LIVE) !== 'off' };
+/** Current automatic refresh interval (grows while the server is slow, see COST_FACTOR). */
+let liveMs = REFRESH_MS;
 const $stats = document.getElementById('stats');
 const $conn = document.getElementById('conn');
 const $main = document.getElementById('main');
@@ -812,16 +850,24 @@ const themeBtn = h('button', { type: 'button', class: 'btn ghost icon', onclick:
   store.set(K_THEME, next === 'auto' ? null : next);
   applyTheme();
 } });
-const liveBtn = h('button', { type: 'button', class: 'btn ghost', title: 'Refresh automatically every 2 seconds', onclick: () => {
+const liveBtn = h('button', { type: 'button', class: 'btn ghost', onclick: () => {
   state.live = !state.live;
   store.set(K_LIVE, state.live ? null : 'off');
   liveBtn.setAttribute('aria-pressed', String(state.live));
   if (state.live) refreshNow();
 } }, h('span', { class: 'live-dot', 'aria-hidden': 'true' }), 'Live');
 liveBtn.setAttribute('aria-pressed', String(state.live));
+setLiveInterval(REFRESH_MS);
 const refreshBtn = h('button', { type: 'button', class: 'btn ghost icon', title: 'Refresh now', 'aria-label': 'Refresh now', onclick: () => refreshNow() }, icon('refresh'));
 const tokenBtn = h('button', { type: 'button', class: 'btn ghost icon', onclick: () => { authDismissed = false; promptToken(false); } }, icon('key'));
 document.getElementById('tools').append(liveBtn, refreshBtn, tokenBtn, themeBtn);
+
+function setLiveInterval(ms) {
+  liveMs = Math.min(MAX_REFRESH_MS, Math.max(REFRESH_MS, Math.round(ms / 1000) * 1000));
+  liveBtn.title = liveMs > REFRESH_MS
+    ? `Refreshing automatically every ${liveMs / 1000} seconds (slowed down because the server takes long to answer)`
+    : `Refresh automatically every ${REFRESH_MS / 1000} seconds`;
+}
 
 function applyTheme() {
   const pref = store.get(K_THEME) || 'auto';
@@ -871,9 +917,20 @@ function promptToken(required) {
     ],
     onSubmit: async () => {
       const t = input.value.trim();
+      if (!t) throw new Error('Enter the token.');
+      if (!TOKEN_RE.test(t)) {
+        const bad = [...t].find((c) => !TOKEN_RE.test(c));
+        const cp = `U+${bad.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
+        throw new Error(`The token contains a character that cannot be sent (${cp}${/[\p{L}\p{N}\p{P}\p{S}]/u.test(bad) ? ` “${bad}”` : ', invisible'}). Tokens are printable ASCII; re-type or re-copy it.`);
+      }
       // Check the token first, so a typo is reported here rather than by the next 401.
-      const res = await fetch('/v1/stats', { headers: { Accept: 'application/json', Authorization: `Bearer ${t}` }, cache: 'no-store' }).catch(() => null);
-      if (res && res.status === 401) throw new Error('The server rejected this token.');
+      let res;
+      try {
+        res = await fetch('/v1/stats', { headers: { Accept: 'application/json', Authorization: `Bearer ${t}` }, cache: 'no-store' });
+      } catch (e) {
+        throw new Error(`Could not verify the token: the server did not answer (${e.message}).`);
+      }
+      if (res.status === 401) throw new Error('The server rejected this token.');
       store.set(K_TOKEN, t);
       updateTokenBtn();
       return true;
@@ -906,40 +963,71 @@ function setConn(err) {
   $conn.hidden = false;
 }
 
-let statsSig = '';
-const uptimeEl = h('span');
-const statsMeta = h('span', { class: 'meta muted small' });
+/** Interval after work that took `ms`, keeping its share of the time below 1/COST_FACTOR. */
+const backoff = (ms, min) => Math.min(MAX_REFRESH_MS, Math.max(min, ms * COST_FACTOR));
 
-async function refreshStats() {
+const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+
+// Header stats: the nodes are created once and updated in place, so a focused
+// badge or link keeps its focus when the counts change.
+const statBadges = new Map(STATUSES.map((st) => {
+  const n = h('span', { class: 'n' });
+  return [st, { a: h('a', { class: 'badge', 'data-s': st, href: `#/runs?status=${st}`, title: `Show ${st} runs` }, `${st} `, n), n }];
+}));
+const workersLink = h('a', { href: '#/workers' });
+const schedulesLink = h('a', { href: '#/schedules' });
+const versionEl = h('span');
+const uptimeEl = h('span');
+const statsMeta = h('span', { class: 'meta muted small' }, workersLink, ' · ', schedulesLink, ' · ', versionEl, ' · up ', uptimeEl);
+/** `performance.now()` from which the stats are due again. */
+let statsDue = 0;
+
+/**
+ * Refreshes the header stats when they are due (always when `force`). The
+ * interval is the view's `statsMs` (default STATS_MS), stretched while the
+ * query is slow. Resolves true when new stats were loaded.
+ */
+async function refreshStats(force) {
+  const t0 = performance.now();
+  if (!force && t0 < statsDue) return false;
   const s = await api('GET', '/v1/stats');
+  // Half a tick of slack: stats due "at" the next tick are not put off by one more.
+  statsDue = t0 + backoff(performance.now() - t0, (current && current.view.statsMs) || STATS_MS) - REFRESH_MS / 2;
   state.stats = s;
   clockSkew = Date.parse(s.server_time) - Date.now();
-  uptimeEl.textContent = fmtDur(s.uptime_ms);
-  const sig = JSON.stringify([s.runs, s.workers, s.schedules, s.version]);
-  if (sig === statsSig) return;
-  statsSig = sig;
-  statsMeta.replaceChildren(
-    h('a', { href: '#/workers' }, `${s.workers} worker${s.workers === 1 ? '' : 's'}`), ' · ',
-    h('a', { href: '#/schedules' }, `${s.schedules} schedule${s.schedules === 1 ? '' : 's'}`), ' · ',
-    `v${s.version} · up `, uptimeEl);
-  $stats.replaceChildren(...STATUSES.map((st) => h('a', {
-    class: 'badge', 'data-s': st, href: `#/runs?status=${st}`, title: `Show ${st} runs`,
-  }, `${st} `, h('span', { class: 'n' }, s.runs[st].toLocaleString()))), statsMeta);
+  for (const [st, { n }] of statBadges) setText(n, s.runs[st].toLocaleString());
+  setText(workersLink, `${s.workers} worker${s.workers === 1 ? '' : 's'}`);
+  setText(schedulesLink, `${s.schedules} schedule${s.schedules === 1 ? '' : 's'}`);
+  setText(versionEl, `v${s.version}`);
+  setText(uptimeEl, fmtDur(s.uptime_ms));
+  if (!$stats.childElementCount) $stats.append(...[...statBadges.values()].map((b) => b.a), statsMeta);
+  return true;
 }
 
 // ---- Refresh loop ----
 
 let refreshing = false, refreshAgain = false;
 
-/** Refreshes header stats and the current view. `force` ignores the live toggle. */
+/**
+ * Refreshes header stats and the current view. `force` (user actions,
+ * navigation, the refresh button) ignores the live toggle and is passed to
+ * the view, which then reloads everything; automatic refreshes let views skip
+ * data that cannot have changed.
+ */
 async function refresh(force) {
   if (!force && (!state.live || document.hidden || document.querySelector('dialog[open]'))) return;
   if (refreshing) { refreshAgain = refreshAgain || force; return; }
   refreshing = true;
   const view = current && current.view;
+  let viewMs = 0;
+  const timedView = async () => {
+    if (!view || !view.refresh) return;
+    const t0 = performance.now();
+    try { await view.refresh(force); } finally { viewMs = performance.now() - t0; }
+  };
   try {
-    const [st, vw] = await Promise.allSettled([refreshStats(), view && view.refresh ? view.refresh() : null]);
-    if (view && current && view === current.view && view.onStats && st.status === 'fulfilled') view.onStats();
+    const [st, vw] = await Promise.allSettled([refreshStats(force), timedView()]);
+    if (view && current && view === current.view && view.onStats && st.status === 'fulfilled' && st.value) view.onStats();
     const failed = [st, vw].find((r) => r.status === 'rejected');
     setConn(failed ? failed.reason : null);
     for (const el of $main.querySelectorAll('.loading-msg')) {
@@ -948,13 +1036,25 @@ async function refresh(force) {
     if (failed && !(failed.reason instanceof ApiError)) console.warn(failed.reason);
   } finally {
     refreshing = false;
+    if (view && current && view === current.view) setLiveInterval(backoff(viewMs, REFRESH_MS));
     tickTimes();
+    // The next automatic refresh is due one interval after this one.
+    armLive();
     if (refreshAgain) { refreshAgain = false; refresh(true); }
   }
 }
 const refreshNow = () => refresh(true);
 
-setInterval(() => refresh(false), REFRESH_MS);
+/** Automatic refresh: a single timer, re-armed after every refresh with the current interval. */
+let liveTimer = 0;
+function armLive() {
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(liveTick, liveMs);
+}
+function liveTick() {
+  refresh(false).finally(armLive);
+}
+armLive();
 setInterval(tickTimes, 1000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && state.live) refreshNow(); });
 
@@ -988,6 +1088,100 @@ function reconcile(parent, list, key, render, anchor = null) {
   for (const el of old.values()) el.remove();
 }
 
+/** Largest page the runs list endpoint serves. */
+const MAX_PAGE = 500;
+
+/**
+ * Browser-side copy of a newest-first run list that the server pages with
+ * keyset cursors (`next_cursor` continues after the last row returned; ids
+ * sort by creation time). `fetchPage(cursor, limit)` loads one page.
+ *
+ * `refresh()` re-reads the newest rows, as many as are loaded. Up to MAX_PAGE
+ * rows that is a single request. Beyond that it re-reads the newest MAX_PAGE
+ * and one older window in rotation, so every loaded row is re-read within a
+ * few refreshes while each refresh costs at most two requests; rows that no
+ * longer exist or no longer match drop out, and rows that newly match appear,
+ * in whichever window is re-read. `loadMore()` appends the next page. Both
+ * resolve false, changing nothing, when `reset()` was called meanwhile.
+ * Calls must not overlap (callers serialize them).
+ */
+function pagedRuns(fetchPage, pageSize) {
+  let items = [];
+  /** Continuation after the oldest loaded row: `{ cursor, after }`, `after` being the id the cursor continues from. */
+  let next = null;
+  /** Start of the older window to re-read next (`null`: right after the newest window). */
+  let tail = null;
+  let loaded = false;
+  /** Bumped by `reset()`; responses to requests from an older epoch are dropped. */
+  let epoch = 0;
+
+  /** Fetches a page, or resolves null when the list was reset meanwhile. */
+  async function load(cursor, limit) {
+    const e = epoch;
+    const page = await fetchPage(cursor, limit);
+    return e === epoch ? page : null;
+  }
+
+  /** Where the list continues after `page`, or null when it was the last page. */
+  const contOf = (page) => (page.next_cursor ? { cursor: page.next_cursor, after: page.items[page.items.length - 1].id } : null);
+
+  /**
+   * Replaces the loaded rows in the id range `page` covers: ids below `after`
+   * (every id when null) down to its last row, or to the end of the list when
+   * the page is the last one. Returns the page's continuation.
+   */
+  function merge(page, after) {
+    const cont = contOf(page);
+    const newer = after == null ? [] : items.filter((r) => r.id >= after);
+    const older = cont ? items.filter((r) => r.id < cont.after) : [];
+    items = newer.concat(page.items, older);
+    // Covered the oldest loaded row: the page decides whether more follow.
+    if (!older.length) next = cont;
+    return cont;
+  }
+
+  const countBelow = (id) => (id == null ? items.length : items.filter((r) => r.id < id).length);
+
+  return {
+    get items() { return items; },
+    get hasMore() { return !!next; },
+    get loaded() { return loaded; },
+    reset() { items = []; next = null; tail = null; loaded = false; epoch++; },
+    async refresh() {
+      const want = Math.max(pageSize, items.length);
+      const head = await load(undefined, Math.min(MAX_PAGE, want));
+      if (!head) return false;
+      loaded = true;
+      if (want <= MAX_PAGE) {
+        // One request covers the whole list: it shows the newest `want` rows.
+        items = head.items;
+        next = contOf(head);
+        tail = null;
+        return true;
+      }
+      let cont = merge(head, null);
+      if (tail && (!cont || tail.after >= cont.after)) tail = null;
+      const start = tail || cont;
+      const rest = start ? countBelow(start.after) : 0;
+      if (!rest) { tail = null; return true; }
+      const page = await load(start.cursor, Math.min(MAX_PAGE, rest));
+      if (!page) return false;
+      cont = merge(page, start.after);
+      // Continue with the next window next time, or start over after the newest one.
+      tail = cont && countBelow(cont.after) ? cont : null;
+      return true;
+    },
+    async loadMore() {
+      if (!next) return false;
+      const from = next;
+      const page = await load(from.cursor, pageSize);
+      if (!page) return false;
+      merge(page, from.after);
+      return true;
+    },
+  };
+}
+
 const badge = (status, cls = '') => h('span', { class: `badge ${cls}`, 'data-s': status }, status.replace('_', ' '));
 
 function td(label, ...kids) { return h('td', { 'data-label': label }, kids); }
@@ -1019,7 +1213,7 @@ function errorBox(err, cancelled) {
   if (!err) return null;
   const kids = [h('span', { class: 'name' }, err.name), h('span', { class: 'msg' }, err.message)];
   if (err.stack) kids.push(h('details', null, h('summary', null, 'Stack trace'), h('pre', null, err.stack)));
-  if (err.data !== undefined && err.data !== null) kids.push(h('details', null, h('summary', null, 'Error data'), jsonBlock(err.data)));
+  if (err.data !== undefined && err.data !== null) kids.push(lazyDetails(null, 'Error data', () => jsonBlock(err.data)));
   return h('div', { class: `errbox${cancelled ? ' cancel' : ''}`, role: 'group', 'aria-label': 'Error' }, kids);
 }
 
@@ -1094,7 +1288,8 @@ const FILTER_KEYS = ['status', 'workflow', 'queue', 'schedule_id', 'parent_run_i
 
 function RunsView(q) {
   const f = Object.fromEntries(FILTER_KEYS.map((k) => [k, q.get(k) || '']));
-  let items = [], next = null, loaded = false, gen = 0, chain = Promise.resolve();
+  let chain = Promise.resolve();
+  const list = pagedRuns((cursor, limit) => api('GET', '/v1/runs', { query: query({ limit, cursor }) }), PAGE);
 
   const head = pageHead('Runs', [h('button', { type: 'button', class: 'btn primary', onclick: () => startRunDialog({ workflow: f.workflow, queue: f.queue }) }, icon('plus'), 'Start run')]);
 
@@ -1118,6 +1313,7 @@ function RunsView(q) {
     jumpIn, h('button', { type: 'submit', class: 'btn' }, 'Open'));
 
   const tags = h('div', { class: 'tags' });
+  let tagsSig = null;
   const cols = ['Run', 'Workflow', 'Status', { label: 'Attempt', num: true }, 'Created', 'Duration'];
   const { table: tbl } = table('Runs', cols, 'runs');
   const tbody = h('tbody');
@@ -1155,10 +1351,9 @@ function RunsView(q) {
     if (queueIn.value.trim() !== f.queue) queueIn.value = f.queue;
     syncHash();
     renderFilters();
-    items = []; next = null; loaded = false;
-    gen++;
+    list.reset();
     loading.hidden = false; tbl.hidden = true; empty.hidden = true;
-    enqueue(() => fetchPage(true)).catch(showError);
+    fetchPage().catch(showError);
   }
 
   function renderFilters() {
@@ -1183,7 +1378,11 @@ function RunsView(q) {
       wfSel.replaceChildren(h('option', { value: '' }, 'All workflows'), ...names.map((n) => h('option', { value: n }, n)));
     }
     wfSel.value = f.workflow;
+    // Rebuilt only when the filters change, so a focused remove button keeps focus.
     const extra = [['schedule_id', 'Schedule'], ['parent_run_id', 'Parent run']].filter(([k]) => f[k]);
+    const tagSig = JSON.stringify(extra.map(([k]) => [k, f[k]]));
+    if (tagSig === tagsSig) return;
+    tagsSig = tagSig;
     tags.hidden = !extra.length;
     tags.replaceChildren(...extra.map(([k, label]) => h('span', { class: 'tag' }, `${label}: `, h('code', null, k === 'parent_run_id' ? shortId(f[k]) : f[k]),
       h('button', { type: 'button', class: 'copy', 'aria-label': `Remove ${label.toLowerCase()} filter`, onclick: () => setFilter(k, '') }, icon('x')))));
@@ -1211,64 +1410,47 @@ function RunsView(q) {
     return navRow(tr, `#/runs/${enc(r.id)}`);
   }
 
+  // Both empty states exist once; refreshes only switch between them, so a
+  // focused button in them keeps its focus.
+  const emptyFiltered = h('div', null, h('strong', null, 'No runs match these filters'), h('button', { type: 'button', class: 'btn', onclick: () => clearFilters() }, 'Clear filters'));
+  const emptyNone = h('div', null, h('strong', null, 'No runs yet'), 'Start one here or from a client with the SDK.', h('br'),
+    h('button', { type: 'button', class: 'btn primary', onclick: () => startRunDialog() }, icon('plus'), 'Start run'));
+  empty.append(emptyFiltered, emptyNone);
+
   function render() {
+    const items = list.items;
     loading.hidden = true;
     reconcile(tbody, items, (r) => r.id, row);
     tbl.hidden = !items.length;
     empty.hidden = !!items.length;
     const filtered = FILTER_KEYS.some((k) => f[k]);
-    empty.replaceChildren(filtered
-      ? h('div', null, h('strong', null, 'No runs match these filters'), h('button', { type: 'button', class: 'btn', onclick: clearFilters }, 'Clear filters'))
-      : h('div', null, h('strong', null, 'No runs yet'), 'Start one here or from a client with the SDK.', h('br'),
-        h('button', { type: 'button', class: 'btn primary', onclick: () => startRunDialog() }, icon('plus'), 'Start run')));
-    more.hidden = !next;
+    emptyFiltered.hidden = !filtered;
+    emptyNone.hidden = filtered;
+    more.hidden = !list.hasMore;
     foot.hidden = !items.length;
-    count.textContent = items.length ? `${items.length.toLocaleString()} run${items.length === 1 ? '' : 's'} shown${next ? ' · more available' : ''}` : '';
+    setText(count, items.length ? `${items.length.toLocaleString()} run${items.length === 1 ? '' : 's'} shown${list.hasMore ? ' · more available' : ''}` : '');
   }
 
   const clearFilters = () => setFilters(Object.fromEntries(FILTER_KEYS.map((k) => [k, ''])));
 
   const query = (extra) => ({ status: f.status, workflow: f.workflow, queue: f.queue, schedule_id: f.schedule_id, parent_run_id: f.parent_run_id, ...extra });
   // Loads are serialized so a refresh never interleaves with "load more".
-  const enqueue = (fn) => (chain = chain.then(fn, fn));
+  const enqueue = (fn) => (chain = chain.then(() => fn(), () => fn()));
 
-  /** (Re)loads the head of the list, covering as many rows as are shown (max 500). */
-  async function fetchPage(reset) {
-    const g = gen;
-    const limit = reset ? PAGE : Math.min(500, Math.max(PAGE, items.length));
-    const res = await api('GET', '/v1/runs', { query: query({ limit }) });
-    if (g !== gen) return;
-    if (!reset && items.length > 500 && res.items.length) {
-      // Keep the tail beyond the refreshed window (ids sort by creation time).
-      const last = res.items[res.items.length - 1].id;
-      const fresh = new Set(res.items.map((r) => r.id));
-      items = res.items.concat(items.filter((r) => r.id < last && !fresh.has(r.id)));
-    } else {
-      items = res.items;
-      next = res.next_cursor;
-    }
-    loaded = true;
-    render();
-  }
+  // A load started before the filters changed resolves false and renders nothing.
+  const fetchPage = () => enqueue(async () => { if (await list.refresh()) render(); });
 
   function loadMore() {
-    if (!next) return;
-    act(more, () => enqueue(async () => {
-      const g = gen;
-      const res = await api('GET', '/v1/runs', { query: query({ limit: PAGE, cursor: next }) });
-      if (g !== gen) return;
-      const seen = new Set(items.map((r) => r.id));
-      items = items.concat(res.items.filter((r) => !seen.has(r.id)));
-      next = res.next_cursor;
-      render();
-    }));
+    if (!list.hasMore) return;
+    act(more, () => enqueue(async () => { if (await list.loadMore()) render(); }));
   }
 
   renderFilters();
   return {
     el, h1: head.h1, title: 'Runs', nav: 'runs',
-    refresh: () => enqueue(() => fetchPage(!loaded)),
+    refresh: fetchPage,
     onStats: renderFilters,
+    statsMs: REFRESH_MS, // the status chips show the counts
   };
 }
 
@@ -1282,11 +1464,34 @@ const EVENT_COLORS = {
   'step.timed_out': 'timed_out', 'step.child_started': 'suspended', 'signal.received': 'running',
 };
 
+/** Step rows rendered at first (the newest); earlier ones are shown on request. */
+const STEPS_SHOWN = 200;
+/** Step rows added per "show earlier steps" click. */
+const STEPS_MORE = 500;
+/** History is paged in fixed chunks of this many events (see RunView's history section). */
+const EVENT_CHUNK = 200;
+/** Live history keeps at most about this many events on the page unless older ones were requested. */
+const EVENTS_SHOWN_MAX = 600;
+/** Largest page of the events endpoint. */
+const EVENT_PAGE_MAX = 1000;
+/**
+ * How often a run detail reloads the run, its steps and child runs when its
+ * history shows no change. Every change to steps or to the run's status is
+ * recorded as an event, so this is only a safety net.
+ */
+const RUN_RELOAD_MS = 30000;
+
 function RunView(id) {
-  let run = null, notFound = false, events = [], nextAfter = null, eventsDone = false;
-  let children = [], childNext = null, lastSteps = [];
+  let run = null, notFound = false, lastSteps = [];
+  /** `performance.now()` after which the next automatic refresh reloads everything. */
+  let reloadDue = 0;
+  let stepsShown = STEPS_SHOWN;
   const expanded = new Set();
   const sigs = {};
+  let chain = Promise.resolve();
+  /** Serializes refreshes and "load more" actions, which share this view's state. */
+  const enqueue = (fn) => (chain = chain.then(() => fn(), () => fn()));
+  const children = pagedRuns((cursor, limit) => api('GET', '/v1/runs', { query: { parent_run_id: id, limit, cursor } }), 100);
 
   const titleText = h('span', null, 'Run');
   const statusSlot = h('span');
@@ -1309,17 +1514,32 @@ function RunView(id) {
   const payloads = h('div', { class: 'grid2' });
   const stepsBody = h('div');
   const stepsCount = h('span', { class: 'count' });
-  const childrenCard = h('div', { class: 'card', hidden: true });
+  const stepsNote = h('span', { class: 'muted' });
+  const stepsMore = h('button', { type: 'button', class: 'btn sm', onclick: () => { stepsShown += STEPS_MORE; renderSteps(lastSteps); } });
+  const stepsBar = h('div', { class: 'winbar', hidden: true }, stepsNote, stepsMore);
+
+  const childCount = h('span', { class: 'count' });
+  const childBody = h('tbody');
+  const childTable = table('Child runs', ['Run', 'Workflow', 'Step', 'Status', 'Created']).table;
+  childTable.append(childBody);
+  const childMore = h('button', { type: 'button', class: 'btn', onclick: () => act(childMore, loadMoreChildren) }, 'Load more');
+  const childFoot = h('div', { class: 'foot', hidden: true }, childMore);
+  const childrenCard = h('div', { class: 'card', hidden: true },
+    h('h2', null, 'Child runs ', childCount, h('a', { class: 'right small', href: `#/runs?parent_run_id=${enc(id)}` }, 'Open as list')),
+    h('div', { class: 'tw' }, childTable), childFoot);
+
   const tl = h('ol', { class: 'tl' });
-  const eventsMore = h('button', { type: 'button', class: 'btn', onclick: () => act(eventsMore, async () => { await loadEvents(); tickTimes(); }) }, 'Load more events');
+  const eventsCount = h('span', { class: 'count' });
+  const eventsNote = h('span', { class: 'muted' });
+  const eventsMore = h('button', { type: 'button', class: 'btn sm', onclick: () => act(eventsMore, () => enqueue(loadEarlierEvents)) }, 'Show earlier events');
+  const eventsBar = h('div', { class: 'winbar', hidden: true }, eventsNote, eventsMore);
   const eventsEmpty = h('div', { class: 'empty' }, 'No events yet.');
-  const eventsFoot = h('div', { class: 'foot', hidden: true }, eventsMore);
   const content = h('div', { hidden: true }, head.el, errSlot,
     h('div', { class: 'card' }, h('h2', null, 'Summary'), summary),
     payloads,
-    h('div', { class: 'card' }, h('h2', null, 'Steps ', stepsCount), stepsBody),
+    h('div', { class: 'card' }, h('h2', null, 'Steps ', stepsCount), stepsBar, stepsBody),
     childrenCard,
-    h('div', { class: 'card' }, h('h2', null, 'History'), eventsEmpty, tl, eventsFoot));
+    h('div', { class: 'card' }, h('h2', null, 'History ', eventsCount), eventsBar, eventsEmpty, tl));
   const placeholder = h('div', { class: 'empty' }, loadingMsg('Loading run…'));
   const el = h('section', null, placeholder, content);
 
@@ -1398,10 +1618,16 @@ function RunView(id) {
   function stepRow(s, i) {
     const did = uid('sd');
     const open = expanded.has(s.key);
-    const detail = h('tr', { class: 'detail', id: did, hidden: !open }, h('td', { colspan: 7 }, stepDetail(s)));
+    // The output / error is built when the row is first expanded: a run can
+    // have thousands of steps with large outputs.
+    const cell = h('td', { colspan: 7 });
+    const fill = () => { if (!cell.firstChild) cell.append(...stepDetail(s)); };
+    if (open) fill();
+    const detail = h('tr', { class: 'detail', id: did, hidden: !open }, cell);
     const toggle = h('button', { type: 'button', class: 'linkbtn mono', 'aria-expanded': String(open), 'aria-controls': did, title: 'Show output / error' }, s.key);
     toggle.addEventListener('click', () => {
       const o = toggle.getAttribute('aria-expanded') !== 'true';
+      if (o) fill();
       toggle.setAttribute('aria-expanded', String(o));
       detail.hidden = !o;
       if (o) expanded.add(s.key); else expanded.delete(s.key);
@@ -1435,8 +1661,15 @@ function RunView(id) {
   }
 
   let stepsTable = null;
+  /** Renders the newest `stepsShown` steps; the bar above offers the earlier ones. */
   function renderSteps(steps) {
-    stepsCount.textContent = String(steps.length);
+    setText(stepsCount, steps.length.toLocaleString());
+    const hidden = Math.max(0, steps.length - stepsShown);
+    stepsBar.hidden = !hidden;
+    if (hidden) {
+      setText(stepsNote, `Showing the latest ${(steps.length - hidden).toLocaleString()} of ${steps.length.toLocaleString()} steps.`);
+      setText(stepsMore, `Show ${Math.min(hidden, STEPS_MORE).toLocaleString()} earlier steps`);
+    }
     if (!steps.length) {
       stepsTable = null;
       stepsBody.replaceChildren(h('div', { class: 'empty' }, TERMINAL.has(run.status) ? 'This run recorded no steps.' : 'No steps recorded yet.'));
@@ -1446,86 +1679,180 @@ function RunView(id) {
       stepsTable = table('Steps', [{ label: '#', num: true }, 'Key', 'Kind', 'Status', { label: 'Attempts', num: true }, 'Details', 'Updated'], 'steps');
       stepsBody.replaceChildren(h('div', { class: 'tw' }, stepsTable.table));
     }
-    const indexed = steps.map((s, i) => ({ ...s, $i: i }));
-    reconcile(stepsTable.table, indexed, (s) => s.key, (s) => stepRow(s, s.$i), stepsTable.thead);
+    const shown = [];
+    for (let i = hidden; i < steps.length; i++) shown.push({ ...steps[i], $i: i });
+    reconcile(stepsTable.table, shown, (s) => s.key, (s) => stepRow(s, s.$i), stepsTable.thead);
+  }
+
+  function childRow(r) {
+    return navRow(h('tr', null,
+      td('Run', runLink(r.id)), td('Workflow', r.workflow), td('Step', r.parent_step_key ? h('code', null, r.parent_step_key) : '—'),
+      td('Status', badge(r.status)), td('Created', timeEl(r.created_at))), `#/runs/${enc(r.id)}`);
   }
 
   function renderChildren() {
-    childrenCard.hidden = !children.length;
-    if (!children.length) return;
-    const { table: t } = table('Child runs', ['Run', 'Workflow', 'Step', 'Status', 'Created']);
-    t.append(h('tbody', null, children.map((r) => navRow(h('tr', null,
-      td('Run', runLink(r.id)), td('Workflow', r.workflow), td('Step', r.parent_step_key ? h('code', null, r.parent_step_key) : '—'),
-      td('Status', badge(r.status)), td('Created', timeEl(r.created_at))), `#/runs/${enc(r.id)}`))));
-    const moreBtn = childNext && h('button', { type: 'button', class: 'btn', onclick: () => act(moreBtn, loadMoreChildren) }, 'Load more');
-    childrenCard.replaceChildren(h('h2', null, 'Child runs ', h('span', { class: 'count' }, `${children.length}${childNext ? '+' : ''}`),
-      h('a', { class: 'right small', href: `#/runs?parent_run_id=${enc(id)}` }, 'Open as list')),
-    h('div', { class: 'tw' }, t), h('div', { class: 'foot' }, moreBtn));
+    const items = children.items;
+    childrenCard.hidden = !items.length;
+    setText(childCount, `${items.length.toLocaleString()}${children.hasMore ? '+' : ''}`);
+    reconcile(childBody, items, (r) => r.id, childRow);
+    childFoot.hidden = !children.hasMore;
   }
 
   async function loadMoreChildren() {
-    const res = await api('GET', '/v1/runs', { query: { parent_run_id: id, limit: 100, cursor: childNext } });
-    const seen = new Set(children.map((c) => c.id));
-    children = children.concat(res.items.filter((c) => !seen.has(c.id)));
-    childNext = res.next_cursor;
-    sigs.children = null;
-    renderChildren();
+    await enqueue(async () => { if (await children.loadMore()) renderChildren(); });
   }
 
-  function eventItem(ev, t0) {
+  // ---- History ----
+  // Events are append-only and read oldest first, so the history is split into
+  // fixed chunks of EVENT_CHUNK events: chunk k starts after the last event of
+  // chunk k-1 (`marks[k-1]`). Opening a run reads the whole history once in
+  // large pages, keeping only those marks and the last chunks, so the newest
+  // events are shown first and each earlier chunk is one request away. After
+  // that every refresh asks only for events after the newest one, which is
+  // also how changes to the run are noticed.
+  const hist = { ready: false, n: 0, last: 0, marks: [], shownFrom: 0, t0: 0, userPaged: false };
+
+  const eventsUrl = `/v1/runs/${enc(id)}/events`;
+
+  /** Counts `ev` into `into` (`hist` or a draft of it), marking every chunk boundary. */
+  function countEvent(ev, into = hist) {
+    into.n++;
+    into.last = ev.id;
+    if (into.n % EVENT_CHUNK === 0) into.marks.push(ev.id);
+  }
+
+  function eventItem(ev) {
     const at = Date.parse(ev.at);
     return h('li', { class: 'ev', 'data-s': EVENT_COLORS[ev.type] || 'pending' },
       h('span', { class: 'ev-dot', 'aria-hidden': 'true' }),
       h('div', { class: 'ev-head' },
         h('span', { class: 'ev-type' }, ev.type),
         ev.step_key && h('code', { class: 'tag' }, ev.step_key),
-        h('span', { class: 'ev-time', title: fmtAbs(at) }, `+${fmtDur(at - t0)} · ${fmtClock(ev.at)}`)),
+        h('span', { class: 'ev-time', title: fmtAbs(at) }, `+${fmtDur(at - hist.t0)} · ${fmtClock(ev.at)}`)),
       ev.data !== null && ev.data !== undefined && jsonInline(ev.data));
   }
 
-  async function loadEvents() {
-    const after = events.length ? events[events.length - 1].id : undefined;
-    const res = await api('GET', `/v1/runs/${enc(id)}/events`, { query: { after, limit: 200 } });
-    const t0 = Date.parse(run.created_at);
-    const seen = events.length ? events[events.length - 1].id : -Infinity;
-    const fresh = res.items.filter((e) => e.id > seen);
-    events = events.concat(fresh);
-    tl.append(...fresh.map((e) => eventItem(e, t0)));
-    nextAfter = res.next_after;
-    eventsDone = nextAfter == null;
-    eventsFoot.hidden = eventsDone;
-    eventsEmpty.hidden = events.length > 0;
+  function renderHistoryBar() {
+    setText(eventsCount, hist.n.toLocaleString());
+    eventsEmpty.hidden = hist.n > 0;
+    const earlier = hist.shownFrom * EVENT_CHUNK;
+    eventsBar.hidden = !earlier;
+    if (earlier) setText(eventsNote, `${earlier.toLocaleString()} earlier event${earlier === 1 ? '' : 's'} not shown.`);
   }
 
-  async function refreshAll() {
-    let r;
+  /** Reads the whole history once (see above) and shows its newest events. */
+  async function initEvents() {
+    // Counted into a draft, so a failed attempt leaves nothing half done.
+    const draft = { n: 0, last: 0, marks: [], t0: 0 };
+    let after, keep = [], keepFrom = 0;
+    for (;;) {
+      const res = await api('GET', eventsUrl, { query: { after, limit: EVENT_PAGE_MAX } });
+      if (!draft.n && res.items.length) draft.t0 = Date.parse(res.items[0].at);
+      for (const ev of res.items) { countEvent(ev, draft); keep.push(ev); }
+      // Keep the last two chunks: enough to show at least half a chunk.
+      const lastChunk = Math.floor(Math.max(0, draft.n - 1) / EVENT_CHUNK);
+      const from = Math.max(0, (lastChunk - 1) * EVENT_CHUNK);
+      keep = keep.slice(from - keepFrom);
+      keepFrom = from;
+      if (res.next_after == null) break;
+      after = res.next_after;
+    }
+    Object.assign(hist, draft);
+    const lastChunk = Math.floor(Math.max(0, hist.n - 1) / EVENT_CHUNK);
+    const lastLen = hist.n - lastChunk * EVENT_CHUNK;
+    hist.shownFrom = lastChunk > 0 && lastLen < EVENT_CHUNK / 2 ? lastChunk - 1 : lastChunk;
+    tl.replaceChildren(...keep.slice(hist.shownFrom * EVENT_CHUNK - keepFrom).map(eventItem));
+    hist.ready = true;
+    renderHistoryBar();
+  }
+
+  /** Appends events newer than the newest one shown. Resolves true when there were any. */
+  async function syncEvents() {
+    if (!hist.ready) { await initEvents(); return true; }
+    const res = await api('GET', eventsUrl, { query: { after: hist.last || undefined, limit: EVENT_PAGE_MAX } });
+    const fresh = res.items.filter((ev) => ev.id > hist.last);
+    if (!fresh.length) return false;
+    if (!hist.n) hist.t0 = Date.parse(fresh[0].at);
+    for (const ev of fresh) countEvent(ev);
+    tl.append(...fresh.map(eventItem));
+    // Following a busy run: drop the oldest shown chunks, unless older events were asked for.
+    while (!hist.userPaged && hist.n - hist.shownFrom * EVENT_CHUNK > EVENTS_SHOWN_MAX + EVENT_CHUNK) {
+      for (let i = 0; i < EVENT_CHUNK; i++) tl.firstElementChild.remove();
+      hist.shownFrom++;
+    }
+    renderHistoryBar();
+    return true;
+  }
+
+  async function loadEarlierEvents() {
+    if (!hist.shownFrom) return;
+    const k = hist.shownFrom - 1;
+    const res = await api('GET', eventsUrl, { query: { after: k ? hist.marks[k - 1] : undefined, limit: EVENT_CHUNK } });
+    tl.prepend(...res.items.map(eventItem));
+    hist.shownFrom = k;
+    hist.userPaged = true;
+    renderHistoryBar();
+    tickTimes();
+  }
+
+  // ---- Refresh ----
+
+  /**
+   * Loads what may have changed. The history is read first: new events mean
+   * the run or its steps changed (and a deleted run answers 404). A finished
+   * run is otherwise left alone, except for child runs still in progress; an
+   * unfinished run is re-read every time (its lease and wake-up time change
+   * without events), its steps whenever the run itself changed.
+   */
+  async function refreshAll(force) {
+    const runUrl = `/v1/runs/${enc(id)}`;
+    let changed, r, reload;
     try {
-      r = await api('GET', `/v1/runs/${enc(id)}`);
+      if (hist.ready) {
+        changed = await syncEvents();
+        reload = force || changed || !run || performance.now() >= reloadDue;
+        if (reload || !TERMINAL.has(run.status)) r = await api('GET', runUrl);
+      } else {
+        // First load: read the history alongside the run.
+        [changed, r] = await Promise.all([syncEvents(), api('GET', runUrl)]);
+        reload = true;
+      }
+      if (reload) reloadDue = performance.now() + RUN_RELOAD_MS;
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) { showNotFound(); return; }
       throw e;
     }
-    run = r;
-    const [steps, kids] = await Promise.all([
-      api('GET', `/v1/runs/${enc(id)}/steps`),
-      api('GET', '/v1/runs', { query: { parent_run_id: id, limit: Math.max(100, Math.min(500, children.length)) } }),
-      // Only follow the tail automatically; older pages are loaded on demand.
-      eventsDone || !events.length ? loadEvents() : null,
+    if (!r) {
+      if (children.items.some((c) => !TERMINAL.has(c.status))) { await children.refresh(); renderChildren(); }
+      return;
+    }
+    // Everything but the payloads, which can be large and never change on their own.
+    const meta = { ...r };
+    delete meta.input;
+    delete meta.output;
+    const runChanged = JSON.stringify(meta) !== sigs.run;
+    sigs.run = JSON.stringify(meta);
+    const loadSteps = reload || runChanged || !sigs.steps;
+    const [steps] = await Promise.all([
+      loadSteps ? api('GET', `${runUrl}/steps`) : null,
+      loadSteps || children.items.some((c) => !TERMINAL.has(c.status)) ? children.refresh() : null,
     ]);
+    run = r;
     notFound = false;
     placeholder.hidden = true;
     content.hidden = false;
-    titleText.textContent = r.workflow;
+    setText(titleText, r.workflow);
     section('status', statusSlot, r.status, () => badge(r.status, 'lg'));
     section('err', errSlot, r.error, () => errorBox(r.error, r.status === 'cancelled'));
-    lastSteps = steps.items;
-    section('summary', summary, [r, openWaits()], renderSummary);
-    section('payloads', payloads, [r.input, r.output, r.metadata, r.status], renderPayloads);
-    if (sigs.steps !== JSON.stringify(lastSteps)) { sigs.steps = JSON.stringify(lastSteps); renderSteps(lastSteps); }
-    // The children request covers every row loaded so far (up to 500), so it replaces them.
-    children = kids.items;
-    childNext = kids.next_cursor;
-    if (sigs.children !== JSON.stringify(children)) { sigs.children = JSON.stringify(children); renderChildren(); }
+    if (steps) {
+      const sig = JSON.stringify(steps.items);
+      lastSteps = steps.items;
+      if (sigs.steps !== sig) { sigs.steps = sig; renderSteps(lastSteps); }
+    }
+    section('summary', summary, [meta, openWaits()], renderSummary);
+    // Input and metadata never change; the output only with the status.
+    section('payloads', payloads, [r.status, r.completed_at], renderPayloads);
+    renderChildren();
     setActions();
     document.title = `${r.workflow} ${shortId(id)} · chibitempo`;
   }
@@ -1593,7 +1920,7 @@ function RunView(id) {
     });
   }
 
-  return { el, h1: head.h1, title: `Run ${shortId(id)}`, nav: 'runs', refresh: refreshAll };
+  return { el, h1: head.h1, title: `Run ${shortId(id)}`, nav: 'runs', refresh: (force) => enqueue(() => refreshAll(force)) };
 }
 
 // ---- View: schedules ----
@@ -1667,6 +1994,8 @@ function SchedulesView(q) {
   const tbody = h('tbody');
   tbl.append(tbody);
   const empty = h('div', { class: 'empty' }, loadingMsg('Loading schedules…'));
+  const emptyNone = h('div', null, h('strong', null, 'No schedules'), 'Create one here or declare it in a worker with defineWorkflow({ schedules }).', h('br'),
+    h('button', { type: 'button', class: 'btn primary', onclick: () => scheduleDialog() }, icon('plus'), 'New schedule'));
   const el = h('section', null, head.el, h('div', { class: 'card' }, h('div', { class: 'tw' }, tbl), empty));
   tbl.hidden = true;
 
@@ -1714,8 +2043,7 @@ function SchedulesView(q) {
     reconcile(tbody, list, (s) => s.id, row);
     tbl.hidden = !list.length;
     empty.hidden = !!list.length;
-    empty.replaceChildren(h('strong', null, 'No schedules'), 'Create one here or declare it in a worker with defineWorkflow({ schedules }).', h('br'),
-      h('button', { type: 'button', class: 'btn primary', onclick: () => scheduleDialog() }, icon('plus'), 'New schedule'));
+    if (empty.firstChild !== emptyNone) empty.replaceChildren(emptyNone);
     if (focusId && !scrolled) {
       scrolled = true;
       const tr = document.getElementById(`sched-${focusId}`);
@@ -1729,6 +2057,14 @@ function SchedulesView(q) {
 
 // ---- View: workers ----
 
+/**
+ * A worker is flagged as possibly gone when not seen for this long. The server
+ * records a sighting when a poll starts (and on heartbeats), and an idle
+ * worker's long poll may last up to 60 s, so the threshold leaves a margin
+ * above that.
+ */
+const WORKER_STALE_MS = 90e3;
+
 function WorkersView() {
   const head = pageHead('Workers');
   const cols = ['Worker', 'Queue', 'Workflows', { label: 'Active leases', num: true }, 'First seen', 'Last seen'];
@@ -1736,14 +2072,14 @@ function WorkersView() {
   const tbody = h('tbody');
   tbl.append(tbody);
   const empty = h('div', { class: 'empty' }, loadingMsg('Loading workers…'));
+  const emptyNone = h('div', null, h('strong', null, 'No active workers'), 'Start a worker with the TypeScript SDK: new Worker({ client, workflows }).run()');
   const note = h('p', { class: 'muted small' }, 'Workers are tracked in memory and listed while they polled or heartbeated within the last 5 minutes.');
   const el = h('section', null, head.el, h('div', { class: 'card' }, h('div', { class: 'tw' }, tbl), empty), note);
   tbl.hidden = true;
 
   function row(w) {
-    const stale = now() - Date.parse(w.last_seen_at) > 60e3;
     return h('tr', null,
-      td('Worker', h('span', null, h('code', null, w.worker_id), stale && h('span', { class: 'sub' }, 'not seen for over a minute'))),
+      td('Worker', h('span', null, h('code', null, w.worker_id), w.$stale && h('span', { class: 'sub' }, `not seen for over ${WORKER_STALE_MS / 1000} seconds`))),
       td('Queue', h('code', null, w.queue)),
       td('Workflows', h('span', { class: 'wfs' }, w.workflows.map((n) => h('a', { class: 'tag', href: `#/runs?workflow=${enc(n)}` }, n)))),
       h('td', { class: 'num', 'data-label': 'Active leases' }, w.active_leases),
@@ -1753,10 +2089,13 @@ function WorkersView() {
 
   async function refreshList() {
     const res = await api('GET', '/v1/workers');
-    reconcile(tbody, res.items, (w) => w.worker_id, row);
+    // Staleness is part of the row's data, so a row is re-rendered when it
+    // changes over time (or once the server clock offset is known).
+    const items = res.items.map((w) => ({ ...w, $stale: now() - Date.parse(w.last_seen_at) > WORKER_STALE_MS }));
+    reconcile(tbody, items, (w) => w.worker_id, row);
     tbl.hidden = !res.items.length;
     empty.hidden = !!res.items.length;
-    empty.replaceChildren(h('strong', null, 'No active workers'), 'Start a worker with the TypeScript SDK: new Worker({ client, workflows }).run()');
+    if (empty.firstChild !== emptyNone) empty.replaceChildren(emptyNone);
   }
 
   return { el, h1: head.h1, title: 'Workers', nav: 'workers', refresh: refreshList };
