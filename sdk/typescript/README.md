@@ -341,7 +341,7 @@ const worker = new Worker({
   leaseMs: 30_000,           // リース期間。heartbeat は leaseMs / 3 ごと
   pollWaitMs: 30_000,        // ロングポーリングの待ち時間
   shutdownGraceMs: 30_000,   // 停止時に実行中の run を待つ時間
-  workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>。プロセスごとに一意にすること(下記)
+  workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>。Worker ごとに一意にすること(下記)
   logger,                    // 既定はコンソール
   handleSignals: true,       // SIGINT / SIGTERM を処理する
   pruneSchedules: false,     // true: 宣言されていないスケジュールを起動時に削除する
@@ -362,7 +362,10 @@ await worker.run();
   シグナルをもう一度送ると待たずに返却します。最後にポーリングを中断したうえでサーバーに登録解除
   (`deregisterWorker`)を送るので、中断したポーリングにサーバーがリースしていた run(応答が届かなかったもの)も
   リース期限を待たずにすぐ別のワーカーへ渡ります(登録解除に失敗しても停止は妨げません)。
-  このため `workerId` は同時に動くワーカープロセスごとに一意にしてください(既定値は一意です)。
+  登録解除はその `workerId` にリースされているすべての run を返却するので、`workerId` は `Worker` インスタンスごとに
+  一意にしてください。1 つのプロセスでキューごとに複数の `Worker` を動かす場合も同じ id を共有してはいけません
+  (一方の停止がもう一方の実行中の run を返却し、ステップが二重に実行されます)。既定値は一意です。
+  同じプロセスで同じサーバーに対して同じ id の `Worker` が動いている間は、`run()` が `RangeError` で失敗します。
 - 1 つの run の失敗(例外、シリアライズできない値、同期的な throw、await する前に失敗したステップなど)でプロセスが落ちることはありません。
 
 ## Client API

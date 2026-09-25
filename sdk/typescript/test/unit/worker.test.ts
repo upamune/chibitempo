@@ -207,7 +207,7 @@ describe('graceful shutdown', () => {
     expect(h.server.run(run.id)).toMatchObject({ status: 'pending', lease_id: null, worker_id: worker.workerId });
     expect(h.logs).toContainEqual({
       level: 'info',
-      message: 'released runs leased to aborted polls',
+      message: 'deregistered; released runs still leased to this worker id',
       fields: { runs: [run.id] },
     });
     // Another worker gets the run right away, not after its 60 s lease.
@@ -224,6 +224,27 @@ describe('graceful shutdown', () => {
     expect(h.server.callsOf('deregisterWorker')).toHaveLength(1);
     expect(h.logs.some((l) => l.level === 'debug' && l.message === 'deregistering the worker failed')).toBe(true);
     expect(h.logs.at(-1)?.message).toBe('worker stopped');
+  });
+
+  it('refuses to share a worker id with another running Worker of the process', async () => {
+    const q1 = defineWorkflow({ name: 'on-q1', queue: 'q1', run: () => 1 });
+    const q2 = defineWorkflow({ name: 'on-q2', queue: 'q2', run: () => 2 });
+    const a = h.startWorker([q1], { workerId: 'host-a:1' });
+    const b = new Worker({ client: h.client, workflows: [q2], workerId: 'host-a:1', handleSignals: false });
+    // Shutting down `a` would release the runs `b` executes (deregistration
+    // is per worker id), so they would run twice.
+    await expect(b.run()).rejects.toThrow(/workerId "host-a:1" is already used by another running Worker/);
+    // The same id against another server is fine.
+    const other = new Client({ baseUrl: 'http://other.test', fetch: h.server.fetch });
+    const c = new Worker({ client: other, workflows: [q2], workerId: 'host-a:1', handleSignals: false });
+    const cRun = c.run();
+    await c.shutdown();
+    await cRun;
+    // Once `a` has stopped, the id is free again.
+    await a.shutdown();
+    const again = h.startWorker([q2], { workerId: 'host-a:1' });
+    await expect((await h.client.start(q2)).result({ timeout: 2_000 })).resolves.toBe(2);
+    await again.shutdown();
   });
 
   it('can be shut down before it was started', async () => {

@@ -38,6 +38,8 @@ export interface CallOptions {
 export class Transport {
   /** The generated SDK bound to this transport's client. */
   readonly api: ChibitempoApi;
+  /** The server URL (without trailing slashes). */
+  readonly baseUrl: string;
   private readonly requestTimeoutMs: number;
 
   constructor(options: TransportOptions) {
@@ -50,6 +52,7 @@ export class Transport {
       }),
     );
     this.api = new ChibitempoApi({ client });
+    this.baseUrl = options.baseUrl;
     this.requestTimeoutMs = options.requestTimeoutMs;
   }
 

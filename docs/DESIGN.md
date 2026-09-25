@@ -853,8 +853,11 @@ cannot drift from the handlers.
     abort their `AbortSignal`s and `releaseRun` whatever is left; finally,
     with the polls aborted, `deregisterWorker` with a 2 s timeout, best
     effort, logging released runs at info); upserts declared schedules on
-    start. `workerId` must be unique per process (the default
-    `<hostname>:<pid>:<random>` is). With `pruneSchedules: true` it then deletes
+    start. `workerId` must be unique per `Worker` instance, also between
+    two Workers of one process (the default `<hostname>:<pid>:<random>` is):
+    deregistration releases every run leased to the id. `run()` rejects
+    with a `RangeError` while another running Worker of the process uses the
+    same id against the same server URL. With `pruneSchedules: true` it then deletes
     every schedule on the server that starts one of its workflows on its
     queue but is not declared in code (so removed or renamed schedules stop
     firing; off by default, since it also deletes schedules created with
