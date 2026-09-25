@@ -23,10 +23,13 @@ export const nightlyBackup = defineWorkflow({
 - **本物の durable execution。** メモ化リプレイ、リース + フェンシングトークン、durable なリトライ / sleep / シグナル / 子ワークフロー、タイムアウト、キャンセル、失敗した run の途中からの再開
 - **cron スケジュール**(タイムゾーン、重複実行ポリシー、停止中に逃した発火のキャッチアップ)
 - **HTTP API + OpenAPI 3.1。** 型付き TypeScript SDK をそこから自動生成(ランタイム依存ゼロ)
-- **Web UI 組み込み。** run の一覧・詳細・履歴、キャンセル / リトライ / シグナル送信、スケジュール管理
+- **Web UI 組み込み。** run の一覧・詳細・履歴、キャンセル / リトライ / シグナル送信、スケジュール管理。ライフサイクルを流れるパーティクル、
+  ステップの路線図、状態に反応するマスコット「Chibi」など、見ていて楽しいダッシュボード
 - **運用しやすい。** Prometheus メトリクス、ヘルスチェック、オンラインバックアップ、保持期間での自動削除、systemd ユニット、Docker イメージ
 
 > 複数ノードのクラスタリングはしません(意図的に 1 台用です)。1 台の中なら、ワーカーはいくつ動かしても構いません。
+
+![ダッシュボード](docs/images/dashboard-runs.png)
 
 ## 目次
 
@@ -79,6 +82,24 @@ make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
 ```
 
 ブラウザで <http://127.0.0.1:7777/> を開くと Web UI が表示されます。API リファレンスは <http://127.0.0.1:7777/docs> にあります。
+
+### Web UI
+
+サーバーに組み込まれた 1 ファイルのダッシュボードです(外部リソース無し、gzip 事前圧縮 + ETag で配信、約 56 KB)。
+
+- **Runs**: run のライフサイクル(pending → running ⇄ suspended → completed / failed / cancelled)を、実際の状態変化に合わせてパーティクルが流れる図で表示。
+  1 分あたりの完了数のスパークライン、状態・ワークフロー・キューでの絞り込み、run の開始
+- **Run 詳細**: ステップを完了順(`Step.seq`)に並べた路線図。sleep は月、シグナル待ちは電波、リトライは回転矢印、子ワークフローは分岐線で表示し、
+  実行中の run では小さな電車が進みます。入力・出力・エラー、子 run、履歴、キャンセル / リトライ / シグナル送信 / 削除
+- **Schedules**: 次の発火までを表す時計、一時停止 / 再開 / 即時実行 / 編集
+- **Workers**: ワーカーごとの心電図。止まったワーカーはフラットラインに
+- マスコットの **Chibi**(メトロノーム)は、実行中の run が多いほど振り子が速く振れ、run が完了すると跳ね、失敗が出ると汗をかき、何も起きていないと眠ります。
+- ライト / ダークテーマ、スマートフォン幅に対応。アニメーションは変化があったときだけ動き、タブが非表示の間は止まります。
+  OS の「視差効果を減らす」設定ではアニメーションを使いません。
+
+![Run 詳細](docs/images/dashboard-run.png)
+
+![Chibi](docs/images/chibi-moods.png)
 
 ### 2. ワークフローとワーカーを書く(TypeScript)
 
@@ -379,7 +400,7 @@ make check     # CI と同じ一式
 | `src/model.rs` | API の型(OpenAPI の元) |
 | `tests/` | HTTP 経由の適合テスト、クラッシュ耐性テスト、ストレステスト、ベンチマーク |
 | `sdk/typescript/` | TypeScript SDK(生成クライアント + ワーカーランタイム) |
-| `ui/index.html` | Web UI(サーバーに埋め込まれる単一ファイル) |
+| `ui/index.html` | Web UI(サーバーに埋め込まれる単一ファイル。`build.rs` がビルド時に gzip 圧縮) |
 | `build.rs` | Web UI をビルド時に gzip 圧縮し、内容のハッシュから ETag を作る |
 | `deploy/` | systemd ユニット、Docker Compose の設定、GitHub Actions のワークフロー |
 | `docs/DESIGN.md` | 設計とセマンティクスの仕様 |
