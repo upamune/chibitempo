@@ -485,12 +485,16 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `CHIBITEMPO_STEP_KEY` | ステップキー(ステップ名) |
 | `CHIBITEMPO_ATTEMPT` | このステップの試行回数(1 から) |
 | `CHIBITEMPO_IDEMPOTENCY_KEY` | `<run ID>:<ステップキー>`。リトライや再開をまたいで同じ値 |
+| `CHIBITEMPO_SHELL_CONFIG` | ワーカーの定義ファイルの絶対パス(`chibitempo-shell` のワーカーのみ。`start` の `--config` の既定値) |
 
 ステップは **at-least-once** です(コマンドが終わってから結果が記録されるまでの間にワーカーが落ちると、もう一度実行されます)。
 `CHIBITEMPO_RUN_ID` / `CHIBITEMPO_IDEMPOTENCY_KEY` を出力ファイル名や外部 API の冪等キーに使い、
 2 回実行されても問題ないスクリプトにしてください(例: `[ -s "$out" ] && exit 0` で完成済みの成果物を再利用する)。
-ワーカー自身の `CHIBITEMPO_AUTH_TOKEN` はコマンドには渡されません(`CHIBITEMPO_URL` と `CHIBITEMPO_AUTH_TOKEN_FILE` は渡されるので、
-ステップから `chibitempo-shell start other-job` を呼べます)。
+ワーカー自身の `CHIBITEMPO_AUTH_TOKEN` はコマンドには渡されません。代わりに `chibitempo-shell` のワーカーは、接続先とトークンファイル
+(`--url` / `--token-file` で指定した場合も)を `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN_FILE` として、定義ファイルの絶対パスを
+`CHIBITEMPO_SHELL_CONFIG` としてコマンドに渡します。そのため、ステップから `chibitempo-shell start other-job` を呼ぶと、同じサーバーに、
+同じファイルのジョブのキューとタイムアウトで run を開始できます(`chibitempo-shell` が `PATH` に無ければフルパスで。同梱の systemd ユニットでは
+`/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell`)。トークンを `--token` で直接渡したワーカーのコマンドは認証できません。
 
 ### コマンドラインリファレンス
 
@@ -508,7 +512,8 @@ chibitempo-shell validate --config <file>          定義ファイルを検証�
 | `--shutdown-grace <time>` | 停止時に実行中のステップの完了を待つ時間(既定 30s)。過ぎたらコマンドを止めて run をサーバーに返却する |
 | `--lease <time>` / `--worker-id <id>` | リース期間(既定 30s)/ ワーカー ID |
 | `--log-level` / `--log-format` | `debug` / `info` / `warn` / `error`、`text` / `json`(journald なら `json` が便利) |
-| `start`: `--config <file>` | ジョブのキューとタイムアウトをファイルから取り、入力を事前に検証する |
+| `start`: `--config <file>` | ジョブのキューとタイムアウトをファイルから取り、入力を事前に検証する(既定は `CHIBITEMPO_SHELL_CONFIG`。ワーカーのコマンドの中ではワーカーの定義ファイル) |
+| `start`: `--queue <queue>` | run のキュー(既定: 定義ファイルのジョブの `queue`、無ければ `default`)。`default` 以外のキューのジョブは、定義ファイルか `--queue` が無いとどのワーカーにも実行されません(その場合は警告を表示) |
 | `start`: `--input <json>` / `-e KEY=VALUE` | run の入力(`{"env":{...}}`)。`-e` は繰り返し指定可 |
 | `start`: `--idempotency-key <key>` | 同じキーで 2 回目以降は既存の run を返す(cron からの二重起動防止) |
 | `start`: `--wait [--timeout <time>]` | 完了まで待ち、出力(JSON)を stdout に書く |

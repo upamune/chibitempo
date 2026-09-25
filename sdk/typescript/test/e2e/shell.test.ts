@@ -16,9 +16,14 @@ class ShellWorker {
   private readonly exited: Promise<number | null>;
   private output = '';
 
-  constructor(serverUrl: string, config: string, args: readonly string[] = []) {
+  constructor(
+    serverUrl: string,
+    config: string,
+    args: readonly string[] = [],
+    env: Readonly<Record<string, string>> = {},
+  ) {
     this.child = spawn(process.execPath, [CLI, '--config', config, '--lease', '1s', ...args], {
-      env: { ...process.env, CHIBITEMPO_URL: serverUrl, CHIBITEMPO_LOG_LEVEL: 'info' },
+      env: { ...process.env, CHIBITEMPO_URL: serverUrl, CHIBITEMPO_LOG_LEVEL: 'info', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     this.child.stdout?.on('data', (d: Buffer) => {
@@ -71,8 +76,12 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
   let side: string;
   const workers: ShellWorker[] = [];
 
-  function worker(config: string, args: readonly string[] = []): ShellWorker {
-    const w = new ShellWorker(server.url, config, args);
+  function worker(
+    config: string,
+    args: readonly string[] = [],
+    env: Readonly<Record<string, string>> = {},
+  ): ShellWorker {
+    const w = new ShellWorker(server.url, config, args, env);
     workers.push(w);
     return w;
   }
@@ -285,6 +294,36 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     const again = await cli(server.url, ['start', 'e2e-greet', '--idempotency-key', 'greet-once', '--wait']);
     expect(again.code).toBe(0);
     expect(again.stderr).toContain('waiting for existing run');
+  });
+
+  it('lets a step start another job of the same file, on its queue, with the connection the worker was given', async () => {
+    const config = jobFile([
+      {
+        name: 'e2e-parent',
+        queue: 'e2e-shell-queue',
+        steps: [
+          {
+            name: 'start-child',
+            // No --config, --queue or --url: all come from the worker.
+            run: [process.execPath, CLI, 'start', 'e2e-child', '-e', 'WHO=parent', '--wait', '--timeout', '20s'],
+          },
+        ],
+      },
+      {
+        name: 'e2e-child',
+        queue: 'e2e-shell-queue',
+        timeout: '1h',
+        inputEnv: { WHO: '[a-z]+' },
+        steps: [{ name: 'greet', run: 'echo "child of $WHO" >> "$SIDE/log"' }],
+      },
+    ]);
+    // The worker gets its server by option only (the environment points nowhere).
+    worker(config, ['--url', server.url], { CHIBITEMPO_URL: 'http://127.0.0.1:9' });
+    const started = await cli(server.url, ['start', 'e2e-parent', '--config', config, '--wait', '--timeout', '30s']);
+    expect(started.code, started.stderr).toBe(0);
+    expect(lines()).toEqual(['child of parent']);
+    const children = await client.runs.list({ workflow: 'e2e-child' });
+    expect(children.items.map((r) => [r.queue, r.status])).toEqual([['e2e-shell-queue', 'completed']]);
   });
 
   it('hands a running step back on SIGTERM and finishes it after a restart', async () => {

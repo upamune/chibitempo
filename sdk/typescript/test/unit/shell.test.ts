@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { EXIT, jobWorkflow, loadConfig, main } from '../../src/internal/shell-cli.js';
+import { CONFIG_ENV, EXIT, jobWorkflow, loadConfig, main } from '../../src/internal/shell-cli.js';
 import { checkInputEnv, parseInputEnv, parseJobsConfig } from '../../src/internal/shell-config.js';
 import { LineSplitter, TailBuffer } from '../../src/internal/shell-process.js';
 import {
@@ -538,6 +538,36 @@ describe('chibitempo-shell (no server)', () => {
   it('reports an unreachable server with exit code 3', async () => {
     const result = await cli('start', 'j', '--url', 'http://127.0.0.1:9');
     expect(result.code).toBe(EXIT.server);
+  });
+
+  it("start without a job file says the run goes to queue default; in a worker's command it uses the worker's file", async () => {
+    const unreachable = ['--url', 'http://127.0.0.1:9'];
+    const blind = await cli('start', 'nightly-backup', ...unreachable);
+    expect(blind.stderr).toContain(
+      'no job file (--config) with "nightly-backup" and no --queue: the run goes to queue "default"',
+    );
+    expect((await cli('start', 'nightly-backup', '--queue', 'shell', ...unreachable)).stderr).not.toContain(
+      'no job file',
+    );
+    const saved = process.env[CONFIG_ENV];
+    process.env[CONFIG_ENV] = join(PACKAGE_DIR, 'examples/jobs.json');
+    try {
+      const inWorker = await cli('start', 'nightly-backup', ...unreachable);
+      expect(inWorker.code).toBe(EXIT.server);
+      expect(inWorker.stderr).not.toContain('no job file');
+      // The job's input rules apply.
+      const rejected = await cli('start', 'nightly-backup', '-e', 'KEEP=0', ...unreachable);
+      expect(rejected.code).toBe(EXIT.usage);
+      expect(rejected.stderr).toContain('input.env.KEEP: not allowed');
+      // A job of another file is started as without a file.
+      expect((await cli('start', 'elsewhere', ...unreachable)).stderr).toContain('no job file');
+    } finally {
+      if (saved === undefined) {
+        delete process.env[CONFIG_ENV];
+      } else {
+        process.env[CONFIG_ENV] = saved;
+      }
+    }
   });
 });
 

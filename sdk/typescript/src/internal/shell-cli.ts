@@ -4,6 +4,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Client } from '../client.js';
 import { toMillis } from '../duration.js';
@@ -45,6 +46,13 @@ export const EXIT = {
   interrupted: 130,
 } as const;
 
+/**
+ * Set by the worker for its commands: the absolute path of its job file.
+ * `start` takes the job's queue and timeout from it when `--config` is not
+ * given, so that a step can start another job of the same file.
+ */
+export const CONFIG_ENV = 'CHIBITEMPO_SHELL_CONFIG';
+
 /** Default number of runs a worker executes at once (per queue). */
 const DEFAULT_CONCURRENCY = 4;
 
@@ -71,8 +79,9 @@ run:
   --log-format <format>    text or json (default text)
 
 start <job>:
-  -c, --config <file>      take the job's queue and timeout from this file (and check the input)
-  --queue <queue>          queue of the run (default: from --config, else "default")
+  -c, --config <file>      take the job's queue and timeout from this file (and check the input);
+                           default: env CHIBITEMPO_SHELL_CONFIG (set for the commands of a worker)
+  --queue <queue>          queue of the run (default: from the job file, else "default")
   --input <json>           run input, e.g. '{"env":{"TARGET":"/srv/data"}}'
   -e, --env <KEY=VALUE>    add a variable to the input's env (repeatable)
   --idempotency-key <key>  start at most one run with this key (a second start returns it)
@@ -335,6 +344,7 @@ async function runWorkers(config: ShellJobsConfig, values: Values, io: CliIo): P
     }
   }
   const api = client(values);
+  exportToCommands(values);
   const workerId = values['worker-id'];
   let workers: Worker[];
   try {
@@ -380,6 +390,26 @@ async function runWorkers(config: ShellJobsConfig, values: Values, io: CliIo): P
   return EXIT.ok;
 }
 
+/**
+ * Makes the worker's connection and job file known to its commands, whose
+ * environment is the worker's (without `CHIBITEMPO_AUTH_TOKEN`): the
+ * `--url` and `--token-file` given as options, and the job file as
+ * `CHIBITEMPO_SHELL_CONFIG`. A step can then run `chibitempo-shell start
+ * <job>` against the same server, and the run gets the job's queue and
+ * timeout.
+ */
+function exportToCommands(values: Values): void {
+  if (values.config !== undefined) {
+    process.env[CONFIG_ENV] = resolve(values.config);
+  }
+  if (values.url !== undefined) {
+    process.env['CHIBITEMPO_URL'] = values.url;
+  }
+  if (values['token-file'] !== undefined) {
+    process.env['CHIBITEMPO_AUTH_TOKEN_FILE'] = resolve(values['token-file']);
+  }
+}
+
 /** `start <job>`: starts a run and, with `--wait`, waits for its result. */
 async function start(name: string, values: Values, io: CliIo): Promise<number> {
   let job: ShellJob | undefined;
@@ -388,6 +418,18 @@ async function start(name: string, values: Values, io: CliIo): Promise<number> {
     if (job === undefined) {
       throw new UsageError(`${values.config} has no job named ${JSON.stringify(name)}`);
     }
+  } else {
+    // In a command of a worker: the worker's job file, if it has the job
+    // (the job may as well belong to another worker's file).
+    const inherited = process.env[CONFIG_ENV];
+    if (inherited !== undefined && inherited !== '') {
+      job = loadConfig(inherited).jobs.find((j) => j.name === name);
+    }
+  }
+  if (job === undefined && values.queue === undefined) {
+    io.stderr(
+      `chibitempo-shell: no job file (--config) with ${JSON.stringify(name)} and no --queue: the run goes to queue "default", without the job's timeout\n`,
+    );
   }
   const input = startInput(values, job);
   const waitTimeoutMs = duration(values.timeout, 'timeout');

@@ -1049,7 +1049,9 @@ handlers.
       (`SIGKILL`, from an `exit` handler).
     * Environment: the worker's own without `CHIBITEMPO_AUTH_TOKEN`
       (`CHIBITEMPO_URL` and `CHIBITEMPO_AUTH_TOKEN_FILE` stay, so a step can
-      start other jobs), then `env` of the definition, of the step and of
+      start other jobs; `chibitempo-shell` sets them from its `--url` /
+      `--token-file` options too, and `CHIBITEMPO_SHELL_CONFIG` to the
+      absolute path of its job file), then `env` of the definition, of the step and of
       the run input (later ones win), then `CHIBITEMPO_RUN_ID`,
       `CHIBITEMPO_WORKFLOW`, `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` and
       `CHIBITEMPO_IDEMPOTENCY_KEY` (`<run id>:<step key>`), which cannot be
@@ -1086,8 +1088,11 @@ handlers.
       polls): delete them with `client.schedules.delete()`.
     * `chibitempo-shell start <job> [--config file] [--queue q] [--input
       json] [-e KEY=VALUE]... [--idempotency-key k] [--wait [--timeout t]]`
-      starts a run (queue and timeout from the job file when given, which
-      also checks the input); it prints the run id, or with `--wait` the
+      starts a run (queue and timeout from the job file, which also checks
+      the input; the file defaults to `CHIBITEMPO_SHELL_CONFIG`, so a step
+      starting another job of its worker's file needs no options, and a job
+      missing from that file is started as without one; without a job file
+      and `--queue` the run goes to `default`, with a warning on stderr); it prints the run id, or with `--wait` the
       run output as JSON. Exit codes: 0 success, 1 run failed or cancelled
       (or the worker failed), 2 invalid usage or job file, 3 server error
       or unreachable, 124 `--wait` timed out, 130 `--wait` interrupted (the

@@ -50,9 +50,11 @@ Environment=NODE_ENV=production
 # names, mode 0600, root). systemd hands it to the service as a credential
 # (readable only by the service, under $CREDENTIALS_DIRECTORY = %d), so the
 # token appears neither in the unit, the environment nor `ps`. The commands do
-# not get CHIBITEMPO_AUTH_TOKEN; they do get CHIBITEMPO_AUTH_TOKEN_FILE, so a
-# step can itself run `chibitempo-shell start <job>`. Remove both lines only if
-# the server runs without a token.
+# not get CHIBITEMPO_AUTH_TOKEN; they do get CHIBITEMPO_AUTH_TOKEN_FILE,
+# CHIBITEMPO_URL and CHIBITEMPO_SHELL_CONFIG (the job file), so a step can
+# itself run `/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell start
+# <job>` (not on PATH), which takes the job's queue and timeout from the same
+# file. Remove both lines only if the server runs without a token.
 LoadCredential=auth-token:/etc/chibitempo/auth-token
 Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
 Restart=always
