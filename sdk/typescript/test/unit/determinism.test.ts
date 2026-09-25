@@ -284,6 +284,94 @@ describe('replay delivers results in their recorded order', () => {
     expect(h.server.callsOf('waitSignalStep')).toHaveLength(1);
   });
 
+  it('does not re-read blocked waits for every result behind a gap they cannot explain', async () => {
+    // `signal:go` was recorded as waiting by an earlier execution and is
+    // resolved during this lease, but the code awaits it only at the end: its
+    // seq stays unknown, and re-reading the other signal waits cannot reveal it.
+    const wf = defineWorkflow({
+      name: 'unexplained-gap',
+      async run(ctx) {
+        for (let i = 0; i < 10; i++) {
+          ctx.waitForSignal(`never:${i}`).catch(() => {});
+        }
+        let sum = 0;
+        for (let i = 0; i < 20; i++) {
+          sum += await ctx.step('n', async () => {
+            if (i === 0) {
+              await h.client.runs.signal(ctx.runId, 'go');
+            }
+            return i;
+          });
+        }
+        return { sum, go: await ctx.waitForSignal('go') };
+      },
+    });
+    const run = h.server.startRun('unexplained-gap');
+    h.server.addStep(run.id, { key: 'signal:go', kind: 'signal', status: 'waiting', signal: 'go' });
+    h.startWorker([wf]);
+    await expect(h.client.getHandle(run.id).result()).resolves.toEqual({ sum: 190, go: null });
+    // 10 calls starting the waits, then one re-read of each for the first
+    // result behind the gap; later results behind the same gap need none.
+    expect(h.server.callsOf('waitSignalStep')).toHaveLength(20);
+  });
+
+  it('stops re-reading blocked waits once every earlier resolution is known', async () => {
+    const wf = defineWorkflow({
+      name: 'early-stop',
+      async run(ctx) {
+        const go = ctx.waitForSignal('go');
+        for (let i = 0; i < 40; i++) {
+          ctx.waitForSignal(`never:${i}`).catch(() => {});
+        }
+        const first = await Promise.race([
+          go.then(() => 'signal'),
+          ctx.step('work', async () => {
+            await h.client.runs.signal(ctx.runId, 'go');
+            return 'step';
+          }),
+        ]);
+        return first;
+      },
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    // The signal resolved first, so it wins, like on a replay.
+    await expect(handle.result()).resolves.toBe('signal');
+    // 41 calls starting the waits, then only the first batch of 16 re-reads
+    // (which found `go`, registered first) instead of all 41.
+    expect(h.server.callsOf('waitSignalStep')).toHaveLength(41 + 16);
+  });
+
+  it('re-reads only the child waits whose child run has finished', async () => {
+    const child = defineWorkflow({ name: 'quick-child', run: () => 'child' });
+    const wf = defineWorkflow({
+      name: 'child-race',
+      async run(ctx) {
+        for (let i = 0; i < 20; i++) {
+          ctx.invoke(`idle:${i}`, 'nobody-runs-this').catch(() => {});
+        }
+        const kid = ctx.invoke('kid', child);
+        const first = await Promise.race([
+          kid.then(() => 'child'),
+          ctx.step('work', async () => {
+            // The child run finished, which resolved the parent's `kid` step.
+            await h.server.until(
+              () => h.server.stepsOf(ctx.runId).find((s) => s.key === 'kid')?.status === 'completed',
+            );
+            return 'step';
+          }),
+        ]);
+        return first;
+      },
+    });
+    h.startWorker([wf, child], { concurrency: 2 });
+    const handle = await h.client.start(wf);
+    // The child finished before the step, so it wins, like on a replay.
+    await expect(handle.result()).resolves.toBe('child');
+    // 21 calls starting the children, then a re-read of the finished one only.
+    expect(h.server.callsOf('invokeStep')).toHaveLength(22);
+  });
+
   it('orders results by server completion even when responses arrive out of order', async () => {
     // The response to recording `fetch:1` (completed first) arrives after the one for `fetch:2`.
     const reordering: typeof fetch = async (input, init) => {

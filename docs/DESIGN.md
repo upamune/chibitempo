@@ -312,7 +312,14 @@ order — on the first execution and on replays alike:
   finished, after which the blocked `signal` / `invoke` waits are re-read
   (by repeating the idempotent call that created them); waits that resolved
   earlier are released first, exactly as a replay will order them. Calls
-  started after a result arrived always resolve later than it.
+  started after a result arrived always resolve later than it. As every
+  re-read is a write job, they are kept few: an `invoke` step resolves in the
+  transaction that makes its child terminal, so one read-only `waitRuns`
+  (`timeout_ms: 0`) over the children picks the child waits worth re-reading
+  (all of them if it fails); the others are re-read 16 at a time in
+  registration order, stopping once every `seq` before the result is known;
+  and an unknown `seq` that a re-read of the waits registered at the time did
+  not explain is not a reason to re-read them again for later results.
 
 Guarantee: results reach workflow code in the same relative order on every
 execution, independent of network timing and of the server clock. Limits: it
@@ -321,7 +328,8 @@ or I/O outside steps (the SDK releases the next result one macrotask after
 the previous one); and a step the server resolved during the lease that the
 workflow code has not reached yet (a recorded wait it only awaits later)
 cannot be seen early; while such a gap exists, results are released after
-the in-flight calls and one re-read each, as if `seq` had a gap.
+the in-flight calls, as if `seq` had a gap (the first of them after a
+re-read of the waits).
 
 ---------------------------------------------------------------------------
 
