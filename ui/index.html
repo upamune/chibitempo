@@ -493,7 +493,7 @@ details.more > div { display: flex; flex-direction: column; gap: 14px; }
 .odo { display: inline-flex; font-variant-numeric: tabular-nums; line-height: 1; }
 .odo-v { display: inline-flex; }
 .odo-c { display: inline-block; height: 1em; overflow: hidden; }
-.odo-s { display: flex; flex-direction: column; transition: transform .9s var(--spring); }
+.odo-s { display: flex; flex-direction: column; transition: transform .6s cubic-bezier(.25, 1.18, .45, 1); }
 .odo-s > span { height: 1em; line-height: 1; }
 
 /* Run detail: the steps table is a metro line; each step is a station. */
@@ -2050,9 +2050,11 @@ function sparkline() {
       const s = vals.join(',');
       if (s === sig) return;
       sig = s;
-      const max = Math.max(1, ...vals) * 1.15, n = vals.length;
-      // Buckets without data (before the page started counting) are left out.
-      const pts = vals.map((v, i) => v !== null && [2 + i * (W - 6) / (n - 1), H - 2 - (v / max) * (H - 7)]).filter(Boolean);
+      const max = Math.max(1, ...vals) * 1.15;
+      // Buckets from before the page started counting are left out; the ones
+      // there are span the whole width (up to TEMPO_BUCKETS of them).
+      const known = vals.filter((v) => v !== null);
+      const pts = known.map((v, i) => [2 + i * (W - 6) / Math.max(1, known.length - 1), H - 2 - (v / max) * (H - 7)]);
       el.style.visibility = pts.length < 2 ? 'hidden' : '';
       if (pts.length < 2) return;
       let d = `M${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
