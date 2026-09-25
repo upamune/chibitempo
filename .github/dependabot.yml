@@ -27,3 +27,16 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # The Node.js typings track the oldest Node.js the SDK supports
+      # ("engines" in package.json), so that the SDK cannot start using APIs
+      # that its users' Node.js lacks. Raise them together with "engines".
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+      # @hey-api/openapi-ts (npm run generate) builds the generated client
+      # with the TypeScript compiler API, which TypeScript 7 (the native
+      # port) does not have: codegen fails with "Cannot read properties of
+      # undefined (reading 'AnyKeyword')". Lift this once openapi-ts
+      # supports TypeScript 7.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
