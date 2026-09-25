@@ -139,6 +139,11 @@ export class Client {
   constructor(options: ClientOptions = {}) {
     const env = globalThis.process?.env ?? {};
     const baseUrl = (options.baseUrl ?? env['CHIBITEMPO_URL'] ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
+    if (!URL.canParse(baseUrl) || !/^https?:$/.test(new URL(baseUrl).protocol)) {
+      throw new TypeError(
+        `invalid chibitempo server URL ${JSON.stringify(baseUrl)}: expected e.g. http://127.0.0.1:7777`,
+      );
+    }
     this.transport = new Transport({
       baseUrl,
       token: options.token ?? env['CHIBITEMPO_AUTH_TOKEN'],

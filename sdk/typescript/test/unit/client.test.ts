@@ -207,6 +207,11 @@ describe('transport', () => {
     expect(seen[0]?.headers.get('x-trace')).toBe('abc');
   });
 
+  it('rejects invalid server URLs up front', () => {
+    expect(() => new Client({ baseUrl: 'localhost:7777' })).toThrow(/invalid chibitempo server URL/);
+    expect(() => new Client({ baseUrl: 'not a url' })).toThrow(TypeError);
+  });
+
   it('reports network failures and timeouts as ConnectionError', async () => {
     const refused = new Client({
       baseUrl: 'http://example.test',
