@@ -16,6 +16,7 @@ import type {
   Task,
   UpsertScheduleRequest,
 } from '../../src/gen/types.gen.js';
+import { hasControlChars } from '../../src/workflow.js';
 
 type Json = unknown;
 
@@ -87,6 +88,11 @@ export type Fault =
   | 'network'
   /** The server processes the request, then the response is lost. */
   | 'network-after'
+  /**
+   * The server processes the request and the response headers arrive, then
+   * the connection breaks while the body is read (e.g. a restart mid-body).
+   */
+  | 'truncated'
   /** HTTP 503 without processing. */
   | 503
   /** HTTP 500 without processing. */
@@ -129,6 +135,13 @@ export class FakeServer {
   responseLatencyMs = 0;
   /** Request bodies larger than this are rejected with `413 payload_too_large` (like `--max-body-bytes`). */
   maxBodyBytes = Number.POSITIVE_INFINITY;
+  /**
+   * Run ids that `waitRuns` rejects with `400 invalid_request` (failing the
+   * whole request), besides those the real server rejects: ids that are not
+   * 1-128 characters, contain control characters or are not well-formed
+   * UTF-16 (the real server cannot parse such a body).
+   */
+  rejectRunId: (id: string) => boolean = () => false;
   /** Requests being handled right now, per operation. */
   readonly active = new Map<string, number>();
   /** The most requests of one operation handled at the same time. */
@@ -255,6 +268,11 @@ export class FakeServer {
   }
 
   /** Resolves when `predicate` holds (checked after every state change and every 10 ms). */
+  /** Wakes long-polls at once after a test changed runs directly. */
+  notifyChange(): void {
+    this.notify();
+  }
+
   async until(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (!predicate()) {
@@ -322,6 +340,16 @@ export class FakeServer {
       }
       if (result.status === 204) {
         return new Response(null, { status: 204 });
+      }
+      if (fault === 'truncated') {
+        const bytes = new TextEncoder().encode(JSON.stringify(result.body));
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes.slice(0, Math.min(10, bytes.length - 1)));
+            controller.error(new TypeError('terminated', { cause: new Error('other side closed') }));
+          },
+        });
+        return new Response(stream, { status: result.status, headers: { 'content-type': 'application/json' } });
       }
       return new Response(JSON.stringify(result.body), {
         status: result.status,
@@ -609,6 +637,17 @@ export class FakeServer {
     const timeout = (body['timeout_ms'] as number | undefined) ?? 30_000;
     if (timeout < 0 || timeout > 60_000) {
       throw new HttpError(400, 'invalid_request', 'timeout_ms must be between 0 and 60000');
+    }
+    for (const id of ids as string[]) {
+      if (
+        [...id].length === 0 ||
+        [...id].length > 128 ||
+        hasControlChars(id) ||
+        /\p{Surrogate}/u.test(id) ||
+        this.rejectRunId(id)
+      ) {
+        throw new HttpError(400, 'invalid_request', `invalid run id ${JSON.stringify(id)}`);
+      }
     }
     const unique = [...new Set(ids as string[])];
     const deadline = Date.now() + timeout;

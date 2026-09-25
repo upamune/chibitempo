@@ -305,12 +305,84 @@ describe('RunHandle.result: shared waits', () => {
     expect(h.client.runWaiter.stats()).toEqual(idle);
   });
 
+  it('rejects ids that are not well-formed UTF-16 locally, without affecting the others', async () => {
+    const runs = Array.from({ length: 3 }, () => h.server.startRun('x'));
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    const lone = h.client
+      .getHandle('run-\uD800')
+      .result()
+      .catch((e: unknown) => e);
+    expect(await lone).toMatchObject({ status: 404, code: 'not_found' });
+    // A properly paired surrogate (an emoji) is a valid id.
+    const emoji = h.client
+      .getHandle('run-\u{1F600}')
+      .result()
+      .catch((e: unknown) => e);
+    expect(await emoji).toMatchObject({ status: 404, code: 'not_found' });
+    expect(h.server.callsOf('waitRuns').some((c) => sentIds(c).includes('run-\u{1F600}'))).toBe(true);
+    runs.forEach((r, i) => {
+      Object.assign(r, { status: 'completed', output: i });
+    });
+    await expect(results).resolves.toEqual([0, 1, 2]);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('isolates an id the server rejects instead of failing the whole request', async () => {
+    h.server.rejectRunId = (id) => id === 'run-rejected';
+    const runs = Array.from({ length: 5 }, () => h.server.startRun('x'));
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    const rejected = h.client
+      .getHandle('run-rejected')
+      .result()
+      .catch((e: unknown) => e);
+    expect(await rejected).toMatchObject({ status: 400, code: 'invalid_request' });
+    runs.forEach((r, i) => {
+      Object.assign(r, { status: 'completed', output: i });
+    });
+    await expect(results).resolves.toEqual([0, 1, 2, 3, 4]);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('does not re-send every awaited id after each finished run', async () => {
+    const runs = Array.from({ length: 200 }, () => h.server.startRun('x'));
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    await h.server.until(() => h.server.callsOf('waitRuns').length > 0);
+    const started = Date.now();
+    for (const [i, run] of runs.entries()) {
+      Object.assign(run, { status: 'completed', output: i });
+      h.server.notifyChange();
+      await delay(2);
+    }
+    await expect(results).resolves.toEqual(runs.map((_, i) => i));
+    const calls = h.server.callsOf('waitRuns');
+    const ids = calls.reduce((n, call) => n + sentIds(call).length, 0);
+    // One request per finished run would send ~200 requests and ~20k ids.
+    const windows = Math.ceil((Date.now() - started) / 50);
+    expect(calls.length).toBeLessThanOrEqual(windows + 5);
+    expect(ids).toBeLessThan(200 * (windows + 5));
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
   it('keeps every waiter through a server restart', async () => {
     const runs = Array.from({ length: 3 }, () => h.server.startRun('x'));
     h.server.inject('waitRuns', 'network', 2);
     h.server.inject('waitRuns', 503);
     const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
     await h.server.until(() => h.server.callsOf('waitRuns').length >= 4);
+    runs.forEach((r, i) => {
+      Object.assign(r, { status: 'completed', output: i });
+    });
+    await expect(results).resolves.toEqual([0, 1, 2]);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('re-sends a request whose response body was cut off', async () => {
+    const runs = Array.from({ length: 3 }, () => h.server.startRun('x'));
+    h.server.inject('waitRuns', 'truncated');
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    await h.server.until(() => h.server.callsOf('waitRuns').length >= 1);
+    Object.assign(runs[0] as object, { status: 'completed', output: 0 });
+    await h.server.until(() => h.server.callsOf('waitRuns').length >= 2);
     runs.forEach((r, i) => {
       Object.assign(r, { status: 'completed', output: i });
     });
@@ -488,6 +560,35 @@ describe('transport', () => {
   it('rejects invalid server URLs up front', () => {
     expect(() => new Client({ baseUrl: 'localhost:7777' })).toThrow(/invalid chibitempo server URL/);
     expect(() => new Client({ baseUrl: 'not a url' })).toThrow(TypeError);
+  });
+
+  it('reports a 200 response whose body cannot be read as ConnectionError, not ApiError', async () => {
+    const body = (chunk: string) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(chunk));
+          controller.error(new TypeError('terminated'));
+        },
+      });
+    const json = { 'content-type': 'application/json' };
+    const cut = new Client({
+      baseUrl: 'http://example.test',
+      fetch: async () => new Response(body('{"runs":{"pen'), { status: 200, headers: json }),
+    });
+    const err = await cut.stats().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect((err as Error).message).toMatch(/response body could not be read.*terminated/);
+    const garbled = new Client({
+      baseUrl: 'http://example.test',
+      fetch: async () => new Response('{"runs":', { status: 200, headers: json }),
+    });
+    await expect(garbled.stats()).rejects.toBeInstanceOf(ConnectionError);
+    // An error status stays an ApiError even if its problem body is cut off.
+    const cutProblem = new Client({
+      baseUrl: 'http://example.test',
+      fetch: async () => new Response(body('{"code":'), { status: 503, headers: json }),
+    });
+    await expect(cutProblem.stats()).rejects.toMatchObject({ name: 'ApiError', status: 503 });
   });
 
   it('reports network failures and timeouts as ConnectionError', async () => {

@@ -27,8 +27,10 @@ export class ApiError extends ChibitempoError {
 }
 
 /**
- * The request did not produce an HTTP response: connection refused / reset,
- * DNS failure, or the per-request timeout elapsed. Always transient.
+ * The request did not produce a complete HTTP response: connection refused /
+ * reset, DNS failure, the per-request timeout elapsed, or the connection broke
+ * while the body of a success response was read (the server may have
+ * processed the request). Always transient.
  */
 export class ConnectionError extends ChibitempoError {}
 

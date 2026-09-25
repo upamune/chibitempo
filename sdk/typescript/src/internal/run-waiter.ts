@@ -22,6 +22,16 @@ const LONG_POLL_MARGIN_MS = 15_000;
  * together with them.
  */
 const MERGE_DELAY_MS = 100;
+/**
+ * After a request returned finished runs, the runs still awaited are sent
+ * again this much later rather than at once: a request returns as soon as
+ * one of its runs finishes, so with many runs finishing one after another,
+ * re-sending at once would send (and make the server look up) every
+ * remaining id once per finished run. Runs finishing meanwhile are returned
+ * by the next request right away, so this only delays their results by up
+ * to this long.
+ */
+const RESEND_DELAY_MS = 50;
 
 /** One pending wait for a run (a `RunHandle.result()` call). */
 interface Waiter {
@@ -61,8 +71,9 @@ export interface RunWaiterStats {
  * requests in flight are not aborted for them unless `ceil(runs / 1000) + 2`
  * requests are already in flight (then, after a short delay, the smallest
  * is re-sent together with them). A request returns as soon as one of its
- * runs finishes; its other runs are sent again, together with whatever was
- * awaited in the meantime. Transient failures are retried with back-off;
+ * runs finishes; its other runs are sent again 50 ms later (so that runs
+ * finishing one after another do not cost a request, and a lookup of every
+ * other awaited run, each), together with whatever was awaited meanwhile. Transient failures are retried with back-off;
  * against a server without `waitRuns` it falls back to per-run `waitRun`.
  */
 export class RunWaiter {
@@ -313,6 +324,9 @@ export class RunWaiter {
     } else {
       this.earlyReturns = 0;
     }
+    if (runs.length > 0 && this.unsent.size > 0) {
+      this.backOff(RESEND_DELAY_MS);
+    }
     this.send();
   }
 
@@ -337,11 +351,30 @@ export class RunWaiter {
       this.send();
       return;
     }
+    if (err instanceof ApiError && err.status === 400 && request.ids.length > 1) {
+      // An id the server does not accept although it passed the local check
+      // (e.g. a server with other rules): find it by bisection so that it
+      // does not fail the waits of unrelated runs sharing the request.
+      this.bisect(request.ids);
+      this.send();
+      return;
+    }
     // Rejected by the server (e.g. 401): every run of the request fails with it.
     for (const id of request.ids) {
       this.settle(id, (waiter) => waiter.reject(err));
     }
     this.send();
+  }
+
+  /** Re-sends the ids of a rejected request that are still awaited, in two halves. */
+  private bisect(ids: readonly string[]): void {
+    const live = ids.filter((id) => this.unsent.delete(id));
+    const half = Math.ceil(live.length / 2);
+    for (const part of [live.slice(0, half), live.slice(half)]) {
+      if (part.length > 0) {
+        this.request(part);
+      }
+    }
   }
 
   private backOff(ms: number): void {
@@ -367,10 +400,17 @@ export class RunWaiter {
   }
 }
 
-/** What `waitRuns` accepts as a run id: 1-128 characters, no control characters. */
+/**
+ * What `waitRuns` accepts as a run id: 1-128 characters, no control
+ * characters, well-formed UTF-16 (a lone surrogate cannot be encoded as
+ * UTF-8, so the server could not parse the request body at all).
+ */
 function isValidRunId(runId: string): boolean {
-  return runId.length > 0 && [...runId].length <= 128 && !hasControlChars(runId);
+  return runId.length > 0 && [...runId].length <= 128 && !hasControlChars(runId) && !LONE_SURROGATE.test(runId);
 }
+
+/** Matches an unpaired surrogate (in `u` mode, paired surrogates form one code point). */
+const LONE_SURROGATE = /\p{Surrogate}/u;
 
 /** The error `waitRun` answers for a run that does not exist. */
 function notFound(runId: string): ApiError {

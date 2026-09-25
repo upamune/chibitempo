@@ -75,16 +75,25 @@ export const backup = defineWorkflow({
 
 const client = new Client();
 const worker = new Worker({ client, workflows: [backup] });
+/** Stops waiting for the `--now` run once the worker has stopped. */
+const stopWaiting = new AbortController();
 
 if (process.argv.includes('--now')) {
   // Start a run directly rather than with `client.schedules.trigger()`: the
   // worker upserts the schedule only once it runs, so the stored definition
   // may still be missing or out of date at this point.
   const handle = await client.start(backup, nightly);
-  void handle.result().then(
+  void handle.result({ signal: stopWaiting.signal }).then(
     (result) => console.log('backup finished:', result),
-    (err: unknown) => console.error('backup failed:', err),
+    (err: unknown) => {
+      if (!stopWaiting.signal.aborted) {
+        console.error('backup failed:', err);
+      }
+    },
   );
 }
 
 await worker.run();
+// A backup handed back to the server on shutdown is not finished; without
+// this, waiting for its result would keep the process alive.
+stopWaiting.abort();

@@ -5,6 +5,7 @@ import type { Problem } from '../gen/types.gen.js';
 import type { Logger } from '../logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from '../retry.js';
 import { linkSignals, setLongTimeout, sleep } from './async.js';
+import { createNodeFetch, DEFAULT_IDLE_SOCKET_MS, DEFAULT_MAX_SOCKETS, isNode } from './node-fetch.js';
 
 /** Options of {@link Transport}. */
 export interface TransportOptions {
@@ -38,18 +39,28 @@ export interface CallOptions {
 export class Transport {
   /** The generated SDK bound to this transport's client. */
   readonly api: ChibitempoApi;
+  /** The server URL (without trailing slashes). */
+  readonly baseUrl: string;
   private readonly requestTimeoutMs: number;
 
   constructor(options: TransportOptions) {
+    // On Node.js, requests go through `node:http` keep-alive agents rather
+    // than the built-in `fetch` (see createNodeFetch).
+    const fetchImpl =
+      options.fetch ??
+      (isNode()
+        ? createNodeFetch({ maxSockets: DEFAULT_MAX_SOCKETS, idleSocketMs: DEFAULT_IDLE_SOCKET_MS })
+        : undefined);
     const client = createClient(
       createConfig({
         baseUrl: options.baseUrl,
-        ...(options.fetch ? { fetch: options.fetch } : {}),
+        ...(fetchImpl ? { fetch: fetchImpl } : {}),
         ...(options.headers ? { headers: options.headers } : {}),
         ...(options.token ? { auth: options.token } : {}),
       }),
     );
     this.api = new ChibitempoApi({ client });
+    this.baseUrl = options.baseUrl;
     this.requestTimeoutMs = options.requestTimeoutMs;
   }
 
@@ -58,7 +69,8 @@ export class Transport {
    *
    * @param invoke Receives the signal to pass to the generated function.
    * @throws {ApiError} for HTTP error statuses.
-   * @throws {ConnectionError} when no response was received (including timeouts).
+   * @throws {ConnectionError} when no (complete) response was received,
+   *   including timeouts and a success response whose body was cut off.
    * @throws the reason of `options.signal` if it was aborted.
    */
   async call<R extends CallResult<unknown>>(
@@ -88,6 +100,16 @@ export class Transport {
       const reason = abortReason(options.signal, timeout.signal);
       if (reason !== undefined) {
         throw reason;
+      }
+      if (result.response?.ok) {
+        // A success status whose body could not be read or parsed (the
+        // connection broke mid-body, e.g. a server restart): the response is
+        // lost like any other, although the server has processed the request.
+        // Only error statuses are ApiErrors; for those the status alone says
+        // what happened even if the problem body is unreadable.
+        throw new ConnectionError(`the response body could not be read: ${describe(result.error)}`, {
+          cause: result.error,
+        });
       }
       if (result.response) {
         throw new ApiError(result.response.status, asProblem(result.error), result.error);

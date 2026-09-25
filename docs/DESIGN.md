@@ -312,7 +312,14 @@ order — on the first execution and on replays alike:
   finished, after which the blocked `signal` / `invoke` waits are re-read
   (by repeating the idempotent call that created them); waits that resolved
   earlier are released first, exactly as a replay will order them. Calls
-  started after a result arrived always resolve later than it.
+  started after a result arrived always resolve later than it. As every
+  re-read is a write job, they are kept few: an `invoke` step resolves in the
+  transaction that makes its child terminal, so one read-only `waitRuns`
+  (`timeout_ms: 0`) over the children picks the child waits worth re-reading
+  (all of them if it fails); the others are re-read 16 at a time in
+  registration order, stopping once every `seq` before the result is known;
+  and an unknown `seq` that a re-read of the waits registered at the time did
+  not explain is not a reason to re-read them again for later results.
 
 Guarantee: results reach workflow code in the same relative order on every
 execution, independent of network timing and of the server clock. Limits: it
@@ -321,7 +328,8 @@ or I/O outside steps (the SDK releases the next result one macrotask after
 the previous one); and a step the server resolved during the lease that the
 workflow code has not reached yet (a recorded wait it only awaits later)
 cannot be seen early; while such a gap exists, results are released after
-the in-flight calls and one re-read each, as if `seq` had a gap.
+the in-flight calls, as if `seq` had a gap (the first of them after a
+re-read of the waits).
 
 ---------------------------------------------------------------------------
 
@@ -531,7 +539,7 @@ would stay `running` until their leases expire.
   `wake_at=now`, `wake_pending=0`, lease fields cleared, `worker_id` kept.
   Event `run.released` `{reason:"worker deregistered"}`, notify the queue.
 * Drop the worker from the registry. Return the released run ids.
-* Worker ids must be unique per worker process: a second process using the
+* Worker ids must be unique per Worker instance (never shared by two Worker objects, even in one process): a second process using the
   same id would lose its leases. The SDK's default id
   (`<hostname>:<pid>:<random>`) is.
 
@@ -845,6 +853,14 @@ handlers.
   like the server's JSON); its methods resolve to `{ data, error, response }`
   instead of throwing on HTTP errors.
 * Hand-written layer on top (entry point `chibitempo`):
+  * Transport: on Node.js, unless a `fetch` is passed, requests go through a
+    small `fetch` adapter over `node:http` / `node:https` (keep-alive agents,
+    at most 128 connections per client, idle connections closed after 5 s,
+    i.e. before the server's 15 s idle timeout, and unref'd so they never
+    keep the process alive; bodies are read completely before the response
+    is handed on). The built-in `fetch` (undici) costs several times the CPU
+    and short-lived memory per request, which dominated a worker's cost.
+    Other runtimes use `globalThis.fetch`.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
     `client.getHandle(runId)`, `client.runs.{get,list,iterate,cancel,retry,signal,wait,steps,events,delete}`,
@@ -870,14 +886,22 @@ handlers.
     request is aborted after 100 ms and re-sent together with them. When a
     request returns, its terminal runs settle their waiters, missing ids
     reject theirs with the same `ApiError` 404 `waitRun` produced, and the
-    rest is re-sent with whatever was awaited meanwhile. A waiter that times
+    rest is re-sent with whatever was awaited meanwhile — 50 ms later if the
+    request returned finished runs, so that runs finishing one after another
+    do not each cost a request re-listing (and a server lookup of) every
+    other awaited run; runs that finish in between are returned at once by
+    the next request. A waiter that times
     out or is aborted is removed at once; a request left without waiters is
     aborted, and no timer outlives the last waiter. Transient failures and
     early answers (a server shutting down, or one short of connections)
     back off exponentially; a 413
-    halves the ids per request; any other error status rejects the waiters
-    of that request; a 404 / 405 (a server without `waitRuns`) switches the
-    client to per-run `waitRun` loops.
+    halves the ids per request; a 400 for several ids re-sends them in two
+    halves (so an id the server refuses fails only its own waiters); any
+    other error status rejects the waiters of that request. Ids the server
+    would refuse (not 1-128 characters, control characters, not well-formed
+    UTF-16) are never sent: they reject with the 404 at once. A 404 / 405
+    (a server without `waitRuns`) switches the client to per-run `waitRun`
+    loops.
   * `defineWorkflow<In, Out>({ name, queue?, concurrency?, retry?, timeout?, schedules?, run })`
     returns a typed workflow definition usable by `client.start` and `ctx.invoke`.
     It validates the options when it is called, so mistakes fail at start-up
@@ -893,6 +917,14 @@ handlers.
     become optional, methods disappear, `Map` / `Set` / `bigint` → `never`).
     The executor passes the JSON-normalised value on the first execution
     too, so first execution and replays see the same value.
+  * Inputs are not converted for the workflow, so their declared type must
+    already be JSON: `defineWorkflow` fails to compile (`ValidInput<In>`)
+    when `In` contains a type JSON changes (`toJSON()` objects such as
+    `Date`, functions / methods, `Map`, `Set`, typed arrays, `bigint`,
+    symbols; checked 10 levels deep) or allows `null` without `undefined`.
+    A run without input stores `null` (as does an explicit `null` input);
+    the executor hands `undefined` to `run` and `ctx.input` for it, matching
+    an optional input (`input?: T`).
   * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, workerId?, logger?, handleSignals?, pruneSchedules? })`
     with `run()` / `shutdown()`: one poll loop requesting `min(free slots)` tasks
     and per-workflow `max_tasks` for workflow-level concurrency. A poll in
@@ -900,13 +932,21 @@ handlers.
     have leased runs to it; see 4.2 "Lost responses"): when a workflow excluded
     from it becomes eligible, an additional poll is sent for the capacity not
     reserved by polls in flight. Polls are aborted only on shutdown. One heartbeat
-    loop every `leaseMs / 3` for all active leases; graceful shutdown on
+    loop every `leaseMs / 3` for all active leases (`leaseMs`, default 30 s,
+    is always sent as `lease_ms`, so the server's `--lease-timeout` default
+    does not apply to SDK workers); graceful shutdown on
     SIGINT/SIGTERM (stop polling, wait up to `shutdownGraceMs` for runs, then
     abort their `AbortSignal`s and `releaseRun` whatever is left; finally,
     with the polls aborted, `deregisterWorker` with a 2 s timeout, best
     effort, logging released runs at info); upserts declared schedules on
-    start. `workerId` must be unique per process (the default
-    `<hostname>:<pid>:<random>` is). With `pruneSchedules: true` it then deletes
+    start. A worker polling a queue other than `default` warns at start
+    about each of its workflows that declares no queue (`client.start` /
+    `ctx.invoke` would put their runs on `default`). `workerId` must be
+    unique per `Worker` instance, also between
+    two Workers of one process (the default `<hostname>:<pid>:<random>` is):
+    deregistration releases every run leased to the id. `run()` rejects
+    with a `RangeError` while another running Worker of the process uses the
+    same id against the same server URL. With `pruneSchedules: true` it then deletes
     every schedule on the server that starts one of its workflows on its
     queue but is not declared in code (so removed or renamed schedules stop
     firing; off by default, since it also deletes schedules created with
@@ -931,7 +971,8 @@ handlers.
     `retrying`, the run is suspended and resumed at `wake_at`).
   * Durations accept milliseconds or strings like `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`, `"1h30m"`.
   * Errors (all extend `ChibitempoError`, `name` = class name): `ApiError`
-    (status, code, problem), `ConnectionError` (no response),
+    (status, code, problem; error statuses only), `ConnectionError` (no
+    complete response, including a success response whose body was cut off),
     `StepFailedError`, `ChildRunFailedError`, `StepTimeoutError` (an attempt
     exceeded the step's `timeout`; retried), `StepOutputTooLargeError` (§3;
     seen by the workflow as the `info` of a `StepFailedError`),
@@ -940,9 +981,9 @@ handlers.
     `WaitTimeoutError`, `IdempotencyConflictError`, `SerializationError`
     (a value is not JSON-serializable), `LeaseLostError` /
     `WorkerShutdownError` (abort reasons).
-  * Transient failures — no response (`ConnectionError`, including request
-    timeouts), 408, 429 and 5xx — are retried with exponential back-off and
-    jitter by the worker (polls, heartbeats, schedule upserts and pruning)
+  * Transient failures — no complete response (`ConnectionError`, including
+    request timeouts and a body cut off mid-read), 408, 429 and 5xx — are
+    retried with exponential back-off and jitter by the worker (polls, heartbeats, schedule upserts and pruning)
     and by the executor (every lease-authenticated call of a run: recording
     steps, sleeps, signal waits, child starts, suspend, complete / fail run),
     and by `RunHandle.result()`. All other `Client` methods (`start`,

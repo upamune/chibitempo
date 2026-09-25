@@ -83,6 +83,7 @@ export {
   type ScheduleFields,
   type StepContext,
   type StepOptions,
+  type ValidInput,
   type WaitForSignalOptions,
   type WorkflowContext,
   type WorkflowDefinition,

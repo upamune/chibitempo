@@ -167,3 +167,37 @@ export type Jsonify<T> =
                     : T extends object
                       ? JsonifyObject<T>
                       : never;
+
+/**
+ * `true` (or `boolean`) if JSON does not preserve values of type `T` in a way
+ * that code expecting a `T` could notice: objects with `toJSON()` (`Date`)
+ * arrive as what it returns, functions and methods disappear, `Map`, `Set`,
+ * typed arrays, `bigint` and symbols cannot be stored. `any` and `unknown`
+ * are fine. Nesting deeper than 10 levels (e.g. of recursive types) is not
+ * checked.
+ */
+export type ChangesInJson<T, Depth extends unknown[] = []> = Depth['length'] extends 10
+  ? false
+  : IsAny<T> extends true
+    ? false
+    : unknown extends T
+      ? false
+      : // biome-ignore lint/suspicious/noConfusingVoidType: `void` inputs mean "no input".
+        T extends JsonPrimitive | undefined | void
+        ? false
+        : T extends bigint | symbol | ((...args: never[]) => unknown)
+          ? true
+          : T extends { toJSON(...args: never[]): unknown }
+            ? true
+            : T extends
+                  | ReadonlyMap<unknown, unknown>
+                  | ReadonlySet<unknown>
+                  | WeakMap<object, unknown>
+                  | WeakSet<object>
+                  | ArrayBufferView
+              ? true
+              : T extends readonly unknown[]
+                ? ChangesInJson<T[number], [...Depth, 0]>
+                : T extends object
+                  ? { [K in keyof T]-?: K extends symbol ? false : ChangesInJson<T[K], [...Depth, 0]> }[keyof T]
+                  : true;
