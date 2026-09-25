@@ -512,7 +512,7 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compos
 | | |
 |---|---|
 | ベース | `scratch`(シェル、libc、パッケージマネージャー無し) |
-| サイズ | 圧縮 約 4 MB / 展開 約 14 MB |
+| サイズ | 圧縮 約 5 MB / 展開 約 16 MB |
 | メモリ | アイドル時 約 4 MiB |
 | ユーザー | 非 root(UID/GID 65532)。書き込めるのは `/data` だけなので `--read-only` で動く |
 | ヘルスチェック | `HEALTHCHECK`(`chibitempo healthcheck` が `/readyz` を確認) |
@@ -593,8 +593,8 @@ sudo systemctl start chibitempo
 | 同上(20 ステップの run × 500) | 約 2,500 steps/s |
 | グループコミット | 1 トランザクション(fsync 1 回)あたり平均 約 28 操作 |
 | メモリ(RSS) | アイドル時 約 12 MB、上記の負荷中のピーク 約 22 MB |
-| Docker イメージ | 圧縮 約 4 MB。コンテナのメモリ使用量はアイドル時 約 4 MiB |
-| バイナリ | 約 9〜10 MB(依存ライブラリ無しの静的バイナリも同程度) |
+| Docker イメージ | 圧縮 約 5 MB。コンテナのメモリ使用量はアイドル時 約 4 MiB |
+| バイナリ | 約 11 MB(依存ライブラリ無しの静的バイナリは約 12 MB。CLI と MCP サーバーを含む。`--features tls` はそれぞれ約 1.4 MB 増) |
 
 再現方法:
 
