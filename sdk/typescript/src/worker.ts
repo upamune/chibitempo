@@ -19,11 +19,20 @@ export interface WorkerOptions {
   /**
    * Queue to poll. Defaults to the queue declared by the workflows (they must
    * all agree), then `default`. Run one worker per queue.
+   *
+   * Prefer declaring the queue with `defineWorkflow({ queue })`: `client.start`
+   * and `ctx.invoke` start runs of a workflow that declares none on
+   * `default` unless they pass a `queue` themselves, so a worker polling
+   * another queue would not see them (it logs a warning on start).
    */
   queue?: string;
   /** Maximum number of runs executing at once. Default `10`. */
   concurrency?: number;
-  /** Lease duration requested from the server (1000-3600000). Default `30000`. */
+  /**
+   * Lease duration requested from the server (1000-3600000). Default `30000`.
+   * Always sent, so the server's `--lease-timeout` (the lease of workers that
+   * request none) does not apply to this worker; set this instead.
+   */
   leaseMs?: number;
   /** Long-poll duration when no work is available (100-60000). Default `30000`. */
   pollWaitMs?: number;
@@ -31,9 +40,12 @@ export interface WorkerOptions {
   shutdownGraceMs?: number;
   /**
    * Worker identifier reported to the server. Default
-   * `<hostname>:<pid>:<random>`. Must be unique per worker process: on
-   * shutdown the worker deregisters, which releases every run still leased
-   * to this id.
+   * `<hostname>:<pid>:<random>`. Must be unique per `Worker` instance, also
+   * between two Workers of one process (e.g. one per queue): on shutdown the
+   * worker deregisters, which releases every run still leased to this id,
+   * including runs another Worker with the same id is executing. `run()`
+   * rejects if another running Worker of this process uses the same id
+   * against the same server.
    */
   workerId?: string;
   /** Logger for worker messages and `ctx.log`. Default: console. */
@@ -63,6 +75,12 @@ const POLL_TIMEOUT_MARGIN_MS = 15_000;
 const MIN_HEARTBEAT_TIMEOUT_MS = 1_000;
 /** Shutdown waits at most this long for the server to acknowledge the deregistration. */
 const DEREGISTER_TIMEOUT_MS = 2_000;
+
+/**
+ * `<server URL> <worker id>` of every Worker of this process between `run()`
+ * and the end of its shutdown.
+ */
+const workerIdsInUse = new Set<string>();
 
 /** A poll request in flight and the worker capacity it reserves. */
 interface InflightPoll {
@@ -175,8 +193,17 @@ export class Worker {
     if (this.state !== 'idle') {
       return Promise.reject(new Error('Worker.run() can only be called once'));
     }
+    const idKey = `${this.transport.baseUrl} ${this.workerId}`;
+    if (workerIdsInUse.has(idKey)) {
+      return Promise.reject(
+        new RangeError(
+          `Worker: workerId "${this.workerId}" is already used by another running Worker of this process; give every Worker its own id (its shutdown would release this worker's runs)`,
+        ),
+      );
+    }
+    workerIdsInUse.add(idKey);
     this.state = 'running';
-    this.stopped = this.runLoops();
+    this.stopped = this.runLoops().finally(() => workerIdsInUse.delete(idKey));
     return this.stopped;
   }
 
@@ -202,6 +229,7 @@ export class Worker {
       workflows: [...this.workflows.keys()],
       concurrency: this.concurrency,
     });
+    this.warnAboutUndeclaredQueues();
     const heartbeats = this.heartbeatLoop();
     try {
       await this.upsertSchedules();
@@ -214,6 +242,25 @@ export class Worker {
       this.removeSignalHandlers?.();
       this.state = 'stopped';
       this.logger.info('worker stopped', { worker_id: this.workerId });
+    }
+  }
+
+  /**
+   * Warns about workflows that declare no queue while this worker polls a
+   * queue other than `default`: runs started without an explicit queue go to
+   * `default`, where this worker never looks.
+   */
+  private warnAboutUndeclaredQueues(): void {
+    if (this.queue === 'default') {
+      return;
+    }
+    for (const workflow of this.workflows.values()) {
+      if (workflow.queue === undefined) {
+        this.logger.warn(
+          `workflow "${workflow.name}" declares no queue, so client.start() and ctx.invoke() start its runs on "default" unless they pass a queue, but this worker polls "${this.queue}"; declare queue: "${this.queue}" in defineWorkflow()`,
+          { workflow: workflow.name, queue: this.queue },
+        );
+      }
     }
   }
 
@@ -645,7 +692,8 @@ export class Worker {
    * Last step of shutdown, after the known runs were released and the polls
    * aborted: tells the server this worker is gone, so that runs it leased
    * to an aborted poll (whose response never arrived) become claimable now
-   * instead of when their leases expire. Best effort: an unreachable (or
+   * instead of when their leases expire. The server releases every run
+   * leased to this worker id, which is why ids must not be shared. Best effort: an unreachable (or
    * older) server leaves them to lease expiry.
    */
   private async deregister(): Promise<void> {
@@ -655,7 +703,7 @@ export class Worker {
         { timeoutMs: DEREGISTER_TIMEOUT_MS },
       );
       if (response.released.length > 0) {
-        this.logger.info('released runs leased to aborted polls', { runs: response.released });
+        this.logger.info('deregistered; released runs still leased to this worker id', { runs: response.released });
       }
     } catch (err) {
       this.logger.debug('deregistering the worker failed', { error: err });

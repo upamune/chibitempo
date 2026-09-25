@@ -312,7 +312,14 @@ order — on the first execution and on replays alike:
   finished, after which the blocked `signal` / `invoke` waits are re-read
   (by repeating the idempotent call that created them); waits that resolved
   earlier are released first, exactly as a replay will order them. Calls
-  started after a result arrived always resolve later than it.
+  started after a result arrived always resolve later than it. As every
+  re-read is a write job, they are kept few: an `invoke` step resolves in the
+  transaction that makes its child terminal, so one read-only `waitRuns`
+  (`timeout_ms: 0`) over the children picks the child waits worth re-reading
+  (all of them if it fails); the others are re-read 16 at a time in
+  registration order, stopping once every `seq` before the result is known;
+  and an unknown `seq` that a re-read of the waits registered at the time did
+  not explain is not a reason to re-read them again for later results.
 
 Guarantee: results reach workflow code in the same relative order on every
 execution, independent of network timing and of the server clock. Limits: it
@@ -321,7 +328,8 @@ or I/O outside steps (the SDK releases the next result one macrotask after
 the previous one); and a step the server resolved during the lease that the
 workflow code has not reached yet (a recorded wait it only awaits later)
 cannot be seen early; while such a gap exists, results are released after
-the in-flight calls and one re-read each, as if `seq` had a gap.
+the in-flight calls, as if `seq` had a gap (the first of them after a
+re-read of the waits).
 
 ---------------------------------------------------------------------------
 
@@ -342,7 +350,8 @@ Validation common to all operations (→ `400 invalid_request`):
   (default 32 MiB): every claim loads the whole history and sends it to the
   worker, so without a limit one run could exhaust the server's memory — and
   do so again after every restart, since its lease expires and it is claimed
-  again. See `complete_step` and `poll`.
+  again. See `complete_step` and `poll`. How many such histories are in
+  memory at once is bounded server-wide by the task budget (`poll`).
 
 Every successful mutation writes the listed history events (table `events`)
 in the same transaction and bumps the relevant `Metrics` counters. Every step
@@ -418,7 +427,8 @@ steps, signals and events (FK cascade).
 
 **wait_run** (`GET /v1/runs/{id}/wait`) — subscribe to run changes *before*
 reading the run; return immediately if terminal; otherwise wait until notified
-that it became terminal or the timeout / shutdown elapses, then return the
+that it became terminal or the timeout / shutdown elapses (or the HTTP
+server asks the long-poll to yield, see "HTTP server"), then return the
 current run (re-read). 404 if missing.
 
 **wait_runs** (`POST /v1/runs/wait`) — one long-poll for many runs, so that a
@@ -429,9 +439,9 @@ costs server memory and counts against `--max-connections`).
 * Response `{runs, missing}`: every listed run that is terminal (full `Run`,
   with `output` / `error`) and every listed id that does not exist. Returns
   immediately when either list is non-empty; otherwise waits until at least
-  one listed run becomes terminal or is deleted, the timeout elapses or
-  shutdown begins, and returns the lists as they are then (possibly both
-  empty).
+  one listed run becomes terminal or is deleted, the timeout elapses,
+  shutdown begins or the HTTP server asks it to yield, and returns the lists
+  as they are then (possibly both empty).
 * Wake-ups: after every commit, the ids in the job's `finished_runs` effect
   (runs that became terminal or were deleted — the same effect that wakes
   `wait_run`) are sent as one message on a `tokio::sync::broadcast` channel
@@ -474,17 +484,34 @@ costs server memory and counts against `--max-connections`).
         order, the order in which they fell due.
       * Event `run.started` `{attempt, worker_id}`. Metric `runs_leased`.
       * Load the full run and all its steps → `Task` with `server_time = now`.
-      * Before leasing a run: if its `history_bytes` exceeds
-        `--max-history-bytes` it is failed instead (`error.name =
+      * Before leasing anything, every selected run whose `history_bytes`
+        exceeds `--max-history-bytes` is failed instead (`error.name =
         "HistoryLimitExceeded"`, event `run.failed`, children cancelled) and
-        the queue is notified.
+        the queue is notified. Only then are the rest leased, skipping any
+        that this just cancelled (a descendant of a failed run may be in the
+        same selection, before or after it).
       * Stop leasing further runs once the tasks gathered so far carry 16 MiB
         of input and history (at least one task is always returned); the
         rest stays claimable for the next poll.
+      * **Task budget**: before leasing a run, reserve its input and history
+        bytes in a server-wide budget (`EngineConfig::task_budget_bytes`,
+        32 MiB), released when the poll response has been serialized (or
+        the claim is dropped). A run that does not fit is not leased and
+        ends the claim; a run larger than the whole budget is leased only
+        while nothing else is reserved. So after a restart, when every
+        lease expires at once and every worker slot polls together, the
+        server holds about 32 MiB of tasks (about three times that in memory
+        while loading and serializing) instead of one full history per poll
+        (measured: 6 concurrent polls of 27 MiB histories peaked at 142 MB
+        instead of 283 MB).
       If nothing was claimable, the job instead returns the earliest future
-      `wake_at` for this queue + workflows (or none).
+      `wake_at` for this queue + workflows (or none), and whether the
+      budget stopped it.
    d. Tasks found → return them. Otherwise wait for: the queue notification,
-      the earliest `wake_at`, the deadline, or shutdown — whichever is first — and loop.
+      the earliest `wake_at`, a release of the task budget (only when it
+      stopped the claim), the deadline, or shutdown — whichever is first — and loop.
+      A request from the HTTP server to yield (see "HTTP server") also ends
+      the wait with an empty task list (never a claim in progress).
 3. **Lost responses**: if the HTTP request is dropped (client disconnected)
    after runs were claimed but before the response is produced, those runs
    must be released again (status `pending`, `wake_at=now`, event
@@ -512,7 +539,7 @@ would stay `running` until their leases expire.
   `wake_at=now`, `wake_pending=0`, lease fields cleared, `worker_id` kept.
   Event `run.released` `{reason:"worker deregistered"}`, notify the queue.
 * Drop the worker from the registry. Return the released run ids.
-* Worker ids must be unique per worker process: a second process using the
+* Worker ids must be unique per Worker instance (never shared by two Worker objects, even in one process): a second process using the
   same id would lose its leases. The SDK's default id
   (`<hostname>:<pid>:<random>`) is.
 
@@ -636,7 +663,8 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
 
 * **upsert_schedule**: validate id, cron (5 or 6 fields or `@macro`, parsed
   with `croner`, seconds optional), timezone (`chrono_tz::Tz`, default `UTC`),
-  names. Defaults: queue `default`, `overlap_policy=skip`,
+  names, and that the first occurrence plus `timeout_ms` (the first run's
+  deadline) is still a valid timestamp. Defaults: queue `default`, `overlap_policy=skip`,
   `catchup_window_ms=86400000`, `paused=false` for new schedules. On update,
   `paused: null` keeps the stored value. `next_fire_at` is recomputed from
   `now` if the schedule is new, `cron`/`timezone` changed, or it was
@@ -664,7 +692,9 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   5. `next_fire_at` = next occurrence strictly after `now`.
   All of it in one write job per schedule (so a crash cannot double-fire; the
   idempotency key guards the rest). If the occurrence's key is already used
-  by a run of another workflow, the occurrence is skipped (logged).
+  by a run of another workflow, or the run cannot be built from the stored
+  definition (its deadline is out of range), the occurrence is skipped
+  (logged, metric `schedule_skips`) rather than retried forever.
 * **Time zones / DST**: occurrences are computed in the schedule's zone. A
   local time skipped by a spring-forward transition fires once, at the end of
   the gap (`30 2 * * *` fires at 03:00 that day); a local time repeated by a
@@ -703,15 +733,26 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
   (independent of SQLite's own POSIX locks, released by `shutdown()` or when
   the process dies). A second server on the same file refuses to start.
 * `chibitempo backup --db <db> <dest>` writes a consistent snapshot with
-  `VACUUM INTO`; safe while the server runs.
+  `VACUUM INTO`; safe while the server runs. The destination is created
+  first with mode `0600` and `O_EXCL` (the copy holds every payload; an
+  existing file or symbolic link is refused, whatever the umask).
 * `chibitempo restore --db <db> <backup>` (server stopped): checks the backup
-  (`integrity_check`, known schema version), takes the database lock (refuses
-  while a server holds it), copies the backup next to the database with the
-  owner and mode of the file it replaces, checkpoints the old database and
-  keeps it as `<db>.pre-restore`, deletes `<db>-wal` / `<db>-shm`, and renames
-  the copy into place. Copying a backup over the file by hand is unsafe: a
-  `-wal` left by a crash is replayed onto the restored file and corrupts it,
-  and a root-owned copy is not writable by the service's user.
+  (`integrity_check`, known schema version), refuses a `<db>` that is a
+  symbolic link, takes the database lock (refuses while a server holds it).
+  If there is a database to replace: refuses when `<db>.pre-restore` (or its
+  `-wal` / `-shm`) already exists (the copy kept by an earlier restore may
+  be the only copy of the original data), and checkpoints it with
+  `wal_checkpoint(TRUNCATE)`, refusing when another connection blocks that
+  (a `sqlite3` shell, a running backup). Then it copies the backup into a
+  new file next to the database (`O_EXCL`, never through a link; owner and
+  mode of the file it replaces set on the open file, since restore runs as
+  root in a directory the service user can write), keeps the old database as
+  `<db>.pre-restore` (a WAL that could not be checkpointed, e.g. of a
+  damaged database, is kept as `<db>.pre-restore-wal`), deletes `<db>-wal` /
+  `<db>-shm`, and renames the copy into place. Copying a backup over the file
+  by hand is unsafe: a `-wal` left by a crash is replayed onto the restored
+  file and corrupts it, and a root-owned copy is not writable by the
+  service's user.
 
 ---------------------------------------------------------------------------
 
@@ -727,16 +768,20 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
 | LeaseLost        | 409  | `lease_lost`      |
 | InvalidState     | 409  | `invalid_state`   |
 | StepConflict     | 409  | `step_conflict`   |
+| IdempotencyConflict | 409 | `idempotency_conflict` |
+| (request body stalled, 30 s) | 408 | `request_timeout` |
 | PayloadTooLarge / (body too large) | 413 | `payload_too_large` |
 | Internal         | 500  | `internal`        |
 | Unavailable      | 503  | `unavailable`     |
 
 Bodies are RFC 9457 problems: `{type, title, status, detail, code}`. A 401
 carries `WWW-Authenticate: Bearer realm="chibitempo"` (the `Bearer` scheme is
-matched case-insensitively); a 405 carries `Allow`. The OpenAPI document lists
-401, 403, 500 and 503 on every operation, plus 400 and 413 wherever
-parameters or a body are parsed; a post-processing pass adds them so they
-cannot drift from the handlers.
+matched case-insensitively); a 405 carries `Allow`; a 408 carries
+`Connection: close` (the request was not processed; clients retry it, unlike
+a 400). The OpenAPI document lists 401, 403, 500 and 503 on every operation,
+plus 400 wherever parameters or a body are parsed and 408 and 413 wherever a
+body is; a post-processing pass adds them so they cannot drift from the
+handlers.
 
 ### HTTP server
 
@@ -744,20 +789,34 @@ cannot drift from the handlers.
   timer and thereby disables hyper's header timeout): a request head must
   arrive within 15 s of the connection becoming ready for one (this also
   closes idle keep-alive connections; handler time, e.g. long-polls, does not
-  count), a request body may not stall for more than 30 s between chunks, and
-  at most `--max-connections` (default 256) connections are served at once.
+  count), a request body may not stall for more than 30 s between chunks
+  (`408 request_timeout`), a response may not make progress for 30 s
+  because the client does not read it (the connection is closed: a client
+  that pipelines requests, even unauthenticated ones, and never reads would
+  otherwise hold its slot forever), a request head may take at most 32 KiB
+  of buffer (`431`; hyper's default is about 400 KiB, which unauthenticated
+  clients could pin on every connection), and at most `--max-connections`
+  (default 256) connections are served at once.
   One connection accepted beyond that waits for a slot (the rest wait in the
   listen backlog); while one waits, every response is sent with
   `Connection: close`, so slots pass to waiting clients as requests finish
   instead of staying with keep-alive connections until they idle out. Idle
   keep-alive connections are deliberately not closed to make room: that
   races with the client reusing them and fails requests that are not safe
-  to retry. Shutdown stops accepting, closes idle connections, drains
-  in-flight requests for up to 10 s, then closes the engine.
+  to retry. Long-polls (`poll`, `wait_run`, `wait_runs`) would finish only at
+  their timeout (up to 60 s), so for each connection that has to wait, one
+  long-poll that is waiting is asked to yield: it answers at once as if it
+  had timed out (no tasks / the current state) and its connection is closed.
+  Otherwise heartbeats and step calls would queue behind long-polls holding
+  every slot until leases expire. Clients treat such early answers like
+  those of a shutting-down server and back off briefly before polling again.
+  Shutdown stops accepting, closes idle connections, drains in-flight
+  requests for up to 10 s, then closes the engine.
 * **Connections and file descriptors** (operator notes). An open connection
   costs a task, hyper's buffers and a file descriptor — measured about
-  11 KiB of server RSS per connection, idle or long-polling — plus kernel
-  socket buffers. Clients should therefore not hold one long-poll per
+  11 KiB of server RSS per connection, idle or long-polling, and at most
+  about 64 KiB for a connection that sends a large request head — plus
+  kernel socket buffers. Clients should therefore not hold one long-poll per
   awaited run: the SDK multiplexes all awaited runs of a `Client` onto a
   few `wait_runs` requests, and a worker needs roughly one connection per
   concurrently executing run plus its polls and heartbeats. The default of
@@ -794,6 +853,14 @@ cannot drift from the handlers.
   like the server's JSON); its methods resolve to `{ data, error, response }`
   instead of throwing on HTTP errors.
 * Hand-written layer on top (entry point `chibitempo`):
+  * Transport: on Node.js, unless a `fetch` is passed, requests go through a
+    small `fetch` adapter over `node:http` / `node:https` (keep-alive agents,
+    at most 128 connections per client, idle connections closed after 5 s,
+    i.e. before the server's 15 s idle timeout, and unref'd so they never
+    keep the process alive; bodies are read completely before the response
+    is handed on). The built-in `fetch` (undici) costs several times the CPU
+    and short-lived memory per request, which dominated a worker's cost.
+    Other runtimes use `globalThis.fetch`.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
     `client.getHandle(runId)`, `client.runs.{get,list,iterate,cancel,retry,signal,wait,steps,events,delete}`,
@@ -819,13 +886,22 @@ cannot drift from the handlers.
     request is aborted after 100 ms and re-sent together with them. When a
     request returns, its terminal runs settle their waiters, missing ids
     reject theirs with the same `ApiError` 404 `waitRun` produced, and the
-    rest is re-sent with whatever was awaited meanwhile. A waiter that times
+    rest is re-sent with whatever was awaited meanwhile — 50 ms later if the
+    request returned finished runs, so that runs finishing one after another
+    do not each cost a request re-listing (and a server lookup of) every
+    other awaited run; runs that finish in between are returned at once by
+    the next request. A waiter that times
     out or is aborted is removed at once; a request left without waiters is
     aborted, and no timer outlives the last waiter. Transient failures and
-    early answers (a server shutting down) back off exponentially; a 413
-    halves the ids per request; any other error status rejects the waiters
-    of that request; a 404 / 405 (a server without `waitRuns`) switches the
-    client to per-run `waitRun` loops.
+    early answers (a server shutting down, or one short of connections)
+    back off exponentially; a 413
+    halves the ids per request; a 400 for several ids re-sends them in two
+    halves (so an id the server refuses fails only its own waiters); any
+    other error status rejects the waiters of that request. Ids the server
+    would refuse (not 1-128 characters, control characters, not well-formed
+    UTF-16) are never sent: they reject with the 404 at once. A 404 / 405
+    (a server without `waitRuns`) switches the client to per-run `waitRun`
+    loops.
   * `defineWorkflow<In, Out>({ name, queue?, concurrency?, retry?, timeout?, schedules?, run })`
     returns a typed workflow definition usable by `client.start` and `ctx.invoke`.
     It validates the options when it is called, so mistakes fail at start-up
@@ -841,6 +917,14 @@ cannot drift from the handlers.
     become optional, methods disappear, `Map` / `Set` / `bigint` → `never`).
     The executor passes the JSON-normalised value on the first execution
     too, so first execution and replays see the same value.
+  * Inputs are not converted for the workflow, so their declared type must
+    already be JSON: `defineWorkflow` fails to compile (`ValidInput<In>`)
+    when `In` contains a type JSON changes (`toJSON()` objects such as
+    `Date`, functions / methods, `Map`, `Set`, typed arrays, `bigint`,
+    symbols; checked 10 levels deep) or allows `null` without `undefined`.
+    A run without input stores `null` (as does an explicit `null` input);
+    the executor hands `undefined` to `run` and `ctx.input` for it, matching
+    an optional input (`input?: T`).
   * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, workerId?, logger?, handleSignals?, pruneSchedules? })`
     with `run()` / `shutdown()`: one poll loop requesting `min(free slots)` tasks
     and per-workflow `max_tasks` for workflow-level concurrency. A poll in
@@ -848,13 +932,21 @@ cannot drift from the handlers.
     have leased runs to it; see 4.2 "Lost responses"): when a workflow excluded
     from it becomes eligible, an additional poll is sent for the capacity not
     reserved by polls in flight. Polls are aborted only on shutdown. One heartbeat
-    loop every `leaseMs / 3` for all active leases; graceful shutdown on
+    loop every `leaseMs / 3` for all active leases (`leaseMs`, default 30 s,
+    is always sent as `lease_ms`, so the server's `--lease-timeout` default
+    does not apply to SDK workers); graceful shutdown on
     SIGINT/SIGTERM (stop polling, wait up to `shutdownGraceMs` for runs, then
     abort their `AbortSignal`s and `releaseRun` whatever is left; finally,
     with the polls aborted, `deregisterWorker` with a 2 s timeout, best
     effort, logging released runs at info); upserts declared schedules on
-    start. `workerId` must be unique per process (the default
-    `<hostname>:<pid>:<random>` is). With `pruneSchedules: true` it then deletes
+    start. A worker polling a queue other than `default` warns at start
+    about each of its workflows that declares no queue (`client.start` /
+    `ctx.invoke` would put their runs on `default`). `workerId` must be
+    unique per `Worker` instance, also between
+    two Workers of one process (the default `<hostname>:<pid>:<random>` is):
+    deregistration releases every run leased to the id. `run()` rejects
+    with a `RangeError` while another running Worker of the process uses the
+    same id against the same server URL. With `pruneSchedules: true` it then deletes
     every schedule on the server that starts one of its workflows on its
     queue but is not declared in code (so removed or renamed schedules stop
     firing; off by default, since it also deletes schedules created with
@@ -879,7 +971,8 @@ cannot drift from the handlers.
     `retrying`, the run is suspended and resumed at `wake_at`).
   * Durations accept milliseconds or strings like `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`, `"1h30m"`.
   * Errors (all extend `ChibitempoError`, `name` = class name): `ApiError`
-    (status, code, problem), `ConnectionError` (no response),
+    (status, code, problem; error statuses only), `ConnectionError` (no
+    complete response, including a success response whose body was cut off),
     `StepFailedError`, `ChildRunFailedError`, `StepTimeoutError` (an attempt
     exceeded the step's `timeout`; retried), `StepOutputTooLargeError` (§3;
     seen by the workflow as the `info` of a `StepFailedError`),
@@ -888,9 +981,9 @@ cannot drift from the handlers.
     `WaitTimeoutError`, `IdempotencyConflictError`, `SerializationError`
     (a value is not JSON-serializable), `LeaseLostError` /
     `WorkerShutdownError` (abort reasons).
-  * Transient failures — no response (`ConnectionError`, including request
-    timeouts), 408, 429 and 5xx — are retried with exponential back-off and
-    jitter by the worker (polls, heartbeats, schedule upserts and pruning)
+  * Transient failures — no complete response (`ConnectionError`, including
+    request timeouts and a body cut off mid-read), 408, 429 and 5xx — are
+    retried with exponential back-off and jitter by the worker (polls, heartbeats, schedule upserts and pruning)
     and by the executor (every lease-authenticated call of a run: recording
     steps, sleeps, signal waits, child starts, suspend, complete / fail run),
     and by `RunHandle.result()`. All other `Client` methods (`start`,

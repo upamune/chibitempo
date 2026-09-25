@@ -1,18 +1,21 @@
 //! Worker protocol endpoints: polling, heartbeats and lease-authenticated
 //! state transitions. These are used by SDK workers, not by end users.
 
-use axum::Json;
 use axum::extract::State;
+use axum::{Extension, Json};
 
 use super::AppState;
 use super::error::{ApiResult, BadRequest, Conflict, NotFound, Unauthorized};
 use super::extract::{ApiJson, ApiPath};
+use super::serve::{YieldSignal, yield_requested};
 use crate::model::*;
 
 /// Poll for tasks.
 ///
 /// Leases up to `max_tasks` runnable runs of the given workflows on `queue`.
-/// Long-polls for up to `wait_ms` when nothing is runnable. Every returned task
+/// Long-polls for up to `wait_ms` when nothing is runnable; answers earlier
+/// without tasks while the server shuts down or needs the connection for
+/// another client (poll again after a short pause). Every returned task
 /// carries a `lease_id` that must be presented on all subsequent calls for that
 /// run and must be kept alive with `heartbeat` (or any lease-authenticated call).
 #[utoipa::path(
@@ -22,16 +25,18 @@ use crate::model::*;
     operation_id = "pollTasks",
     request_body = PollRequest,
     responses(
-        (status = 200, description = "Leased tasks (empty if the long-poll timed out)", body = PollResponse),
+        (status = 200, description = "Leased tasks (empty if the long-poll timed out or ended early)", body = PollResponse),
         (status = 400, response = BadRequest),
         (status = 401, response = Unauthorized),
     )
 )]
 pub async fn poll(
     State(s): State<AppState>,
+    signal: Option<Extension<YieldSignal>>,
     ApiJson(req): ApiJson<PollRequest>,
 ) -> ApiResult<Json<PollResponse>> {
-    Ok(Json(s.engine.poll(req).await?))
+    let interrupt = yield_requested(signal.map(|Extension(s)| s));
+    Ok(Json(s.engine.poll_until(req, interrupt).await?))
 }
 
 /// Extend leases.

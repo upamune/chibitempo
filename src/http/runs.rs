@@ -2,13 +2,14 @@
 
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 
 use super::AppState;
 use super::error::{ApiResult, BadRequest, Conflict, NotFound, Unauthorized};
 use super::extract::{ApiJson, ApiPath, ApiQuery, OptionalJson};
+use super::serve::{YieldSignal, yield_requested};
 use crate::model::*;
 
 /// Start a run.
@@ -239,9 +240,10 @@ pub async fn send_signal(
 
 /// Wait for a run to finish.
 ///
-/// Long-polls until the run reaches a terminal state or `timeout_ms` elapses,
-/// then returns the run as it is at that moment. Check `status` to see whether
-/// it finished; call again to keep waiting.
+/// Long-polls until the run reaches a terminal state or `timeout_ms` elapses
+/// (earlier while the server shuts down or needs the connection for another
+/// client), then returns the run as it is at that moment. Check `status` to
+/// see whether it finished; call again to keep waiting.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/wait",
@@ -257,17 +259,22 @@ pub async fn send_signal(
 )]
 pub async fn wait_run(
     State(s): State<AppState>,
+    signal: Option<Extension<YieldSignal>>,
     ApiPath(run_id): ApiPath<String>,
     ApiQuery(params): ApiQuery<WaitRunParams>,
 ) -> ApiResult<Json<Run>> {
     let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(30_000).min(60_000));
-    Ok(Json(s.engine.wait_run(&run_id, timeout).await?))
+    let interrupt = yield_requested(signal.map(|Extension(s)| s));
+    Ok(Json(
+        s.engine.wait_run_until(&run_id, timeout, interrupt).await?,
+    ))
 }
 
 /// Wait for any of several runs to finish.
 ///
 /// Long-polls until at least one of the listed runs is terminal, `timeout_ms`
-/// elapses or the server begins to shut down, then returns every listed run
+/// elapses, the server begins to shut down or needs the connection for
+/// another client, then returns every listed run
 /// that is terminal at that moment (with its output or error) and every
 /// listed id that does not exist. Returns at once if any listed run is
 /// already terminal or missing; after a timeout both lists may be empty.
@@ -289,7 +296,9 @@ pub async fn wait_run(
 )]
 pub async fn wait_runs(
     State(s): State<AppState>,
+    signal: Option<Extension<YieldSignal>>,
     ApiJson(req): ApiJson<WaitRunsRequest>,
 ) -> ApiResult<Json<WaitRunsResponse>> {
-    Ok(Json(s.engine.wait_runs(req).await?))
+    let interrupt = yield_requested(signal.map(|Extension(s)| s));
+    Ok(Json(s.engine.wait_runs_until(req, interrupt).await?))
 }

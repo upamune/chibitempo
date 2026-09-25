@@ -58,7 +58,7 @@ pub struct HttpConfig {
 }
 
 /// A request body must keep arriving: a pause longer than this between two
-/// chunks ends the request (408).
+/// chunks ends the request (`408 request_timeout`, connection closed).
 const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(OpenApi)]
@@ -88,6 +88,7 @@ with an auth token. Errors are returned as RFC 9457 `application/problem+json`."
             error::NotFound,
             error::Conflict,
             error::PayloadTooLarge,
+            error::RequestTimeout,
             error::InternalError,
             error::ServiceUnavailable,
         ),
@@ -155,8 +156,8 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 
 /// Documents the error responses every operation can produce, so that they
 /// cannot drift from the handlers: `401` (auth), `403` (browser guard),
-/// `500`, `503` (shutdown), plus `400` (malformed parameters or body) and
-/// `413` (body too large) where a body or parameters are parsed.
+/// `500`, `503` (shutdown), plus `400` (malformed parameters or body), and
+/// `408` (body stalled) and `413` (body too large) where a body is parsed.
 fn add_common_responses(doc: &mut utoipa::openapi::OpenApi) {
     fn add(op: &mut Operation) {
         let has_body = op.request_body.is_some();
@@ -174,6 +175,7 @@ fn add_common_responses(doc: &mut utoipa::openapi::OpenApi) {
             common.push(("400", "BadRequest"));
         }
         if has_body {
+            common.push(("408", "RequestTimeout"));
             common.push(("413", "PayloadTooLarge"));
         }
         for (status, name) in common {

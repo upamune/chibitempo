@@ -4,6 +4,9 @@
 use rusqlite::{Connection, OptionalExtension as _, params};
 use uuid::Uuid;
 
+use std::sync::Arc;
+
+use super::budget::{ByteBudget, Reservation};
 use super::json::JsonObject;
 use super::reads::{load_input, run_status, run_steps};
 use super::rows::{self, STEP_OVERHEAD_BYTES, run_row_cols, step_cols, summary_cols, timestamp};
@@ -24,6 +27,8 @@ pub(crate) struct PollSpec {
     pub(crate) lease_ms: i64,
     /// Server limit on a run's step history (`history_bytes`).
     pub(crate) max_history_bytes: i64,
+    /// Server-wide memory for tasks being handed out.
+    pub(crate) budget: Arc<ByteBudget>,
 }
 
 /// A poll stops leasing further runs once the tasks gathered so far carry
@@ -35,11 +40,15 @@ pub(crate) const MAX_POLL_BYTES: i64 = 16 * 1024 * 1024;
 /// Result of one claim attempt.
 #[derive(Debug)]
 pub(crate) enum Claim {
-    /// Leased runs (never empty).
-    Tasks(Vec<Task>),
-    /// Nothing claimable; the earliest future `wake_at` of the polled
-    /// workflows, if any.
-    Idle { next_wake_at: Option<i64> },
+    /// Leased runs (never empty), with the memory reserved for them.
+    Tasks(Vec<Task>, Reservation),
+    /// Nothing leased; the earliest future `wake_at` of the polled
+    /// workflows, if any, and whether runs were ready but the server-wide
+    /// task budget ([`ByteBudget`]) had no room for them.
+    Idle {
+        next_wake_at: Option<i64>,
+        budget_exhausted: bool,
+    },
 }
 
 fn internal(msg: &str) -> EngineError {
@@ -108,16 +117,18 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
         }
     }
     if ready.is_empty() {
-        return Ok(Claim::Idle { next_wake_at });
+        return Ok(Claim::Idle {
+            next_wake_at,
+            budget_exhausted: false,
+        });
     }
     ready.sort_unstable();
     ready.truncate(spec.max_tasks as usize);
-    let mut tasks = Vec::with_capacity(ready.len());
-    let mut bytes = 0;
+    // First fail every oversized run, then lease: failing a run cancels its
+    // descendants, which may be further down the same list (they must not be
+    // leased, before or after).
+    let mut sizes = Vec::with_capacity(ready.len());
     for (_, run_id) in &ready {
-        if bytes >= MAX_POLL_BYTES {
-            break;
-        }
         let (history_bytes, input_bytes, queue): (i64, i64, String) = tx
             .conn
             .prepare_cached(
@@ -134,17 +145,40 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
             })?;
         if history_bytes > spec.max_history_bytes {
             fail_oversized(tx, run_id, &queue, history_bytes, spec.max_history_bytes)?;
-            continue;
+        } else {
+            sizes.push((run_id, history_bytes + input_bytes));
         }
-        tasks.push(claim_one(tx, run_id, spec)?);
-        bytes += history_bytes + input_bytes;
+    }
+    let mut tasks = Vec::with_capacity(sizes.len());
+    let mut bytes = 0;
+    let mut reservation = Reservation::new(&spec.budget);
+    let mut budget_exhausted = false;
+    for (run_id, size) in sizes {
+        if bytes >= MAX_POLL_BYTES {
+            break;
+        }
+        if !reservation.try_add(size) {
+            budget_exhausted = true;
+            break;
+        }
+        // `None`: cancelled above together with an oversized ancestor.
+        if let Some(task) = claim_one(tx, run_id, spec)? {
+            tasks.push(task);
+            bytes += size;
+        } else {
+            reservation.give_back(size);
+        }
     }
     Ok(if tasks.is_empty() {
-        // Only oversized runs, now failed; the notification sent for them
-        // makes the poll look again right away.
-        Claim::Idle { next_wake_at }
+        // Only oversized runs (and their descendants), now finished (the
+        // notification sent for them makes the poll look again right
+        // away), or no room in the budget.
+        Claim::Idle {
+            next_wake_at,
+            budget_exhausted,
+        }
     } else {
-        Claim::Tasks(tasks)
+        Claim::Tasks(tasks, reservation)
     })
 }
 
@@ -173,14 +207,16 @@ fn fail_oversized(
         event: RunEventType::RunFailed,
         event_data: Some(&data),
     };
-    tracing::warn!(
-        run_id,
-        bytes,
-        limit,
-        "run failed: step history exceeds the limit"
-    );
-    finish_run(tx, run_id, &finish, Some("parent run finished"))?;
-    tx.notify_queue(queue);
+    // `None`: already cancelled with an oversized ancestor in the same claim.
+    if finish_run(tx, run_id, &finish, Some("parent run finished"))?.is_some() {
+        tracing::warn!(
+            run_id,
+            bytes,
+            limit,
+            "run failed: step history exceeds the limit"
+        );
+        tx.notify_queue(queue);
+    }
     Ok(())
 }
 
@@ -196,18 +232,20 @@ pub(crate) const DUE_TIMERS_SQL: &str = "UPDATE steps SET \
            AND kind IN ('sleep', 'signal') AND wake_at <= ?2) AS due \
      WHERE steps.id = due.id RETURNING seq, key, kind";
 
-/// Leases one ready run and builds its task.
-fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Task> {
+/// Leases one ready run and builds its task; `None` if the run is no longer
+/// claimable.
+fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Task>> {
     let now = tx.now;
     let lease_id = Uuid::new_v4().to_string();
     let lease_expires_at = now + spec.lease_ms;
-    let mut run = tx
+    let run = tx
         .conn
         .prepare_cached(concat!(
             "UPDATE runs SET status = 'running', wake_at = NULL, wake_pending = 0, \
              attempt = attempt + 1, lease_id = ?2, lease_ms = ?3, lease_expires_at = ?4, \
              worker_id = ?5, started_at = COALESCE(started_at, ?6), updated_at = ?6 \
-             WHERE id = ?1 AND wake_at IS NOT NULL RETURNING ",
+             WHERE id = ?1 AND wake_at IS NOT NULL AND status IN ('pending', 'suspended') \
+             RETURNING ",
             run_row_cols!()
         ))?
         .query_row(
@@ -220,7 +258,11 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Task> {
                 now
             ],
             rows::run_without_input,
-        )?;
+        )
+        .optional()?;
+    let Some(mut run) = run else {
+        return Ok(None);
+    };
     run.input = load_input(tx.conn, run_id)?;
     let data = JsonObject::new()
         .int("attempt", run.summary.attempt)
@@ -259,14 +301,14 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Task> {
     let steps = run_steps(tx.conn, run_id)?;
     tx.count(Stat::RunsLeased);
     tx.timer_at(lease_expires_at);
-    Ok(Task {
+    Ok(Some(Task {
         run,
         lease_id,
         lease_expires_at: timestamp(lease_expires_at)
             .ok_or_else(|| internal("lease expiry out of range"))?,
         steps,
         server_time: timestamp(now).ok_or_else(|| internal("clock out of range"))?,
-    })
+    }))
 }
 
 /// Puts runs back that were claimed for a poll whose response could not be

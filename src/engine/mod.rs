@@ -15,6 +15,7 @@
 //! * `reads` — queries served by the read pool.
 //! * `notify`, `registry` — in-memory long-poll wake-ups and worker registry.
 
+mod budget;
 mod clock;
 mod json;
 mod notify;
@@ -48,6 +49,8 @@ use crate::error::{EngineError, Result};
 use crate::metrics::{Gauges, Metrics};
 use crate::model::*;
 
+use budget::ByteBudget;
+pub(crate) use budget::Reservation;
 use clock::Clock;
 use notify::KeyedNotify;
 use registry::{Departures, Registry};
@@ -86,10 +89,18 @@ pub struct EngineConfig {
     /// the worker. Step results beyond it are rejected with 413; a run that
     /// exceeds it otherwise (signals, child results) fails when next claimed.
     pub max_history_bytes: u64,
+    /// Server-wide limit on the input and step history of the tasks being
+    /// handed out at once (claimed, response not yet serialized). A poll
+    /// that finds no room waits; a single task larger than the limit goes
+    /// out alone.
+    pub task_budget_bytes: u64,
 }
 
 /// Default of [`EngineConfig::max_history_bytes`] (32 MiB).
 pub const DEFAULT_MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Default of [`EngineConfig::task_budget_bytes`] (32 MiB: two full polls).
+pub const DEFAULT_TASK_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 
 impl EngineConfig {
     /// Defaults suitable for tests: given db path, everything else default.
@@ -103,6 +114,7 @@ impl EngineConfig {
             default_lease: Duration::from_secs(30),
             retention: Some(Duration::from_secs(30 * 24 * 3600)),
             max_history_bytes: DEFAULT_MAX_HISTORY_BYTES,
+            task_budget_bytes: DEFAULT_TASK_BUDGET_BYTES,
         }
     }
 }
@@ -149,6 +161,8 @@ struct Inner {
     default_lease_ms: i64,
     retention_ms: Option<i64>,
     max_history_bytes: i64,
+    /// Memory for tasks being handed out (claimed, not yet serialized).
+    task_budget: Arc<ByteBudget>,
     /// Long-polls per queue.
     queues: KeyedNotify,
     /// `wait_run` callers per run id.
@@ -309,12 +323,18 @@ impl Inner {
             max_tasks,
             lease_ms,
             max_history_bytes: self.max_history_bytes,
+            budget: Arc::clone(&self.task_budget),
         };
         Ok((spec, Duration::from_millis(wait_ms)))
     }
 
-    /// Long-poll for tasks (§4.2).
-    async fn poll(self: &Arc<Self>, req: PollRequest) -> Result<PollResponse> {
+    /// Long-poll for tasks (§4.2). Answers without tasks as soon as
+    /// `interrupt` completes while waiting.
+    async fn poll(
+        self: &Arc<Self>,
+        req: PollRequest,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<PollResponse> {
         self.ensure_open()?;
         self.metrics.polls.inc();
         let (spec, wait) = self.validate_poll(req)?;
@@ -330,36 +350,38 @@ impl Inner {
         let deadline = Instant::now() + wait;
         let mut shutdown = self.shutting_down.subscribe();
         let subscription = self.queues.subscribe(&spec.queue);
+        tokio::pin!(interrupt);
         loop {
             // Register interest before querying so that a commit landing
             // between the claim and the wait still wakes us.
             let notified = subscription.notify().notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let released = self.task_budget.released();
+            tokio::pin!(released);
             if *shutdown.borrow() || self.departures.departed_since(&spec.worker_id, since) {
-                return Ok(PollResponse { tasks: Vec::new() });
+                return Ok(PollResponse::empty());
             }
             let probe_spec = spec.clone();
             let now_ms = self.clock.now_ms();
             let probe = self
                 .read(move |conn| worker::probe(conn, &probe_spec, now_ms))
                 .await?;
-            let next_wake_at = match probe {
-                Probe::Idle { next_wake_at } => next_wake_at,
+            let (next_wake_at, budget_exhausted) = match probe {
+                Probe::Idle { next_wake_at } => (next_wake_at, false),
                 Probe::Ready => match self.claim_detached(spec.clone(), since).await? {
                     // No await point follows: once taken out of the guard,
                     // the tasks are part of the response.
-                    Claimed::Tasks(claimed) => {
-                        return Ok(PollResponse {
-                            tasks: claimed.into_tasks(),
-                        });
-                    }
-                    Claimed::Idle { next_wake_at } => next_wake_at,
+                    Claimed::Tasks(claimed) => return Ok(claimed.into_response()),
+                    Claimed::Idle {
+                        next_wake_at,
+                        budget_exhausted,
+                    } => (next_wake_at, budget_exhausted),
                 },
             };
             let now = Instant::now();
             if now >= deadline {
-                return Ok(PollResponse { tasks: Vec::new() });
+                return Ok(PollResponse::empty());
             }
             let wake = match next_wake_at {
                 Some(at) => {
@@ -372,9 +394,12 @@ impl Inner {
             tokio::select! {
                 _ = &mut notified => {}
                 _ = tokio::time::sleep_until(wake) => {}
+                // Runs are ready, but other responses hold the memory.
+                _ = &mut released, if budget_exhausted => {}
                 _ = shutdown.wait_for(|stopping| *stopping) => {
-                    return Ok(PollResponse { tasks: Vec::new() });
+                    return Ok(PollResponse::empty());
                 }
+                () = &mut interrupt => return Ok(PollResponse::empty()),
             }
         }
     }
@@ -396,17 +421,27 @@ impl Inner {
             let claimed = inner
                 .write(move |tx| {
                     if job_inner.departures.departed_since(&spec.worker_id, since) {
-                        return Ok(Claim::Idle { next_wake_at: None });
+                        return Ok(Claim::Idle {
+                            next_wake_at: None,
+                            budget_exhausted: false,
+                        });
                     }
                     worker::claim(tx, &spec)
                 })
                 .await
                 .map(|claim| match claim {
-                    Claim::Tasks(tasks) => Claimed::Tasks(ClaimedTasks {
+                    Claim::Tasks(tasks, reservation) => Claimed::Tasks(ClaimedTasks {
                         inner: Arc::clone(&inner),
                         tasks,
+                        reservation: Some(reservation),
                     }),
-                    Claim::Idle { next_wake_at } => Claimed::Idle { next_wake_at },
+                    Claim::Idle {
+                        next_wake_at,
+                        budget_exhausted,
+                    } => Claimed::Idle {
+                        next_wake_at,
+                        budget_exhausted,
+                    },
                 });
             // When the poll request is gone the value is dropped here (or
             // inside the channel), which releases the leases.
@@ -494,20 +529,29 @@ fn drain_finished(
 /// Outcome of [`Inner::claim_detached`].
 enum Claimed {
     Tasks(ClaimedTasks),
-    Idle { next_wake_at: Option<i64> },
+    Idle {
+        next_wake_at: Option<i64>,
+        budget_exhausted: bool,
+    },
 }
 
 /// Freshly leased tasks on their way to a poll response. Dropping it without
-/// calling [`ClaimedTasks::into_tasks`] (the poll request was dropped) puts the
+/// calling [`ClaimedTasks::into_response`] (the poll request was dropped) puts the
 /// runs back: status `pending`, event `run.released` `{reason: "poll aborted"}`.
 struct ClaimedTasks {
     inner: Arc<Inner>,
     tasks: Vec<Task>,
+    reservation: Option<budget::Reservation>,
 }
 
 impl ClaimedTasks {
-    fn into_tasks(mut self) -> Vec<Task> {
-        std::mem::take(&mut self.tasks)
+    /// The poll response, which keeps the tasks' memory reserved until it
+    /// is dropped (after serialization).
+    fn into_response(mut self) -> PollResponse {
+        PollResponse {
+            tasks: std::mem::take(&mut self.tasks),
+            reservation: self.reservation.take(),
+        }
     }
 }
 
@@ -618,6 +662,9 @@ impl Engine {
             default_lease_ms,
             retention_ms,
             max_history_bytes: i64::try_from(config.max_history_bytes).unwrap_or(i64::MAX),
+            task_budget: ByteBudget::new(
+                i64::try_from(config.task_budget_bytes).unwrap_or(i64::MAX),
+            ),
             queues: KeyedNotify::default(),
             run_waiters: KeyedNotify::default(),
             finished: broadcast::Sender::new(FINISHED_CHANNEL_CAPACITY),
@@ -814,6 +861,18 @@ impl Engine {
     /// Long-poll until the run is terminal or `timeout` elapses; returns the
     /// run's state at that moment (terminal or not).
     pub async fn wait_run(&self, run_id: &str, timeout: Duration) -> Result<Run> {
+        self.wait_run_until(run_id, timeout, std::future::pending())
+            .await
+    }
+
+    /// [`Engine::wait_run`] that also answers as soon as `interrupt`
+    /// completes while waiting (the HTTP server wants the connection).
+    pub async fn wait_run_until(
+        &self,
+        run_id: &str,
+        timeout: Duration,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<Run> {
         let inner = &self.inner;
         inner.ensure_open()?;
         // A timeout too large to represent means "no timeout" (until shutdown).
@@ -822,6 +881,7 @@ impl Engine {
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
         let mut shutdown = inner.shutting_down.subscribe();
         let subscription = inner.run_waiters.subscribe(run_id);
+        tokio::pin!(interrupt);
         loop {
             // Subscribe before reading so that a transition committed in
             // between is not missed.
@@ -837,6 +897,7 @@ impl Engine {
                 _ = &mut notified => {}
                 _ = tokio::time::sleep_until(deadline) => {}
                 _ = shutdown.wait_for(|stopping| *stopping) => {}
+                () = &mut interrupt => return Ok(run),
             }
         }
     }
@@ -846,6 +907,16 @@ impl Engine {
     /// the listed runs that are terminal and the listed ids that do not exist
     /// at that moment (both possibly empty).
     pub async fn wait_runs(&self, req: WaitRunsRequest) -> Result<WaitRunsResponse> {
+        self.wait_runs_until(req, std::future::pending()).await
+    }
+
+    /// [`Engine::wait_runs`] that also answers as soon as `interrupt`
+    /// completes while waiting (the HTTP server wants the connection).
+    pub async fn wait_runs_until(
+        &self,
+        req: WaitRunsRequest,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<WaitRunsResponse> {
         let inner = &self.inner;
         inner.ensure_open()?;
         if req.run_ids.is_empty() || req.run_ids.len() > MAX_WAIT_RUN_IDS {
@@ -876,6 +947,7 @@ impl Engine {
         let mut found = inner.read_finished(&ids).await?;
         let stop = tokio::time::sleep_until(deadline);
         tokio::pin!(stop);
+        tokio::pin!(interrupt);
         loop {
             if !found.runs.is_empty()
                 || !found.missing.is_empty()
@@ -904,6 +976,7 @@ impl Engine {
                     },
                     () = &mut stop => break Woken::Stop,
                     _ = shutdown.wait_for(|stopping| *stopping) => break Woken::Stop,
+                    () = &mut interrupt => break Woken::Stop,
                 }
             };
             let last = matches!(woken, Woken::Stop);
@@ -931,7 +1004,18 @@ impl Engine {
     // ----- worker protocol ---------------------------------------------------
 
     pub async fn poll(&self, req: PollRequest) -> Result<PollResponse> {
-        self.inner.poll(req).await
+        self.inner.poll(req, std::future::pending()).await
+    }
+
+    /// [`Engine::poll`] that also answers (without tasks) as soon as
+    /// `interrupt` completes while waiting (the HTTP server wants the
+    /// connection).
+    pub async fn poll_until(
+        &self,
+        req: PollRequest,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<PollResponse> {
+        self.inner.poll(req, interrupt).await
     }
 
     pub async fn heartbeat(&self, req: HeartbeatRequest) -> Result<HeartbeatResponse> {
@@ -1166,10 +1250,15 @@ impl Engine {
         )?;
         let cron = req.cron.trim().to_owned();
         let spec = schedules::CronSpec::parse(&cron, req.timezone.as_deref().unwrap_or("UTC"))?;
-        if spec.next_after(self.inner.clock.now_ms()).is_none() {
+        let Some(first) = spec.next_after(self.inner.clock.now_ms()) else {
             return Err(EngineError::invalid(format!(
                 "cron expression {cron:?} never fires"
             )));
+        };
+        // A run's deadline must stay representable; checked against the
+        // first occurrence (firing skips an occurrence where it is not).
+        if let Some(t) = timeout_ms {
+            validate::add_ms(first, t, "the deadline (timeout_ms) of the first run")?;
         }
         let def = schedules::ScheduleDef {
             spec,

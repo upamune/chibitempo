@@ -179,15 +179,16 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
 
 | グループ | エンドポイント |
 |---|---|
-| runs | `POST /v1/runs`, `GET /v1/runs`, `GET/DELETE /v1/runs/{id}`, `GET /v1/runs/{id}/steps`, `GET /v1/runs/{id}/events`, `POST /v1/runs/{id}/cancel`, `POST /v1/runs/{id}/retry`, `POST /v1/runs/{id}/signals`, `GET /v1/runs/{id}/wait` |
+| runs | `POST /v1/runs`, `GET /v1/runs`, `GET/DELETE /v1/runs/{id}`, `GET /v1/runs/{id}/steps`, `GET /v1/runs/{id}/events`, `POST /v1/runs/{id}/cancel`, `POST /v1/runs/{id}/retry`, `POST /v1/runs/{id}/signals`, `GET /v1/runs/{id}/wait`, `POST /v1/runs/wait`(複数 run の完了をまとめて待つ) |
 | schedules | `GET /v1/schedules`, `PUT/GET/DELETE /v1/schedules/{id}`, `POST /v1/schedules/{id}/pause`, `/resume`, `/trigger` |
-| worker | `POST /v1/worker/poll`, `POST /v1/worker/heartbeat`, `POST /v1/runs/{id}/steps/{complete,fail,sleep,wait-signal,invoke}`, `POST /v1/runs/{id}/{suspend,complete,fail,release}` |
+| worker | `POST /v1/worker/poll`, `POST /v1/worker/heartbeat`, `POST /v1/worker/deregister`, `POST /v1/runs/{id}/steps/{complete,fail,sleep,wait-signal,invoke}`, `POST /v1/runs/{id}/{suspend,complete,fail,release}` |
 | system | `GET /v1/workers`, `GET /v1/stats` |
 | 運用 | `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /openapi.json`, `GET /docs`, `GET /`(Web UI) |
 
 - 時刻は RFC 3339(UTC)、期間はミリ秒の整数で、フィールド名は `_ms` で終わります。ユーザーのペイロード(`input`, `output`, シグナルの `payload`,
   `metadata`)は任意の JSON で、サーバーは中身を解釈せずにそのまま保存します。
-- エラーは RFC 9457 の `application/problem+json`(`{type, title, status, detail, code}`)で返ります。`code` で分岐できます。
+- エラーは RFC 9457 の `application/problem+json`(`{type, title, status, detail, code}`)で返ります。`code`(`not_found`, `lease_lost`, `invalid_state`, `idempotency_conflict`, `request_timeout`, `payload_too_large` など)で分岐できます。
+- ロングポーリング(`poll`, `wait`)は、サーバーが接続を他のクライアントに回す必要があるときなどに早めに(空の結果で)返ることがあります。クライアントはそのまま再度呼び出してください(SDK は自動で行います)。
 - `--auth-token` を指定すると `/v1/*` と `/metrics` に `Authorization: Bearer <token>` が必要になります(`/healthz`, `/readyz`, `/openapi.json`, UI の HTML は認証不要)。
 
 ### 他の言語の SDK
@@ -210,13 +211,13 @@ OpenAPI 3.1 仕様から任意のジェネレーターでクライアントを�
 | `--auth-token-file` | `CHIBITEMPO_AUTH_TOKEN_FILE` | なし | トークンをファイルから読む(systemd credential 向け) |
 | `--insecure-no-auth` | `CHIBITEMPO_INSECURE_NO_AUTH` | | トークン無しでループバック以外のアドレスで待ち受けることを明示的に許可する |
 | `--allowed-hosts` | `CHIBITEMPO_ALLOWED_HOSTS` | なし | トークン無しのとき、`localhost` 以外に受け付ける `Host` 名(カンマ区切り) |
-| `--max-connections` | `CHIBITEMPO_MAX_CONNECTIONS` | `512` | 同時接続数の上限 |
+| `--max-connections` | `CHIBITEMPO_MAX_CONNECTIONS` | `256` | 同時接続数の上限(1 接続あたり約 11 KiB。起動時に open file 上限を引き上げ、それに合わせて自動で下げる) |
 | `--synchronous` | `CHIBITEMPO_SYNCHRONOUS` | `full` | `full` は電源断に耐える / `normal` は速い |
 | `--cache-size-kib` | `CHIBITEMPO_CACHE_SIZE_KIB` | `4096` | SQLite のページキャッシュ(接続ごと) |
 | `--mmap-size-mib` | `CHIBITEMPO_MMAP_SIZE_MIB` | `0` | SQLite の mmap サイズ |
 | `--read-connections` | `CHIBITEMPO_READ_CONNECTIONS` | `2` | 読み取り専用接続の数 |
 | `--threads` | `CHIBITEMPO_THREADS` | `2` | 非同期ランタイムのスレッド数 |
-| `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | ワーカーが指定しない場合のリース期間 |
+| `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | ワーカーがリース期間を指定しない場合の既定値(TypeScript SDK は常に `leaseMs`(既定 30 秒)を指定する) |
 | `--retention` | `CHIBITEMPO_RETENTION` | `30d` | 終了した run を削除するまでの期間(`0` で無期限) |
 | `--max-body-bytes` | `CHIBITEMPO_MAX_BODY_BYTES` | `4194304` | リクエストボディの上限 |
 | `--max-history-bytes` | `CHIBITEMPO_MAX_HISTORY_BYTES` | `33554432` | 1 つの run のステップ履歴(結果・エラー)の合計サイズ上限 |
@@ -249,13 +250,22 @@ TypeScript のワーカーを systemd で動かすためのテンプレートは
 
 ### Docker
 
+公開イメージ(CI の workflow を有効にすると `main` への push とタグごとに GHCR へ公開されます):
+
+```sh
+docker pull ghcr.io/upamune/chibitempo:edge     # main の最新
+docker pull ghcr.io/upamune/chibitempo:0.1.0    # リリース(タグ v0.1.0)
+```
+
+手元でビルドする場合:
+
 ```sh
 make docker   # または docker build -t chibitempo:dev .
 
 docker run -d --name chibitempo --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:7777:7777 -v chibitempo:/data \
-  -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo:dev
+  -e CHIBITEMPO_AUTH_TOKEN=change-me ghcr.io/upamune/chibitempo:edge
 ```
 
 Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compose.yaml) にあります(トークンは secret ファイルで渡し、
@@ -317,6 +327,8 @@ sudo systemctl start chibitempo
 `chibitempo restore` はバックアップを検査し(`integrity_check`、スキーマのバージョン)、`-wal` / `-shm` を片付け、元の DB を `<db>.pre-restore` として残し、
 元のファイルの所有者とパーミッションを引き継いでアトミックに置き換えます。サーバーは DB ファイルをロックするので、
 動作中のサーバーに対するリストアや、同じ DB での 2 つ目のサーバーの起動は拒否されます。
+また、`<db>.pre-restore` が既に残っている場合(前回のリストアで退避した元データを守るため)、`<db>` がシンボリックリンクの場合、
+他のプロセスが DB を開いていてチェックポイントできない場合も、何も変更せずに中断します。バックアップファイルは所有者だけが読めるモード(0600)で作成されます。
 
 ### メトリクスとヘルスチェック
 

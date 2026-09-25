@@ -127,6 +127,12 @@ const result = await handle.result(); // { sent: boolean; rows: number } 型
    (初回実行でも記録後の値が返るので、初回とリプレイで値が変わりません)。`bigint`、関数、`Map`、`Set`、
    循環参照などは `SerializationError` になります。戻り値の型もこれに合わせて `Jsonify<T>` になります
    (`ctx.step('now', () => new Date())` は `Promise<string>`、`undefined` を返しうるステップは `... | null`)。
+   ワークフローの入力の型(`run` の `input` の注釈)も JSON のままの形にしてください。`Date`、`Map`、`Set`、
+   メソッドを持つクラスのインスタンスなど JSON で形が変わる型は `defineWorkflow` がコンパイル時に拒否します
+   (`at: Date` ではなく `at: string` にして、ワークフロー内で `new Date(input.at)` する)。入力なしで起動された run
+   (`client.start(wf)`、入力を省略したスケジュールや `ctx.invoke`)では `input` は `undefined` です。
+   JSON では区別できないため `null` の入力も `undefined` として届くので、`T | null` ではなく省略可能な入力
+   (`input?: T`)を宣言してください(`T | null` だけの入力型はコンパイル時に拒否されます)。
 6. **ステップ以外の Promise を長く await しない。** 他の分岐がブロックされている間に `setTimeout` や
    ステップ外の `fetch` を待っていると、その間に run が suspend され、その処理は再実行時にやり直しになります
    (ブロック中の分岐が無ければ suspend はされません)。待つ処理はステップ・`ctx.sleep` にしてください。
@@ -169,7 +175,7 @@ await Promise.all(ids.map(async (id) => {
 | `ctx.runId` | run の ID |
 | `ctx.workflow` | ワークフロー名 |
 | `ctx.attempt` | この run がワーカーにリースされた回数(初回は 1) |
-| `ctx.input` | 入力(`run` の第 2 引数と同じ) |
+| `ctx.input` | 入力(`run` の第 2 引数と同じ。入力なしで起動された run では `undefined`) |
 | `ctx.signal` | `AbortSignal`。キャンセル、リース喪失(タイムアウト等)、ワーカー停止で abort される |
 | `ctx.log` | run に紐づいたロガー。リプレイ中は出力されない(同じログが重複しない) |
 | `ctx.isReplaying` | 記録済みステップをリプレイ中なら `true` |
@@ -336,12 +342,12 @@ API 呼び出しでそれを知り、`ctx.signal` とステップの `signal` �
 const worker = new Worker({
   client,
   workflows: [a, b],
-  queue: 'default',          // ワークフローの queue 宣言から推論。1 つの Worker は 1 つのキューを担当
+  queue: 'default',          // ワークフローの queue 宣言から推論。1 つの Worker は 1 つのキューを担当(下記)
   concurrency: 10,           // 同時に実行する run の最大数
-  leaseMs: 30_000,           // リース期間。heartbeat は leaseMs / 3 ごと
+  leaseMs: 30_000,           // リース期間。heartbeat は leaseMs / 3 ごと。サーバーの --lease-timeout ではなくこの値が使われる
   pollWaitMs: 30_000,        // ロングポーリングの待ち時間
   shutdownGraceMs: 30_000,   // 停止時に実行中の run を待つ時間
-  workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>。プロセスごとに一意にすること(下記)
+  workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>。Worker ごとに一意にすること(下記)
   logger,                    // 既定はコンソール
   handleSignals: true,       // SIGINT / SIGTERM を処理する
   pruneSchedules: false,     // true: 宣言されていないスケジュールを起動時に削除する
@@ -349,6 +355,11 @@ const worker = new Worker({
 await worker.run();
 ```
 
+- **キューはワークフロー側で宣言してください**(`defineWorkflow({ queue: 'emails' })`)。`client.start()` と
+  `ctx.invoke()` は、ワークフローが宣言したキュー(無ければ `default`)に run を入れます。Worker の `queue`
+  オプションだけで `'emails'` を指定し、ワークフローが queue を宣言していないと、`client.start(wf)` の run は
+  `default` に入り、そのワーカーには届かずに `pending` のままになります(スケジュールだけは Worker のキューで
+  登録されます)。この組み合わせでは起動時に警告をログに出します。
 - ポーリングは空きスロット数だけタスクを要求します。`defineWorkflow({ concurrency })` を指定すると
   ワークフロー単位の同時実行数も制限されます(1 台のマシン上のワーカー 1 つあたり)。
   ロングポーリング中に制限の空いたワークフローがあれば、実行中のポーリングを中断せずに
@@ -362,13 +373,18 @@ await worker.run();
   シグナルをもう一度送ると待たずに返却します。最後にポーリングを中断したうえでサーバーに登録解除
   (`deregisterWorker`)を送るので、中断したポーリングにサーバーがリースしていた run(応答が届かなかったもの)も
   リース期限を待たずにすぐ別のワーカーへ渡ります(登録解除に失敗しても停止は妨げません)。
-  このため `workerId` は同時に動くワーカープロセスごとに一意にしてください(既定値は一意です)。
+  登録解除はその `workerId` にリースされているすべての run を返却するので、`workerId` は `Worker` インスタンスごとに
+  一意にしてください。1 つのプロセスでキューごとに複数の `Worker` を動かす場合も同じ id を共有してはいけません
+  (一方の停止がもう一方の実行中の run を返却し、ステップが二重に実行されます)。既定値は一意です。
+  同じプロセスで同じサーバーに対して同じ id の `Worker` が動いている間は、`run()` が `RangeError` で失敗します。
 - 1 つの run の失敗(例外、シリアライズできない値、同期的な throw、await する前に失敗したステップなど)でプロセスが落ちることはありません。
 
 ## Client API
 
 ```ts
 const client = new Client({ baseUrl, token, fetch, headers, requestTimeout });
+// Node.js では fetch を渡さない限り node:http(keep-alive、1 Client あたり最大 128 接続)で通信します。
+// 組み込みの fetch より CPU とメモリの消費がずっと少なく、ワーカーの負荷の大半を占めていたためです。
 
 const handle = await client.start(workflowOrName, input, {
   queue, idempotencyKey, startAt, delay, timeout, metadata,
@@ -405,7 +421,7 @@ client.api;                                  // 生成された低レベル SDK 
   `POST /v1/runs/wait` ロングポーリング(1 本あたり最大 1000 run)を共有します。数千の run を同時に待っても
   接続数は数本で済み、サーバーの `--max-connections` を食いつぶしてワーカーを待たせることがありません。
   タイムアウトや `signal` で 1 つの待ちをやめても、他の待ちには影響しません。
-- **リトライ:** `handle.result()` 以外のメソッドはリクエストを 1 回だけ送り、失敗すると `ConnectionError`(応答なし。
+- **リトライ:** `handle.result()` 以外のメソッドはリクエストを 1 回だけ送り、失敗すると `ConnectionError`(応答なし、または応答の途中で切断。
   サーバーの再起動中など)か `ApiError` を投げます。必要なら呼び出し側でリトライしてください。`client.start()` をリトライするときは
   `idempotencyKey` を付けてください(応答だけが失われた場合に run が二重に作られません)。
 - **`idempotencyKey` のスコープ:** キーはワークフローをまたいでサーバー全体で一意です。同じキーで別のワークフローを
@@ -430,7 +446,7 @@ const { data, error } = await api.getStats(); // HTTP エラーでも throw せ�
 | クラス | いつ | 主なフィールド |
 |---|---|---|
 | `ApiError` | サーバーがエラーステータスを返した | `status`, `code` (`not_found`, `invalid_state`, ...), `problem` |
-| `ConnectionError` | レスポンスが得られない(接続失敗、タイムアウト) | `cause` |
+| `ConnectionError` | 完全なレスポンスが得られない(接続失敗、タイムアウト、成功レスポンスの本文を読んでいる途中で接続が切れた。最後の場合サーバーは処理済みのことがある) | `cause` |
 | `StepFailedError` | ステップが最終的に失敗した(ワークフロー内で投げられる) | `stepKey`, `attempts`, `info` (最後のエラー) |
 | `StepOutputTooLargeError` | ステップの戻り値がサーバーに大きすぎるとして拒否された(413)。リトライせずにステップを失敗させ、ワークフローには `info.name` がこの名前の `StepFailedError` として届く | `stepKey`, `data.detail` |
 | `ChildRunFailedError` | 子 run が失敗 / キャンセルされた(`StepFailedError` のサブクラス) | `childRunId`, `childError`, `cancelled` |

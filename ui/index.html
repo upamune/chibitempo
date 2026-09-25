@@ -1148,12 +1148,16 @@ async function copyText(text) {
     await navigator.clipboard.writeText(text);
   } catch {
     // Plain-HTTP deployments (common on a home server) have no async clipboard API.
+    // Selecting the text moves the focus; it goes back where it was (usually
+    // the copy button), so a keyboard user does not start over from the top.
+    const prev = document.activeElement;
     const ta = h('textarea', { class: 'sr-only', readonly: true, 'aria-hidden': 'true' });
     ta.value = text;
     document.body.append(ta);
     ta.select();
     const ok = document.execCommand('copy');
     ta.remove();
+    if (prev instanceof HTMLElement && prev !== document.body && prev.isConnected) prev.focus({ preventScroll: true });
     if (!ok) { toast('Copy failed', { kind: 'error', detail: 'The browser blocked clipboard access.' }); return; }
   }
   toast('Copied to clipboard', { kind: 'ok', timeout: 1800 });
@@ -1266,6 +1270,19 @@ const TOKEN_RE = /^[\x20-\x7e]+$/;
 let authPrompt = null;
 /** Set when the user dismissed the token prompt, so background refreshes stop re-opening it. */
 let authDismissed = false;
+/** Total time the token prompt was open, and since when it is open now (`performance.now()`). */
+let promptMs = 0, promptOpenedAt = null;
+const promptTotal = () => promptMs + (promptOpenedAt == null ? 0 : performance.now() - promptOpenedAt);
+
+/**
+ * Starts measuring how long the server takes: returns a function giving the
+ * milliseconds elapsed since, minus the time the token prompt was open (a
+ * request that got a 401 waits for it), which says nothing about the server.
+ */
+function stopwatch() {
+  const t0 = performance.now(), p0 = promptTotal();
+  return () => Math.max(0, performance.now() - t0 - (promptTotal() - p0));
+}
 
 /**
  * Calls the API. `query` values that are empty are omitted; `body` is encoded
@@ -1525,6 +1542,7 @@ function promptToken(required) {
     toast('Token cleared', { kind: 'ok' });
     refreshNow();
   } }, 'Clear token');
+  promptOpenedAt = performance.now();
   authPrompt = modal({
     title: required ? 'Authentication required' : 'API token',
     submit: 'Save token',
@@ -1558,6 +1576,8 @@ function promptToken(required) {
     },
   }).then((saved) => {
     authPrompt = null;
+    promptMs += performance.now() - promptOpenedAt;
+    promptOpenedAt = null;
     if (saved) { authDismissed = false; if (!required) refreshNow(); return true; }
     if (required) authDismissed = true;
     return false;
@@ -1565,31 +1585,33 @@ function promptToken(required) {
   return authPrompt;
 }
 
-let connSig = null;
+// The banner's nodes are created once and updated in place: while refreshes
+// keep failing, rebuilding them every few seconds would take the focus off
+// the button and make screen readers repeat the (role=status) message.
+const connMsg = h('span');
+const connLogin = h('button', { type: 'button', class: 'btn sm', hidden: true, onclick: () => { authDismissed = false; promptToken(true).then((ok) => ok && refreshNow()); } }, 'Enter token');
+$conn.append(chibi('worried', 30), connMsg, connLogin);
+
 /** Shows (or hides with `null`) the connection problem banner. */
 function setConn(err) {
   if (!err) {
-    if (!$conn.hidden) { $conn.hidden = true; connSig = null; setMood(); }
+    if (!$conn.hidden) { $conn.hidden = true; setMood(); }
     return;
   }
-  const kids = [];
+  let msg;
   if (err.status === 401) {
-    kids.push('Authentication required.', h('button', { type: 'button', class: 'btn sm', onclick: () => { authDismissed = false; promptToken(true).then((ok) => ok && refreshNow()); } }, 'Enter token'));
+    msg = 'Authentication required.';
   } else if (err.status === 0) {
-    kids.push('Cannot reach the server — retrying…');
+    msg = 'Cannot reach the server — retrying…';
   } else if (err.status >= 502 && err.status <= 504) {
     // Shutting down, or a reverse proxy in front of a server that is down.
-    kids.push(`Server unavailable (${err.status}${err.problem?.title ? ` ${err.problem.title}` : ''}) — retrying…`);
+    msg = `Server unavailable (${err.status}${err.problem?.title ? ` ${err.problem.title}` : ''}) — retrying…`;
   } else {
     const p = err.problem || {};
-    kids.push(p.detail && p.detail !== p.title ? `${p.title || 'Error'}: ${p.detail}` : p.title || err.message);
+    msg = p.detail && p.detail !== p.title ? `${p.title || 'Error'}: ${p.detail}` : p.title || err.message;
   }
-  // Rebuilt only when the message changes, so a focused button keeps its focus.
-  const sig = `${err.status}|${kids.filter((k) => typeof k === 'string').join('|')}`;
-  if (sig !== connSig || $conn.hidden) {
-    connSig = sig;
-    $conn.replaceChildren(chibi('worried', 30), h('span', null, kids));
-  }
+  setText(connMsg, msg);
+  connLogin.hidden = err.status !== 401;
   if ($conn.hidden) { $conn.hidden = false; setMood(); }
 }
 
@@ -1667,9 +1689,10 @@ function tempoSeries() {
 async function refreshStats(force) {
   const t0 = performance.now();
   if (!force && t0 < statsDue) return false;
+  const took = stopwatch();
   const s = await api('GET', '/v1/stats');
   // Half a tick of slack: stats due "at" the next tick are not put off by one more.
-  statsDue = t0 + backoff(performance.now() - t0, (current && current.view.statsMs) || STATS_MS) - REFRESH_MS / 2;
+  statsDue = t0 + backoff(took(), (current && current.view.statsMs) || STATS_MS) - REFRESH_MS / 2;
   const prev = state.stats;
   state.prevStats = prev;
   state.stats = s;
@@ -1718,10 +1741,13 @@ async function refresh(force) {
   refreshing = true;
   const view = current && current.view;
   let viewMs = 0;
+  // How long the view's requests kept the server busy. One-off work the view
+  // reports (`oneOffMs`: reading a run's whole history when it is opened) does
+  // not slow down the refreshes that follow.
   const timedView = async () => {
     if (!view || !view.refresh) return;
-    const t0 = performance.now();
-    try { await view.refresh(force); } finally { viewMs = performance.now() - t0; }
+    const took = stopwatch(), o0 = view.oneOffMs || 0;
+    try { await view.refresh(force); } finally { viewMs = Math.max(0, took() - ((view.oneOffMs || 0) - o0)); }
   };
   try {
     const [st, vw] = await Promise.allSettled([refreshStats(force), timedView()]);
@@ -1913,7 +1939,9 @@ function runLink(id) {
 }
 
 function table(caption, cols, cls = '') {
-  const thead = h('thead', null, h('tr', null, cols.map((c) => h('th', { scope: 'col', class: c.num ? 'num' : null }, c.num ? c.label : c))));
+  const thead = h('thead', null, h('tr', null, cols.map((c) => typeof c === 'string'
+    ? h('th', { scope: 'col' }, c)
+    : h('th', { scope: 'col', class: c.num ? 'num' : null, title: c.title }, c.label))));
   const t = h('table', { class: `rt ${cls}` }, h('caption', { class: 'sr-only' }, caption), thead);
   return { table: t, thead };
 }
@@ -2465,11 +2493,17 @@ const EVENTS_SHOWN_MAX = 600;
 /** Largest page of the events endpoint. */
 const EVENT_PAGE_MAX = 1000;
 /**
- * How often a run detail reloads the run, its steps and child runs when its
- * history shows no change. Every change to steps or to the run's status is
- * recorded as an event, so this is only a safety net.
+ * How often a run detail re-reads an unfinished run whose history shows no
+ * change. Every change to steps or to the run's status is recorded as an
+ * event, so this is only a safety net.
  */
 const RUN_RELOAD_MS = 30000;
+/**
+ * A running run is re-read this long before the lease expiry it shows passes:
+ * heartbeats extend the lease without an event, and a lease that really
+ * expires is recorded as `run.lease_expired`.
+ */
+const LEASE_LEAD_MS = 1500;
 
 const KIND_ICON = { run: 'code', sleep: 'moon', signal: 'signal', invoke: 'branch' };
 
@@ -2497,8 +2531,10 @@ function trainEl() {
 
 function RunView(id) {
   let run = null, notFound = false, lastSteps = [];
-  /** `performance.now()` after which the next automatic refresh reloads everything. */
+  /** `performance.now()` after which the next automatic refresh re-reads an unfinished run. */
   let reloadDue = 0;
+  /** `performance.now()` shortly before the lease shown for a running run expires. */
+  let leaseDue = Infinity;
   let stepsShown = STEPS_SHOWN;
   const expanded = new Set();
   const sigs = {};
@@ -2660,7 +2696,7 @@ function RunView(id) {
       ? h('a', { ...props, href: `#/runs/${enc(s.child_run_id)}`, title: 'Open child run', 'aria-label': `Open child run ${shortId(s.child_run_id)}` }, glyph, extra)
       : h('span', { ...props, 'aria-hidden': 'true' }, glyph, extra);
     if (s.status === 'waiting' || s.status === 'retrying') whenVisible(node);
-    const cell = h('td', { class: 'stn-cell', 'data-label': '#' },
+    const cell = h('td', { class: 'stn-cell', 'data-label': 'Seq' },
       h('div', { class: 'stn-w' }, h('span', { class: 'stn-seq', title: s.seq ? `Resolved as step ${s.seq} of this run` : 'Not resolved yet' }, s.seq ?? '…'), node));
     if (s.kind === 'invoke') {
       const br = h('svg:svg', { class: 'branch', viewBox: '0 0 46 24', 'aria-hidden': 'true', 'data-s': stepTone(s) },
@@ -2677,7 +2713,7 @@ function RunView(id) {
     const open = expanded.has(s.key);
     // The output / error is built when the row is first expanded: a run can
     // have thousands of steps with large outputs.
-    const cell = h('td', { colspan: 7 });
+    const cell = h('td', { colspan: 8 });
     const fill = () => { if (!cell.firstChild) cell.append(...stepDetail(s)); };
     if (open) fill();
     const detail = h('tr', { class: 'detail', id: did, hidden: !open }, cell);
@@ -2691,6 +2727,7 @@ function RunView(id) {
     });
     const tr = h('tr', null,
       station(s),
+      h('td', { class: 'num muted', 'data-label': '#' }, s.$i + 1),
       td('Key', toggle),
       td('Kind', h('code', null, s.kind)),
       td('Status', h('span', null, badge(s.status), s.error && s.status !== 'completed' && h('span', { class: 'sub err ellipsis', title: s.error.message }, s.error.name))),
@@ -2720,7 +2757,7 @@ function RunView(id) {
   // The last stop of the line: where the run as a whole stands.
   const termNode = h('span', { class: 'stn', 'aria-hidden': 'true' });
   const termText = h('div', { class: 'term' });
-  const tfoot = h('tfoot', null, h('tr', null, h('td', { class: 'stn-cell', 'data-label': '' }, h('div', { class: 'stn-w' }, h('span', { class: 'stn-seq' }), termNode)), h('td', { colspan: 6 }, termText)));
+  const tfoot = h('tfoot', null, h('tr', null, h('td', { class: 'stn-cell', 'data-label': '' }, h('div', { class: 'stn-w' }, h('span', { class: 'stn-seq' }), termNode)), h('td', { colspan: 7 }, termText)));
   const train = trainEl();
   /** Where the tram stands (px in its box), or null before it was placed. */
   let trainAt = null;
@@ -2792,7 +2829,10 @@ function RunView(id) {
       return;
     }
     if (!stepsTable) {
-      stepsTable = table('Steps', ['#', 'Key', 'Kind', 'Status', { label: 'Attempts', num: true }, 'Details', 'Updated'], 'steps');
+      stepsTable = table('Steps, in resolution order. Seq is the order in which their results reached the workflow code, # the order in which they were created.', [
+        { label: 'Seq', title: 'Resolution order: the order in which step results reach the workflow code, on every execution and replay (empty while the step waits or retries). The line is drawn in this order.' },
+        { label: '#', num: true, title: 'Creation order' },
+        'Key', 'Kind', 'Status', { label: 'Attempts', num: true }, 'Details', 'Updated'], 'steps');
       stepsTable.table.append(tfoot);
       trainAt = null;
       // The tram comes after the table: painted last, it never forces the stations into layers of their own.
@@ -2800,10 +2840,11 @@ function RunView(id) {
       if (typeof ResizeObserver === 'function') new ResizeObserver(() => { if (!train.hidden) placeTrain(); }).observe(stepsTable.table);
     }
     const kids = new Map(children.items.map((c) => [c.id, c.status]));
+    const created = new Map(steps.map((s, i) => [s.key, i]));
     const ordered = bySeq(steps), shown = [];
     for (let i = hidden; i < ordered.length; i++) {
       const s = ordered[i];
-      shown.push({ ...s, $first: i === 0, $child: s.child_run_id ? kids.get(s.child_run_id) || null : undefined });
+      shown.push({ ...s, $i: created.get(s.key), $first: i === 0, $child: s.child_run_id ? kids.get(s.child_run_id) || null : undefined });
     }
     reconcile(stepsTable.table, shown, (s) => s.key, stepRow, stepsTable.thead);
     // The frontier: the first station not resolved yet.
@@ -2816,6 +2857,13 @@ function RunView(id) {
     stepSeen = new Map(steps.map((s) => [s.key, s.status]));
     stepsLive = true;
     placeTrain();
+  }
+
+  /** Re-renders the steps when they, or the statuses of child runs (shown by invoke stations), changed. */
+  function stepsIfChanged() {
+    if (!run) return;
+    const sig = JSON.stringify([lastSteps, children.items.map((c) => c.status)]);
+    if (sigs.steps !== sig) { sigs.steps = sig; renderSteps(lastSteps); }
   }
 
   function childRow(r) {
@@ -2874,8 +2922,16 @@ function RunView(id) {
     if (earlier) setText(eventsNote, `${earlier.toLocaleString()} earlier event${earlier === 1 ? '' : 's'} not shown.`);
   }
 
+  /** Time spent reading the whole history: once per page, so not held against the live refresh. */
+  let oneOffMs = 0;
+
   /** Reads the whole history once (see above) and shows its newest events. */
   async function initEvents() {
+    const took = stopwatch();
+    try { await readHistory(); } finally { oneOffMs += took(); }
+  }
+
+  async function readHistory() {
     // Counted into a draft, so a failed attempt leaves nothing half done.
     const draft = { n: 0, last: 0, marks: [], t0: 0 };
     let after, keep = [], keepFrom = 0;
@@ -2933,41 +2989,53 @@ function RunView(id) {
   // ---- Refresh ----
 
   /**
-   * Loads what may have changed. The history is read first: new events mean
-   * the run or its steps changed (and a deleted run answers 404). A finished
-   * run is otherwise left alone, except for child runs still in progress; an
-   * unfinished run is re-read every time (its lease and wake-up time change
-   * without events), its steps whenever the run itself changed.
+   * Loads what may have changed. The history is read first: every change to
+   * the run's status or steps is recorded as an event (and a deleted run
+   * answers 404), so new events reload the run, its steps and child runs.
+   * Without new events only a running run changes, its lease (heartbeats
+   * extend it): the run is re-read when the shown expiry is about to pass, and
+   * every RUN_RELOAD_MS as a safety net while it is unfinished. The run's
+   * input and output can be megabytes and its steps tens of megabytes, so a
+   * finished run is otherwise left alone (except for child runs still in
+   * progress), and the steps are re-read only on new events, on `force`, or
+   * when a re-read shows the run changed in more than its lease.
    */
   async function refreshAll(force) {
     const runUrl = `/v1/runs/${enc(id)}`;
-    let changed, r, reload;
+    let r, reload;
     try {
       if (hist.ready) {
-        changed = await syncEvents();
-        reload = force || changed || !run || performance.now() >= reloadDue;
-        if (reload || !TERMINAL.has(run.status)) r = await api('GET', runUrl);
+        const changed = await syncEvents();
+        const t = performance.now();
+        reload = force || changed || !run;
+        if (reload || (!TERMINAL.has(run.status) && t >= Math.min(reloadDue, leaseDue))) r = await api('GET', runUrl);
+        if (r) reloadDue = t + RUN_RELOAD_MS;
       } else {
         // First load: read the history alongside the run.
-        [changed, r] = await Promise.all([syncEvents(), api('GET', runUrl)]);
+        [, r] = await Promise.all([syncEvents(), api('GET', runUrl)]);
         reload = true;
+        reloadDue = performance.now() + RUN_RELOAD_MS;
       }
-      if (reload) reloadDue = performance.now() + RUN_RELOAD_MS;
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) { showNotFound(); return; }
       throw e;
     }
     if (!r) {
-      if (children.items.some((c) => !TERMINAL.has(c.status))) { await children.refresh(); renderChildren(); }
+      if (children.items.some((c) => !TERMINAL.has(c.status))) { await children.refresh(); renderChildren(); stepsIfChanged(); }
       return;
     }
     // Everything but the payloads, which can be large and never change on their own.
     const meta = { ...r };
     delete meta.input;
     delete meta.output;
-    const runChanged = JSON.stringify(meta) !== sigs.run;
-    sigs.run = JSON.stringify(meta);
-    const loadSteps = reload || runChanged || !sigs.steps;
+    // Lease extensions move these without an event; they do not touch the steps.
+    const { updated_at: _u, lease_expires_at: _l, ...stable } = meta;
+    const runSig = JSON.stringify(stable);
+    const loadSteps = reload || runSig !== sigs.run || !sigs.steps;
+    sigs.run = runSig;
+    leaseDue = r.status === 'running' && r.lease_expires_at
+      ? performance.now() + (Date.parse(r.lease_expires_at) - now()) - LEASE_LEAD_MS
+      : Infinity;
     const [steps] = await Promise.all([
       loadSteps ? api('GET', `${runUrl}/steps`) : null,
       loadSteps || children.items.some((c) => !TERMINAL.has(c.status)) ? children.refresh() : null,
@@ -2980,12 +3048,8 @@ function RunView(id) {
     setText(titleText, r.workflow);
     section('status', statusSlot, r.status, () => badge(r.status, 'lg', !!was));
     section('err', errSlot, r.error, () => errorBox(r.error, r.status === 'cancelled'));
-    if (steps) {
-      lastSteps = steps.items;
-      // Child statuses are part of the step rows (the invoke stations show them).
-      const sig = JSON.stringify([steps.items, children.items.map((c) => c.status)]);
-      if (sigs.steps !== sig) { sigs.steps = sig; renderSteps(lastSteps); }
-    }
+    if (steps) lastSteps = steps.items;
+    stepsIfChanged();
     const termSig = JSON.stringify([r.status, r.error, r.wake_at, r.worker_id, r.completed_at, lastSteps.length]);
     if (sigs.term !== termSig) { sigs.term = termSig; renderTerminus(); placeTrain(); }
     section('summary', summary, [meta, openWaits()], renderSummary);
@@ -3066,7 +3130,11 @@ function RunView(id) {
     });
   }
 
-  return { el, h1: head.h1, title: `Run ${shortId(id)}`, nav: 'runs', refresh: (force) => enqueue(() => refreshAll(force)) };
+  return {
+    el, h1: head.h1, title: `Run ${shortId(id)}`, nav: 'runs',
+    refresh: (force) => enqueue(() => refreshAll(force)),
+    get oneOffMs() { return oneOffMs; },
+  };
 }
 
 // ---- View: schedules ----
@@ -3303,8 +3371,17 @@ function WorkersView() {
 
 // ---- Router ----
 
+/**
+ * A percent-encoded path segment of the hash. A malformed escape (a hand-edited
+ * or truncated link) is taken literally: that run is then reported as not
+ * found instead of the page staying blank.
+ */
+function decodeSegment(s) {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
 const ROUTES = [
-  [/^\/runs\/([^/]+)$/, (m) => RunView(decodeURIComponent(m[1]))],
+  [/^\/runs\/([^/]+)$/, (m) => RunView(decodeSegment(m[1]))],
   [/^\/runs$/, (m, q) => RunsView(q)],
   [/^\/schedules$/, (m, q) => SchedulesView(q)],
   [/^\/workers$/, () => WorkersView()],

@@ -64,7 +64,7 @@ export type DeregisterWorkerResponse = {
 /**
  * Machine readable error code of a [`Problem`].
  */
-export type ErrorCode = 'invalid_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'method_not_allowed' | 'lease_lost' | 'invalid_state' | 'step_conflict' | 'idempotency_conflict' | 'payload_too_large' | 'internal' | 'unavailable';
+export type ErrorCode = 'invalid_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'method_not_allowed' | 'lease_lost' | 'invalid_state' | 'step_conflict' | 'idempotency_conflict' | 'payload_too_large' | 'request_timeout' | 'internal' | 'unavailable';
 
 /**
  * A serialized error, modelled after JavaScript `Error` objects.
@@ -916,6 +916,10 @@ export type StartRunErrors = {
      */
     403: Problem;
     /**
+     * Request timeout
+     */
+    408: Problem;
+    /**
      * Conflict
      */
     409: Problem;
@@ -1194,6 +1198,10 @@ export type CancelRunErrors = {
      */
     404: Problem;
     /**
+     * Request timeout
+     */
+    408: Problem;
+    /**
      * Conflict
      */
     409: Problem;
@@ -1306,6 +1314,10 @@ export type SendSignalErrors = {
      */
     404: Problem;
     /**
+     * Request timeout
+     */
+    408: Problem;
+    /**
      * Conflict
      */
     409: Problem;
@@ -1409,6 +1421,10 @@ export type WaitRunsErrors = {
      * Forbidden
      */
     403: Problem;
+    /**
+     * Request timeout
+     */
+    408: Problem;
     /**
      * Payload too large
      */
@@ -1596,6 +1612,10 @@ export type UpsertScheduleErrors = {
      * Forbidden
      */
     403: Problem;
+    /**
+     * Request timeout
+     */
+    408: Problem;
     /**
      * Payload too large
      */
@@ -1796,6 +1816,10 @@ export type PollTasksErrors = {
      */
     403: Problem;
     /**
+     * Request timeout
+     */
+    408: Problem;
+    /**
      * Payload too large
      */
     413: Problem;
@@ -1813,7 +1837,7 @@ export type PollTasksError = PollTasksErrors[keyof PollTasksErrors];
 
 export type PollTasksResponses = {
     /**
-     * Leased tasks (empty if the long-poll timed out)
+     * Leased tasks (empty if the long-poll timed out or ended early)
      */
     200: PollResponse;
 };
@@ -1840,6 +1864,10 @@ export type HeartbeatErrors = {
      * Forbidden
      */
     403: Problem;
+    /**
+     * Request timeout
+     */
+    408: Problem;
     /**
      * Payload too large
      */
@@ -1885,6 +1913,10 @@ export type DeregisterWorkerErrors = {
      * Forbidden
      */
     403: Problem;
+    /**
+     * Request timeout
+     */
+    408: Problem;
     /**
      * Payload too large
      */
@@ -1939,6 +1971,10 @@ export type CompleteStepErrors = {
      * Not found
      */
     404: Problem;
+    /**
+     * Request timeout
+     */
+    408: Problem;
     /**
      * Conflict
      */
@@ -1998,6 +2034,10 @@ export type FailStepErrors = {
      */
     404: Problem;
     /**
+     * Request timeout
+     */
+    408: Problem;
+    /**
      * Conflict
      */
     409: Problem;
@@ -2055,6 +2095,10 @@ export type SleepStepErrors = {
      * Not found
      */
     404: Problem;
+    /**
+     * Request timeout
+     */
+    408: Problem;
     /**
      * Conflict
      */
@@ -2114,6 +2158,10 @@ export type WaitSignalStepErrors = {
      */
     404: Problem;
     /**
+     * Request timeout
+     */
+    408: Problem;
+    /**
      * Conflict
      */
     409: Problem;
@@ -2171,6 +2219,10 @@ export type InvokeStepErrors = {
      * Not found
      */
     404: Problem;
+    /**
+     * Request timeout
+     */
+    408: Problem;
     /**
      * Conflict
      */
@@ -2230,6 +2282,10 @@ export type SuspendRunErrors = {
      */
     404: Problem;
     /**
+     * Request timeout
+     */
+    408: Problem;
+    /**
      * Conflict
      */
     409: Problem;
@@ -2287,6 +2343,10 @@ export type CompleteRunErrors = {
      * Not found
      */
     404: Problem;
+    /**
+     * Request timeout
+     */
+    408: Problem;
     /**
      * Conflict
      */
@@ -2346,6 +2406,10 @@ export type FailRunErrors = {
      */
     404: Problem;
     /**
+     * Request timeout
+     */
+    408: Problem;
+    /**
      * Conflict
      */
     409: Problem;
@@ -2403,6 +2467,10 @@ export type ReleaseRunErrors = {
      * Not found
      */
     404: Problem;
+    /**
+     * Request timeout
+     */
+    408: Problem;
     /**
      * Conflict
      */

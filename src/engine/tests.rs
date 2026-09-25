@@ -1981,6 +1981,42 @@ async fn wait_runs_ignores_other_runs_and_returns_on_shutdown() {
     assert_eq!(now.missing, vec![other.as_str()]);
 }
 
+/// Long-polls answer at once when the HTTP server asks them to give their
+/// connection up (a new connection waits for a slot).
+#[tokio::test]
+async fn long_polls_answer_when_interrupted() {
+    let h = system().await;
+    let id = h.start("wf").await.summary.id;
+    let soon = || tokio::time::sleep(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    let polled = h
+        .engine
+        .poll_until(poll_req(&["other"], 1, 30_000), soon())
+        .await
+        .expect("poll");
+    assert!(polled.tasks.is_empty());
+    let run = h
+        .engine
+        .wait_run_until(&id, Duration::from_secs(30), soon())
+        .await
+        .expect("wait run");
+    assert_eq!(run.summary.status, RunStatus::Pending);
+    let found = h
+        .engine
+        .wait_runs_until(wait_req(&[&id], 30_000), soon())
+        .await
+        .expect("wait runs");
+    assert!(found.runs.is_empty() && found.missing.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // Tasks that are ready are still handed out.
+    let polled = h
+        .engine
+        .poll_until(poll_req(&["wf"], 1, 30_000), std::future::ready(()))
+        .await
+        .expect("poll");
+    assert_eq!(polled.tasks.len(), 1);
+}
+
 /// A waiter that falls behind the finished-runs channel must re-read its
 /// runs rather than miss the one that finished.
 #[tokio::test]
@@ -2420,6 +2456,55 @@ async fn schedules_fire_with_idempotency_keys_and_overlap_policy() {
     h.tick().await;
     assert_eq!(h.runs_of_schedule("s1").await.len(), 3);
     assert_eq!(h.metrics().schedule_fires.get(), 3);
+}
+
+#[tokio::test]
+async fn a_schedule_timeout_past_the_timestamp_range_is_rejected() {
+    let h = manual().await;
+    let max = validate::MAX_TIMESTAMP_MS;
+    let err = h
+        .upsert("s", "* * * * *", |r| r.timeout_ms = Some(max - 1_000))
+        .await
+        .expect_err("the deadline of the first run would overflow");
+    assert_eq!(err.code(), ErrorCode::InvalidRequest);
+    assert!(err.to_string().contains("timeout_ms"), "{err}");
+    // Paused: checked against the time of the upsert.
+    assert_eq!(
+        code(
+            h.upsert("s", "* * * * *", |r| {
+                r.timeout_ms = Some(max - 1_000);
+                r.paused = Some(true);
+            })
+            .await
+        ),
+        ErrorCode::InvalidRequest
+    );
+    h.upsert("s", "* * * * *", |r| r.timeout_ms = Some(DAY))
+        .await
+        .expect("fits");
+}
+
+#[tokio::test]
+async fn an_occurrence_whose_run_cannot_be_built_is_skipped() {
+    let h = manual().await;
+    h.upsert("s", "* * * * *", |_| {}).await.expect("create");
+    // A definition stored before the upsert check (or the clock moved on):
+    // the run deadline of this occurrence overflows.
+    let path = h.dir.path().join("test.db");
+    let timeout = validate::MAX_TIMESTAMP_MS - t0();
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        conn.execute("UPDATE schedules SET timeout_ms = ?1", [timeout])
+            .expect("update");
+    })
+    .await
+    .expect("join");
+    h.advance(30_000);
+    h.tick().await;
+    assert!(h.runs_of_schedule("s").await.is_empty());
+    assert_eq!(h.metrics().schedule_skips.get(), 1);
+    let s = h.engine.get_schedule("s").await.expect("get");
+    assert_eq!(ms(&s.next_fire_at), Some(t0() + 30_000 + MINUTE));
 }
 
 #[tokio::test]
@@ -3096,6 +3181,65 @@ async fn runs_over_the_history_limit_fail_instead_of_being_claimed() {
     assert!(h.events(&id).await.contains(&RunEventType::RunFailed));
 }
 
+/// An oversized parent and its ready child in the same poll: failing the
+/// parent cancels the child, which must then be neither leased nor break the
+/// claim (whichever of the two comes first in claim order).
+async fn oversized_parent_with_ready_child(child_first: bool) {
+    let h = manual_with(|c| c.max_history_bytes = 10_000).await;
+    let parent = h.start("p").await;
+    let pid = parent.summary.id.clone();
+    let task = h.claim("p").await;
+    h.invoke(&task, "child", "c").await.expect("invoke");
+    h.wait_signal(&task, "s", "blob", None).await.expect("wait");
+    h.suspend(&task).await.expect("suspend");
+    let child = h.claim("c").await;
+    let cid = child.run.summary.id.clone();
+    let blob = format!("\"{}\"", "y".repeat(20_000));
+    let release = || async {
+        h.engine
+            .release_run(
+                &cid,
+                ReleaseRunRequest {
+                    lease_id: child.lease_id.clone(),
+                    delay_ms: None,
+                },
+            )
+            .await
+            .expect("release");
+    };
+    if child_first {
+        release().await;
+        h.advance(5);
+        h.signal(&pid, "blob", &blob, None).await.expect("signal");
+    } else {
+        h.signal(&pid, "blob", &blob, None).await.expect("signal");
+        h.advance(5);
+        release().await;
+    }
+    let other = h.start("c").await;
+
+    let tasks = h.poll(&["p", "c"], 10).await;
+    let ids: Vec<_> = tasks.iter().map(|t| t.run.summary.id.clone()).collect();
+    assert_eq!(ids, [other.summary.id]);
+    assert_eq!(h.run(&pid).await.summary.status, RunStatus::Failed);
+    assert_eq!(h.run(&cid).await.summary.status, RunStatus::Cancelled);
+    assert!(
+        !h.events(&cid).await[2..].contains(&RunEventType::RunStarted),
+        "the cancelled child was not leased again"
+    );
+    assert_derived_counters(&h).await;
+}
+
+#[tokio::test]
+async fn an_oversized_parent_before_its_ready_child_does_not_break_the_poll() {
+    oversized_parent_with_ready_child(false).await;
+}
+
+#[tokio::test]
+async fn an_oversized_parent_after_its_ready_child_does_not_lease_the_child() {
+    oversized_parent_with_ready_child(true).await;
+}
+
 #[tokio::test]
 async fn a_poll_stops_leasing_once_its_response_is_large() {
     let h = manual().await;
@@ -3110,6 +3254,44 @@ async fn a_poll_stops_leasing_once_its_response_is_large() {
     assert_eq!(tasks.len(), limit.div_ceil(input.len()));
     // The rest is left for the next poll.
     assert_eq!(h.poll(&["big"], 5).await.len(), 5 - tasks.len());
+}
+
+/// Tasks being handed out share a server-wide memory budget: a poll that
+/// finds no room waits until a response holding it has been serialized.
+#[tokio::test]
+async fn polls_wait_for_room_in_the_task_budget() {
+    let h = open_configured(tempfile::tempdir().expect("tempdir"), Clock::System, |c| {
+        c.task_budget_bytes = 10_000;
+    })
+    .await;
+    let input = format!("\"{}\"", "i".repeat(6_000));
+    for _ in 0..3 {
+        let mut req = start_req("wf");
+        req.input = Some(json(&input));
+        h.engine.start_run(req).await.expect("start");
+    }
+    let first = h.engine.poll(poll_req(&["wf"], 1, 0)).await.expect("poll");
+    assert_eq!(first.tasks.len(), 1);
+    // A second task does not fit while the first response is held.
+    let engine = h.engine.clone();
+    let second = tokio::spawn(async move { engine.poll(poll_req(&["wf"], 1, 30_000)).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!second.is_finished(), "waits for room");
+    let started = std::time::Instant::now();
+    drop(first); // serialized and sent
+    let second = second.await.expect("join").expect("poll");
+    assert_eq!(second.tasks.len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // One poll takes only what fits (at least one task, whatever its size).
+    drop(second);
+    let mut req = start_req("wf");
+    req.input = Some(json(&format!("\"{}\"", "b".repeat(20_000))));
+    h.engine.start_run(req).await.expect("start");
+    let both = h.engine.poll(poll_req(&["wf"], 5, 0)).await.expect("poll");
+    assert_eq!(both.tasks.len(), 1, "the 6 KB run, not the 20 KB one too");
+    drop(both);
+    let big = h.engine.poll(poll_req(&["wf"], 5, 0)).await.expect("poll");
+    assert_eq!(big.tasks.len(), 1, "larger than the budget, alone");
 }
 
 /// Frames in the write-ahead log (pages written since it was last reset).

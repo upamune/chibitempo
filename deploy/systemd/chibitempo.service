@@ -8,7 +8,8 @@
 # bearer token, put it in /etc/chibitempo/auth-token (mode 0600, root) and
 # uncomment the two credential lines below.
 #
-# Backup while running:  sudo chibitempo backup --db /var/lib/chibitempo/chibitempo.db /root/chibitempo-backup.db
+# Backup while running (the copy is created with mode 0600):
+#   sudo chibitempo backup --db /var/lib/chibitempo/chibitempo.db /root/chibitempo-backup.db
 # Restore (never copy a backup over the file by hand: a -wal file left by a
 # crash would be replayed onto it):
 #   sudo systemctl stop chibitempo
@@ -26,8 +27,9 @@ ExecStart=/usr/local/bin/chibitempo serve
 Environment=CHIBITEMPO_DB=/var/lib/chibitempo/chibitempo.db
 Environment=CHIBITEMPO_LISTEN=127.0.0.1:7777
 Environment=CHIBITEMPO_LOG_FORMAT=json
-# glibc builds only (the release binaries use musl): keep few malloc arenas so
-# memory freed after a large request is reused instead of staying resident.
+# Keep few malloc arenas so memory freed after a large request is reused
+# instead of staying resident. This applies to every official build: the
+# release binaries (`make static`, the image) are statically linked glibc.
 Environment=MALLOC_ARENA_MAX=2
 #LoadCredential=auth-token:/etc/chibitempo/auth-token
 #Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
@@ -40,7 +42,12 @@ RestartSec=2s
 # The server drains HTTP requests for up to 10s, then flushes SQLite.
 TimeoutStopSec=30s
 
-# Resource guard rails (the server idles at a few MB).
+# Resource guard rails. The server idles at a few MB. Tasks handed out at once
+# carry at most about 32 MiB of run input and step history (more only for a
+# single run above that size), which takes about three times that in memory
+# while it is loaded and serialized: 6 workers polling runs with 27 MiB
+# histories at once peaked at about 140 MB. Each wait_runs response carries
+# up to 16 MiB. Raise both limits with --max-history-bytes / --max-body-bytes.
 MemoryHigh=128M
 MemoryMax=256M
 TasksMax=64

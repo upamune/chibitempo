@@ -166,8 +166,8 @@ const LONG_POLL_MARGIN_MS = 15_000;
 /**
  * Client for starting and managing runs.
  *
- * Each method makes one request and throws `ConnectionError` (no response,
- * e.g. while the server restarts) or `ApiError` (error status) on failure;
+ * Each method makes one request and throws `ConnectionError` (no complete
+ * response, e.g. while the server restarts) or `ApiError` (error status) on failure;
  * only `RunHandle.result()` retries by itself. Retry `start()` only with an
  * `idempotencyKey`, so that a request whose response was lost does not start
  * a second run.

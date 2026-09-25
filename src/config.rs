@@ -47,14 +47,15 @@ pub enum Command {
         /// Database file to back up.
         #[arg(long, env = "CHIBITEMPO_DB", default_value = "chibitempo.db")]
         db: PathBuf,
-        /// Destination file (must not exist).
+        /// Destination file (must not exist; created readable by its owner only).
         dest: PathBuf,
     },
     /// Replace the database with a backup. The server must be stopped. Checks
     /// the backup, removes stale `-wal` / `-shm` files (which SQLite would
     /// otherwise replay onto the restored file, corrupting it), keeps the
-    /// previous database as `<db>.pre-restore` and gives the restored file
-    /// the owner and mode of the one it replaces.
+    /// previous database as `<db>.pre-restore` (refusing to replace one kept
+    /// by an earlier restore) and gives the restored file the owner and mode
+    /// of the one it replaces.
     Restore {
         /// Database file to replace.
         #[arg(long, env = "CHIBITEMPO_DB", default_value = "chibitempo.db")]
@@ -106,8 +107,10 @@ pub struct ServeArgs {
 
     /// Maximum number of simultaneously open HTTP connections; further
     /// connections wait for a slot (meanwhile responses close their
-    /// connections to hand slots over). Each costs a task, buffers and a file
-    /// descriptor: about 11 KiB of server memory plus kernel socket buffers.
+    /// connections to hand slots over, and long-polls answer early). Each
+    /// costs a task, buffers and a file descriptor: about 11 KiB of server
+    /// memory (at most about 64 KiB while receiving a large request head)
+    /// plus kernel socket buffers.
     /// Clients wait for any number of runs over a few `POST /v1/runs/wait`
     /// long-polls and a worker needs about one connection per concurrently
     /// executing run plus its polls, so 256 serves several busy workers and
@@ -152,8 +155,10 @@ pub struct ServeArgs {
 
     /// Maximum size in bytes of a run's step history (step outputs, errors and
     /// keys plus 256 bytes per step). Every claim loads and ships the whole
-    /// history, so this bounds the memory one run can take. Step results
-    /// beyond it are rejected (413); a run exceeding it by other means fails.
+    /// history, so this bounds the memory one run can take (tasks handed out
+    /// at once share a 32 MiB budget; a run above that goes out alone). Step
+    /// results beyond it are rejected (413); a run exceeding it by other
+    /// means fails.
     #[arg(long, env = "CHIBITEMPO_MAX_HISTORY_BYTES", default_value_t = DEFAULT_MAX_HISTORY_BYTES,
           value_parser = clap::value_parser!(u64).range(65_536..))]
     pub max_history_bytes: u64,
@@ -190,6 +195,7 @@ impl ServeArgs {
             default_lease: self.lease_timeout.max(Duration::from_secs(1)),
             retention: (!self.retention.is_zero()).then_some(self.retention),
             max_history_bytes: self.max_history_bytes,
+            task_budget_bytes: crate::engine::DEFAULT_TASK_BUDGET_BYTES,
         }
     }
 
