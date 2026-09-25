@@ -291,6 +291,143 @@ mod tests {
     }
 
     #[test]
+    fn drawn_checks_are_visible_with_reduced_motion() {
+        // A check drawn by animating `stroke-dashoffset` from 1 to 0 stays
+        // invisible when reduced motion turns the animation off, unless that
+        // block shows it at once.
+        let reduced = &INDEX_HTML[INDEX_HTML
+            .find("@media (prefers-reduced-motion: reduce)")
+            .expect("reduced motion block")..];
+        let reduced = &reduced[..reduced.find("\n}").expect("end of block")];
+        let mut drawn = Vec::new();
+        for line in INDEX_HTML.lines() {
+            let Some((selector, body)) = line.split_once('{') else {
+                continue;
+            };
+            if body.contains("stroke-dashoffset: 1;") && body.contains("forwards") {
+                drawn.push(selector.trim());
+            }
+        }
+        assert!(!drawn.is_empty(), "no drawn checks found");
+        for selector in drawn {
+            let shown = reduced.lines().any(|l| {
+                l.contains("stroke-dashoffset: 0")
+                    && l.split('{')
+                        .next()
+                        .unwrap()
+                        .split(',')
+                        .any(|s| s.trim() == selector)
+            });
+            assert!(shown, "{selector} stays hidden with reduced motion");
+        }
+    }
+
+    /// The dashboard's API requests: method, path and literal query keys.
+    fn dashboard_requests() -> Vec<(String, String, Vec<String>)> {
+        // Paths held in constants (`const runUrl = `…`;`).
+        let constant = |name: &str| {
+            let at = INDEX_HTML
+                .find(&format!("const {name} = `"))
+                .unwrap_or_else(|| panic!("const {name} not found"));
+            let rest = &INDEX_HTML[at + name.len() + 10..];
+            rest[..rest.find('`').unwrap()].to_owned()
+        };
+        let mut out = Vec::new();
+        for (i, _) in INDEX_HTML.match_indices("api('") {
+            let call = &INDEX_HTML[i + 5..];
+            let call = &call[..call.find('\n').unwrap()];
+            let (method, rest) = call.split_once("', ").expect("api('METHOD', path");
+            let path = if let Some(r) = rest.strip_prefix(['\'', '`']) {
+                r[..r.find(['\'', '`']).unwrap()].to_owned()
+            } else {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                constant(&name)
+            };
+            // `${runUrl}` and the like resolve to their constants.
+            let mut path = path;
+            for name in ["runUrl", "eventsUrl"] {
+                if path.contains(&format!("${{{name}}}")) {
+                    path = path.replace(&format!("${{{name}}}"), &constant(name));
+                }
+            }
+            // Keys of a literal `{ query: { … } }` object (a function call is not followed).
+            let mut keys = Vec::new();
+            let args = &rest[rest.find([',', ')']).unwrap_or(0)..];
+            if let Some(q) = args.split_once("query: {").map(|(_, q)| q) {
+                let q = &q[..q.find('}').unwrap()];
+                for entry in q.split(',') {
+                    let key = entry.split(':').next().unwrap().trim();
+                    if !key.is_empty() {
+                        keys.push(key.to_owned());
+                    }
+                }
+            }
+            out.push((method.to_owned(), path, keys));
+        }
+        out
+    }
+
+    #[test]
+    fn every_api_request_is_a_documented_operation() {
+        let spec: serde_json::Value =
+            serde_json::from_str(include_str!("../../openapi.json")).expect("openapi.json");
+        let paths = spec["paths"].as_object().expect("paths");
+        let requests = dashboard_requests();
+        assert!(requests.len() > 15, "{requests:?}");
+        for (method, path, keys) in &requests {
+            let ui: Vec<&str> = path.split('/').collect();
+            // `${…}` in the page matches any segment, `{param}` in the spec only `${…}`.
+            let op = paths.iter().find_map(|(p, ops)| {
+                let spec: Vec<&str> = p.split('/').collect();
+                let same = spec.len() == ui.len()
+                    && spec
+                        .iter()
+                        .zip(&ui)
+                        .all(|(s, u)| u.starts_with("${") || (!s.starts_with('{') && s == u));
+                if same {
+                    ops.get(method.to_lowercase())
+                } else {
+                    None
+                }
+            });
+            let op = op.unwrap_or_else(|| panic!("{method} {path} is not in openapi.json"));
+            let params: Vec<&str> = op["parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["in"] == "query")
+                .filter_map(|p| p["name"].as_str())
+                .collect();
+            for key in keys {
+                assert!(
+                    params.contains(&key.as_str()),
+                    "{method} {path}: unknown query parameter {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_page_polls_the_cheap_reads() {
+        // The run page re-reads the run without its payloads and only the
+        // steps resolved since the last read (see `refreshAll`).
+        let requests = dashboard_requests();
+        let has = |path: &str, key: Option<&str>| {
+            requests.iter().any(|(m, p, k)| {
+                m == "GET" && p == path && key.is_none_or(|key| k.iter().any(|x| x == key))
+            })
+        };
+        assert!(has("/v1/runs/${enc(id)}/summary", None), "{requests:?}");
+        assert!(
+            has("/v1/runs/${enc(id)}/steps", Some("after_seq")),
+            "{requests:?}"
+        );
+    }
+
+    #[test]
     fn solid_danger_button_uses_its_foreground_token() {
         assert!(INDEX_HTML.contains(
             ".btn.danger.solid { background: var(--danger); border-color: var(--danger); color: var(--danger-fg); }"
