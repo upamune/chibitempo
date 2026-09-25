@@ -11,6 +11,7 @@ export {
   DEFAULT_BASE_URL,
   type ListRunsFilter,
   type ListRunsOptions,
+  type ListStepsOptions,
   type PauseScheduleOptions,
   type ResultOptions,
   RunHandle,

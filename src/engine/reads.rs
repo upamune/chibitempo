@@ -283,19 +283,65 @@ pub(crate) const STEPS_AFTER_SEQ_SIZE_SQL: &str = concat!(
     "), 0) FROM steps WHERE run_id = ?1 AND seq > ?2"
 );
 
+/// A step status filter without duplicates, in [`StepStatus::ALL`] order;
+/// empty (no filter) when it names every status.
+pub(crate) fn step_status_set(mut statuses: Vec<StepStatus>) -> Vec<StepStatus> {
+    statuses.sort_by_key(|s| StepStatus::ALL.iter().position(|a| a == s));
+    statuses.dedup();
+    if statuses.len() == StepStatus::ALL.len() {
+        statuses.clear();
+    }
+    statuses
+}
+
+/// `SELECT <select>` of the steps of run `?1` in one of `statuses` (not
+/// empty) and, with `after_seq`, with `seq > ?2`; ordered by `seq` then,
+/// else by creation, when `ordered`. The statuses are the enum's own names,
+/// so they are written into the statement (one cached statement per set).
+pub(crate) fn steps_in_sql(
+    select: &str,
+    statuses: &[StepStatus],
+    after_seq: bool,
+    ordered: bool,
+) -> String {
+    let list = statuses
+        .iter()
+        .map(|s| format!("'{}'", s.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut sql = format!("SELECT {select} FROM steps WHERE run_id = ?1 AND status IN ({list})");
+    if after_seq {
+        sql.push_str(" AND seq > ?2");
+    }
+    if ordered {
+        sql.push_str(if after_seq {
+            " ORDER BY seq"
+        } else {
+            " ORDER BY id"
+        });
+    }
+    sql
+}
+
 /// All steps of a run in creation order or, with `after_seq`, those
-/// resolved after that one in `seq` order; 404 if the run does not exist.
+/// resolved after that one in `seq` order, only those in `statuses` unless
+/// it is empty; 404 if the run does not exist.
 ///
 /// The steps are sized first and loaded only once `reservation` (in the
 /// server-wide task budget) holds their size: `None`, with nothing loaded,
 /// if the budget has no room. A step history can be as large as
-/// `--max-history-bytes`.
+/// `--max-history-bytes`; a status filter sizes and loads only the steps it
+/// selects.
 pub(crate) fn list_steps(
     conn: &Connection,
     run_id: &str,
     after_seq: Option<i64>,
+    statuses: &[StepStatus],
     mut reservation: Reservation,
 ) -> Result<Option<StepList>> {
+    if !statuses.is_empty() {
+        return list_steps_in(conn, run_id, after_seq, statuses, reservation);
+    }
     let size: i64 = match after_seq {
         None => conn
             .prepare_cached("SELECT history_bytes FROM runs WHERE id = ?1")?
@@ -317,6 +363,57 @@ pub(crate) fn list_steps(
             .query_map(params![run_id, after], rows::step)?
             .collect::<rusqlite::Result<Vec<_>>>()?,
     };
+    finish_step_list(conn, run_id, items, reservation)
+}
+
+/// [`list_steps`] with a status filter.
+fn list_steps_in(
+    conn: &Connection,
+    run_id: &str,
+    after_seq: Option<i64>,
+    statuses: &[StepStatus],
+    mut reservation: Reservation,
+) -> Result<Option<StepList>> {
+    let size_sql = steps_in_sql(
+        concat!("COALESCE(SUM(", step_size_sql!(), "), 0)"),
+        statuses,
+        after_seq.is_some(),
+        false,
+    );
+    let steps_sql = steps_in_sql(step_cols!(), statuses, after_seq.is_some(), true);
+    let size: i64 = match after_seq {
+        None => conn
+            .prepare_cached(&size_sql)?
+            .query_row([run_id], |row| row.get(0))?,
+        Some(after) => conn
+            .prepare_cached(&size_sql)?
+            .query_row(params![run_id, after], |row| row.get(0))?,
+    };
+    // Nothing to reserve for an empty list (which must not wait either).
+    if size > 0 && !reservation.try_add(size) {
+        return Ok(None);
+    }
+    let items = match after_seq {
+        None => conn
+            .prepare_cached(&steps_sql)?
+            .query_map([run_id], rows::step)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        Some(after) => conn
+            .prepare_cached(&steps_sql)?
+            .query_map(params![run_id, after], rows::step)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    };
+    finish_step_list(conn, run_id, items, reservation)
+}
+
+/// The listed steps with their reservation; 404 for an empty list of a run
+/// that does not exist.
+fn finish_step_list(
+    conn: &Connection,
+    run_id: &str,
+    items: Vec<Step>,
+    reservation: Reservation,
+) -> Result<Option<StepList>> {
     if items.is_empty() {
         ensure_run_exists(conn, run_id)?;
     }

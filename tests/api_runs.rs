@@ -692,6 +692,74 @@ async fn list_steps_after_seq_returns_later_resolutions_in_seq_order() {
         .assert_problem(StatusCode::NOT_FOUND, "not_found");
 }
 
+/// `status` lists only the steps in those statuses (the open ones:
+/// `waiting,retrying`), and combines with `after_seq`.
+#[tokio::test]
+async fn list_steps_by_status() {
+    let app = TestApp::new().await;
+    let id = app.start_simple("w").await;
+    let task = app.poll_one("w").await.expect("task");
+    let lease = lease_of(&task);
+    app.complete_step(&id, &lease, "a", json!("big output"))
+        .await
+        .assert_status(StatusCode::OK);
+    app.post(
+        &format!("/v1/runs/{id}/steps/wait-signal"),
+        json!({ "lease_id": lease, "key": "sig", "signal": "go" }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    app.post(
+        &format!("/v1/runs/{id}/steps/fail"),
+        json!({ "lease_id": lease, "key": "call", "attempt": 1, "retry_delay_ms": 60000,
+                "error": { "name": "Error", "message": "boom" } }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    app.complete_step(&id, &lease, "b", json!(2))
+        .await
+        .assert_status(StatusCode::OK);
+    let keys = |query: &'static str| {
+        let (app, id) = (&app, &id);
+        async move {
+            let r = app.get(&format!("/v1/runs/{id}/steps?{query}")).await;
+            r.assert_status(StatusCode::OK);
+            r.json()["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|s| s["key"].as_str().expect("key").to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(keys("status=waiting,retrying").await, ["sig", "call"]);
+    assert_eq!(keys("status=retrying%2Cwaiting").await, ["sig", "call"]);
+    assert_eq!(keys("status=waiting").await, ["sig"]);
+    assert_eq!(keys("status=completed").await, ["a", "b"]);
+    assert_eq!(
+        keys("status=completed,failed,retrying,waiting,timed_out").await,
+        ["a", "sig", "call", "b"]
+    );
+    // With after_seq: resolved after seq 1, in seq order; open steps never.
+    assert_eq!(keys("status=completed&after_seq=1").await, ["b"]);
+    assert!(keys("status=waiting,retrying&after_seq=0").await.is_empty());
+    for bad in [
+        "status=bogus",
+        "status=waiting,bogus",
+        "status=",
+        "status=waiting,",
+        "status=pending",
+        "status=waiting&status=retrying",
+    ] {
+        app.get(&format!("/v1/runs/{id}/steps?{bad}"))
+            .await
+            .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    app.get("/v1/runs/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/steps?status=waiting")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
+}
+
 #[tokio::test]
 async fn list_steps_is_empty_for_a_new_run() {
     let app = TestApp::new().await;

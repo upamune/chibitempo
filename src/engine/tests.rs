@@ -2348,7 +2348,13 @@ async fn list_steps_counts_against_the_task_budget() {
     assert!(held.try_add(BUDGET as i64));
     let after = h
         .engine
-        .list_steps_with(&id, ListStepsParams { after_seq: Some(1) })
+        .list_steps_with(
+            &id,
+            ListStepsParams {
+                after_seq: Some(1),
+                ..ListStepsParams::default()
+            },
+        )
         .await
         .expect("empty listing");
     assert!(after.items.is_empty());
@@ -2358,7 +2364,14 @@ async fn list_steps_counts_against_the_task_budget() {
     );
     for params in [
         ListStepsParams::default(),
-        ListStepsParams { after_seq: Some(0) },
+        ListStepsParams {
+            after_seq: Some(0),
+            ..ListStepsParams::default()
+        },
+        ListStepsParams {
+            status: Some(vec![StepStatus::Completed]),
+            ..ListStepsParams::default()
+        },
     ] {
         let engine = h.engine.clone();
         let list_id = id.clone();
@@ -2379,6 +2392,107 @@ async fn list_steps_counts_against_the_task_budget() {
         held = Reservation::new(&budget);
         assert!(held.try_add(BUDGET as i64));
     }
+}
+
+/// A status filter lists only the steps in those statuses and reserves only
+/// their size: the open steps of a run with a large history fit in a budget
+/// the whole history does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_steps_by_status_loads_only_those_steps() {
+    const BUDGET: u64 = 1024 * 1024;
+    let h = open_configured(tempfile::tempdir().expect("tempdir"), Clock::System, |c| {
+        c.task_budget_bytes = BUDGET
+    })
+    .await;
+    h.start("wf").await;
+    let task = h.claim("wf").await;
+    let id = task.run.summary.id.clone();
+    let big = format!("\"{}\"", "x".repeat(200_000));
+    h.complete_step(&task, "big", &big).await.expect("step");
+    h.fail_step(&task, "call", 1, Some(60_000))
+        .await
+        .expect("retrying");
+    h.wait_signal(&task, "approval", "decision", None)
+        .await
+        .expect("waiting");
+    h.complete_step(&task, "small", "1").await.expect("step");
+    let list = |statuses: Vec<StepStatus>, after_seq: Option<i64>| {
+        let engine = h.engine.clone();
+        let id = id.clone();
+        async move {
+            let params = ListStepsParams {
+                after_seq,
+                status: Some(statuses),
+            };
+            let steps = engine.list_steps_with(&id, params).await.expect("steps");
+            steps
+                .items
+                .iter()
+                .map(|s| s.key.clone())
+                .collect::<Vec<_>>()
+        }
+    };
+    let open = vec![StepStatus::Waiting, StepStatus::Retrying];
+    // Creation order; duplicates and order of the filter do not matter.
+    assert_eq!(list(open.clone(), None).await, ["call", "approval"]);
+    assert_eq!(
+        list(
+            vec![
+                StepStatus::Retrying,
+                StepStatus::Waiting,
+                StepStatus::Retrying
+            ],
+            None
+        )
+        .await,
+        ["call", "approval"]
+    );
+    assert_eq!(
+        list(vec![StepStatus::Completed], None).await,
+        ["big", "small"]
+    );
+    assert_eq!(list(StepStatus::ALL.to_vec(), None).await.len(), 4);
+    // With after_seq, both filters apply: open steps have no seq.
+    assert!(list(open.clone(), Some(0)).await.is_empty());
+    assert_eq!(list(vec![StepStatus::Completed], Some(1)).await, ["small"]);
+    // While the budget has room for the open steps only, they are listed
+    // at once and the whole history waits.
+    let budget = Arc::clone(&h.engine.inner.task_budget);
+    let mut held = Reservation::new(&budget);
+    assert!(held.try_add(BUDGET as i64 - 100_000));
+    let open_steps = tokio::time::timeout(Duration::from_secs(2), list(open, None))
+        .await
+        .expect("the open steps fit");
+    assert_eq!(open_steps.len(), 2);
+    let engine = h.engine.clone();
+    let all = tokio::spawn(async move {
+        engine
+            .list_steps_with(&id, ListStepsParams::default())
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!all.is_finished(), "the whole history does not fit");
+    drop(held);
+    let all = tokio::time::timeout(Duration::from_secs(5), all)
+        .await
+        .expect("listed once there was room")
+        .expect("join")
+        .expect("list");
+    assert_eq!(all.items.len(), 4);
+    assert_eq!(
+        code(
+            h.engine
+                .list_steps_with(
+                    "no-such-run",
+                    ListStepsParams {
+                        status: Some(vec![StepStatus::Waiting]),
+                        ..ListStepsParams::default()
+                    }
+                )
+                .await
+        ),
+        ErrorCode::NotFound
+    );
 }
 
 /// Poll and `wait_runs` responses are encoded into buffers sized from
@@ -2442,8 +2556,16 @@ async fn response_size_hints_cover_the_encoded_responses() {
 
     for params in [
         ListStepsParams::default(),
-        ListStepsParams { after_seq: Some(0) },
         ListStepsParams {
+            after_seq: Some(0),
+            ..ListStepsParams::default()
+        },
+        ListStepsParams {
+            after_seq: Some(150),
+            ..ListStepsParams::default()
+        },
+        ListStepsParams {
+            status: Some(vec![StepStatus::Completed]),
             after_seq: Some(150),
         },
     ] {
@@ -4220,6 +4342,19 @@ async fn hot_queries_use_their_indexes() {
         }
         if sql == reads::WORKFLOW_COUNTS_SQL {
             assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
+        }
+    }
+    // A step status filter reads only the run's steps.
+    let open = [StepStatus::Waiting, StepStatus::Retrying];
+    for (after_seq, index) in [
+        (false, "sqlite_autoindex_steps_1 (run_id=?)"),
+        (true, "steps_seq (run_id=? AND seq>?)"),
+    ] {
+        for select in ["key", "COUNT(*)"] {
+            let sql = reads::steps_in_sql(select, &open, after_seq, select == "key");
+            let plan = query_plan(&h, sql.clone()).await;
+            assert!(plan.contains(index), "{sql}\n{plan}");
+            assert!(!plan.contains("SCAN steps"), "{sql}\n{plan}");
         }
     }
 }

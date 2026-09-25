@@ -402,6 +402,33 @@ pub struct ListStepsParams {
     /// highest `seq` seen so far to fetch only what resolved since.
     #[param(minimum = 0)]
     pub after_seq: Option<i64>,
+    /// Only steps in one of these statuses: one status, or several separated
+    /// by commas (`waiting,retrying` lists the open steps, which say what a
+    /// suspended run waits for, without the outputs of all the others).
+    /// Combined with `after_seq`, both apply: open steps have no `seq`, so
+    /// only `completed`, `failed` and `timed_out` can match then.
+    #[serde(default, deserialize_with = "step_statuses")]
+    #[param(value_type = Option<Vec<StepStatus>>, style = Form, explode = false)]
+    pub status: Option<Vec<StepStatus>>,
+}
+
+/// A comma-separated list of step statuses (`waiting,retrying`); every value
+/// must be a step status.
+fn step_statuses<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<StepStatus>>, D::Error> {
+    let list = String::deserialize(d)?;
+    list.split(',')
+        .map(|value| {
+            StepStatus::parse(value.trim()).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "unknown step status {value:?}: expected completed, failed, retrying, \
+                     waiting or timed_out (several separated by commas)"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 // ---------------------------------------------------------------------------
@@ -463,6 +490,14 @@ pub enum StepStatus {
 }
 
 impl StepStatus {
+    pub const ALL: [StepStatus; 5] = [
+        StepStatus::Completed,
+        StepStatus::Failed,
+        StepStatus::Retrying,
+        StepStatus::Waiting,
+        StepStatus::TimedOut,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             StepStatus::Completed => "completed",

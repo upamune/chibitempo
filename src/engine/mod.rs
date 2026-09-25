@@ -832,7 +832,8 @@ impl Engine {
     }
 
     /// `list_steps` with its query parameters: with `after_seq`, only the
-    /// steps resolved after that one, in `seq` order.
+    /// steps resolved after that one, in `seq` order; with `status`, only
+    /// the steps in one of those statuses (both filters apply together).
     ///
     /// The steps' size is reserved in the task budget (like a poll's tasks)
     /// until the list is dropped, after it has been serialized: while the
@@ -844,6 +845,8 @@ impl Engine {
         if after_seq.is_some_and(|seq| seq < 0) {
             return Err(EngineError::invalid("after_seq must not be negative"));
         }
+        let statuses: Arc<[StepStatus]> =
+            reads::step_status_set(params.status.unwrap_or_default()).into();
         let run_id: Arc<str> = run_id.into();
         let mut shutdown = inner.shutting_down.subscribe();
         loop {
@@ -852,8 +855,9 @@ impl Engine {
             tokio::pin!(released);
             let reservation = Reservation::new(&inner.task_budget);
             let id = Arc::clone(&run_id);
+            let statuses = Arc::clone(&statuses);
             let listed = inner
-                .read(move |conn| reads::list_steps(conn, &id, after_seq, reservation))
+                .read(move |conn| reads::list_steps(conn, &id, after_seq, &statuses, reservation))
                 .await?;
             if let Some(list) = listed {
                 return Ok(list);

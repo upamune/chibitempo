@@ -508,6 +508,28 @@ describe('runs API', () => {
     expect(calls).toHaveLength(2);
   });
 
+  it('lists only the steps in the statuses asked for', async () => {
+    const run = h.server.startRun('x');
+    h.server.addStep(run.id, { key: 'wait', kind: 'signal', status: 'waiting', signal: 'go' });
+    h.server.addStep(run.id, { key: 'a', kind: 'run', status: 'completed', attempts: 1, output: 1 });
+    // Sent comma-separated (the fake reads one `status` value).
+    expect((await h.client.runs.steps(run.id, { status: ['retrying', 'waiting'] })).map((s) => s.key)).toEqual([
+      'wait',
+    ]);
+    expect((await h.client.runs.steps(run.id, { status: 'completed' })).map((s) => s.key)).toEqual(['a']);
+    await expect(h.client.runs.steps(run.id, { status: [] })).rejects.toThrow(RangeError);
+  });
+
+  it('refuses a signal idempotency key reused for another signal', async () => {
+    const run = h.server.startRun('x');
+    await h.client.runs.signal(run.id, 'approve', 1, { idempotencyKey: 'k' });
+    const dup = await h.client.runs.signal(run.id, 'approve', 2, { idempotencyKey: 'k' });
+    expect(dup.duplicate).toBe(true);
+    const err = await h.client.runs.signal(run.id, 'reject', 1, { idempotencyKey: 'k' }).catch((e: unknown) => e);
+    expect(isApiError(err, 'idempotency_conflict')).toBe(true);
+    expect((err as ApiError).status).toBe(409);
+  });
+
   it('surfaces problems as ApiError with status and code', async () => {
     const err = await h.client.runs.get('missing').catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);

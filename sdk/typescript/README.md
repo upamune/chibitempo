@@ -606,6 +606,7 @@ await client.runs.signal(runId, name, payload);
 await client.runs.wait(runId, { timeout: '30s' }); // 1 回だけロングポーリング
 await client.runs.steps(runId);                // 作成順のすべてのステップ
 await client.runs.steps(runId, { afterSeq: 5 }); // seq が 5 より大きい(後で確定した)ステップだけを seq 順に
+await client.runs.steps(runId, { status: ['waiting', 'retrying'] }); // 未確定のステップだけ(run が何を待っているか)
 await client.runs.events(runId, { after, limit });
 await client.runs.delete(runId);
 

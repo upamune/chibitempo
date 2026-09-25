@@ -1146,6 +1146,14 @@ export type ListRunStepsData = {
          * highest `seq` seen so far to fetch only what resolved since.
          */
         after_seq?: number;
+        /**
+         * Only steps in one of these statuses: one status, or several separated
+         * by commas (`waiting,retrying` lists the open steps, which say what a
+         * suspended run waits for, without the outputs of all the others).
+         * Combined with `after_seq`, both apply: open steps have no `seq`, so
+         * only `completed`, `failed` and `timed_out` can match then.
+         */
+        status?: Array<StepStatus>;
     };
     url: '/v1/runs/{run_id}/steps';
 };

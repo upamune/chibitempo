@@ -403,7 +403,12 @@ export class FakeServer {
           op: 'listRunSteps',
           runId,
           handler: (_, q) => {
-            const steps = this.stepsOf(this.mustRun(runId).id);
+            let steps = this.stepsOf(this.mustRun(runId).id);
+            const status = q.get('status');
+            if (status !== null) {
+              const wanted = status.split(',');
+              steps = steps.filter((s) => wanted.includes(s.status));
+            }
             const after = q.get('after_seq');
             if (after === null) {
               return ok({ items: steps.map(toStep) });

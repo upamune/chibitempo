@@ -22,6 +22,7 @@ import type {
   StartRunResponse,
   Stats,
   Step,
+  StepStatus,
   UpsertScheduleRequest,
   WorkerInfo,
 } from './gen/types.gen.js';
@@ -116,8 +117,29 @@ export interface SignalOptions {
    * De-duplication key, unique per run: re-sending with the same key delivers
    * nothing again and returns the first delivery (`duplicate: true`), also
    * after that signal let the run finish. Makes `signal()` safe to retry.
+   * The key identifies that signal: with the same name the first delivery
+   * stands whatever the payload (the first payload wins); sending a signal
+   * of another name with it throws `ApiError` 409 `idempotency_conflict`.
    */
   idempotencyKey?: string;
+}
+
+/** Options of {@link RunsApi.steps}. */
+export interface ListStepsOptions {
+  /**
+   * Only the steps resolved after the step with this `seq` (`Step.seq`), in
+   * `seq` order: pass the highest `seq` seen so far to read just what
+   * completed, failed or timed out since (open steps have no `seq` and are
+   * left out).
+   */
+  afterSeq?: number;
+  /**
+   * Only steps in this status, or in any of these statuses (at least one):
+   * `['waiting', 'retrying']` gives the open steps, what a suspended run
+   * waits for, without the outputs of the others. Applies together with
+   * `afterSeq`.
+   */
+  status?: StepStatus | readonly StepStatus[];
 }
 
 /** Options of {@link SchedulesApi.pause}. */
@@ -481,13 +503,21 @@ export class RunsApi {
    * All steps of a run in creation order. With `afterSeq`, only the steps
    * resolved after the step with that `seq` (`Step.seq`), in `seq` order:
    * pass the highest `seq` seen so far to read just what completed, failed
-   * or timed out since (open steps have no `seq` and are left out).
+   * or timed out since (open steps have no `seq` and are left out). With
+   * `status`, only the steps in those statuses.
+   *
+   * @throws {RangeError} if `status` is an empty array.
    */
-  async steps(runId: string, options: { afterSeq?: number } = {}): Promise<Step[]> {
+  async steps(runId: string, options: ListStepsOptions = {}): Promise<Step[]> {
+    const status = options.status === undefined ? undefined : nonEmpty(options.status, 'step status');
+    const query = {
+      ...(options.afterSeq === undefined ? {} : { after_seq: options.afterSeq }),
+      ...(status === undefined ? {} : { status }),
+    };
     const list = await this.transport.call((signal) =>
       this.transport.api.listRunSteps({
         path: { run_id: runId },
-        ...(options.afterSeq === undefined ? {} : { query: { after_seq: options.afterSeq } }),
+        ...(Object.keys(query).length === 0 ? {} : { query }),
         signal,
       }),
     );
@@ -656,9 +686,14 @@ export function scheduleRequest(
 
 /** The `status` query parameter of `listRuns`: one or more statuses, sent comma-separated. */
 function statusList(status: RunStatus | readonly RunStatus[]): RunStatus[] {
-  const list = typeof status === 'string' ? [status] : [...status];
+  return nonEmpty(status, 'run status');
+}
+
+/** A `status` query parameter: one or more values, sent comma-separated. */
+function nonEmpty<T extends string>(status: T | readonly T[], what: string): T[] {
+  const list = typeof status === 'string' ? [status as T] : [...(status as readonly T[])];
   if (list.length === 0) {
-    throw new RangeError('status must name at least one run status');
+    throw new RangeError(`status must name at least one ${what}`);
   }
   return list;
 }

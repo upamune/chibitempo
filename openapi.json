@@ -336,7 +336,7 @@
           "runs"
         ],
         "summary": "List the steps of a run.",
-        "description": "Returns every step in creation order. With `after_seq`, returns only the\nsteps resolved after the step with that `seq` (their `seq` is greater),\nin `seq` order: poll with the highest `seq` seen so far to read just what\ncompleted, failed or timed out since. A step history can be as large as\nthe server's `--max-history-bytes`; the server holds only so many large\nresponses in memory at once, so while it is busy handing out tasks and\nfinished runs, a listing waits for room.",
+        "description": "Returns every step in creation order. With `after_seq`, returns only the\nsteps resolved after the step with that `seq` (their `seq` is greater),\nin `seq` order: poll with the highest `seq` seen so far to read just what\ncompleted, failed or timed out since. With `status` (comma-separated),\nreturns only the steps in those statuses: `status=waiting,retrying` lists\nthe open steps, what a suspended run waits for, without loading the\noutputs of the others. Both filters apply together; open steps have no\n`seq`, so with `after_seq` only resolved statuses match. A step history\ncan be as large as the server's `--max-history-bytes`; the server holds\nonly so many large responses in memory at once, so while it is busy\nhanding out tasks and finished runs, a listing waits for room.",
         "operationId": "listRunSteps",
         "parameters": [
           {
@@ -358,6 +358,20 @@
               "format": "int64",
               "minimum": 0
             }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Only steps in one of these statuses: one status, or several separated\nby commas (`waiting,retrying` lists the open steps, which say what a\nsuspended run waits for, without the outputs of all the others).\nCombined with `after_seq`, both apply: open steps have no `seq`, so\nonly `completed`, `failed` and `timed_out` can match then.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/StepStatus"
+              }
+            },
+            "style": "form",
+            "explode": false
           }
         ],
         "responses": {

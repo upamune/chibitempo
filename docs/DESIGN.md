@@ -437,11 +437,19 @@ returns all steps ordered by `steps.id` (creation order; `seq` gives the
 resolution order); with `after_seq` (≥ 0, else 400) only the steps with
 `seq > after_seq`, ordered by `seq` (a range scan of `steps_seq`; open steps
 have no `seq` and are left out), so a client that has seen the steps up to
-some `seq` reads only what resolved since. 404 if the run does not exist.
+some `seq` reads only what resolved since. `status` (comma-separated like
+the runs' filter, every value a step status, else 400; duplicates ignored,
+all five mean no filter) keeps only the steps in those statuses:
+`status=waiting,retrying` gives the open steps, what a suspended run waits
+for, without the outputs of the rest of its history (the CLI's `run
+describe` and signal note use it). It applies together with `after_seq`
+(then only `completed`, `failed`, `timed_out` can match, open steps having
+no `seq`); the statuses are written into the statement as literals of the
+enum. 404 if the run does not exist.
 A step history can be as large as `--max-history-bytes`, so `list_steps`
 reserves its size in the task budget (see `poll`) before loading anything:
-the size is `history_bytes` (all steps) or the same sum over the `after_seq`
-range, both computed from record headers without reading payloads. If the
+the size is `history_bytes` (all steps) or the same sum over the steps the
+filters select, computed from record headers without reading payloads. If the
 budget has no room, the call waits for a release and tries again (503 once
 shutdown begins); an empty list reserves nothing and never waits. The
 reservation is held until the response has been serialized.
@@ -974,8 +982,10 @@ handlers.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
     `client.getHandle(runId)`, `client.runs.{get,summary,list,iterate,cancel,retry,signal,wait,steps,events,delete}`
-    (`summary`: the run without payloads; `steps(runId, { afterSeq? })`;
-    `list` / `iterate` take `status` as one status or an array of them),
+    (`summary`: the run without payloads; `steps(runId, { afterSeq?,
+    status? })`; `list` / `iterate` / `steps` take `status` as one status or
+    an array of them; `signal` with an `idempotencyKey` already used for a
+    signal of another name throws `ApiError` 409 `idempotency_conflict`),
     `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`
     (`pause(id, { reason? })`),
     `client.workers()`, `client.stats()`, and `client.api` (the raw generated SDK).

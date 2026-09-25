@@ -138,13 +138,18 @@ export class ChibitempoApi extends HeyApiClient {
      * Returns every step in creation order. With `after_seq`, returns only the
      * steps resolved after the step with that `seq` (their `seq` is greater),
      * in `seq` order: poll with the highest `seq` seen so far to read just what
-     * completed, failed or timed out since. A step history can be as large as
-     * the server's `--max-history-bytes`; the server holds only so many large
-     * responses in memory at once, so while it is busy handing out tasks and
-     * finished runs, a listing waits for room.
+     * completed, failed or timed out since. With `status` (comma-separated),
+     * returns only the steps in those statuses: `status=waiting,retrying` lists
+     * the open steps, what a suspended run waits for, without loading the
+     * outputs of the others. Both filters apply together; open steps have no
+     * `seq`, so with `after_seq` only resolved statuses match. A step history
+     * can be as large as the server's `--max-history-bytes`; the server holds
+     * only so many large responses in memory at once, so while it is busy
+     * handing out tasks and finished runs, a listing waits for room.
      */
     public listRunSteps<ThrowOnError extends boolean = false>(options: Options<ListRunStepsData, ThrowOnError>): RequestResult<ListRunStepsResponses, ListRunStepsErrors, ThrowOnError> {
         return (options.client ?? this.client).get<ListRunStepsResponses, ListRunStepsErrors, ThrowOnError>({
+            querySerializer: { parameters: { status: { array: { explode: false } } } },
             security: [{ scheme: 'bearer', type: 'http' }],
             url: '/v1/runs/{run_id}/steps',
             ...options
