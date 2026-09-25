@@ -190,13 +190,17 @@ chibitempo-shell start nightly-backup --config jobs.json --wait     # 今すぐ�
 
 - `run` が文字列なら `/bin/sh -c` で、配列ならシェルを通さずに実行します。コマンドは独立したプロセスグループで動き、
   キャンセル・タイムアウト・ワーカーの停止ではグループ全体に SIGTERM(猶予後に SIGKILL)が送られます。停止による中断は失敗として数えられず、
-  run は中断したステップから再開します。
+  run は中断したステップから再開します。run がサーバーに返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に動くことはありません。
+  ワーカーの停止中は新しいステップを始めず、次のステップの手前で run を返却します。
 - 出力は 1 行ずつワーカーのログに流れ、各ステップの結果として終了コード・所要時間・stdout / stderr の末尾 4 KiB が記録されます
   (ダッシュボードの Run 詳細で見られます)。失敗は `ShellCommandFailed` エラー(終了コード・シグナル・出力の末尾付き)としてリトライされます。
 - コマンドには `CHIBITEMPO_RUN_ID`、`CHIBITEMPO_STEP_KEY`、`CHIBITEMPO_ATTEMPT`、`CHIBITEMPO_IDEMPOTENCY_KEY` が渡されるので、
   2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。
 - run の入力(`start -e KEY=VALUE` など)で上書きできる環境変数は、ジョブの `inputEnv` に列挙したものだけです
-  (`PATH` や `LD_PRELOAD` で固定のコマンドに任意の処理を実行させられないようにするため)。
+  (`PATH` や `LD_PRELOAD` で固定のコマンドに任意の処理を実行させられないようにするため)。`inputEnv` を `{ "KEEP": "[1-9][0-9]{0,2}" }`
+  のようなオブジェクトにすると値も正規表現で制限できます。入力の値はそのままコマンドに渡るので、必ず引用符で囲み、`$((...))` や `eval` には使わないでください。
+- ステップから `chibitempo-shell start other-job` を呼ぶと、ワーカーと同じサーバー・トークンファイルで、同じ定義ファイルのジョブのキューとタイムアウトで
+  run を開始できます(ワーカーが `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN_FILE` / `CHIBITEMPO_SHELL_CONFIG` をコマンドに渡します)。
 - TypeScript からは `import { defineShellWorkflow } from 'chibitempo/shell'` で同じことができます。
 
 定義ファイルの全フィールド、終了コード、セキュリティについては [sdk/typescript/README.md のシェルジョブの節](sdk/typescript/README.md#シェルジョブ-chibitempo-shell)、
@@ -260,6 +264,8 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
   `metadata`)は任意の JSON で、サーバーは中身を解釈せずにそのまま保存します。
 - エラーは RFC 9457 の `application/problem+json`(`{type, title, status, detail, code}`)で返ります。`code`(`not_found`, `lease_lost`, `invalid_state`, `idempotency_conflict`, `request_timeout`, `payload_too_large` など)で分岐できます。
 - ロングポーリング(`poll`, `wait`)は、サーバーが接続を他のクライアントに回す必要があるときなどに早めに(空の結果で)返ることがあります。クライアントはそのまま再度呼び出してください(SDK は自動で行います)。
+- サーバーが同時に保持する大きなレスポンス(タスク、終了した run、ステップ一覧)の合計はタスク予算(既定 32 MiB)で制限されます。予算が埋まっている間、
+  `/v1/runs/wait` は終了した run の返却を待ち(存在しない ID はすぐ返します)、`/v1/runs/{id}/steps` は空きが出るまで待ちます。
 - `--auth-token` を指定すると `/v1/*` と `/metrics` に `Authorization: Bearer <token>` が必要になります(`/healthz`, `/readyz`, `/openapi.json`, UI の HTML は認証不要)。
 
 ### 他の言語の SDK
@@ -312,16 +318,28 @@ OpenAPI 3.1 仕様から任意のジェネレーターでクライアントを�
 
 ```sh
 sudo install -m 0755 target/release/chibitempo /usr/local/bin/chibitempo
+sudo install -d -m 0755 /etc/chibitempo
+openssl rand -hex 32 | sudo install -m 0600 /dev/stdin /etc/chibitempo/auth-token
 sudo install -m 0644 deploy/systemd/chibitempo.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo
+curl -H "Authorization: Bearer $(sudo cat /etc/chibitempo/auth-token)" http://127.0.0.1:7777/v1/stats
 ```
+
+ユニットは既定で `/etc/chibitempo/auth-token` のトークンを `LoadCredential` で読み込み、API に Bearer トークンを要求します
+(ファイルが無いとユニットは起動しません: status 243/CREDENTIALS)。トークン無しだと同じマシンのどのユーザー・プロセスからでも run を開始でき、
+`chibitempo-shell` のジョブのコマンドも実行できてしまうためです。単一ユーザーのマシンでトークン無しで動かす場合は、ユニットの `LoadCredential=` と
+`Environment=CHIBITEMPO_AUTH_TOKEN_FILE=` の 2 行を削除してください。ワーカー用ユニット(`chibitempo-worker@.service`, `chibitempo-shell.service`)も同じファイルを読み込みます。
 
 TypeScript のワーカーを systemd で動かすためのテンプレートは
 [deploy/systemd/chibitempo-worker@.service](deploy/systemd/chibitempo-worker@.service) です。
 
 シェルジョブ(`chibitempo-shell`)用のユニットは [deploy/systemd/chibitempo-shell.service](deploy/systemd/chibitempo-shell.service) です。
-トークンは `LoadCredential` + `CHIBITEMPO_AUTH_TOKEN_FILE` で渡し、停止時(`KillMode=mixed`)は実行中のコマンドを猶予付きで止めて
-run をサーバーに返却します。コマンドに必要なディレクトリは drop-in の `ReadWritePaths=` / `BindReadOnlyPaths=` で許可してください。
+トークンは `LoadCredential` + `CHIBITEMPO_AUTH_TOKEN_FILE` で渡し、停止時(`KillMode=mixed`)は新しいステップを始めず、実行中のコマンドを猶予付きで止め、
+終了してから run をサーバーに返却します。コマンドは既定で一時的な UID(`DynamicUser`)で動き、`/tmp` と `/var/tmp` はユニット専用です。
+状態ディレクトリ(`/var/lib/chibitempo-shell`)以外に書き込むジョブは、drop-in で `DynamicUser=no` と `User=backup` のような固定アカウントに切り替えてから、
+そのアカウントが書き込めるディレクトリを `ReadWritePaths=` で、ホストの `/var/tmp` 以下は `BindPaths=` で、読むだけのディレクトリは `BindReadOnlyPaths=` で許可してください
+(`ReadWritePaths=` は見え方を変えるだけで、ファイルの権限はそのまま適用されます)。`cp -a` や `rsync -a` によるグループの変更は許可されており、
+サンドボックスで禁止されたシステムコールは SIGSYS で強制終了されず EPERM エラーになります。
 
 ### Docker
 
@@ -363,7 +381,8 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compos
 - コンテナ内では `0.0.0.0` で待ち受けるため、トークン(`CHIBITEMPO_AUTH_TOKEN` または `CHIBITEMPO_AUTH_TOKEN_FILE`)の指定が必須です。
   指定しないと起動を拒否します(意図的に認証無しで動かす場合は `CHIBITEMPO_INSECURE_NO_AUTH=true`)。
 - バックアップ: `docker exec chibitempo chibitempo backup --db /data/chibitempo.db /data/backup.db`
-- リストア(コンテナを止めてから): `docker run --rm -v chibitempo:/data -v "$PWD":/backup chibitempo:dev restore --db /data/chibitempo.db /backup/backup.db`
+- リストア(コンテナを止めてから): `docker run --rm -v chibitempo:/data ghcr.io/upamune/chibitempo:edge restore --db /data/chibitempo.db /data/backup.db`
+  (ホストから持ち込むバックアップは、コンテナのユーザー(UID 65532)が読めるようにしてからボリュームに置いてください)
 - SQLite の WAL は共有メモリとファイルロックを使うので、`/data` はローカルのボリュームにしてください(NFS / SMB は不可)。
 
 #### CI でのビルドと公開

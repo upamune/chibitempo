@@ -21,9 +21,10 @@
 #
 # Back up while running:
 #   docker exec chibitempo chibitempo backup --db /data/chibitempo.db /data/backup.db
-# Restore with the container stopped (never copy a file over the database):
-#   docker run --rm -v chibitempo:/data -v "$PWD":/backup chibitempo \
-#     restore --db /data/chibitempo.db /backup/backup.db
+# Restore with the container stopped (never copy a file over the database);
+# a backup brought in from the host must be readable by uid 65532:
+#   docker run --rm -v chibitempo:/data chibitempo \
+#     restore --db /data/chibitempo.db /data/backup.db
 
 # Builder: Debian + Rust, pinned by digest so that a re-pushed tag cannot
 # change what gets built (bump tag and digest together; Renovate/Dependabot
