@@ -55,11 +55,11 @@ export interface ExecutionOptions {
 /**
  * Position of a step result in the order in which workflow code observes
  * results: the step's `completed_at` (server clock, milliseconds), then its
- * creation order. See {@link Execution} ("Result order").
+ * key. See "Result order" on {@link Execution}.
  */
 interface Order {
   readonly at: number;
-  readonly seq: number;
+  readonly key: string;
   /** `true` for results of calls made in this execution (as opposed to recorded ones). */
   readonly live: boolean;
 }
@@ -108,6 +108,12 @@ interface Delivery {
   readonly order: Order;
   /** Enqueue sequence number. */
   readonly n: number;
+  /**
+   * For live results: the number of API calls started before the result
+   * arrived. Those calls may record results that the server completed
+   * earlier, so the result waits for them.
+   */
+  readonly callsBefore: number;
   readonly deliver: () => void;
 }
 
@@ -146,18 +152,23 @@ const IDLE_SETTLE_ROUNDS = 2;
  * react to whichever finishes first (`Promise.race`, `Promise.all` over items
  * whose follow-up steps get automatic `#n` keys). To make such code take the
  * same path on every execution, results are handed to workflow code one at a
- * time in {@link Order} — `completed_at`, then creation order — the order in
- * which the first execution observed them, rather than in call order:
+ * time in {@link Order} (`completed_at`, then step key) rather than in call
+ * order, on the first execution and on replays alike:
  *
  * - Results of recorded steps are queued and released in that order, one per
  *   macrotask, so that workflow code can react to each (and issue the calls
  *   that follow from it) before the next one is released.
- * - Results of calls made in this execution are ordered by the `completed_at`
- *   the server returned, which is later than any recorded one.
+ * - Results of calls made in this execution carry the `completed_at` the
+ *   server returned, which is not earlier than any recorded one. Such a
+ *   result is held back until every API call that was already in flight when
+ *   it arrived has finished, because the server may have completed those
+ *   first (responses can arrive out of order).
  * - A `signal` or `invoke` step can be resolved by the server while the run is
  *   leased. Before a result of this execution is released, blocked signal and
  *   child waits are re-read, and any that resolved earlier are released first,
  *   exactly as a later replay will order them.
+ *
+ * This relies on the server's clock not going backwards.
  */
 export class Execution {
   readonly runId: string;
@@ -174,12 +185,8 @@ export class Execution {
 
   /** Recorded steps by key (updated with every server response). */
   private readonly steps = new Map<string, Step>();
-  /** Creation order of the steps recorded when the run was leased. */
-  private readonly recordedIndex = new Map<string, number>();
   /** The step objects of the task (to tell recorded results from results of this execution). */
   private readonly recordedSteps: WeakSet<Step>;
-  /** Tie-breaker for results of steps created by this execution. */
-  private liveSeq = 0;
   /** Per base key: how many times it has been used in this execution. */
   private readonly keyCounts = new Map<string, number>();
   /** Every final step key handed out in this execution. */
@@ -209,6 +216,10 @@ export class Execution {
   private deliveryScheduled = false;
   /** Number of results queued so far. */
   private enqueued = 0;
+  /** Number of lease calls started so far (their ids). */
+  private callsStarted = 0;
+  /** Ids of the lease calls in flight. */
+  private readonly callsInFlight = new Set<number>();
   /** Blocked `signal` / `invoke` operations that the server may resolve during this lease. */
   private readonly externalWaits = new Set<ExternalWait>();
   /** Bumped whenever an external wait is added. */
@@ -238,10 +249,9 @@ export class Execution {
     this.userLogger = options.userLogger;
     this.random = options.random ?? Math.random;
     this.serverTimeMs = Date.parse(options.task.server_time);
-    options.task.steps.forEach((step, index) => {
+    for (const step of options.task.steps) {
       this.steps.set(step.key, step);
-      this.recordedIndex.set(step.key, index);
-    });
+    }
     this.recordedSteps = new WeakSet(options.task.steps);
     this.resolvedRecorded = options.task.steps.filter((s) => isResolved(s)).length;
     this.done = new Promise((resolve) => {
@@ -500,12 +510,7 @@ export class Execution {
   /** Where the result of `step` goes in the order results are handed to workflow code. */
   private orderOf(step: Step): Order {
     const at = Date.parse(step.completed_at ?? step.updated_at);
-    const recorded = this.recordedIndex.get(step.key);
-    return {
-      at: Number.isNaN(at) ? 0 : at,
-      seq: recorded ?? this.recordedIndex.size + this.liveSeq++,
-      live: !this.recordedSteps.has(step),
-    };
+    return { at: Number.isNaN(at) ? 0 : at, key: step.key, live: !this.recordedSteps.has(step) };
   }
 
   /**
@@ -803,6 +808,8 @@ export class Execution {
     invoke: (signal: AbortSignal) => Promise<R>,
   ): Promise<CallData<R>> {
     const signal = this.lifeController.signal;
+    const id = ++this.callsStarted;
+    this.callsInFlight.add(id);
     try {
       return await this.track(() =>
         retryTransient(() => this.transport.call(invoke, { signal }), {
@@ -830,6 +837,10 @@ export class Execution {
         }
       }
       throw err;
+    } finally {
+      this.callsInFlight.delete(id);
+      // A result held back for this call may be deliverable now.
+      this.scheduleDelivery();
     }
   }
 
@@ -854,13 +865,14 @@ export class Execution {
 
   /** Queues a result for workflow code; see "Result order" on {@link Execution}. */
   private enqueueDelivery(order: Order, deliver: () => void): void {
-    this.deliveries.push({ order, n: ++this.enqueued, deliver });
+    this.deliveries.push({ order, n: ++this.enqueued, callsBefore: this.callsStarted, deliver });
     this.progress++;
     this.scheduleDelivery();
   }
 
   private scheduleDelivery(): void {
-    if (this.deliveryScheduled || this.deliveries.size === 0 || this.state === 'done') {
+    const next = this.deliveries.peek();
+    if (this.deliveryScheduled || next === undefined || this.state === 'done' || this.isHeldBack(next)) {
       return;
     }
     this.deliveryScheduled = true;
@@ -875,6 +887,10 @@ export class Execution {
       for (;;) {
         const next = this.deliveries.peek();
         if (next === undefined || this.state === 'done') {
+          return;
+        }
+        if (this.isHeldBack(next)) {
+          // Rescheduled when the call finishes (see leaseCall).
           return;
         }
         if (
@@ -899,6 +915,19 @@ export class Execution {
       this.scheduleDelivery();
       this.scheduleIdleCheck();
     }
+  }
+
+  /** `true` if `delivery` is a live result that must wait for an earlier API call to finish. */
+  private isHeldBack(delivery: Delivery): boolean {
+    if (!delivery.order.live) {
+      return false;
+    }
+    for (const id of this.callsInFlight) {
+      if (id <= delivery.callsBefore) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1190,7 +1219,7 @@ class DeliveryQueue {
 }
 
 function before(a: Delivery, b: Delivery): boolean {
-  return a.order.at < b.order.at || (a.order.at === b.order.at && a.order.seq < b.order.seq);
+  return a.order.at < b.order.at || (a.order.at === b.order.at && a.order.key < b.order.key);
 }
 
 /** `true` for steps whose outcome is final (replayed without any work). */

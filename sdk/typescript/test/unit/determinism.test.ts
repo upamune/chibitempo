@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { defineWorkflow, NonRetryableError, StepFailedError } from '../../src/index.js';
+import { Client, defineWorkflow, NonRetryableError, StepFailedError, silentLogger, Worker } from '../../src/index.js';
 import { createHarness, delay, type Harness } from '../support/harness.js';
 
 let h: Harness;
@@ -174,6 +174,53 @@ describe('replay delivers results in their recorded order', () => {
       { id: 2, fetched: 2, doubled: { id: 2, doubled: 4 } },
     ]);
     expect(h.server.run(handle.id).attempt).toBe(2);
+  });
+
+  it('orders results by server completion even when responses arrive out of order', async () => {
+    // The response to recording `fetch:1` (completed first) arrives after the one for `fetch:2`.
+    const reordering: typeof fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      const delayed =
+        request.method === 'POST' &&
+        url.pathname.endsWith('/steps/complete') &&
+        ((await request.clone().json()) as { key: string }).key === 'fetch:1';
+      const response = await h.server.fetch(request);
+      if (delayed) {
+        await delay(80);
+      }
+      return response;
+    };
+    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: reordering });
+    const wf = defineWorkflow({
+      name: 'reordered',
+      async run(ctx) {
+        const items = await Promise.all(
+          [1, 2].map(async (id) => {
+            const fetched = await ctx.step(`fetch:${id}`, async () => {
+              await delay(id === 1 ? 0 : 20);
+              return id;
+            });
+            const saved = await ctx.step('save', () => fetched);
+            return { id, saved };
+          }),
+        );
+        await ctx.sleep('pause', 20);
+        return items;
+      },
+    });
+    const worker = new Worker({ client, workflows: [wf], logger: silentLogger, handleSignals: false, pollWaitMs: 200 });
+    void worker.run();
+    try {
+      const handle = await client.start(wf);
+      await expect(handle.result()).resolves.toEqual([
+        { id: 1, saved: 1 },
+        { id: 2, saved: 2 },
+      ]);
+      expect(h.server.stepsOf(handle.id).find((s) => s.key === 'save')?.output).toBe(1);
+    } finally {
+      await worker.shutdown();
+    }
   });
 
   it('takes the same Promise.race branch on replay as when the signals arrived', async () => {
