@@ -179,8 +179,9 @@ const IDLE_SETTLE_ROUNDS = 2;
  *   Calls started after a result arrived cannot resolve earlier than it.
  *
  * A step the server resolved during this lease that workflow code has not
- * reached yet (a recorded wait it awaits only later) stays unknown; a gap
- * left by it does not hold results back beyond one re-read.
+ * reached yet (a recorded wait it awaits only later) stays unknown; the gap
+ * it leaves only costs each later live result the wait for earlier calls
+ * and a re-read.
  */
 export class Execution {
   readonly runId: string;

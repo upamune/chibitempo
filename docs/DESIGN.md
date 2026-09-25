@@ -102,7 +102,8 @@ CREATE TABLE runs (
   updated_at       INTEGER NOT NULL,
   started_at       INTEGER,
   completed_at     INTEGER,
-  history_bytes    INTEGER NOT NULL DEFAULT 0  -- size of the step history, see below
+  history_bytes    INTEGER NOT NULL DEFAULT 0, -- size of the step history, see below
+  step_seq         INTEGER NOT NULL DEFAULT 0  -- last steps.seq handed out, see below
 );
 CREATE UNIQUE INDEX runs_idempotency ON runs(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX runs_ready     ON runs(queue, wake_at)          WHERE wake_at IS NOT NULL;
@@ -148,6 +149,7 @@ CREATE TABLE steps (
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL,
   completed_at  INTEGER,
+  seq           INTEGER,                   -- resolution order within the run; NULL while open
   UNIQUE (run_id, key)
 );
 -- runs.history_bytes = SUM(256 + len(key) + len(output) + len(error)) over the
@@ -227,6 +229,22 @@ A `run` step that succeeds on the first attempt is inserted directly as
 `completed` (steps are only persisted when something durable happens; there
 is no "started" record — this halves writes per step).
 
+### Step resolution order (`seq`)
+
+Every transition of a step to a final status (`completed`, `failed`,
+`timed_out`) — by whichever operation: `complete_step`, `fail_step` without a
+retry, an already due `sleep_step`, `wait_signal_step` consuming a buffered
+signal, `send_signal` delivering to a waiting step, parent propagation of a
+child run's outcome, or due timers resolved at claim — sets
+`steps.seq = ++runs.step_seq` in the same transaction. `waiting` and
+`retrying` steps have `seq = NULL`. So the resolved steps of a run are
+numbered exactly `1..runs.step_seq`, without gaps or duplicates, in the order
+in which they were resolved (the order of the commits). Unlike `completed_at`
+this does not depend on the server clock (an NTP step or a manual change can
+move it backwards) and has no ties. `retry_run` renumbers the steps it keeps
+`1..n` in their existing order and sets `step_seq = n`. The API exposes it as
+`Step.seq`; the SDK hands results to workflow code in this order (§3).
+
 ---------------------------------------------------------------------------
 
 ## 3. Execution model (what the SDK does)
@@ -250,15 +268,60 @@ Step outcomes seen by the SDK when replaying `Task.steps`:
 * `completed` → return `output` (for `signal`, the payload; for `invoke`, the child output).
 * `failed` → throw `StepFailedError` (for `invoke`: `ChildRunFailedError`) — the
   workflow may catch it and compensate.
-* `timed_out` (`signal`) → resolve to `null`.
+* `timed_out` (`signal`) → throw `SignalTimeoutError`.
 * `retrying` with `wake_at <= Task.server_time` → execute the step again (attempt `attempts + 1`).
 * `retrying` with a future `wake_at`, or `waiting` → the branch is **blocked**.
 
 When the workflow function cannot make progress — no step function is
 executing, no API call is in flight and at least one branch is blocked — the
 SDK calls `suspendRun` and discards the execution. When the function returns
-or throws, the SDK waits for any in-flight steps and calls `completeRun` /
-`failRun`.
+or throws, the SDK first waits until every operation still in flight has
+finished (a step whose promise was never awaited still runs to its end and
+its result — or its failed attempt — is recorded), then calls `completeRun` /
+`failRun`. A signal wait or child run still blocked at that point is simply
+abandoned (the run's children are cancelled by `complete_run` / `fail_run`).
+
+A step whose output the server rejects with `413 payload_too_large` (the
+request exceeds `--max-body-bytes`, or the output would grow the run's history
+beyond `--max-history-bytes`, see `complete_step`) is failed at once, without
+further attempts, since a retry would produce the same output: the SDK
+records the attempt with `fail_step` (no retry delay) and throws
+`StepFailedError` into the workflow with `info.name =
+"StepOutputTooLargeError"`. Other outputs rejected as invalid (400) fail the
+step the same way with the `ApiError`.
+
+### Result order
+
+Workflow code may start several operations at once and react to whichever
+finishes first (`Promise.race`, or `Promise.all` over items whose follow-up
+steps get automatic `#n` keys, which are assigned in call order). For such
+code to take the same path on every execution, the SDK hands results to
+workflow code one at a time in `seq` order (§2), not in call or response
+order — on the first execution and on replays alike:
+
+* Recorded results (from `Task.steps`) are released in `seq` order, one per
+  macrotask, so workflow code can react to each (and issue the calls that
+  follow from it) before the next one is released.
+* A result of a call made in this execution carries the `seq` the server
+  returned. As a run's `seq` numbers have no gaps, the SDK knows whether it has
+  seen every step resolved before it. If so, the result is released at once.
+  If not, a step resolved earlier is still unknown: its call's response has
+  not arrived yet, or the server resolved it on its own (a signal was
+  delivered, a child run finished) while the run was leased. Then the result
+  is held back until every API call that was in flight when it arrived has
+  finished, after which the blocked `signal` / `invoke` waits are re-read
+  (by repeating the idempotent call that created them); waits that resolved
+  earlier are released first, exactly as a replay will order them. Calls
+  started after a result arrived always resolve later than it.
+
+Guarantee: results reach workflow code in the same relative order on every
+execution, independent of network timing and of the server clock. Limits: it
+holds only if workflow code between two operations does not wait for timers
+or I/O outside steps (the SDK releases the next result one macrotask after
+the previous one); and a step the server resolved during the lease that the
+workflow code has not reached yet (a recorded wait it only awaits later)
+cannot be seen early; while such a gap exists, results are released after
+the in-flight calls and one re-read each, as if `seq` had a gap.
 
 ---------------------------------------------------------------------------
 
@@ -282,7 +345,9 @@ Validation common to all operations (→ `400 invalid_request`):
   again. See `complete_step` and `poll`.
 
 Every successful mutation writes the listed history events (table `events`)
-in the same transaction and bumps the relevant `Metrics` counters.
+in the same transaction and bumps the relevant `Metrics` counters. Every step
+that becomes `completed`, `failed` or `timed_out` below also takes the run's
+next `seq` in that transaction (§2).
 
 `now` below is the server clock in ms at the start of the write job.
 
@@ -307,7 +372,8 @@ in the same transaction and bumps the relevant `Metrics` counters.
 is newest first (`ORDER BY id DESC`), `limit` default 50 (1–500), cursor = the
 last returned id (opaque to clients; reject malformed cursors with 400),
 `next_cursor` only when more rows exist (fetch `limit + 1`). `list_steps`
-returns all steps ordered by `steps.id`; 404 if the run does not exist.
+returns all steps ordered by `steps.id` (creation order; `seq` gives the
+resolution order); 404 if the run does not exist.
 `list_events` ascending by id, `after` exclusive, `limit` default 100 (1–1000),
 `next_after` = last id when more rows exist; 404 if the run does not exist.
 
@@ -330,7 +396,9 @@ returns all steps ordered by `steps.id`; 404 if the run does not exist.
   reach nobody and a later retry of the parent would start the work again.
   Child runs are retried through their parent (which re-invokes them); a
   child whose parent was deleted is an ordinary run.
-* Delete steps with `status='failed'` (any kind) so they run again. Keep everything else.
+* Delete steps with `status='failed'` (any kind) so they run again. Keep everything else;
+  renumber the kept resolved steps' `seq` to `1..n` in their existing order and
+  set `step_seq = n` (and recompute `history_bytes`).
 * `status=pending`, `wake_at=now`, clear `output`, `error`, `completed_at`;
   `deadline_at = now + timeout_ms` if `timeout_ms`. Event `run.retried`. Notify queue.
 
@@ -376,6 +444,8 @@ current run (re-read). 404 if missing.
       * Resolve due timers of this run: `sleep` steps `waiting` with
         `wake_at <= now` → `completed`; `signal` steps `waiting` with
         `wake_at <= now` → `timed_out` (events `step.completed` / `step.timed_out`).
+        They take their `seq` (and write their events) in `(wake_at, id)`
+        order, the order in which they fell due.
       * Event `run.started` `{attempt, worker_id}`. Metric `runs_leased`.
       * Load the full run and all its steps → `Task` with `server_time = now`.
       * Before leasing a run: if its `history_bytes` exceeds
@@ -412,7 +482,7 @@ leases in the request). Batched in a single write job.
 **complete_step** — lease check. Look up `(run_id, key)`:
 * unless the step is already `completed`: if `history_bytes + 256 + len(key) +
   len(output)` exceeds `--max-history-bytes` → `413 payload_too_large` (the
-  SDK then fails the step permanently with that error).
+  SDK then fails the step permanently, as `StepOutputTooLargeError`, §3).
 * none → insert `kind=run, status=completed, attempts=1, output`.
 * exists, kind ≠ `run` → `409 step_conflict`.
 * `completed` → return it unchanged (idempotent; caller must use the stored output).
@@ -648,19 +718,41 @@ cannot drift from the handlers.
 
 * `src/gen/` — generated with `@hey-api/openapi-ts` (fetch client, zero runtime
   dependencies) from `../../openapi.json`; never edited by hand;
-  `npm run generate` regenerates it; CI checks it is up to date.
-* Hand-written layer on top:
-  * `new Client({ baseUrl?, token?, fetch?, headers? })` —
+  `npm run generate` regenerates it; CI checks it is up to date. It is also
+  published as the entry point `chibitempo/api` (`ChibitempoApi`,
+  `createClient`, `createConfig` and the request / response types, snake_case
+  like the server's JSON); its methods resolve to `{ data, error, response }`
+  instead of throwing on HTTP errors.
+* Hand-written layer on top (entry point `chibitempo`):
+  * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
     `client.getHandle(runId)`, `client.runs.{get,list,iterate,cancel,retry,signal,wait,steps,events,delete}`,
     `client.schedules.{upsert,get,list,delete,pause,resume,trigger}`,
     `client.workers()`, `client.stats()`, and `client.api` (the raw generated SDK).
-  * `RunHandle<Out>`: `id`, `result({timeout?})` (loops `waitRun`, throws
-    `RunFailedError` / `RunCancelledError`), `describe()`, `cancel(reason?)`,
-    `retry()`, `signal(name, payload?)`.
+    `start` with an `idempotencyKey` that belongs to a run of another workflow
+    (server `409 idempotency_conflict`, whose problem carries the owner's
+    `run_id`) throws `IdempotencyConflictError` (`idempotencyKey`, `workflow`,
+    `existingRunId`, `existingWorkflow`, looked up best-effort).
+  * `RunHandle<Out>`: `id`, `created`, `result({timeout?, signal?})` (loops
+    `waitRun`, throws `RunFailedError` / `RunCancelledError` /
+    `WaitTimeoutError`), `describe()`, `cancel(reason?)`, `retry()`,
+    `signal(name, payload?, { idempotencyKey? })`.
   * `defineWorkflow<In, Out>({ name, queue?, concurrency?, retry?, timeout?, schedules?, run })`
     returns a typed workflow definition usable by `client.start` and `ctx.invoke`.
-  * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, workerId?, logger?, handleSignals? })`
+    It validates the options when it is called, so mistakes fail at start-up
+    rather than in every run: name and queue like the server, `concurrency` a
+    positive integer, `run` a function, the retry policy and durations, and
+    each schedule's id (`[A-Za-z0-9._:-]{1,128}`, unique within the
+    workflow), non-empty cron, `timeout` and `catchupWindow`
+    (`RangeError` / `TypeError`).
+  * Results are typed as their JSON form: `ctx.step` returns
+    `Promise<Jsonify<T>>` for a function returning `T`, and `ctx.invoke` /
+    `RunHandle.result()` return `Jsonify<Out>` of the workflow's output
+    (`Date` → `string`, `undefined` → `null`, possibly-`undefined` properties
+    become optional, methods disappear, `Map` / `Set` / `bigint` → `never`).
+    The executor passes the JSON-normalised value on the first execution
+    too, so first execution and replays see the same value.
+  * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, workerId?, logger?, handleSignals?, pruneSchedules? })`
     with `run()` / `shutdown()`: one poll loop requesting `min(free slots)` tasks
     and per-workflow `max_tasks` for workflow-level concurrency. A poll in
     flight is never aborted to change its request (the server may already
@@ -670,23 +762,52 @@ cannot drift from the handlers.
     loop every `leaseMs / 3` for all active leases; graceful shutdown on
     SIGINT/SIGTERM (stop polling, wait up to `shutdownGraceMs` for runs, then
     abort their `AbortSignal`s and `releaseRun` whatever is left); upserts
-    declared schedules on start.
-  * `WorkflowContext`: `runId`, `workflow`, `attempt`, `signal` (AbortSignal
-    fired on cancellation / lost lease / shutdown), `log`,
-    `step(key, fn)` / `step(key, opts, fn)` (fn receives `{attempt, signal, runId, stepKey, idempotencyKey}`),
+    declared schedules on start. With `pruneSchedules: true` it then deletes
+    every schedule on the server that starts one of its workflows on its
+    queue but is not declared in code (so removed or renamed schedules stop
+    firing; off by default, since it also deletes schedules created with
+    `client.schedules.upsert()` for those workflows).
+  * `WorkflowContext`: `runId`, `workflow`, `attempt`, `input`, `signal`
+    (AbortSignal fired on cancellation / lost lease / shutdown), `log`
+    (silent while replaying), `isReplaying`,
+    `step(key, fn)` / `step(key, opts, fn)` (fn receives `{attempt, signal, runId, stepKey, idempotencyKey}`;
+    `opts`: `{ retry?, timeout? }`),
     `sleep(key, duration)`, `sleepUntil(key, date)`,
-    `waitForSignal<T>(name, { key?, timeout? })` (`null` on timeout),
-    `invoke(key, workflow, input, opts?)`.
+    `waitForSignal<T>(name, { key?, timeout? })` (key defaults to
+    `signal:<name>`; throws `SignalTimeoutError` when the timeout elapses —
+    recorded as `timed_out`, so replays throw it again; a signal sent without
+    payload resolves to `null`),
+    `invoke(key, workflow, input, opts?)` (throws `ChildRunFailedError`).
     Duplicate keys within one execution get `#2`, `#3`, … suffixes
-    (deterministic, call order based).
+    (deterministic, call order based). Results reach workflow code in `seq`
+    order (§3 "Result order").
   * Step retry policy: `{ maxAttempts = 3, initialInterval = "1s", backoffCoefficient = 2,
     maxInterval = "5m", nonRetryableErrors?: string[] }`, jittered ±10 %; throwing
     `NonRetryableError` fails immediately. Retries are durable (the step becomes
     `retrying`, the run is suspended and resumed at `wake_at`).
   * Durations accept milliseconds or strings like `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`, `"1h30m"`.
-  * Errors: `ChibitempoError` (base), `ApiError` (status, code, problem),
-    `StepFailedError`, `ChildRunFailedError`, `RunFailedError`,
-    `RunCancelledError`, `NonRetryableError`, `LeaseLostError`,
-    `NonDeterminismError` (409 `step_conflict`).
-  * Transient API failures (network errors, 5xx, 503) are retried with
-    exponential back-off; `409 lease_lost` / 404 abort the execution silently.
+  * Errors (all extend `ChibitempoError`, `name` = class name): `ApiError`
+    (status, code, problem), `ConnectionError` (no response),
+    `StepFailedError`, `ChildRunFailedError`, `StepTimeoutError` (an attempt
+    exceeded the step's `timeout`; retried), `StepOutputTooLargeError` (§3;
+    seen by the workflow as the `info` of a `StepFailedError`),
+    `SignalTimeoutError`, `NonRetryableError`, `NonDeterminismError`
+    (409 `step_conflict`), `RunFailedError`, `RunCancelledError`,
+    `WaitTimeoutError`, `IdempotencyConflictError`, `SerializationError`
+    (a value is not JSON-serializable), `LeaseLostError` /
+    `WorkerShutdownError` (abort reasons).
+  * Transient failures — no response (`ConnectionError`, including request
+    timeouts), 408, 429 and 5xx — are retried with exponential back-off and
+    jitter by the worker (polls, heartbeats, schedule upserts and pruning)
+    and by the executor (every lease-authenticated call of a run: recording
+    steps, sleeps, signal waits, child starts, suspend, complete / fail run),
+    and by `RunHandle.result()`. All other `Client` methods (`start`,
+    `runs.*`, `schedules.*`, `workers`, `stats`) make one request and throw
+    `ConnectionError` / `ApiError`; callers retry `start` only with an
+    `idempotencyKey`. Non-transient answers to the executor's calls: `409
+    lease_lost` / 404 abort the execution silently; `409 step_conflict` fails
+    the run with `NonDeterminismError`; `409 invalid_state` abandons the
+    execution and releases the run with a delay so a fresh execution replays
+    it; 400 / 413 on `completeStep` fail the step (§3); 400 / 413 on
+    `failStep` / `failRun` are retried once with the error cut down to its
+    name and a shortened message. `releaseRun` on shutdown is best-effort.
