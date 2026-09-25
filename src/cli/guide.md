@@ -113,14 +113,18 @@ Options may come before or after the command noun: `chibitempo run list -o json`
   could not read back is refused with exit 2: numbers beyond a 64-bit float
   (`1e400`; send such values as strings) and nesting deeper than 120 levels.
 * Durations: whole numbers with the units `ms`, `s`, `m`, `h`, `d` (lower case),
-  compound allowed: `500ms`, `30s`, `5m`, `1h30m`, `2d`; `0` means none where
-  allowed. Anything else is an error (a bare number, `5M`, `1.5h`, `1y`).
+  compound with each unit at most once, largest first: `500ms`, `30s`, `5m`,
+  `1h30m`, `2m30s`, `2d`; `0` means none where allowed. Anything else is an
+  error (a bare number, `5M`, `1.5h`, `1y`, `1h1h`, `30m1h`). Messages give
+  durations the same way (`--command-timeout 3500ms elapsed`).
   Timestamps: RFC 3339 (`2026-09-25T09:00:00Z`).
 * Reads, waits and idempotent writes are retried on transient failures
   (connection refused, timeouts, 408, 429, 502-504) with back-off; a retried wait
   asks only for the time that is left. Starting runs and sending signals without an
   idempotency key are retried only when the connection was refused (the request
-  cannot have arrived).
+  cannot have arrived). A request may take 30 s; a long-poll (the waits) the
+  time the server may hold it plus 5 s, so a server that stops answering delays
+  a wait at most 5 s past its end.
 * Only 2xx answers count as success. A redirect is not followed (it would carry the
   token elsewhere): exit 6, code `redirect`, and the message names the URL to use
   as `--address`.

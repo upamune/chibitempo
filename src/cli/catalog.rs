@@ -189,7 +189,7 @@ pub fn catalog() -> Value {
         "commands": commands,
         "shared_options": shared,
         "value_types": {
-            "duration": "whole numbers with the units ms, s, m, h, d (lower case), compound allowed: 500ms, 30s, 5m, 1h30m, 2d; 0 for none where allowed; a bare number or any other unit is an error",
+            "duration": "whole numbers with the units ms, s, m, h, d (lower case), compound with each unit at most once, largest first: 500ms, 30s, 5m, 1h30m, 2d; 0 for none where allowed; a bare number, any other unit, a repeated or out-of-order unit is an error",
             "json": "inline JSON, @path to read a file, or - to read standard input; numbers must fit a 64-bit float and nesting is limited to 120 levels",
             "timestamp": "RFC 3339, e.g. 2026-09-25T09:00:00Z",
             "integer": "a whole number",

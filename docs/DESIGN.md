@@ -1288,9 +1288,12 @@ key, and filter flags replace the query language.
   SDK. `localhost` and `*.localhost` resolve to 127.0.0.1 and (if the host
   has IPv6) ::1 without a lookup: a static glibc binary looks names up
   through NSS modules it must load at run time, which the container image
-  does not have; other names are looked up normally. Connect timeout 5 s; a request may take 30 s plus the time the server
-  may hold it (long-polls); `--command-timeout` bounds the whole command
-  (exit 124). Retries (5 attempts, 250 ms doubling to 2 s, ±20 % jitter):
+  does not have; other names are looked up normally. Connect timeout 5 s; a
+  request may take 30 s, an attempt of a long-poll (`Client::long_poll`) the
+  time the server may hold it plus 5 s (so a server that stops answering
+  delays a wait at most 5 s past its end, not 30 s); `--command-timeout`
+  bounds the whole command (exit 124). Retries (5 attempts, 250 ms doubling
+  to 2 s, ±20 % jitter):
   requests that are safe to repeat (GET, PUT, `POST /v1/runs/wait`, cancel,
   pause / resume, start and signal with an idempotency key) on connection
   errors, timeouts, 408, 429, 502, 503 and 504; other writes only when the

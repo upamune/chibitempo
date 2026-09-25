@@ -1,7 +1,8 @@
 //! A small blocking HTTP client for the chibitempo API (ureq).
 //!
-//! * Connect timeout 5 s; a request may take 30 s plus the time the server is
-//!   allowed to hold it (long-polls); `--command-timeout` bounds everything.
+//! * Connect timeout 5 s; a request may take 30 s, a long-poll attempt the
+//!   time the server may hold it plus 5 s; `--command-timeout` bounds
+//!   everything.
 //! * Transient failures are retried with jittered exponential back-off (up to
 //!   5 attempts): for [`Retry::Safe`] requests (reads, waits, idempotent
 //!   writes) on connection errors, timeouts, 408, 429, 502, 503 and 504; for
@@ -9,6 +10,7 @@
 //!   the request cannot have reached the server (the connection was refused).
 //!   A long-poll ([`Client::long_poll`]) asks the server on every attempt for
 //!   the time left then, and never backs off past its own deadline.
+//!   [`Client::once`] makes a copy that never retries (advisory lookups).
 //! * Only 2xx answers are successes. Redirects are not followed (the token
 //!   must not follow them) but reported with their target.
 //! * Responses larger than [`MAX_RESPONSE_BYTES`] are refused.
@@ -21,7 +23,9 @@
 //!   NSS modules to look names up with (the container image).
 //! * Copies of a client share its connections but can have their own
 //!   deadline ([`Client::with_deadline`]) and cancel flag
-//!   ([`Client::with_cancel`]); the MCP server makes one per tool call.
+//!   ([`Client::with_cancel`]); the MCP server makes one per tool call. The
+//!   flag is checked before every attempt and during back-offs and waits: a
+//!   request already sent is not interrupted, it ends by its own timeout.
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -33,12 +37,16 @@ use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use super::error::{CliError, CliResult, Exit};
+use super::input::format_duration;
 
 /// Server URL used when neither `--address` nor `CHIBITEMPO_URL` is set.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:7777";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a long-poll attempt may take beyond the time the server may hold
+/// it: a stalled server costs a wait at most this much past its deadline.
+pub const POLL_GRACE: Duration = Duration::from_secs(5);
 const MAX_ATTEMPTS: u32 = 5;
 const FIRST_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
@@ -107,7 +115,8 @@ pub struct Request {
     pub body: Option<String>,
     pub retry: Retry,
     /// How long the server may legitimately hold the request before
-    /// answering (long-polls); added to the request timeout.
+    /// answering (long-polls); added to the request timeout (for
+    /// [`Client::long_poll`] attempts: [`POLL_GRACE`] instead).
     pub hold: Duration,
 }
 
@@ -207,6 +216,8 @@ pub struct Client {
     deadline: Option<Instant>,
     command_timeout: Option<Duration>,
     cancel: Option<Arc<AtomicBool>>,
+    /// Attempts per request: [`MAX_ATTEMPTS`], 1 for [`Client::once`].
+    max_attempts: u32,
 }
 
 impl std::fmt::Debug for Client {
@@ -252,7 +263,7 @@ impl Client {
             Some(d) => Some(Instant::now().checked_add(d).ok_or_else(|| {
                 CliError::usage(format!(
                     "--command-timeout {}: too large",
-                    humantime::format_duration(d)
+                    format_duration(d)
                 ))
             })?),
             None => None,
@@ -278,6 +289,7 @@ impl Client {
             deadline,
             command_timeout,
             cancel: None,
+            max_attempts: MAX_ATTEMPTS,
         })
     }
 
@@ -302,6 +314,15 @@ impl Client {
     pub fn with_cancel(&self, flag: Arc<AtomicBool>) -> Client {
         Client {
             cancel: Some(flag),
+            ..self.clone()
+        }
+    }
+
+    /// A copy that sends every request once: no retries of transient
+    /// failures (advisory lookups, which are skipped when they fail).
+    pub fn once(&self) -> Client {
+        Client {
+            max_attempts: 1,
             ..self.clone()
         }
     }
@@ -345,6 +366,11 @@ impl Client {
         ))
     }
 
+    /// When `--command-timeout` ends, if one is set.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     /// Time left before `--command-timeout`, if one is set.
     pub fn remaining(&self) -> Option<Duration> {
         self.deadline
@@ -355,7 +381,7 @@ impl Client {
     pub fn deadline_error(&self) -> CliError {
         let t = self
             .command_timeout
-            .map(|d| humantime::format_duration(d).to_string())
+            .map(format_duration)
             .unwrap_or_default();
         CliError::new(
             Exit::Timeout,
@@ -469,14 +495,14 @@ impl Client {
                     (&polled, limit)
                 }
             };
-            let timeout = REQUEST_TIMEOUT + req.hold;
+            let poll = matches!(source, Source::Poll(_));
+            let timeout = attempt_timeout(req.hold, poll);
             let timeout = match self.remaining() {
                 Some(left) if left.is_zero() => return Err(self.deadline_error()),
                 Some(left) => timeout.min(left),
                 None => timeout,
             };
-            let may_retry = attempt < MAX_ATTEMPTS;
-            let poll = matches!(source, Source::Poll(_));
+            let may_retry = attempt < self.max_attempts;
             match self.attempt(req, timeout) {
                 Ok(resp) => {
                     if may_retry
@@ -725,6 +751,18 @@ impl Client {
             );
         }
         CliError::transport("transport_error", format!("{what}: {}", failure.message))
+    }
+}
+
+/// How long one attempt may take: a request 30 s plus the time the server
+/// may hold it; a long-poll attempt ([`Client::long_poll`], whose hold never
+/// passes its deadline) that hold plus [`POLL_GRACE`], so that a stalled
+/// server delays a wait by at most the grace, not by 30 s.
+fn attempt_timeout(hold: Duration, poll: bool) -> Duration {
+    if poll {
+        hold + POLL_GRACE
+    } else {
+        REQUEST_TIMEOUT + hold
     }
 }
 
@@ -1453,5 +1491,64 @@ mod tests {
                 .line
                 .starts_with("POST /v1/runs/wait")
         );
+    }
+
+    /// A server that takes the connection but never answers costs a
+    /// long-poll its hold plus the grace, not 30 s more.
+    #[test]
+    fn stalled_long_polls_end_soon_after_their_deadline() {
+        let hold = Duration::from_secs(1);
+        assert_eq!(attempt_timeout(hold, true), hold + POLL_GRACE);
+        assert_eq!(attempt_timeout(hold, false), REQUEST_TIMEOUT + hold);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming() {
+                held.push(conn); // kept open, never answered
+            }
+        });
+        let c = Client::new(&url, None, None).expect("ok");
+        let body = |hold: Duration| format!(r#"{{"timeout_ms":{}}}"#, hold.as_millis());
+        let started = Instant::now();
+        let until = started + Duration::from_millis(300);
+        let got = c
+            .long_poll("/v1/runs/wait", Some(until), Duration::from_secs(60), &body)
+            .expect("no error");
+        assert!(got.is_none(), "nothing arrived in time");
+        let took = started.elapsed();
+        assert!(
+            took >= POLL_GRACE && took < POLL_GRACE + Duration::from_secs(2),
+            "{took:?}"
+        );
+    }
+
+    /// `once` copies send each request a single time.
+    #[test]
+    fn once_does_not_retry() {
+        let unavailable = answer("503 Service Unavailable", "", "");
+        let ok = answer("200 OK", "", r#"{"items":[]}"#);
+        let (url, seen) = fake_server(vec![unavailable, ok]);
+        let c = Client::new(&url, None, None).expect("ok");
+        let err = c.once().get("/v1/workers").expect_err("503");
+        assert_eq!(err.status, Some(503));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // The original still retries.
+        assert_eq!(
+            c.get("/v1/workers").expect("retried")["items"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn deadline_errors_name_the_timeout_compactly() {
+        for (ms, text) in [(3500, "3500ms"), (90_000, "1m30s"), (2000, "2s")] {
+            let c = Client::new("http://127.0.0.1:1", None, Some(Duration::from_millis(ms)))
+                .expect("ok");
+            assert_eq!(
+                c.deadline_error().message,
+                format!("--command-timeout {text} elapsed")
+            );
+        }
     }
 }

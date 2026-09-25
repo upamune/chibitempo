@@ -160,19 +160,17 @@ const UNITS: [(&str, u64); 5] = [
 ];
 
 /// Parses a duration: whole numbers with the units `ms`, `s`, `m`, `h` and
-/// `d` (lower case), compound allowed, e.g. `500ms`, `30s`, `5m`, `1h30m`,
-/// `2d`; `0` is zero. Anything else is refused rather than guessed: a bare
-/// number (its unit would be a guess), `5M` (months? minutes?), `1.5h`,
-/// `1 hour`.
+/// `d` (lower case), compound allowed with each unit at most once, largest
+/// first, e.g. `500ms`, `30s`, `5m`, `1h30m`, `2d`; `0` is zero. Anything
+/// else is refused rather than guessed: a bare number (its unit would be a
+/// guess), `5M` (months? minutes?), `1.5h`, `1 hour`, `1h1h`, `30m1h`.
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let t = s.trim();
     if t == "0" {
         return Ok(Duration::ZERO);
     }
     if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "{t:?} has no unit; write e.g. {t}s, {t}ms or {t}m (units: ms, s, m, h, d)"
-        ));
+        return Err(no_unit(t));
     }
     let invalid = || {
         format!(
@@ -186,25 +184,63 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
     }
     let mut total: u64 = 0;
     let mut rest = t;
+    // Index in UNITS of the previous unit: the next one must be smaller.
+    let mut previous = UNITS.len();
     while !rest.is_empty() {
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
         let (number, tail) = rest.split_at(digits);
         let letters = tail.bytes().take_while(u8::is_ascii_alphabetic).count();
         let (unit, tail) = tail.split_at(letters);
-        let Some((_, ms)) = UNITS.iter().find(|(u, _)| *u == unit) else {
+        let Some(index) = UNITS.iter().position(|(u, _)| *u == unit) else {
             return Err(invalid());
         };
         if number.is_empty() {
             return Err(invalid());
         }
+        if index >= previous {
+            return Err(format!(
+                "invalid duration {t:?}: give each unit at most once, largest first \
+                 (e.g. 1h30m, 2m30s, 1s500ms)"
+            ));
+        }
+        previous = index;
         let n: u64 = number.parse().map_err(|_| too_large())?;
         total = n
-            .checked_mul(*ms)
+            .checked_mul(UNITS[index].1)
             .and_then(|v| total.checked_add(v))
             .ok_or_else(too_large)?;
         rest = tail;
     }
     Ok(Duration::from_millis(total))
+}
+
+/// The error for a number without a unit.
+fn no_unit(t: &str) -> String {
+    format!("{t:?} has no unit; write e.g. {t}s, {t}ms or {t}m (units: ms, s, m, h, d)")
+}
+
+/// A duration as this module parses it, compactly: whole seconds and more in
+/// the largest units (`1h30m`, `45s`, `2d`), less than a minute with a
+/// fraction of a second in milliseconds (`3500ms`), and otherwise every unit
+/// down to milliseconds (`1m30s500ms`). Sub-millisecond parts are dropped.
+pub fn format_duration(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms == 0 {
+        return "0s".to_owned();
+    }
+    if !ms.is_multiple_of(1000) && ms < 60_000 {
+        return format!("{ms}ms");
+    }
+    let mut left = ms;
+    let mut out = String::new();
+    for (unit, size) in UNITS.iter().rev() {
+        let size = u128::from(*size);
+        if left >= size {
+            out.push_str(&format!("{}{unit}", left / size));
+            left %= size;
+        }
+    }
+    out
 }
 
 /// Parses an RFC 3339 timestamp (any offset; converted to UTC).
@@ -300,6 +336,45 @@ mod tests {
             let err = parse_duration(huge).expect_err("overflow");
             assert!(err.contains("too large"), "{err}");
         }
+    }
+
+    /// Each unit at most once, largest first: `1h1h` is not 2h, `30m1h` is
+    /// not 1h30m (a typo either way).
+    #[test]
+    fn duration_units_are_unique_and_ordered() {
+        for bad in [
+            "1h1h", "30m1h", "1s1s", "5ms1s", "1d2d", "1m1h30m", "1s0ms0s",
+        ] {
+            let err = parse_duration(bad).expect_err(bad);
+            assert!(err.contains("at most once, largest first"), "{bad}: {err}");
+        }
+        assert_eq!(parse_duration("1s500ms"), Ok(Duration::from_millis(1500)));
+        assert_eq!(
+            parse_duration("2d1ms"),
+            Ok(Duration::from_millis(172_800_001))
+        );
+    }
+
+    #[test]
+    fn durations_are_formatted_compactly_and_parse_back() {
+        for (ms, text) in [
+            (0, "0s"),
+            (1, "1ms"),
+            (500, "500ms"),
+            (3500, "3500ms"),
+            (59_999, "59999ms"),
+            (3000, "3s"),
+            (90_000, "1m30s"),
+            (90_500, "1m30s500ms"),
+            (5_400_000, "1h30m"),
+            (172_800_000, "2d"),
+            (93_784_005, "1d2h3m4s5ms"),
+        ] {
+            let d = Duration::from_millis(ms);
+            assert_eq!(format_duration(d), text);
+            assert_eq!(parse_duration(text), Ok(d), "{text}");
+        }
+        assert_eq!(format_duration(Duration::from_micros(1500)), "1ms");
     }
 
     #[test]
