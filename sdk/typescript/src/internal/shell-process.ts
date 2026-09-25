@@ -60,13 +60,34 @@ export interface ShellCommandResult {
   readonly stderrTail: string;
 }
 
+/**
+ * Environment variables of the worker's process that commands do not
+ * inherit: the worker's own credentials. (`CHIBITEMPO_AUTH_TOKEN_FILE` and
+ * `CHIBITEMPO_URL` stay, so that a command can start other runs with a
+ * token the operator chose to share through a file.)
+ */
+export const WITHHELD_ENV: readonly string[] = ['CHIBITEMPO_AUTH_TOKEN'];
+
+/** `process.env` without the {@link WITHHELD_ENV} variables. */
+export function inheritedEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const name of WITHHELD_ENV) {
+    delete env[name];
+  }
+  return env;
+}
+
 /** Options of {@link runShellCommand}. */
 export interface ShellCommandOptions {
   /** A command line run with `/bin/sh -c`, or an argument vector executed directly (no shell). */
   readonly run: string | readonly string[];
   /** Working directory. Default: the current directory of the process. */
   readonly cwd?: string | undefined;
-  /** The complete environment of the command. Default: `process.env`. */
+  /**
+   * The complete environment of the command. Default: `process.env` without
+   * `CHIBITEMPO_AUTH_TOKEN` (the worker's API token is not handed to
+   * commands; pass it here explicitly if a command needs it).
+   */
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   /** Stop the command (like an abort) after this many milliseconds and fail with `timedOut`. */
   readonly timeoutMs?: number | undefined;
@@ -135,7 +156,7 @@ export async function runShellCommand(options: ShellCommandOptions): Promise<She
   try {
     child = spawn(file, args, {
       cwd: options.cwd,
-      env: (options.env ?? process.env) as NodeJS.ProcessEnv,
+      env: (options.env ?? inheritedEnv()) as NodeJS.ProcessEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       // A new session and process group, so the whole tree can be signalled.
       detached: true,

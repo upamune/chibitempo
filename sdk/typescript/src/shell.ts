@@ -42,6 +42,7 @@ import {
 import {
   DEFAULT_KILL_GRACE_MS,
   DEFAULT_TAIL_BYTES,
+  inheritedEnv,
   runShellCommand,
   type ShellCommandFailure,
 } from './internal/shell-process.js';
@@ -162,13 +163,6 @@ export interface ShellWorkflowOptions {
   /** Log every output line of the commands at info level (with the step name). Default `true`. */
   readonly logOutput?: boolean;
 }
-
-/**
- * Environment variables the worker's process has but commands do not get:
- * the worker's own credentials. (`CHIBITEMPO_AUTH_TOKEN_FILE` and
- * `CHIBITEMPO_URL` stay, so a step can start other jobs.)
- */
-const WITHHELD_ENV = ['CHIBITEMPO_AUTH_TOKEN'];
 
 /**
  * Defines a workflow whose steps are shell commands. Each step runs as a
@@ -324,10 +318,7 @@ function commandEnv(
   layers: ReadonlyArray<Readonly<Record<string, string>> | undefined>,
   fixed: Readonly<Record<(typeof RESERVED_ENV)[number], string>>,
 ): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env };
-  for (const name of WITHHELD_ENV) {
-    delete env[name];
-  }
+  const env = inheritedEnv();
   for (const layer of layers) {
     Object.assign(env, layer);
   }

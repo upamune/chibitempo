@@ -548,6 +548,7 @@ await new Worker({ client: new Client(), workflows: [backup] }).run();
 この場合は run を開始できる人がワーカー上で任意のコマンドを実行できるので、信頼できるクライアントだけで使ってください。
 自前のワークフローの中でコマンドを実行したい場合は `runShellCommand({ run, cwd, env, timeoutMs, signal, onOutput })` を
 `ctx.step` の中で呼べます(プロセスグループの停止、出力の末尾の記録、`ShellCommandFailed` は同じです)。
+`env` を省略した場合も、ワーカーの `CHIBITEMPO_AUTH_TOKEN` はコマンドに渡されません(必要なら `env` で明示的に渡してください)。
 
 ## Client API
 

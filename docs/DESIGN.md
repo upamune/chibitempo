@@ -1055,7 +1055,9 @@ handlers.
       unless it has `continueOnError`, then the next step runs. The run
       output is `{ steps: [{ name, ok, exitCode, durationMs, error? }] }`.
       `runShellCommand(options)` (the step body) and
-      `waitForShellCommands(ms)` are exported for use in own workflows.
+      `waitForShellCommands(ms)` are exported for use in own workflows;
+      without an explicit `env`, `runShellCommand` also withholds
+      `CHIBITEMPO_AUTH_TOKEN` from the command.
     * `chibitempo-shell [run] --config <file>` runs a worker for the jobs of
       a JSON file `{ env?, jobs: [...] }`; a job is `{ name, description?,
       queue?, concurrency?, timeout?, retry?, env?, inputEnv?, cwd?,

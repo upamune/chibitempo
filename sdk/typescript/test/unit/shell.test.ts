@@ -126,6 +126,27 @@ describe('runShellCommand', () => {
     expect(lines.sort()).toEqual(['stderr: oops', 'stdout: hello world']);
   });
 
+  it("withholds the worker's API token from the default environment", async () => {
+    const saved = process.env['CHIBITEMPO_AUTH_TOKEN'];
+    process.env['CHIBITEMPO_AUTH_TOKEN'] = 'worker-secret';
+    try {
+      const inherited = await runShellCommand({ run: 'echo "token=$CHIBITEMPO_AUTH_TOKEN path=${PATH:+set}"' });
+      expect(inherited.stdoutTail).toBe('token= path=set\n');
+      // An explicit environment is used as given.
+      const explicit = await runShellCommand({
+        run: 'echo "token=$CHIBITEMPO_AUTH_TOKEN"',
+        env: { CHIBITEMPO_AUTH_TOKEN: 'given' },
+      });
+      expect(explicit.stdoutTail).toBe('token=given\n');
+    } finally {
+      if (saved === undefined) {
+        delete process.env['CHIBITEMPO_AUTH_TOKEN'];
+      } else {
+        process.env['CHIBITEMPO_AUTH_TOKEN'] = saved;
+      }
+    }
+  });
+
   it('runs an argument vector without a shell', async () => {
     const result = await runShellCommand({ run: ['printf', '%s|', 'a b', '$HOME', '*'], cwd: dir });
     expect(result.stdoutTail).toBe('a b|$HOME|*|');
