@@ -512,7 +512,7 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compos
 | | |
 |---|---|
 | ベース | `scratch`(シェル、libc、パッケージマネージャー無し) |
-| サイズ | 圧縮 約 5 MB / 展開 約 16 MB |
+| サイズ | 圧縮 約 4.9 MB / 展開 約 17 MB |
 | メモリ | アイドル時 約 4 MiB |
 | ユーザー | 非 root(UID/GID 65532)。書き込めるのは `/data` だけなので `--read-only` で動く |
 | ヘルスチェック | `HEALTHCHECK`(`chibitempo healthcheck` が `/readyz` を確認) |
