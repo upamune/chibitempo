@@ -328,6 +328,10 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       ...Array.from({ length: 6 }, () => client.start(free)),
     ]);
     await Promise.all(handles.map((h) => h.result({ timeout: '30s' })));
+    // Each run was leased exactly once: none was lost with an abandoned poll
+    // response (it would have waited for its lease to expire and be leased again).
+    const attempts = await Promise.all(handles.map(async (h) => (await h.describe()).attempt));
+    expect(attempts).toEqual(handles.map(() => 1));
     expect(probe.limitedMax).toBe(1);
     expect(probe.allMax).toBeLessThanOrEqual(3);
     expect(probe.allMax).toBeGreaterThan(1);

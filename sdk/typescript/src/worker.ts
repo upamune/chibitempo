@@ -46,6 +46,19 @@ const MAX_TASKS_PER_POLL = 100;
 /** Extra time granted to a poll request on top of its long-poll duration. */
 const POLL_TIMEOUT_MARGIN_MS = 15_000;
 
+/** A poll request in flight and the worker capacity it reserves. */
+interface InflightPoll {
+  /** Aborted only when the worker shuts down. */
+  readonly controller: AbortController;
+  /** Worker slots reserved: the most tasks the poll can return. */
+  readonly maxTasks: number;
+  /**
+   * The workflows asked for. For workflows with a concurrency limit, the
+   * value is the number of their slots reserved by this poll.
+   */
+  readonly workflows: ReadonlyMap<string, number | undefined>;
+}
+
 /**
  * Polls the server for runs of its workflows and executes them.
  *
@@ -77,8 +90,16 @@ export class Worker {
   private readonly forceController = new AbortController();
   /** Aborted to stop the heartbeat loop (after all runs are gone). */
   private readonly heartbeatController = new AbortController();
-  private capacityWaiters: Array<() => void> = [];
-  private currentPoll: { readonly controller: AbortController; readonly eligible: ReadonlySet<string> } | undefined;
+  /** Resolved (and cleared) whenever a run finishes or a poll ends. */
+  private wakeups: Array<() => void> = [];
+  /** Poll requests in flight. */
+  private readonly polls = new Set<InflightPoll>();
+  /** Consecutive polls that failed (no response or an error status). */
+  private pollFailures = 0;
+  /** Consecutive polls answered at once without tasks (a shutting-down server). */
+  private earlyEmptyPolls = 0;
+  /** No poll is started before this time (`Date.now()` ms); set by back-off. */
+  private pollBackoffUntil = 0;
   private stopped: Promise<void> | undefined;
   private removeSignalHandlers: (() => void) | undefined;
 
@@ -211,62 +232,64 @@ export class Worker {
   // Polling
   // ---------------------------------------------------------------------------
 
+  /**
+   * Starts long-polls for free capacity until the worker is stopped.
+   *
+   * A poll in flight is never aborted to change what it asks for: the server
+   * may already have leased runs to it, and a response lost that way would
+   * leave those runs stuck until their leases expire. Instead, when a
+   * workflow becomes eligible that no poll in flight asks for (a per-workflow
+   * concurrency slot freed up), another poll is started for the capacity the
+   * polls in flight have not reserved. Polls are only aborted on shutdown.
+   */
   private async pollLoop(): Promise<void> {
     const stop = this.stopController.signal;
-    let failures = 0;
-    let earlyEmpty = 0;
     while (!stop.aborted) {
-      const request = this.pollRequest();
-      if (!request) {
-        await this.waitForCapacity();
-        continue;
+      const request = this.nextPollRequest();
+      if (request === undefined) {
+        await this.waitForWakeup(this.pollBackoffUntil - Date.now(), stop);
+      } else {
+        this.startPoll(request);
       }
-      const controller = new AbortController();
-      this.currentPoll = { controller, eligible: new Set(request.workflows.map((w) => w.name)) };
-      const onStop = (): void => controller.abort(stop.reason);
-      stop.addEventListener('abort', onStop, { once: true });
-      try {
-        const startedAt = Date.now();
-        const response = await this.transport.call((signal) => this.client.api.pollTasks({ body: request, signal }), {
-          signal: controller.signal,
-          timeoutMs: this.pollWaitMs + POLL_TIMEOUT_MARGIN_MS,
-        });
-        failures = 0;
-        for (const task of response.tasks) {
-          this.startExecution(task);
-        }
-        // A shutting-down server answers long-polls immediately with no
-        // tasks; back off instead of spinning.
-        if (response.tasks.length === 0 && Date.now() - startedAt < this.pollWaitMs / 2) {
-          earlyEmpty++;
-          await sleep(backoffMs(TRANSIENT_BACKOFF, earlyEmpty), stop).catch(() => {});
-        } else {
-          earlyEmpty = 0;
-        }
-      } catch (err) {
-        if (controller.signal.aborted) {
-          // Stopped, or re-polling because capacity changed.
-          continue;
-        }
-        failures++;
-        const delay = backoffMs(TRANSIENT_BACKOFF, failures);
-        if (isTransient(err)) {
-          const log = failures === 1 || failures % 10 === 0 ? this.logger.warn : this.logger.debug;
-          log.call(this.logger, 'poll failed, retrying', { error: err, failures, retry_in_ms: delay });
-        } else {
-          this.logger.error('poll rejected by the server, retrying', { error: err, failures, retry_in_ms: delay });
-        }
-        await sleep(delay, stop).catch(() => {});
-      } finally {
-        stop.removeEventListener('abort', onStop);
-        this.currentPoll = undefined;
-      }
+    }
+    for (const poll of this.polls) {
+      poll.controller.abort(stop.reason);
+    }
+    while (this.polls.size > 0) {
+      await this.waitForWakeup(0);
     }
   }
 
-  /** Builds the next poll request from the free slots, or `undefined` if there are none. */
+  /**
+   * The poll to start now, or `undefined` if none should start: the worker
+   * is backing off, has no unreserved capacity, or the polls in flight
+   * already ask for every eligible workflow.
+   */
+  private nextPollRequest(): PollRequest | undefined {
+    if (Date.now() < this.pollBackoffUntil) {
+      return undefined;
+    }
+    const request = this.pollRequest();
+    if (request === undefined) {
+      return undefined;
+    }
+    const requested = (name: string): boolean => [...this.polls].some((poll) => poll.workflows.has(name));
+    if (this.polls.size > 0 && request.workflows.every((w) => requested(w.name))) {
+      return undefined;
+    }
+    return request;
+  }
+
+  /**
+   * Builds a poll request for the capacity that neither executing runs nor
+   * polls in flight use, or returns `undefined` if there is none.
+   */
   private pollRequest(): PollRequest | undefined {
-    const free = this.concurrency - this.executions.size;
+    let reserved = 0;
+    for (const poll of this.polls) {
+      reserved += poll.maxTasks;
+    }
+    const free = this.concurrency - this.executions.size - reserved;
     if (free <= 0) {
       return undefined;
     }
@@ -276,7 +299,7 @@ export class Worker {
         workflows.push({ name: workflow.name });
         continue;
       }
-      const available = workflow.concurrency - this.activeRunsOf(workflow.name);
+      const available = workflow.concurrency - this.activeRunsOf(workflow.name) - this.reservedSlotsOf(workflow.name);
       if (available > 0) {
         workflows.push({ name: workflow.name, max_tasks: Math.min(available, MAX_TASKS_PER_POLL) });
       }
@@ -304,40 +327,112 @@ export class Worker {
     return n;
   }
 
-  /** Resolves when a run finishes or the worker stops. */
-  private waitForCapacity(): Promise<void> {
-    const stop = this.stopController.signal;
-    if (stop.aborted) {
-      return Promise.resolve();
+  /** Slots of a concurrency-limited workflow reserved by polls in flight. */
+  private reservedSlotsOf(workflow: string): number {
+    let n = 0;
+    for (const poll of this.polls) {
+      n += poll.workflows.get(workflow) ?? 0;
     }
-    return new Promise((resolve) => {
-      const done = (): void => {
-        stop.removeEventListener('abort', done);
-        resolve();
-      };
-      stop.addEventListener('abort', done, { once: true });
-      this.capacityWaiters.push(done);
+    return n;
+  }
+
+  /** Sends `request` in the background; its capacity stays reserved until it ends. */
+  private startPoll(request: PollRequest): void {
+    const maxTasks = request.max_tasks ?? 1;
+    const poll: InflightPoll = {
+      controller: new AbortController(),
+      maxTasks,
+      workflows: new Map(
+        request.workflows.map((w) => [
+          w.name,
+          typeof w.max_tasks === 'number' ? Math.min(w.max_tasks, maxTasks) : undefined,
+        ]),
+      ),
+    };
+    this.polls.add(poll);
+    void this.poll(request, poll.controller.signal).finally(() => {
+      this.polls.delete(poll);
+      this.wake();
     });
   }
 
+  /** Performs one poll: starts the returned runs, or schedules a back-off. Never rejects. */
+  private async poll(request: PollRequest, signal: AbortSignal): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      const response = await this.transport.call((s) => this.client.api.pollTasks({ body: request, signal: s }), {
+        signal,
+        timeoutMs: this.pollWaitMs + POLL_TIMEOUT_MARGIN_MS,
+      });
+      this.pollFailures = 0;
+      // Started even while shutting down: the drain releases them properly.
+      for (const task of response.tasks) {
+        this.startExecution(task);
+      }
+      // A shutting-down server answers long-polls immediately with no
+      // tasks; back off instead of spinning.
+      if (response.tasks.length === 0 && Date.now() - startedAt < this.pollWaitMs / 2) {
+        this.earlyEmptyPolls++;
+        this.backOff(backoffMs(TRANSIENT_BACKOFF, this.earlyEmptyPolls));
+      } else {
+        this.earlyEmptyPolls = 0;
+      }
+    } catch (err) {
+      if (signal.aborted) {
+        return;
+      }
+      this.pollFailures++;
+      const delay = backoffMs(TRANSIENT_BACKOFF, this.pollFailures);
+      if (isTransient(err)) {
+        const failures = this.pollFailures;
+        const log = failures === 1 || failures % 10 === 0 ? this.logger.warn : this.logger.debug;
+        log.call(this.logger, 'poll failed, retrying', { error: err, failures, retry_in_ms: delay });
+      } else {
+        this.logger.error('poll rejected by the server, retrying', {
+          error: err,
+          failures: this.pollFailures,
+          retry_in_ms: delay,
+        });
+      }
+      this.backOff(delay);
+    }
+  }
+
+  /** Delays the next poll by at least `ms`. */
+  private backOff(ms: number): void {
+    this.pollBackoffUntil = Math.max(this.pollBackoffUntil, Date.now() + ms);
+  }
+
   /**
-   * Called whenever a run finishes: wakes a poll loop waiting for capacity and
-   * restarts an in-flight long-poll if a workflow that was excluded from it
-   * (per-workflow concurrency) became eligible again.
+   * Resolves on the next {@link wake} (a run finished or a poll ended), when
+   * `signal` is aborted, or after `timeoutMs` if it is positive.
    */
-  private onCapacityChanged(): void {
-    const waiters = this.capacityWaiters;
-    this.capacityWaiters = [];
+  private waitForWakeup(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve();
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      if (timeoutMs > 0) {
+        timer = setTimeout(done, timeoutMs);
+      }
+      signal?.addEventListener('abort', done, { once: true });
+      this.wakeups.push(done);
+    });
+  }
+
+  /** Wakes everything waiting in {@link waitForWakeup}. */
+  private wake(): void {
+    const waiters = this.wakeups;
+    this.wakeups = [];
     for (const wake of waiters) {
       wake();
-    }
-    const poll = this.currentPoll;
-    if (!poll || this.stopController.signal.aborted) {
-      return;
-    }
-    const next = this.pollRequest();
-    if (next?.workflows.some((w) => !poll.eligible.has(w.name))) {
-      poll.controller.abort();
     }
   }
 
@@ -375,7 +470,7 @@ export class Worker {
       if (this.executions.get(runId) === execution) {
         this.executions.delete(runId);
       }
-      this.onCapacityChanged();
+      this.wake();
     });
   }
 
@@ -439,7 +534,7 @@ export class Worker {
       const grace = sleep(this.shutdownGraceMs, wait.signal).catch(() => {});
       try {
         while (this.executions.size > 0 && !wait.signal.aborted) {
-          const finished = new Promise<void>((resolve) => this.capacityWaiters.push(resolve));
+          const finished = new Promise<void>((resolve) => this.wakeups.push(resolve));
           if ((await Promise.race([finished.then(() => false), grace.then(() => true)])) === true) {
             break;
           }

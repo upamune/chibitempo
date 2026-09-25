@@ -110,6 +110,15 @@ export class FakeServer {
   readonly calls: FakeCall[] = [];
   /** Worker ids seen by poll / heartbeat. */
   readonly workers = new Set<string>();
+  /** Paths of requests the client aborted before receiving the response. */
+  readonly abortedRequests: string[] = [];
+  /**
+   * Time a response spends "on the wire" after the server produced it. A
+   * request aborted during that time loses its response while the server
+   * keeps its effects, exactly like a real server (e.g. claimed runs stay
+   * leased until the lease expires).
+   */
+  responseLatencyMs = 0;
   private readonly faults: Array<{ op: string; fault: Fault; remaining: number }> = [];
   private readonly listeners = new Set<() => void>();
   private seq = 0;
@@ -125,7 +134,10 @@ export class FakeServer {
     }
     // Like a real fetch: reject as soon as the request is aborted.
     return new Promise<Response>((resolve, reject) => {
-      const onAbort = (): void => reject(signal.reason);
+      const onAbort = (): void => {
+        this.abortedRequests.push(new URL(request.url).pathname);
+        reject(signal.reason);
+      };
       signal.addEventListener('abort', onAbort, { once: true });
       this.handle(request)
         .then(resolve, reject)
@@ -258,6 +270,9 @@ export class FakeServer {
     this.reap();
     try {
       const result = await route.handler(body ?? {}, url.searchParams, request.signal);
+      if (this.responseLatencyMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.responseLatencyMs));
+      }
       if (fault === 'network-after') {
         throw new TypeError('fetch failed', { cause: new Error('socket hang up') });
       }

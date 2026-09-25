@@ -293,6 +293,8 @@ await worker.run();
 
 - ポーリングは空きスロット数だけタスクを要求します。`defineWorkflow({ concurrency })` を指定すると
   ワークフロー単位の同時実行数も制限されます(1 台のマシン上のワーカー 1 つあたり)。
+  ロングポーリング中に制限の空いたワークフローがあれば、実行中のポーリングを中断せずに
+  追加のポーリングを送ります(サーバーが既にリースした run を取りこぼさないため)。
 - 実行中のすべての run のリースを 1 本の heartbeat でまとめて延長します。リースを失った run は abort されます。
 - **graceful shutdown**: `SIGINT` / `SIGTERM`(または `worker.shutdown()`)でポーリングを止め、
   実行中の run を最大 `shutdownGraceMs` 待ちます。残った run は `AbortSignal`(理由 `WorkerShutdownError`)で中断され、

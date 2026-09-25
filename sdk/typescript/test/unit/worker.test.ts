@@ -93,8 +93,36 @@ describe('concurrency', () => {
     const second = await h.client.start(one);
     const started = Date.now();
     await Promise.all([first.result(), second.result()]);
-    // Without restarting the poll the second run would wait for the 30 s long-poll.
+    // Without an extra poll the second run would wait for the 30 s long-poll.
     expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('never abandons a poll response when a limited workflow frees up', async () => {
+    // Claimed runs whose response is lost stay leased until the lease expires:
+    // with a 60 s lease, any abandoned poll response stalls a run past the timeout below.
+    h.server.responseLatencyMs = 5;
+    const limited = concurrencyProbe();
+    const all = concurrencyProbe();
+    const serial = defineWorkflow({
+      name: 'serial',
+      concurrency: 1,
+      run: (ctx) => ctx.step('w', () => Promise.all([limited.work(15), all.work(15)])),
+    });
+    const free = defineWorkflow({ name: 'free', run: (ctx) => ctx.step('w', () => all.work(15)) });
+    h.startWorker([serial, free], { concurrency: 3, leaseMs: 60_000, pollWaitMs: 30_000 });
+    for (let round = 0; round < 5; round++) {
+      const handles = await Promise.all([
+        ...Array.from({ length: 4 }, () => h.client.start(serial)),
+        ...Array.from({ length: 6 }, () => h.client.start(free)),
+      ]);
+      await Promise.all(handles.map((x) => x.result({ timeout: '3s' })));
+    }
+    expect(limited.max).toBe(1);
+    expect(all.max).toBeLessThanOrEqual(3);
+    expect(h.server.abortedRequests.filter((path) => path.endsWith('/worker/poll'))).toEqual([]);
+    for (const run of h.server.runs.values()) {
+      expect(run.attempt).toBe(1);
+    }
   });
 });
 
