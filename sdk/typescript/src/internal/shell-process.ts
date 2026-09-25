@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { ChibitempoError } from '../errors.js';
+import { setLongTimeout } from './async.js';
 
 /** Default number of bytes of stdout / stderr kept for the step output (each). */
 export const DEFAULT_TAIL_BYTES = 4096;
@@ -158,7 +159,7 @@ export async function runShellCommand(options: ShellCommandOptions): Promise<She
 
   const pid = child.pid;
   let stopReason: 'abort' | 'timeout' | undefined;
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let cancelKill: (() => void) | undefined;
   let exited = false;
   const signalGroup = (sig: NodeJS.Signals): void => {
     if (pid === undefined) {
@@ -176,12 +177,12 @@ export async function runShellCommand(options: ShellCommandOptions): Promise<She
     }
     stopReason = reason;
     signalGroup('SIGTERM');
-    killTimer = setTimeout(() => signalGroup('SIGKILL'), killGraceMs);
+    cancelKill = setLongTimeout(() => signalGroup('SIGKILL'), killGraceMs);
   };
   const onAbort = (): void => stop('abort');
   signal?.addEventListener('abort', onAbort, { once: true });
-  const timeoutTimer =
-    options.timeoutMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.timeoutMs);
+  const cancelTimeout =
+    options.timeoutMs === undefined ? undefined : setLongTimeout(() => stop('timeout'), options.timeoutMs);
 
   let tracked = pid === undefined ? undefined : track(pid);
   const untrack = (): void => {
@@ -230,8 +231,8 @@ export async function runShellCommand(options: ShellCommandOptions): Promise<She
     exited = true;
     untrack();
     signal?.removeEventListener('abort', onAbort);
-    clearTimeout(timeoutTimer);
-    clearTimeout(killTimer);
+    cancelTimeout?.();
+    cancelKill?.();
   }
 }
 

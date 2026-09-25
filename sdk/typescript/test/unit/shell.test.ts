@@ -222,6 +222,11 @@ describe('runShellCommand', () => {
     await waitUntil(() => !alive(pidFrom(pidFile)), 'the background process to be killed');
   });
 
+  it('supports timeouts longer than the maximum timer delay', async () => {
+    const result = await runShellCommand({ run: 'sleep 0.1; echo ok', timeoutMs: 30 * 86_400_000 });
+    expect(result.stdoutTail).toBe('ok\n');
+  });
+
   it('kills what the command left running in its process group when it exits', async () => {
     const pidFile = join(dir, 'pid');
     await runShellCommand({ run: `sleep 30 > /dev/null 2>&1 & echo $! > "${pidFile}"` });
