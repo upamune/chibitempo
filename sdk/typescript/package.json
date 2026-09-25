@@ -47,6 +47,7 @@
     "test": "vitest run",
     "test:e2e": "npm run build && vitest run -c vitest.e2e.config.ts",
     "generate": "openapi-ts",
+    "generate:check": "openapi-ts && git diff --exit-code -- src/gen",
     "check": "npm run typecheck && npm run lint && npm run test",
     "prepack": "npm run build"
   },

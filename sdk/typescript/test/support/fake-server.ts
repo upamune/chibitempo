@@ -406,9 +406,15 @@ export class FakeServer {
   private opListRuns(query: URLSearchParams): { status: number; body: unknown } {
     const limit = Number(query.get('limit') ?? 50);
     const cursor = query.get('cursor');
+    const filters: Array<[string, (r: FakeRun) => unknown]> = [
+      ['status', (r) => r.status],
+      ['workflow', (r) => r.workflow],
+      ['queue', (r) => r.queue],
+      ['schedule_id', (r) => r.schedule_id],
+      ['parent_run_id', (r) => r.parent_run_id],
+    ];
     const items = [...this.runs.values()]
-      .filter((r) => (query.get('status') ? r.status === query.get('status') : true))
-      .filter((r) => (query.get('workflow') ? r.workflow === query.get('workflow') : true))
+      .filter((r) => filters.every(([name, field]) => query.get(name) === null || field(r) === query.get(name)))
       .sort((x, y) => (x.id < y.id ? 1 : -1))
       .filter((r) => (cursor ? r.id < cursor : true));
     const page = items.slice(0, limit);

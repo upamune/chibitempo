@@ -83,6 +83,8 @@ class Stopped extends Error {
 const STEP_KEY_MAX = 512;
 /** Delay before a run is offered again after the execution was abandoned. */
 const ABANDON_RELEASE_DELAY_MS = 5_000;
+/** Message length used when a run's full error details were rejected by the server. */
+const MINIMAL_MESSAGE_CHARS = 1_000;
 /** Timeout of the best-effort `releaseRun` call on shutdown / abandonment. */
 const RELEASE_TIMEOUT_MS = 5_000;
 /**
@@ -558,7 +560,7 @@ export class Execution {
     const info: ErrorInfo = serializeError(error);
     const retryable =
       !forceNonRetryable &&
-      !(error instanceof NonRetryableError) &&
+      !(error instanceof NonRetryableError || info.name === 'NonRetryableError') &&
       !(error instanceof SerializationError) &&
       !policy.nonRetryableErrors.has(info.name) &&
       attempt < policy.maxAttempts;
@@ -800,14 +802,24 @@ export class Execution {
   }
 
   private async failRun(info: ErrorInfo): Promise<void> {
-    try {
-      await this.leaseCall('failRun', undefined, (signal) =>
+    const send = (error: ErrorInfo) =>
+      this.leaseCall('failRun', undefined, (signal) =>
         this.transport.api.failRun({
           path: { run_id: this.runId },
-          body: { lease_id: this.leaseId, error: info },
+          body: { lease_id: this.leaseId, error },
           signal,
         }),
       );
+    try {
+      try {
+        await send(info);
+      } catch (err) {
+        // The error details were rejected (e.g. too large): report the bare error.
+        if (!(err instanceof ApiError && (err.status === 400 || err.status === 413))) {
+          throw err;
+        }
+        await send({ name: info.name, message: info.message.slice(0, MINIMAL_MESSAGE_CHARS) });
+      }
       this.log.info('run failed', { error_name: info.name, error_message: info.message });
       this.finish('failed');
     } catch (err) {
