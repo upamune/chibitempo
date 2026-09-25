@@ -231,13 +231,14 @@ async fn shutdown_signal() {
 
 /// Writes a consistent snapshot of `db` to `dest` using `VACUUM INTO`.
 /// Safe to run while the server is running (WAL readers never block writers).
+///
+/// The copy holds every payload of the database, so it is created
+/// readable by its owner only (whatever the umask), and never through an
+/// existing file or symbolic link.
 pub fn backup(db: &Path, dest: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     anyhow::ensure!(db.exists(), "database {} does not exist", db.display());
-    anyhow::ensure!(
-        !dest.exists(),
-        "destination {} already exists",
-        dest.display()
-    );
     let conn = rusqlite::Connection::open_with_flags(
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -246,10 +247,49 @@ pub fn backup(db: &Path, dest: &Path) -> anyhow::Result<()> {
     let dest_str = dest
         .to_str()
         .context("destination path must be valid UTF-8")?;
-    conn.execute("VACUUM INTO ?1", [dest_str])
-        .with_context(|| format!("writing backup to {}", dest.display()))?;
+    // `VACUUM INTO` accepts an existing empty file and keeps its mode.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                anyhow::anyhow!("destination {} already exists", dest.display())
+            }
+            _ => anyhow::Error::new(e).context(format!("creating {}", dest.display())),
+        })?;
+    if let Err(e) = conn.execute("VACUUM INTO ?1", [dest_str]) {
+        let _ = std::fs::remove_file(dest);
+        return Err(anyhow::Error::new(e).context(format!("writing backup to {}", dest.display())));
+    }
     Ok(())
 }
+
+/// `path` with `suffix` appended to its file name.
+fn with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+/// Whether anything (a symbolic link included) exists at `path`.
+fn occupied(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Removes the file or symbolic link at `path`, if any (never what a link
+/// points to).
+fn remove_if_present(path: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("removing {}", path.display()))),
+    }
+}
+
+/// How long `restore` waits for other connections before giving up.
+const RESTORE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Replaces `db` with the backup file `backup` (see `chibitempo restore`).
 /// Returns where the previous database was kept, if there was one.
@@ -259,8 +299,21 @@ pub fn backup(db: &Path, dest: &Path) -> anyhow::Result<()> {
 /// restored file on the next open, corrupting it; and a file copied in by
 /// root is not writable by the (dynamic or container) user the server runs
 /// as.
+///
+/// Restore typically runs as root in a directory the service user can
+/// write to, so it never follows a symbolic link there: `db` must not be
+/// one, the temporary copy is created exclusively (`O_EXCL`), and owner and
+/// mode are set on the open file.
 pub fn restore(backup: &Path, db: &Path) -> anyhow::Result<Option<std::path::PathBuf>> {
-    use std::os::unix::fs::MetadataExt as _;
+    restore_with(backup, db, RESTORE_BUSY_TIMEOUT)
+}
+
+fn restore_with(
+    backup: &Path,
+    db: &Path,
+    busy_timeout: Duration,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
     // 1. The backup must be a complete, known database.
     {
@@ -285,68 +338,127 @@ pub fn restore(backup: &Path, db: &Path) -> anyhow::Result<Option<std::path::Pat
         );
     }
 
-    // 2. No server may be using the database; hold its lock until done.
-    let existing = std::fs::metadata(db).ok();
-    let _lock = crate::db::lock_database(db)
-        .with_context(|| "stop the server before restoring".to_owned())?;
+    // 2. No server may be using the database; hold its lock until done. The
+    //    database is opened without following a symbolic link.
+    let existing = match std::fs::symlink_metadata(db) {
+        Ok(m) if m.file_type().is_symlink() => anyhow::bail!(
+            "{} is a symbolic link; pass the path of the database file itself",
+            db.display()
+        ),
+        Ok(m) => {
+            anyhow::ensure!(m.is_file(), "{} is not a regular file", db.display());
+            Some(m)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("inspecting {}", db.display()))),
+    };
     let dir = db
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(existing.is_none())
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(db)
+        .with_context(|| format!("opening {}", db.display()))?;
+    let _lock = crate::db::lock_file(lock_file, db)
+        .with_context(|| "stop the server before restoring".to_owned())?;
 
-    // 3. Copy to a temporary file next to the database, durable before use.
-    let mut tmp_name = db.as_os_str().to_owned();
-    tmp_name.push(".restore-tmp");
-    let tmp = std::path::PathBuf::from(tmp_name);
-    std::fs::copy(backup, &tmp).with_context(|| format!("copying to {}", tmp.display()))?;
-    let (uid, gid, mode) = match &existing {
-        Some(m) if m.len() > 0 => (m.uid(), m.gid(), m.mode() & 0o7777),
-        _ => {
-            let d = std::fs::metadata(dir)?;
-            (d.uid(), d.gid(), 0o600)
+    let keep = existing.as_ref().is_some_and(|m| m.len() > 0);
+    let kept = with_suffix(db, ".pre-restore");
+    let kept_wal = with_suffix(db, ".pre-restore-wal");
+    let wal = with_suffix(db, "-wal");
+    if keep {
+        // Never replace an earlier kept copy: after a mistaken restore it
+        // is the only copy of the original data.
+        for path in [&kept, &kept_wal, &with_suffix(db, ".pre-restore-shm")] {
+            anyhow::ensure!(
+                !occupied(path),
+                "{} already exists (kept by an earlier restore); move it away first",
+                path.display()
+            );
         }
-    };
-    let copied = std::fs::metadata(&tmp)?;
-    if (copied.uid(), copied.gid()) != (uid, gid) {
-        std::os::unix::fs::chown(&tmp, Some(uid), Some(gid)).with_context(|| {
-            format!(
-                "giving {} to uid {uid} / gid {gid} (the owner of the database; run as root)",
-                tmp.display()
-            )
-        })?;
-    }
-    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(mode))?;
-    std::fs::File::open(&tmp)?.sync_all()?;
 
-    // 4. Keep the old database (after folding in its WAL, so the kept copy is
-    //    complete), drop stale WAL / shared-memory files, swap in the copy.
-    let mut kept = None;
-    if existing.as_ref().is_some_and(|m| m.len() > 0) {
-        let conn = rusqlite::Connection::open(db)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        // Best effort: a damaged database cannot be checkpointed.
-        if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
-            warn!(error = %e, "could not checkpoint the database being replaced");
-        }
-        drop(conn);
-        let mut name = db.as_os_str().to_owned();
-        name.push(".pre-restore");
-        let dest = std::path::PathBuf::from(name);
-        std::fs::rename(db, &dest)?;
-        kept = Some(dest);
-    }
-    for suffix in ["-wal", "-shm"] {
-        let mut name = db.as_os_str().to_owned();
-        name.push(suffix);
-        match std::fs::remove_file(std::path::PathBuf::from(name)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        // 3. Fold the WAL into the database so the kept copy is complete. A
+        //    connection of another process (a `sqlite3` shell, a running
+        //    `chibitempo backup`) blocks that; it could also still write.
+        let conn = rusqlite::Connection::open_with_flags(
+            db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(busy_timeout)?;
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        }) {
+            Ok(0) => {}
+            Ok(_) => anyhow::bail!(
+                "{} is open in another process (a sqlite3 shell or a running backup?); \
+                 close it and retry",
+                db.display()
+            ),
+            // A damaged database cannot be checkpointed; its WAL is kept
+            // next to it below.
+            Err(e) => warn!(error = %e, "could not checkpoint the database being replaced"),
         }
     }
+
+    // 4. Copy the backup to a new temporary file next to the database,
+    //    durable before use.
+    let tmp = with_suffix(db, ".restore-tmp");
+    remove_if_present(&tmp)?; // left by an interrupted restore
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    let copied = (|| -> anyhow::Result<()> {
+        std::io::copy(&mut std::fs::File::open(backup)?, &mut out)?;
+        let (uid, gid, mode) = match &existing {
+            Some(m) if m.len() > 0 => (m.uid(), m.gid(), m.mode() & 0o7777),
+            _ => {
+                let d = std::fs::metadata(dir)?;
+                (d.uid(), d.gid(), 0o600)
+            }
+        };
+        let created = out.metadata()?;
+        if (created.uid(), created.gid()) != (uid, gid) {
+            std::os::unix::fs::fchown(&out, Some(uid), Some(gid)).with_context(|| {
+                format!(
+                    "giving {} to uid {uid} / gid {gid} (the owner of the database; run as root)",
+                    tmp.display()
+                )
+            })?;
+        }
+        out.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        out.sync_all()?;
+        Ok(())
+    })();
+    drop(out);
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.context(format!("copying {} to {}", backup.display(), tmp.display())));
+    }
+
+    // 5. Keep the old database (with what is left of its WAL, under the name
+    //    SQLite looks for), drop stale WAL / shared-memory files, swap in the
+    //    copy.
+    if keep {
+        std::fs::rename(db, &kept)?;
+        if std::fs::symlink_metadata(&wal).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            std::fs::rename(&wal, &kept_wal)?;
+        }
+    }
+    remove_if_present(&wal)?;
+    remove_if_present(&with_suffix(db, "-shm"))?;
     std::fs::rename(&tmp, db)?;
     std::fs::File::open(dir)?.sync_all()?;
-    Ok(kept)
+    Ok(keep.then_some(kept))
 }
 
 /// Performs `GET /readyz` against a running server with a tiny blocking
@@ -438,6 +550,131 @@ mod tests {
         );
         assert_eq!(soft, limit.rlim_cur);
         assert_eq!(limit.rlim_cur, limit.rlim_max);
+    }
+
+    /// A small database that passes restore's checks, holding `rows` rows.
+    fn database(path: &Path, rows: i64) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; \
+             PRAGMA user_version = 1; CREATE TABLE t (n INTEGER);",
+        )
+        .expect("schema");
+        for n in 0..rows {
+            conn.execute("INSERT INTO t VALUES (?1)", [n])
+                .expect("insert");
+        }
+        conn
+    }
+
+    fn rows(path: &Path) -> i64 {
+        rusqlite::Connection::open(path)
+            .expect("open")
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .expect("count")
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn restore_never_follows_a_planted_temporary_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (db, bk) = (dir.path().join("live.db"), dir.path().join("bk.db"));
+        drop(database(&db, 3));
+        drop(database(&bk, 1));
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"precious").expect("write");
+        std::os::unix::fs::symlink(&victim, dir.path().join("live.db.restore-tmp"))
+            .expect("symlink");
+
+        restore(&bk, &db).expect("restore");
+        assert_eq!(std::fs::read(&victim).expect("read"), b"precious");
+        assert!(!std::fs::symlink_metadata(&db).expect("db").is_symlink());
+        assert_eq!(rows(&db), 1);
+        assert_eq!(rows(&dir.path().join("live.db.pre-restore")), 3);
+    }
+
+    #[test]
+    fn restore_refuses_a_symlinked_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (db, bk) = (dir.path().join("live.db"), dir.path().join("bk.db"));
+        let real = dir.path().join("real.db");
+        drop(database(&real, 3));
+        drop(database(&bk, 1));
+        std::os::unix::fs::symlink(&real, &db).expect("symlink");
+        let err = restore(&bk, &db).expect_err("refused");
+        assert!(err.to_string().contains("symbolic link"), "{err:#}");
+        assert_eq!(rows(&real), 3);
+    }
+
+    #[test]
+    fn a_second_restore_never_replaces_the_kept_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("live.db");
+        let (a, b) = (dir.path().join("a.db"), dir.path().join("b.db"));
+        drop(database(&db, 3));
+        drop(database(&a, 1));
+        drop(database(&b, 2));
+        let kept = restore(&a, &db).expect("restore a").expect("kept");
+        let err = restore(&b, &db).expect_err("refused");
+        assert!(err.to_string().contains("move it away"), "{err:#}");
+        assert_eq!(rows(&kept), 3, "the original data");
+        assert_eq!(rows(&db), 1);
+        std::fs::remove_file(&kept).expect("move away");
+        restore(&b, &db).expect("restore b");
+        assert_eq!(rows(&db), 2);
+    }
+
+    #[test]
+    fn restore_refuses_while_another_connection_blocks_the_checkpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (db, bk) = (dir.path().join("live.db"), dir.path().join("bk.db"));
+        drop(database(&bk, 1));
+        let writer = database(&db, 3);
+        let reader = rusqlite::Connection::open(&db).expect("open");
+        reader.execute_batch("BEGIN").expect("begin");
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .expect("read");
+        writer
+            .execute("INSERT INTO t VALUES (99)", [])
+            .expect("insert");
+
+        let err = restore_with(&bk, &db, Duration::from_millis(50)).expect_err("refused");
+        assert!(err.to_string().contains("another process"), "{err:#}");
+        assert!(with_suffix(&db, "-wal").exists(), "the WAL is untouched");
+        assert!(!with_suffix(&db, ".pre-restore").exists());
+        drop(reader);
+        drop(writer);
+        assert_eq!(rows(&db), 4);
+        restore(&bk, &db).expect("restore once closed");
+        assert_eq!(rows(&with_suffix(&db, ".pre-restore")), 4, "complete copy");
+    }
+
+    #[test]
+    fn backups_are_private_and_never_written_through_a_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("live.db");
+        drop(database(&db, 3));
+        let dest = dir.path().join("bk.db");
+        backup(&db, &dest).expect("backup");
+        assert_eq!(mode(&dest), 0o600);
+        assert_eq!(rows(&dest), 3);
+
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"").expect("write");
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+        let err = backup(&db, &link).expect_err("refused");
+        assert!(err.to_string().contains("already exists"), "{err:#}");
+        assert_eq!(std::fs::read(&victim).expect("read"), b"");
     }
 
     #[test]

@@ -8,7 +8,8 @@
 # bearer token, put it in /etc/chibitempo/auth-token (mode 0600, root) and
 # uncomment the two credential lines below.
 #
-# Backup while running:  sudo chibitempo backup --db /var/lib/chibitempo/chibitempo.db /root/chibitempo-backup.db
+# Backup while running (the copy is created with mode 0600):
+#   sudo chibitempo backup --db /var/lib/chibitempo/chibitempo.db /root/chibitempo-backup.db
 # Restore (never copy a backup over the file by hand: a -wal file left by a
 # crash would be replayed onto it):
 #   sudo systemctl stop chibitempo
@@ -26,8 +27,9 @@ ExecStart=/usr/local/bin/chibitempo serve
 Environment=CHIBITEMPO_DB=/var/lib/chibitempo/chibitempo.db
 Environment=CHIBITEMPO_LISTEN=127.0.0.1:7777
 Environment=CHIBITEMPO_LOG_FORMAT=json
-# glibc builds only (the release binaries use musl): keep few malloc arenas so
-# memory freed after a large request is reused instead of staying resident.
+# Keep few malloc arenas so memory freed after a large request is reused
+# instead of staying resident. This applies to every official build: the
+# release binaries (`make static`, the image) are statically linked glibc.
 Environment=MALLOC_ARENA_MAX=2
 #LoadCredential=auth-token:/etc/chibitempo/auth-token
 #Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token

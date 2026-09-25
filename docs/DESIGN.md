@@ -708,15 +708,26 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
   (independent of SQLite's own POSIX locks, released by `shutdown()` or when
   the process dies). A second server on the same file refuses to start.
 * `chibitempo backup --db <db> <dest>` writes a consistent snapshot with
-  `VACUUM INTO`; safe while the server runs.
+  `VACUUM INTO`; safe while the server runs. The destination is created
+  first with mode `0600` and `O_EXCL` (the copy holds every payload; an
+  existing file or symbolic link is refused, whatever the umask).
 * `chibitempo restore --db <db> <backup>` (server stopped): checks the backup
-  (`integrity_check`, known schema version), takes the database lock (refuses
-  while a server holds it), copies the backup next to the database with the
-  owner and mode of the file it replaces, checkpoints the old database and
-  keeps it as `<db>.pre-restore`, deletes `<db>-wal` / `<db>-shm`, and renames
-  the copy into place. Copying a backup over the file by hand is unsafe: a
-  `-wal` left by a crash is replayed onto the restored file and corrupts it,
-  and a root-owned copy is not writable by the service's user.
+  (`integrity_check`, known schema version), refuses a `<db>` that is a
+  symbolic link, takes the database lock (refuses while a server holds it).
+  If there is a database to replace: refuses when `<db>.pre-restore` (or its
+  `-wal` / `-shm`) already exists (the copy kept by an earlier restore may
+  be the only copy of the original data), and checkpoints it with
+  `wal_checkpoint(TRUNCATE)`, refusing when another connection blocks that
+  (a `sqlite3` shell, a running backup). Then it copies the backup into a
+  new file next to the database (`O_EXCL`, never through a link; owner and
+  mode of the file it replaces set on the open file, since restore runs as
+  root in a directory the service user can write), keeps the old database as
+  `<db>.pre-restore` (a WAL that could not be checkpointed, e.g. of a
+  damaged database, is kept as `<db>.pre-restore-wal`), deletes `<db>-wal` /
+  `<db>-shm`, and renames the copy into place. Copying a backup over the file
+  by hand is unsafe: a `-wal` left by a crash is replayed onto the restored
+  file and corrupts it, and a root-owned copy is not writable by the
+  service's user.
 
 ---------------------------------------------------------------------------
 

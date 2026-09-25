@@ -56,6 +56,11 @@ pub fn lock_database(db_path: &Path) -> anyhow::Result<std::fs::File> {
         .truncate(false)
         .open(db_path)
         .with_context(|| format!("opening {}", db_path.display()))?;
+    lock_file(file, db_path)
+}
+
+/// Takes the lock of [`lock_database`] on an opened database file.
+pub fn lock_file(file: std::fs::File, db_path: &Path) -> anyhow::Result<std::fs::File> {
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(

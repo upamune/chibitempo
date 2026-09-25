@@ -3184,7 +3184,7 @@ async fn oversized_parent_with_ready_child(child_first: bool) {
 
     let tasks = h.poll(&["p", "c"], 10).await;
     let ids: Vec<_> = tasks.iter().map(|t| t.run.summary.id.clone()).collect();
-    assert_eq!(ids, [other.summary.id.clone()]);
+    assert_eq!(ids, [other.summary.id]);
     assert_eq!(h.run(&pid).await.summary.status, RunStatus::Failed);
     assert_eq!(h.run(&cid).await.summary.status, RunStatus::Cancelled);
     assert!(
