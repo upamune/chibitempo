@@ -337,11 +337,30 @@ export class RunWaiter {
       this.send();
       return;
     }
+    if (err instanceof ApiError && err.status === 400 && request.ids.length > 1) {
+      // An id the server does not accept although it passed the local check
+      // (e.g. a server with other rules): find it by bisection so that it
+      // does not fail the waits of unrelated runs sharing the request.
+      this.bisect(request.ids);
+      this.send();
+      return;
+    }
     // Rejected by the server (e.g. 401): every run of the request fails with it.
     for (const id of request.ids) {
       this.settle(id, (waiter) => waiter.reject(err));
     }
     this.send();
+  }
+
+  /** Re-sends the ids of a rejected request that are still awaited, in two halves. */
+  private bisect(ids: readonly string[]): void {
+    const live = ids.filter((id) => this.unsent.delete(id));
+    const half = Math.ceil(live.length / 2);
+    for (const part of [live.slice(0, half), live.slice(half)]) {
+      if (part.length > 0) {
+        this.request(part);
+      }
+    }
   }
 
   private backOff(ms: number): void {
@@ -367,10 +386,17 @@ export class RunWaiter {
   }
 }
 
-/** What `waitRuns` accepts as a run id: 1-128 characters, no control characters. */
+/**
+ * What `waitRuns` accepts as a run id: 1-128 characters, no control
+ * characters, well-formed UTF-16 (a lone surrogate cannot be encoded as
+ * UTF-8, so the server could not parse the request body at all).
+ */
 function isValidRunId(runId: string): boolean {
-  return runId.length > 0 && [...runId].length <= 128 && !hasControlChars(runId);
+  return runId.length > 0 && [...runId].length <= 128 && !hasControlChars(runId) && !LONE_SURROGATE.test(runId);
 }
+
+/** Matches an unpaired surrogate (in `u` mode, paired surrogates form one code point). */
+const LONE_SURROGATE = /\p{Surrogate}/u;
 
 /** The error `waitRun` answers for a run that does not exist. */
 function notFound(runId: string): ApiError {

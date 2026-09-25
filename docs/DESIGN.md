@@ -823,9 +823,13 @@ cannot drift from the handlers.
     out or is aborted is removed at once; a request left without waiters is
     aborted, and no timer outlives the last waiter. Transient failures and
     early answers (a server shutting down) back off exponentially; a 413
-    halves the ids per request; any other error status rejects the waiters
-    of that request; a 404 / 405 (a server without `waitRuns`) switches the
-    client to per-run `waitRun` loops.
+    halves the ids per request; a 400 for several ids re-sends them in two
+    halves (so an id the server refuses fails only its own waiters); any
+    other error status rejects the waiters of that request. Ids the server
+    would refuse (not 1-128 characters, control characters, not well-formed
+    UTF-16) are never sent: they reject with the 404 at once. A 404 / 405
+    (a server without `waitRuns`) switches the client to per-run `waitRun`
+    loops.
   * `defineWorkflow<In, Out>({ name, queue?, concurrency?, retry?, timeout?, schedules?, run })`
     returns a typed workflow definition usable by `client.start` and `ctx.invoke`.
     It validates the options when it is called, so mistakes fail at start-up

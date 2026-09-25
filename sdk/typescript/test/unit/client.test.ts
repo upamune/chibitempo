@@ -305,6 +305,44 @@ describe('RunHandle.result: shared waits', () => {
     expect(h.client.runWaiter.stats()).toEqual(idle);
   });
 
+  it('rejects ids that are not well-formed UTF-16 locally, without affecting the others', async () => {
+    const runs = Array.from({ length: 3 }, () => h.server.startRun('x'));
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    const lone = h.client
+      .getHandle('run-\uD800')
+      .result()
+      .catch((e: unknown) => e);
+    expect(await lone).toMatchObject({ status: 404, code: 'not_found' });
+    // A properly paired surrogate (an emoji) is a valid id.
+    const emoji = h.client
+      .getHandle('run-\u{1F600}')
+      .result()
+      .catch((e: unknown) => e);
+    expect(await emoji).toMatchObject({ status: 404, code: 'not_found' });
+    expect(h.server.callsOf('waitRuns').some((c) => sentIds(c).includes('run-\u{1F600}'))).toBe(true);
+    runs.forEach((r, i) => {
+      Object.assign(r, { status: 'completed', output: i });
+    });
+    await expect(results).resolves.toEqual([0, 1, 2]);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
+  it('isolates an id the server rejects instead of failing the whole request', async () => {
+    h.server.rejectRunId = (id) => id === 'run-rejected';
+    const runs = Array.from({ length: 5 }, () => h.server.startRun('x'));
+    const results = Promise.all(runs.map((r) => h.client.getHandle(r.id).result()));
+    const rejected = h.client
+      .getHandle('run-rejected')
+      .result()
+      .catch((e: unknown) => e);
+    expect(await rejected).toMatchObject({ status: 400, code: 'invalid_request' });
+    runs.forEach((r, i) => {
+      Object.assign(r, { status: 'completed', output: i });
+    });
+    await expect(results).resolves.toEqual([0, 1, 2, 3, 4]);
+    expect(h.client.runWaiter.stats()).toEqual(idle);
+  });
+
   it('keeps every waiter through a server restart', async () => {
     const runs = Array.from({ length: 3 }, () => h.server.startRun('x'));
     h.server.inject('waitRuns', 'network', 2);
