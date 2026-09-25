@@ -42,6 +42,28 @@ describe('basic execution', () => {
     ]);
   });
 
+  it('hands undefined to workflow code for a run started without an input', async () => {
+    const seen: unknown[] = [];
+    const wf = defineWorkflow({
+      name: 'optional-input',
+      async run(ctx, input?: { n: number }) {
+        seen.push(input, ctx.input);
+        const { n = 7 } = input ?? {};
+        return n;
+      },
+    });
+    const byName = defineWorkflow({
+      name: 'invokes-without-input',
+      run: (ctx) => ctx.invoke('child', wf),
+    });
+    h.startWorker([wf, byName], { concurrency: 2 });
+    await expect((await h.client.start(wf)).result()).resolves.toBe(7);
+    await expect((await h.client.start('optional-input', null)).result()).resolves.toBe(7);
+    await expect((await h.client.start(byName)).result()).resolves.toBe(7);
+    await expect((await h.client.start(wf, { n: 2 })).result()).resolves.toBe(2);
+    expect(seen).toEqual([undefined, undefined, undefined, undefined, undefined, undefined, { n: 2 }, { n: 2 }]);
+  });
+
   it('stores undefined step and workflow results as null', async () => {
     const wf = defineWorkflow({
       name: 'void',

@@ -1,6 +1,6 @@
 import { type Duration, toMillis } from './duration.js';
 import type { OverlapPolicy } from './gen/types.gen.js';
-import type { Jsonify } from './json.js';
+import type { ChangesInJson, Jsonify } from './json.js';
 import type { Logger } from './logger.js';
 import { type RetryPolicy, resolveRetryPolicy } from './retry.js';
 
@@ -77,7 +77,11 @@ export interface WorkflowContext<In = unknown> {
   readonly workflow: string;
   /** How many times the run has been leased to a worker (1 on the first execution). */
   readonly attempt: number;
-  /** The run's input (JSON-decoded). Same as the `input` argument of `run`. */
+  /**
+   * The run's input (JSON-decoded). Same as the `input` argument of `run`.
+   * `undefined` when the run was started without an input; a `null` input
+   * arrives as `undefined` too (JSON cannot tell them apart).
+   */
   readonly input: In;
   /**
    * Aborted when the run is cancelled, its lease is lost (e.g. it timed out)
@@ -186,6 +190,28 @@ export interface ScheduleFields<_In = unknown> {
   paused?: boolean;
 }
 
+/**
+ * `unknown` if `In` can be a workflow's input type; otherwise an object type
+ * with a required property that explains why, so that `defineWorkflow`
+ * reports the mistake at compile time. The input is stored as JSON, so the
+ * workflow receives its JSON form: types that JSON changes (`Date`, `Map`,
+ * class instances with methods, ...) would not match what `run` declares.
+ * A `null` input arrives as `undefined` (see {@link WorkflowContext.input}),
+ * so `null` is only allowed together with `undefined`.
+ */
+export type ValidInput<In> =
+  true extends ChangesInJson<In>
+    ? {
+        'the workflow input type must be plain JSON (e.g. an ISO string instead of a Date; no Map, Set, functions or class instances)': never;
+      }
+    : null extends In
+      ? undefined extends In
+        ? unknown
+        : {
+            'a workflow input of null arrives as undefined: declare the input as optional (input?: T) instead of T | null': never;
+          }
+      : unknown;
+
 /** Options of {@link defineWorkflow}. */
 export interface WorkflowOptions<In, Out> {
   /** Unique workflow name. Runs are routed to workers by this name. */
@@ -203,7 +229,13 @@ export interface WorkflowOptions<In, Out> {
    * input type of `run` (and is required if `run` requires an input).
    */
   schedules?: ReadonlyArray<ScheduleDefinition<In>>;
-  /** The workflow function. Annotate `input` to declare the workflow's input type. */
+  /**
+   * The workflow function. Annotate `input` to declare the workflow's input
+   * type. It must be plain JSON, since that is what the workflow receives
+   * (`defineWorkflow` rejects e.g. a `Date` in it at compile time, see
+   * {@link ValidInput}); make it optional (`input?: T`) if runs may be
+   * started without one.
+   */
   run: (ctx: WorkflowContext<In>, input: In) => Promise<Out> | Out;
 }
 
@@ -266,7 +298,7 @@ const SCHEDULE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
  * @throws {RangeError} / {TypeError} for invalid options.
  */
 export function defineWorkflow<In = void, Out = unknown>(
-  options: WorkflowOptions<In, Out>,
+  options: WorkflowOptions<In, Out> & ValidInput<In>,
 ): WorkflowDefinition<In, Awaited<Out>> {
   validateName('workflow name', options.name);
   const where = `workflow "${options.name}"`;

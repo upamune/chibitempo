@@ -362,7 +362,10 @@ export class Execution {
 
   private createContext(): WorkflowContext<unknown> {
     const exec = this;
-    const input: unknown = this.task.run.input ?? null;
+    // A run started without an input stores `null` (as does an explicit
+    // `null` input): workflow code gets `undefined`, which is what the types
+    // of an optional input (`input?: T`) promise.
+    const input: unknown = this.task.run.input ?? undefined;
     const log = replayAwareLogger(
       withFields(this.userLogger, { run_id: this.runId, workflow: this.workflowName, attempt: this.task.run.attempt }),
       () => this.isReplaying,

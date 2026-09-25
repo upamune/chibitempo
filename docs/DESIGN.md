@@ -853,6 +853,14 @@ cannot drift from the handlers.
     become optional, methods disappear, `Map` / `Set` / `bigint` → `never`).
     The executor passes the JSON-normalised value on the first execution
     too, so first execution and replays see the same value.
+  * Inputs are not converted for the workflow, so their declared type must
+    already be JSON: `defineWorkflow` fails to compile (`ValidInput<In>`)
+    when `In` contains a type JSON changes (`toJSON()` objects such as
+    `Date`, functions / methods, `Map`, `Set`, typed arrays, `bigint`,
+    symbols; checked 10 levels deep) or allows `null` without `undefined`.
+    A run without input stores `null` (as does an explicit `null` input);
+    the executor hands `undefined` to `run` and `ctx.input` for it, matching
+    an optional input (`input?: T`).
   * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, workerId?, logger?, handleSignals?, pruneSchedules? })`
     with `run()` / `shutdown()`: one poll loop requesting `min(free slots)` tasks
     and per-workflow `max_tasks` for workflow-level concurrency. A poll in

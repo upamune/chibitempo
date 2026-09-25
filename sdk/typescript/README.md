@@ -127,6 +127,12 @@ const result = await handle.result(); // { sent: boolean; rows: number } 型
    (初回実行でも記録後の値が返るので、初回とリプレイで値が変わりません)。`bigint`、関数、`Map`、`Set`、
    循環参照などは `SerializationError` になります。戻り値の型もこれに合わせて `Jsonify<T>` になります
    (`ctx.step('now', () => new Date())` は `Promise<string>`、`undefined` を返しうるステップは `... | null`)。
+   ワークフローの入力の型(`run` の `input` の注釈)も JSON のままの形にしてください。`Date`、`Map`、`Set`、
+   メソッドを持つクラスのインスタンスなど JSON で形が変わる型は `defineWorkflow` がコンパイル時に拒否します
+   (`at: Date` ではなく `at: string` にして、ワークフロー内で `new Date(input.at)` する)。入力なしで起動された run
+   (`client.start(wf)`、入力を省略したスケジュールや `ctx.invoke`)では `input` は `undefined` です。
+   JSON では区別できないため `null` の入力も `undefined` として届くので、`T | null` ではなく省略可能な入力
+   (`input?: T`)を宣言してください(`T | null` だけの入力型はコンパイル時に拒否されます)。
 6. **ステップ以外の Promise を長く await しない。** 他の分岐がブロックされている間に `setTimeout` や
    ステップ外の `fetch` を待っていると、その間に run が suspend され、その処理は再実行時にやり直しになります
    (ブロック中の分岐が無ければ suspend はされません)。待つ処理はステップ・`ctx.sleep` にしてください。
@@ -169,7 +175,7 @@ await Promise.all(ids.map(async (id) => {
 | `ctx.runId` | run の ID |
 | `ctx.workflow` | ワークフロー名 |
 | `ctx.attempt` | この run がワーカーにリースされた回数(初回は 1) |
-| `ctx.input` | 入力(`run` の第 2 引数と同じ) |
+| `ctx.input` | 入力(`run` の第 2 引数と同じ。入力なしで起動された run では `undefined`) |
 | `ctx.signal` | `AbortSignal`。キャンセル、リース喪失(タイムアウト等)、ワーカー停止で abort される |
 | `ctx.log` | run に紐づいたロガー。リプレイ中は出力されない(同じログが重複しない) |
 | `ctx.isReplaying` | 記録済みステップをリプレイ中なら `true` |

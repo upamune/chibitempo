@@ -94,6 +94,46 @@ describe('type inference', () => {
     expectTypeOf<Jsonify<{ a: number | undefined; b: undefined }>>().toEqualTypeOf<{ a?: number }>();
   });
 
+  it('rejects workflow input types that JSON does not preserve', () => {
+    interface Tree {
+      name: string;
+      children: Tree[];
+    }
+    class Account {
+      constructor(readonly id: string) {}
+      label(): string {
+        return this.id;
+      }
+    }
+    defineWorkflow({ name: 'tree', run: (_ctx, input: Tree) => input.children.length });
+    defineWorkflow({ name: 'record', run: (_ctx, input: Record<string, { at: string; n?: number }>) => input });
+    defineWorkflow({ name: 'maybe', run: (_ctx, input: { a: string | undefined; b?: number[] }) => input.a });
+    defineWorkflow({ name: 'anything', run: (_ctx, input: unknown) => input });
+    defineWorkflow({ name: 'nullable-optional', run: (_ctx, input?: string | null) => input });
+    // @ts-expect-error a Date arrives as a string
+    defineWorkflow({ name: 'date', run: (_ctx, input: { at: Date }) => input.at.getTime() });
+    // @ts-expect-error a Date deep inside arrives as a string too
+    defineWorkflow({ name: 'deep-date', run: (_ctx, input: { items: { at: Date }[] }) => input });
+    // @ts-expect-error methods are lost
+    defineWorkflow({ name: 'class', run: (_ctx, input: Account) => input.label() });
+    // @ts-expect-error a Map cannot be stored
+    defineWorkflow({ name: 'map', run: (_ctx, input: { m: Map<string, number> }) => input });
+    // @ts-expect-error a null input arrives as undefined
+    defineWorkflow({ name: 'nullable', run: (_ctx, input: string | null) => input });
+  });
+
+  it('types an optional input as possibly undefined, which is what arrives without one', () => {
+    const optional = defineWorkflow({
+      name: 'optional-input',
+      run: (ctx, input?: { n: number }) => {
+        expectTypeOf(ctx.input).toEqualTypeOf<{ n: number } | undefined>();
+        return input?.n ?? 0;
+      },
+    });
+    void client.start(optional);
+    void client.start(optional, { n: 1 });
+  });
+
   it('requires schedule inputs when the workflow requires an input', () => {
     defineWorkflow({
       name: 'scheduled',
