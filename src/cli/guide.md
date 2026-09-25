@@ -1,0 +1,265 @@
+# chibitempo CLI guide (for AI agents and scripts)
+
+chibitempo is a single-node durable execution engine. The `chibitempo` binary is
+both the server and a client for it. This guide covers the client: operating a
+running server from a shell, a script or an AI agent. `chibitempo commands --json`
+lists every command and option in machine-readable form.
+
+## Concepts
+
+| Term | Meaning |
+|---|---|
+| workflow | A job type, identified by name. Workers register the code for it. |
+| run | One execution of a workflow: input, status, steps, history, output or error. |
+| step | A durable checkpoint inside a run (`run` = user code, `sleep`, `signal` wait, `invoke` = child run). Completed steps are never executed again. |
+| queue | Runs are dispatched on a queue (default `default`); workers poll one queue. |
+| worker | A process (usually the TypeScript SDK or `chibitempo-shell`) that executes runs. **The CLI does not execute workflow code.** |
+| signal | A named event with an optional JSON payload sent to a run; buffered until the run waits for it. |
+| schedule | A cron definition that starts runs. |
+
+Run lifecycle:
+
+```
+pending ──> running <──> suspended ──> completed
+   ^           │              │
+   │           └──────────────┴──────> failed | cancelled ──(run retry)──> pending
+```
+
+* `pending`: waiting for a worker (not before its `wake_at`). A run stays pending
+  forever if no worker polls its workflow on its queue: check `chibitempo worker list`.
+* `running`: leased by a worker. `suspended`: sleeping, backing off before a step
+  retry, or waiting for a signal or a child run.
+* `completed`, `failed`, `cancelled` are final. `run retry` resumes a failed or
+  cancelled run from its last completed step.
+
+## Connecting
+
+```sh
+chibitempo server status                     # reachable? ready? token accepted? version, counts
+chibitempo server start-dev                  # a throwaway server on 127.0.0.1:7777 (Ctrl+C stops it)
+```
+
+| Setting | Flag | Environment | Default |
+|---|---|---|---|
+| Server URL | `--address` (alias `--url`) | `CHIBITEMPO_URL` | `http://127.0.0.1:7777` |
+| Token | `--token` | `CHIBITEMPO_AUTH_TOKEN` | none |
+| Token file | `--token-file` | `CHIBITEMPO_AUTH_TOKEN_FILE` | none |
+| Named environment | `--env` | `CHIBITEMPO_ENV` | none |
+| Overall time limit | `--command-timeout` | `CHIBITEMPO_COMMAND_TIMEOUT` | none |
+
+These are the variables the SDK and `chibitempo-shell` use. Precedence: flags, then
+`--env` (which replaces the `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN*` variables),
+then the variables. The token is never printed. Named environments:
+`chibitempo env set prod --url https://jobs.example.com --token-file /etc/chibitempo/token`,
+then `chibitempo run list --env prod`; also `chibitempo env list`,
+`chibitempo env get prod`, `chibitempo env delete prod [--key url|token-file|token]`.
+
+Options go after the command noun: `chibitempo run list -o json`, or
+`chibitempo run -o json list`; `chibitempo -o json run list` is an error.
+
+## Conventions
+
+* Never interactive: no prompts, no pagers. Batch operations need `--yes`.
+* `-o, --output auto|text|json|jsonl|none` (`CHIBITEMPO_OUTPUT`). `auto` (default) is
+  `text` on a terminal and `json` otherwise, so agents get JSON without asking.
+  * `json`: the HTTP API's JSON unchanged (snake_case, keys in API order), or a
+    wrapper documented below. Pretty-printed.
+  * `jsonl`: list items and stream events one compact JSON value per line; any
+    other result as one compact line.
+  * `text`: tables and cards with relative times and dashboard links.
+    `--time-format relative|iso|raw`, `--color auto|always|never` (`NO_COLOR` honoured).
+  * `none`: nothing on stdout; read the exit code.
+* stdout carries results only; notes and errors go to stderr. In `json`/`jsonl`
+  mode errors are one line of JSON:
+  `{"error":{"code":"not_found","status":404,"message":"run x not found","type":...,"title":...,"detail":...}}`.
+  Server errors pass the RFC 9457 problem through (`code`, `run_id`, ...); client
+  errors have `"status": null` and codes such as `usage`, `config`,
+  `connection_failed`, `timeout`, `run_failed`, `run_cancelled`, `wait_timeout`,
+  `command_timeout`, `already_exists`.
+* JSON arguments (`--input`, `--metadata`, `--data`) take inline JSON, `@path` (a
+  file) or `-` (stdin; one argument per command). They are validated locally and
+  sent verbatim. A JSON string needs its quotes: `-i '"hello"'`.
+* Durations: `500ms`, `30s`, `5m`, `1h30m`, `2d`; `0` means none where allowed;
+  a bare number is an error. Timestamps: RFC 3339 (`2026-09-25T09:00:00Z`).
+* Reads, waits and idempotent writes are retried on transient failures
+  (connection refused, timeouts, 408, 429, 502-504) with back-off. Starting runs and
+  sending signals without an idempotency key are retried only when the connection
+  was refused (the request cannot have arrived).
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | an awaited run failed or was cancelled (`run execute`, `run result`, `run wait`) |
+| 2 | invalid arguments or input, or the server rejected the request (400, 405, 413) |
+| 3 | not found (404) |
+| 4 | conflict (409 `invalid_state`, `lease_lost`, `step_conflict`, `idempotency_conflict`; `schedule create` of an existing id) |
+| 5 | unauthorized or forbidden (401, 403): check the token |
+| 6 | server or transport error (5xx, 408, 429, connection refused, timeout) |
+| 124 | a wait or `--command-timeout` ended first; the runs keep going |
+
+## Runs
+
+```sh
+# Start (prints the run and its dashboard URL; does not wait)
+chibitempo run start -w send-report -i '{"userId":"u-1"}' --idempotency-key report:u-1
+chibitempo run start -w nightly-backup --input-file params.json --queue backups
+chibitempo run start -w reminder --delay 10m            # or --start-at 2026-09-26T09:00:00Z
+chibitempo run start -w import --timeout 1h             # the RUN's timeout (fails it with RunTimedOut)
+
+# Start and follow to the end: history lines, then the result; exit 0 / 1
+chibitempo run execute -w send-report -i @input.json --command-timeout 30m
+
+# Inspect
+chibitempo run describe <run-id>                        # card; -o json for the Run object
+chibitempo run describe <run-id> --summary              # without input/output
+chibitempo run list --status failed --workflow send-report --limit 20
+chibitempo run list --all -o jsonl                      # every run (up to 10000), one per line
+chibitempo run list --cursor <next_cursor>              # continue a listing
+chibitempo run count --by-workflow
+chibitempo run show <run-id>                            # history events; --follow tails until done
+chibitempo run steps <run-id>                           # checkpoints with output / error
+chibitempo run trace <run-id> --follow                  # the run and its child runs as a tree
+
+# Wait
+chibitempo run result <run-id> --timeout 5m             # prints the output; exit 1 if failed/cancelled
+chibitempo run wait <id1> <id2> <id3> --timeout 10m     # one connection for all
+
+# Control
+chibitempo run signal <run-id> --name approve -i '{"by":"alice"}' --idempotency-key approve:1
+chibitempo run cancel <run-id> --reason "wrong input"   # immediate; cascades to child runs
+chibitempo run retry <run-id>                           # failed/cancelled -> resume
+chibitempo run delete <run-id>                          # finished runs only; permanent
+
+# Batch (filters instead of ids; --yes is required, --dry-run lists)
+chibitempo run cancel --workflow send-report --status pending --dry-run
+chibitempo run cancel --workflow send-report --status pending --yes
+chibitempo run retry --status failed --workflow import --yes
+chibitempo run delete --status completed --schedule nightly-backup --yes
+```
+
+Filters (`run list` and batch mode): `--status/-s`, `--workflow/-w`, `--queue/-q`,
+`--schedule <schedule-id>`, `--parent <run-id>`; combined with AND. Aliases:
+`runs` for `run`, `run get` for `run describe`, `run events` for `run show`,
+`ls` for `list`.
+
+## Schedules
+
+```sh
+chibitempo schedule create nightly-backup --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
+chibitempo schedule update nightly-backup --cron '0 4 * * *'   # changes only what is given
+chibitempo schedule upsert nightly-backup --cron '0 4 * * *' -w nightly-backup  # full replace, idempotent
+chibitempo schedule describe nightly-backup
+chibitempo schedule list
+chibitempo schedule toggle nightly-backup --pause --reason "disk migration"
+chibitempo schedule toggle nightly-backup --unpause    # missed occurrences are not caught up
+chibitempo schedule trigger nightly-backup             # start a run now
+chibitempo schedule delete nightly-backup              # runs it started are kept
+```
+
+Options of create / update / upsert: `--cron` (5 fields, 6 with seconds, `@daily`, ...),
+`-w/--workflow`, `--timezone/--tz` (IANA, default UTC), `-q/--queue`, `-i/--input`,
+`--input-file`, `--timeout` (of started runs; `0` = none), `--metadata`,
+`--overlap skip|allow` (default skip: no new run while one of the schedule's runs is
+unfinished), `--catchup-window` (default 1d), `--paused`. `create` fails with exit 4
+if the id exists; `update` fails with exit 3 if it does not.
+
+## Other commands
+
+```sh
+chibitempo worker list                        # workers seen in the last few minutes
+chibitempo server status
+chibitempo server start-dev --port 0 --db ./dev.db
+chibitempo api GET '/v1/runs?status=failed&limit=5'     # any endpoint; body as returned
+chibitempo api POST /v1/runs -d '{"workflow":"send-report"}' --include   # {status, content_type, body}
+chibitempo env list
+chibitempo mcp                                # Model Context Protocol server on stdio
+chibitempo guide                              # this guide; --skill prints the Claude Code skill
+chibitempo commands --json                    # the command catalog
+```
+
+## JSON shapes
+
+* Run: `{id, workflow, queue, status, attempt, idempotency_key, parent_run_id,
+  parent_step_key, schedule_id, metadata, error, wake_at, timeout_ms, deadline_at,
+  worker_id, lease_expires_at, created_at, updated_at, started_at, completed_at,
+  input, output}`; `error` is `{name, message, stack?, data?}` or null. Summaries
+  (lists, `--summary`) have no `input` / `output`.
+* Step: `{key, kind, status, attempts, output, error, wake_at, signal, child_run_id,
+  created_at, updated_at, completed_at, seq}`. Event: `{id, run_id, type, step_key, data, at}`.
+* Schedule: `{id, cron, timezone, workflow, queue, input, timeout_ms, metadata,
+  overlap_policy, catchup_window_ms, paused, next_fire_at, last_fire_at, last_run_id,
+  created_at, updated_at}`. Worker: `{worker_id, queue, workflows, active_leases, first_seen_at, last_seen_at}`.
+
+What each command prints with `-o json`:
+
+| Command | Output |
+|---|---|
+| `run start`, `schedule trigger` | `{run, created, dashboard_url}` (`created: false`: an existing run was returned for the idempotency key) |
+| `run execute` | the final Run (`jsonl`: each event, then the final Run) |
+| `run describe` | Run (or summary) |
+| `run list` | `{items, next_cursor}` |
+| `run count` | `{total, counts: {pending, ...}, workflow?, workflows?: [{workflow, total, counts}]}` |
+| `run show` | `{items, next_after}` (events) |
+| `run steps` | `{items}` |
+| `run result` | the run's output value itself |
+| `run wait` | `{runs, missing, pending}` (finished runs, unknown ids, unfinished ids) |
+| `run cancel` / `retry` with one id | the Run; `run delete` with one id: `{deleted: true, run_id}` |
+| several ids or batch mode | `{action, dry_run, matched, succeeded, failed, truncated, results: [{run_id, workflow, ok, status or error}]}` |
+| `run signal` | `{signal_id, delivered_to_step, duplicate}` |
+| `run trace` | `{run, children: [{run, children}]}` (`truncated: true` if cut) |
+| `schedule create/update/upsert/describe/toggle` | Schedule; `schedule list`: `{items}`; `schedule delete`: `{deleted: true, schedule_id}` |
+| `worker list` | `{items}` |
+| `server status` | `{url, reachable, ready, auth, token_sent, version, uptime_ms, runs, schedules, workers, dashboard_url}` |
+| `api` | the response body; with `--include` `{status, content_type, body}` |
+
+## Recipes
+
+* **Start exactly once**, even if the command is retried: pass `--idempotency-key`
+  derived from the task (`report:u-1:2026-09`). The same key returns the same run
+  (`created: false`). Keys are global: reusing one for another workflow is exit 4
+  (`idempotency_conflict`, the problem's `run_id` names the owner).
+* **Start and get the result**: `run execute ... --command-timeout 10m`, or
+  `id=$(chibitempo run start -w x -o json | jq -r .run.id)` then
+  `chibitempo run result "$id" --timeout 10m`.
+* **Fan out**: start several runs with keys, then one `run wait <ids...> --timeout`.
+  Exit 0 only if all completed; `pending` lists the unfinished ones on exit 124.
+* **Investigate a failure**: `run describe <id>` (error), `run steps <id>` (which step
+  failed, attempts, errors), `run show <id>` (history), `run trace <id>` (children).
+  Then fix the cause and `run retry <id>`: completed steps are not repeated.
+* **Bulk operations**: run the batch command with `--dry-run` first, check the list,
+  then repeat with `--yes`.
+* **Paging**: `run list` returns `next_cursor` when more runs match; pass it to
+  `--cursor`, or use `--all` (stops at 10000 with a note on stderr).
+
+## Pitfalls
+
+* Nothing happens without a worker: a pending run with no matching worker (same
+  workflow name and queue) waits forever. `run describe` shows `attempt: 0`.
+* Do not poll `run describe` in a loop; `run result`, `run wait` and `run execute`
+  use long-polls.
+* `run start --timeout` is the run's own deadline, not how long the CLI waits; use
+  `run result --timeout` or `--command-timeout` to bound waiting.
+* Exit 124 means "not finished yet", not failure: the run keeps going.
+* `run cancel` stops a run immediately (Temporal's terminate) and cancels its child
+  runs; `run delete` cannot be undone; batch mode acts on up to 10000 runs.
+* `schedule upsert` replaces the whole definition (unset options fall back to
+  defaults); `schedule update` keeps what you do not change.
+* Child runs are retried through their parent (`run retry <child>` is exit 4 while
+  the parent exists).
+* Payloads are JSON up to the server's body limit (default 4 MiB).
+
+## MCP
+
+`chibitempo mcp` serves the same operations as Model Context Protocol tools on stdio:
+`list_runs`, `get_run`, `start_run` (optionally `wait`), `wait_runs`, `cancel_run`,
+`retry_run`, `delete_run`, `send_signal`, `list_steps`, `list_events`,
+`list_schedules`, `get_schedule`, `upsert_schedule`, `pause_schedule`,
+`resume_schedule`, `trigger_schedule`, `delete_schedule`, `list_workers`,
+`get_stats`. `--read-only` offers only the tools that change nothing.
+
+```sh
+claude mcp add chibitempo -- chibitempo mcp
+claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 -e CHIBITEMPO_AUTH_TOKEN_FILE=/etc/chibitempo/token -- chibitempo mcp
+```

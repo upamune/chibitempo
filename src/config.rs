@@ -1,5 +1,8 @@
 //! Command line interface and configuration. Every flag can also be set through
 //! a `CHIBITEMPO_*` environment variable.
+//!
+//! The server commands (`serve`, `backup`, ...) are defined here; the client
+//! commands (`run`, `schedule`, `mcp`, ...) in [`crate::cli`].
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -7,6 +10,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::cli;
 use crate::engine::{DEFAULT_MAX_HISTORY_BYTES, EngineConfig, SyncMode};
 use crate::http::HttpConfig;
 
@@ -15,6 +19,8 @@ use crate::http::HttpConfig;
     name = "chibitempo",
     version,
     about = "A tiny, single-node durable execution engine backed by SQLite",
+    after_help = "Run `chibitempo guide` for a guide to the client commands (written for AI agents \
+                  and scripts), `chibitempo commands --json` for a machine-readable list.",
     propagate_version = true
 )]
 pub struct Cli {
@@ -26,6 +32,28 @@ pub struct Cli {
 pub enum Command {
     /// Run the server.
     Serve(Box<ServeArgs>),
+    /// Start, inspect and control runs.
+    #[command(visible_alias = "runs")]
+    Run(cli::RunCommand),
+    /// Manage cron schedules that start runs.
+    #[command(visible_alias = "schedules")]
+    Schedule(cli::ScheduleCommand),
+    /// Inspect workers.
+    #[command(visible_alias = "workers")]
+    Worker(cli::WorkerCommand),
+    /// Check a server (`status`), or run one for development (`start-dev`).
+    #[command(subcommand)]
+    Server(cli::ServerSub),
+    /// Send any request to the API (an escape hatch).
+    Api(cli::ApiArgs),
+    /// Manage named environments (server URL and token file per name).
+    Env(cli::EnvCommand),
+    /// Serve the Model Context Protocol over stdio, for AI agents.
+    Mcp(cli::McpArgs),
+    /// Print a guide to the client commands for AI agents and scripts.
+    Guide(cli::GuideArgs),
+    /// List every command with its arguments (--json: machine readable).
+    Commands(cli::CommandsArgs),
     /// Print the OpenAPI document (JSON) to stdout or a file.
     Openapi {
         /// Write to this file instead of stdout.

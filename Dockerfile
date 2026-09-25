@@ -67,6 +67,8 @@ RUN mkdir src \
 COPY build.rs ./
 COPY src ./src
 COPY ui ./ui
+# The Claude Code skill is embedded in the binary (`chibitempo guide --skill`).
+COPY skills ./skills
 RUN target="$(cat /rust-target)" \
  # The placeholder crate above left fresh-looking artifacts behind.
  && cargo clean --release --target "${target}" --package chibitempo \
