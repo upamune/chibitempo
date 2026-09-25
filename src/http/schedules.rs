@@ -159,6 +159,8 @@ pub async fn trigger_schedule(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<(StatusCode, Json<StartRunResponse>)> {
-    Ok((StatusCode::CREATED, Json(s.engine.trigger_schedule(&id).await?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(s.engine.trigger_schedule(&id).await?),
+    ))
 }
-

@@ -1,9 +1,9 @@
 //! Extractors that turn rejections into problem+json responses.
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use axum::http::request::Parts;
-use axum::Json;
 use serde::de::DeserializeOwned;
 
 use super::error::ApiError;
@@ -51,7 +51,9 @@ where
         }
         serde_json::from_slice(&bytes)
             .map(OptionalJson)
-            .map_err(|e| ApiError::invalid(format!("failed to parse the request body as JSON: {e}")))
+            .map_err(|e| {
+                ApiError::invalid(format!("failed to parse the request body as JSON: {e}"))
+            })
     }
 }
 

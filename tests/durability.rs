@@ -36,27 +36,38 @@ async fn verify_after_restart(app: &TestApp, s: &Seeded) {
     let suspended = app.run(&s.suspended).await;
     assert_eq!(suspended["status"], "suspended");
     assert_eq!(suspended["wake_at"], s.suspended_wake_at);
-    assert_eq!(step(&app.steps(&s.suspended).await, "nap")["status"], "waiting");
+    assert_eq!(
+        step(&app.steps(&s.suspended).await, "nap")["status"],
+        "waiting"
+    );
     let sched = app.get("/v1/schedules/nightly").await;
     sched.assert_status(StatusCode::OK);
     assert_eq!(sched.json()["next_fire_at"], s.schedule_next_fire_at);
     // Idempotency keys are durable.
     let again = app
-        .post("/v1/runs", json!({ "workflow": "w", "idempotency_key": "seed-pending" }))
+        .post(
+            "/v1/runs",
+            json!({ "workflow": "w", "idempotency_key": "seed-pending" }),
+        )
         .await;
     again.assert_status(StatusCode::OK);
     assert_eq!(id_of(&again.json()["run"]), s.pending);
 
     // The run whose lease expired during the downtime is re-queued and resumes
     // from its checkpoint.
-    let t = app.poll_run("leased", &s.leased, Duration::from_secs(10)).await;
+    let t = app
+        .poll_run("leased", &s.leased, Duration::from_secs(10))
+        .await;
     assert_eq!(t["run"]["attempt"], 2);
     let steps = t["steps"].as_array().expect("steps");
     assert_eq!(steps.len(), 1);
     assert_eq!(step(steps, "charge")["output"], json!({"receipt": "r-1"}));
     let events = app.events(&s.leased).await;
     assert_eq!(count_events(&events, "run.lease_expired"), 1);
-    assert_eq!(event(&events, "run.lease_expired")["data"]["worker_id"], "doomed");
+    assert_eq!(
+        event(&events, "run.lease_expired")["data"]["worker_id"],
+        "doomed"
+    );
     app.complete_run(&s.leased, &lease_of(&t), json!("recovered"))
         .await
         .assert_status(StatusCode::OK);
@@ -76,7 +87,9 @@ async fn verify_after_restart(app: &TestApp, s: &Seeded) {
     // New work still flows.
     let id = app.start_simple("fresh").await;
     let t = app.poll_one("fresh").await.expect("task");
-    app.complete_run(&id, &lease_of(&t), json!(1)).await.assert_status(StatusCode::OK);
+    app.complete_run(&id, &lease_of(&t), json!(1))
+        .await
+        .assert_status(StatusCode::OK);
     assert_invariants(&app.db_path);
 }
 
@@ -149,7 +162,11 @@ where
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, v) = post(format!("/v1/runs/{suspended}/suspend"), json!({ "lease_id": lease })).await;
+    let (st, v) = post(
+        format!("/v1/runs/{suspended}/suspend"),
+        json!({ "lease_id": lease }),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let suspended_wake_at = v["wake_at"].clone();
 
@@ -183,10 +200,12 @@ fn state_survives_an_engine_dropped_without_shutdown() {
         let seeded = seed(|method, path, body| {
             let app = &app;
             async move {
-                let r = app
-                    .call(method.parse().expect("method"), &path, body)
-                    .await;
-                let v = if r.body.is_empty() { Value::Null } else { r.json() };
+                let r = app.call(method.parse().expect("method"), &path, body).await;
+                let v = if r.body.is_empty() {
+                    Value::Null
+                } else {
+                    r.json()
+                };
                 (r.status, v)
             }
         })
@@ -219,7 +238,12 @@ fn missed_schedule_firings_are_caught_up_within_the_window() {
     // A daily occurrence ~2 s from now (whole second).
     let target = Utc::now() + chrono::Duration::milliseconds(2_500);
     let target = target.with_nanosecond(0).expect("valid time");
-    let cron = format!("{} {} {} * * *", target.second(), target.minute(), target.hour());
+    let cron = format!(
+        "{} {} {} * * *",
+        target.second(),
+        target.minute(),
+        target.hour()
+    );
 
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
@@ -263,7 +287,10 @@ fn missed_schedule_firings_are_caught_up_within_the_window() {
         );
         let s = app.get("/v1/schedules/catchup").await.json();
         assert_eq!(ms(&s["last_fire_at"]), target.timestamp_millis());
-        assert_eq!(ms(&s["next_fire_at"]), target.timestamp_millis() + 86_400_000);
+        assert_eq!(
+            ms(&s["next_fire_at"]),
+            target.timestamp_millis() + 86_400_000
+        );
 
         let missed = app
             .eventually(Duration::from_secs(10), "the skipped firing", || async {
@@ -272,7 +299,10 @@ fn missed_schedule_firings_are_caught_up_within_the_window() {
             })
             .await;
         assert_eq!(missed["last_fire_at"], Value::Null);
-        assert_eq!(ms(&missed["next_fire_at"]), target.timestamp_millis() + 86_400_000);
+        assert_eq!(
+            ms(&missed["next_fire_at"]),
+            target.timestamp_millis() + 86_400_000
+        );
         let list = app.get("/v1/runs?schedule_id=missed").await.json();
         assert_eq!(list["items"], json!([]));
         assert!(app.metrics.schedule_skips.get() >= 1);
@@ -347,7 +377,8 @@ async fn invariant_checker_detects_a_corrupted_run() {
     let id = app.start_simple("w").await;
     assert_invariants(&app.db_path);
     let conn = rusqlite::Connection::open(&app.db_path).expect("open");
-    conn.busy_timeout(Duration::from_secs(5)).expect("busy timeout");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     // A pending run that is not claimable breaks the runs table invariant.
     conn.execute("UPDATE runs SET wake_at = NULL WHERE id = ?1", [&id])
         .expect("corrupt");
@@ -365,18 +396,29 @@ async fn graceful_restart_and_backup() {
     let app = TestApp::open_at(&db, AppOptions::default()).await;
     let mut ids = Vec::new();
     for i in 0..20 {
-        ids.push(id_of(&app.start(json!({ "workflow": "w", "input": i })).await));
+        ids.push(id_of(
+            &app.start(json!({ "workflow": "w", "input": i })).await,
+        ));
     }
     let backup = dir.path().join("backup.db");
     chibitempo::server::backup(&db, &backup).expect("backup while running");
-    assert!(chibitempo::server::backup(&db, &backup).is_err(), "never overwrites");
+    assert!(
+        chibitempo::server::backup(&db, &backup).is_err(),
+        "never overwrites"
+    );
     app.engine.shutdown().await;
     drop(app);
 
     for path in [&db, &backup] {
         let app = TestApp::open_at(path, AppOptions::default()).await;
         let list = app.get("/v1/runs?limit=500").await.json();
-        let got: Vec<String> = list["items"].as_array().expect("items").iter().rev().map(id_of).collect();
+        let got: Vec<String> = list["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .rev()
+            .map(id_of)
+            .collect();
         assert_eq!(got, ids, "{}", path.display());
         assert_eq!(app.run(&ids[7]).await["input"], 7);
         app.engine.shutdown().await;
@@ -423,7 +465,12 @@ impl Server {
 
     /// Minimal HTTP/1.1 client (one request per connection, blocking I/O on
     /// the blocking pool).
-    async fn http(&self, method: &str, path: &str, body: Option<&Value>) -> std::io::Result<(StatusCode, Vec<u8>)> {
+    async fn http(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> std::io::Result<(StatusCode, Vec<u8>)> {
         let addr = self.addr.clone();
         let payload = body.map(|b| serde_json::to_vec(b).expect("json"));
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
@@ -452,7 +499,9 @@ impl Server {
             .ok_or_else(|| std::io::Error::other("no header terminator"))?;
         let head = String::from_utf8_lossy(&buf[..split]).into_owned();
         assert!(
-            !head.to_ascii_lowercase().contains("transfer-encoding: chunked"),
+            !head
+                .to_ascii_lowercase()
+                .contains("transfer-encoding: chunked"),
             "unexpected chunked response"
         );
         let code: u16 = head
@@ -519,14 +568,20 @@ async fn state_survives_sigkill_of_the_server_process() {
     let run: Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(run["status"], "completed");
     let pid = server.child.id().to_string();
-    let killed = Command::new("kill").args(["-TERM", &pid]).status().expect("kill -TERM");
+    let killed = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("kill -TERM");
     assert!(killed.success());
     let deadline = Instant::now() + Duration::from_secs(20);
     let exit = loop {
         if let Some(s) = server.child.try_wait().expect("try_wait") {
             break s;
         }
-        assert!(Instant::now() < deadline, "server did not exit after SIGTERM");
+        assert!(
+            Instant::now() < deadline,
+            "server did not exit after SIGTERM"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert!(exit.success(), "graceful exit: {exit}");

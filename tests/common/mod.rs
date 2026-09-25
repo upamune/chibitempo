@@ -83,7 +83,9 @@ impl TestApp {
         cfg.synchronous = opts.synchronous;
         cfg.cache_size_kib = 1024;
         let metrics = Arc::new(Metrics::default());
-        let engine = Engine::open(cfg, metrics.clone()).await.expect("open engine");
+        let engine = Engine::open(cfg, metrics.clone())
+            .await
+            .expect("open engine");
         let router = http::router(
             engine.clone(),
             metrics.clone(),
@@ -125,7 +127,12 @@ impl TestApp {
 
     /// Sends a fully built request as is.
     pub async fn send(&self, req: Request<Body>) -> Resp {
-        let res = self.router.clone().oneshot(req).await.expect("infallible router");
+        let res = self
+            .router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("infallible router");
         let status = res.status();
         let headers = res.headers().clone();
         let body = res
@@ -240,7 +247,10 @@ impl TestApp {
 
     /// Non-blocking poll for one task of `workflow`.
     pub async fn poll_one(&self, workflow: &str) -> Option<Value> {
-        self.poll_with(&[workflow], json!({})).await.into_iter().next()
+        self.poll_with(&[workflow], json!({}))
+            .await
+            .into_iter()
+            .next()
     }
 
     /// Polls (long-polling up to `wait`) until a task for `run_id` shows up.
@@ -305,7 +315,9 @@ impl TestApp {
     pub async fn wait_terminal(&self, run_id: &str, timeout: Duration) -> Value {
         let deadline = Instant::now() + timeout;
         loop {
-            let r = self.get(&format!("/v1/runs/{run_id}/wait?timeout_ms=500")).await;
+            let r = self
+                .get(&format!("/v1/runs/{run_id}/wait?timeout_ms=500"))
+                .await;
             r.assert_status(StatusCode::OK);
             let run = r.json();
             if is_terminal(&run) {
@@ -397,7 +409,10 @@ impl Resp {
         let p = self.json();
         assert_eq!(p["code"], code, "problem code in {p}");
         assert_eq!(p["status"], status.as_u16(), "problem status in {p}");
-        assert!(p["type"].as_str().is_some_and(|t| t.ends_with(code)), "type in {p}");
+        assert!(
+            p["type"].as_str().is_some_and(|t| t.ends_with(code)),
+            "type in {p}"
+        );
         assert!(p["title"].is_string(), "title in {p}");
         assert!(p["detail"].is_string(), "detail in {p}");
         p
@@ -437,7 +452,9 @@ pub fn is_terminal(run: &Value) -> bool {
 /// Parses an RFC 3339 timestamp field.
 #[track_caller]
 pub fn ts(v: &Value) -> DateTime<Utc> {
-    let s = v.as_str().unwrap_or_else(|| panic!("expected a timestamp, got {v}"));
+    let s = v
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a timestamp, got {v}"));
     assert!(s.ends_with('Z'), "timestamps are UTC with a Z suffix: {s}");
     DateTime::parse_from_rfc3339(s)
         .unwrap_or_else(|e| panic!("bad timestamp {s}: {e}"))

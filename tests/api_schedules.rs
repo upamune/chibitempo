@@ -18,7 +18,9 @@ fn daily(workflow: &str) -> Value {
 async fn upsert_creates_with_defaults() {
     let app = TestApp::new().await;
     let before = now_ms();
-    let r = app.put("/v1/schedules/nightly-backup", daily("backup")).await;
+    let r = app
+        .put("/v1/schedules/nightly-backup", daily("backup"))
+        .await;
     r.assert_status(StatusCode::CREATED);
     let s = r.json();
     assert_eq!(s["id"], "nightly-backup");
@@ -88,28 +90,47 @@ async fn cron_dialects() {
 
     // Six fields: leading seconds.
     let s = app
-        .put("/v1/schedules/secs", json!({ "cron": "*/10 * * * * *", "workflow": "w", "paused": true }))
+        .put(
+            "/v1/schedules/secs",
+            json!({ "cron": "*/10 * * * * *", "workflow": "w", "paused": true }),
+        )
         .await;
     s.assert_status(StatusCode::CREATED);
     assert_eq!(s.json()["next_fire_at"], Value::Null, "paused");
-    let s = app
-        .post_empty("/v1/schedules/secs/resume")
-        .await
-        .json();
+    let s = app.post_empty("/v1/schedules/secs/resume").await.json();
     let n = next(&s);
     assert_eq!(n.second() % 10, 0);
     assert!(n > now && n <= Utc::now() + chrono::Duration::seconds(10));
-    app.post_empty("/v1/schedules/secs/pause").await.assert_status(StatusCode::OK);
+    app.post_empty("/v1/schedules/secs/pause")
+        .await
+        .assert_status(StatusCode::OK);
 
     // Five fields.
-    let s = app.put("/v1/schedules/five", json!({ "cron": "*/5 * * * *", "workflow": "w" })).await.json();
+    let s = app
+        .put(
+            "/v1/schedules/five",
+            json!({ "cron": "*/5 * * * *", "workflow": "w" }),
+        )
+        .await
+        .json();
     let n = next(&s);
     assert_eq!((n.minute() % 5, n.second()), (0, 0));
     assert!(n > now && n <= Utc::now() + chrono::Duration::minutes(5));
 
     // Macros.
-    for (id, cron) in [("h", "@hourly"), ("d", "@daily"), ("wk", "@weekly"), ("mo", "@monthly"), ("y", "@yearly")] {
-        let r = app.put(&format!("/v1/schedules/{id}"), json!({ "cron": cron, "workflow": "w" })).await;
+    for (id, cron) in [
+        ("h", "@hourly"),
+        ("d", "@daily"),
+        ("wk", "@weekly"),
+        ("mo", "@monthly"),
+        ("y", "@yearly"),
+    ] {
+        let r = app
+            .put(
+                &format!("/v1/schedules/{id}"),
+                json!({ "cron": cron, "workflow": "w" }),
+            )
+            .await;
         r.assert_status(StatusCode::CREATED);
         let n = next(&r.json());
         assert_eq!((n.minute(), n.second()), (0, 0), "{cron}");
@@ -131,7 +152,11 @@ async fn cron_dialects() {
         .json();
     let n = next(&r);
     assert_eq!((n.month(), n.day(), n.hour(), n.minute()), (1, 1, 13, 30));
-    let expected_year = if Utc::now() < Utc.with_ymd_and_hms(Utc::now().year(), 1, 1, 13, 30, 0).unwrap() {
+    let expected_year = if Utc::now()
+        < Utc
+            .with_ymd_and_hms(Utc::now().year(), 1, 1, 13, 30, 0)
+            .unwrap()
+    {
         Utc::now().year()
     } else {
         Utc::now().year() + 1
@@ -146,26 +171,70 @@ async fn upsert_validation() {
         ("/v1/schedules/bad%20id", daily("w")),
         ("/v1/schedules/bad*id", daily("w")),
         ("/v1/schedules/%C3%A9", daily("w")),
-        ("/v1/schedules/x", json!({ "cron": "not a cron", "workflow": "w" })),
-        ("/v1/schedules/x", json!({ "cron": "* * *", "workflow": "w" })),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "not a cron", "workflow": "w" }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "* * *", "workflow": "w" }),
+        ),
         ("/v1/schedules/x", json!({ "cron": "", "workflow": "w" })),
-        ("/v1/schedules/x", json!({ "cron": "61 * * * *", "workflow": "w" })),
-        ("/v1/schedules/x", json!({ "cron": "0 0 0 1 1 * 2030", "workflow": "w" })),
-        ("/v1/schedules/x", json!({ "cron": "@sometimes", "workflow": "w" })),
-        ("/v1/schedules/x", json!({ "cron": "0 3 * * *", "timezone": "Mars/Olympus", "workflow": "w" })),
-        ("/v1/schedules/x", json!({ "cron": "0 3 * * *", "timezone": "", "workflow": "w" })),
-        ("/v1/schedules/x", json!({ "cron": "0 3 * * *", "workflow": "" })),
-        ("/v1/schedules/x", json!({ "cron": "0 3 * * *", "workflow": "w", "queue": "" })),
-        ("/v1/schedules/x", json!({ "cron": "0 3 * * *", "workflow": "w", "timeout_ms": 0 })),
-        ("/v1/schedules/x", json!({ "cron": "0 3 * * *", "workflow": "w", "catchup_window_ms": -1 })),
-        ("/v1/schedules/x", json!({ "cron": "0 3 * * *", "workflow": "w", "overlap_policy": "queue" })),
-        ("/v1/schedules/x", json!({ "cron": "0 3 * * *", "workflow": "w", "every": 5 })),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "61 * * * *", "workflow": "w" }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "0 0 0 1 1 * 2030", "workflow": "w" }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "@sometimes", "workflow": "w" }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "0 3 * * *", "timezone": "Mars/Olympus", "workflow": "w" }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "0 3 * * *", "timezone": "", "workflow": "w" }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "0 3 * * *", "workflow": "" }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "0 3 * * *", "workflow": "w", "queue": "" }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "0 3 * * *", "workflow": "w", "timeout_ms": 0 }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "0 3 * * *", "workflow": "w", "catchup_window_ms": -1 }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "0 3 * * *", "workflow": "w", "overlap_policy": "queue" }),
+        ),
+        (
+            "/v1/schedules/x",
+            json!({ "cron": "0 3 * * *", "workflow": "w", "every": 5 }),
+        ),
         ("/v1/schedules/x", json!({ "workflow": "w" })),
         ("/v1/schedules/x", json!({ "cron": "0 3 * * *" })),
     ];
     for (uri, body) in cases {
         let r = app.put(uri, body.clone()).await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri} {body}: {}", r.text());
+        assert_eq!(
+            r.status,
+            StatusCode::BAD_REQUEST,
+            "{uri} {body}: {}",
+            r.text()
+        );
         r.assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let long_id = "a".repeat(129);
@@ -213,11 +282,20 @@ async fn upsert_update_semantics() {
     assert_eq!(r["catchup_window_ms"], 86_400_000);
 
     // Changing cron recomputes.
-    let r = app.put("/v1/schedules/s", json!({ "cron": "0 4 * * *", "workflow": "w2" })).await.json();
+    let r = app
+        .put(
+            "/v1/schedules/s",
+            json!({ "cron": "0 4 * * *", "workflow": "w2" }),
+        )
+        .await
+        .json();
     assert_eq!(ts(&r["next_fire_at"]).hour(), 4);
     // Changing the timezone recomputes.
     let r = app
-        .put("/v1/schedules/s", json!({ "cron": "0 4 * * *", "timezone": "Asia/Tokyo", "workflow": "w2" }))
+        .put(
+            "/v1/schedules/s",
+            json!({ "cron": "0 4 * * *", "timezone": "Asia/Tokyo", "workflow": "w2" }),
+        )
         .await
         .json();
     assert_eq!(ts(&r["next_fire_at"]).hour(), 19);
@@ -226,20 +304,43 @@ async fn upsert_update_semantics() {
     let r = app.put("/v1/schedules/s", json!({ "cron": "0 4 * * *", "timezone": "Asia/Tokyo", "workflow": "w2", "paused": true })).await.json();
     assert_eq!(r["paused"], true);
     assert_eq!(r["next_fire_at"], Value::Null);
-    let r = app.put("/v1/schedules/s", json!({ "cron": "0 4 * * *", "timezone": "Asia/Tokyo", "workflow": "w2" })).await.json();
+    let r = app
+        .put(
+            "/v1/schedules/s",
+            json!({ "cron": "0 4 * * *", "timezone": "Asia/Tokyo", "workflow": "w2" }),
+        )
+        .await
+        .json();
     assert_eq!(r["paused"], true);
     assert_eq!(r["next_fire_at"], Value::Null);
     // Changing the cron of a paused schedule keeps it paused.
-    let r = app.put("/v1/schedules/s", json!({ "cron": "0 5 * * *", "workflow": "w2" })).await.json();
+    let r = app
+        .put(
+            "/v1/schedules/s",
+            json!({ "cron": "0 5 * * *", "workflow": "w2" }),
+        )
+        .await
+        .json();
     assert_eq!(r["paused"], true);
     assert_eq!(r["next_fire_at"], Value::Null);
     // paused: false resumes with a fresh next_fire_at.
-    let r = app.put("/v1/schedules/s", json!({ "cron": "0 5 * * *", "workflow": "w2", "paused": false })).await.json();
+    let r = app
+        .put(
+            "/v1/schedules/s",
+            json!({ "cron": "0 5 * * *", "workflow": "w2", "paused": false }),
+        )
+        .await
+        .json();
     assert_eq!(r["paused"], false);
     assert_eq!(ts(&r["next_fire_at"]).hour(), 5);
 
     // A new schedule created paused.
-    let r = app.put("/v1/schedules/p", json!({ "cron": "0 5 * * *", "workflow": "w", "paused": true })).await;
+    let r = app
+        .put(
+            "/v1/schedules/p",
+            json!({ "cron": "0 5 * * *", "workflow": "w", "paused": true }),
+        )
+        .await;
     r.assert_status(StatusCode::CREATED);
     assert_eq!(r.json()["next_fire_at"], Value::Null);
 }
@@ -248,10 +349,17 @@ async fn upsert_update_semantics() {
 async fn pause_resume_list_delete() {
     let app = TestApp::new().await;
     for id in ["zeta", "alpha", "mid"] {
-        app.put(&format!("/v1/schedules/{id}"), daily("w")).await.assert_status(StatusCode::CREATED);
+        app.put(&format!("/v1/schedules/{id}"), daily("w"))
+            .await
+            .assert_status(StatusCode::CREATED);
     }
     let list = app.get("/v1/schedules").await.json();
-    let ids: Vec<&str> = list["items"].as_array().expect("items").iter().map(|s| s["id"].as_str().expect("id")).collect();
+    let ids: Vec<&str> = list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|s| s["id"].as_str().expect("id"))
+        .collect();
     assert_eq!(ids, ["alpha", "mid", "zeta"]);
 
     let p = app.post_empty("/v1/schedules/mid/pause").await;
@@ -270,21 +378,36 @@ async fn pause_resume_list_delete() {
     let n = ts(&r["next_fire_at"]);
     assert_eq!(n.hour(), 3);
     let r2 = app.post_empty("/v1/schedules/mid/resume").await.json();
-    assert_eq!(r2["next_fire_at"], r["next_fire_at"], "resume is idempotent");
+    assert_eq!(
+        r2["next_fire_at"], r["next_fire_at"],
+        "resume is idempotent"
+    );
 
     for op in ["pause", "resume", "trigger"] {
         app.post_empty(&format!("/v1/schedules/nope/{op}"))
             .await
             .assert_problem(StatusCode::NOT_FOUND, "not_found");
     }
-    app.get("/v1/schedules/nope").await.assert_problem(StatusCode::NOT_FOUND, "not_found");
+    app.get("/v1/schedules/nope")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
 
     let d = app.delete("/v1/schedules/mid").await;
     d.assert_status(StatusCode::NO_CONTENT);
     assert!(d.body.is_empty());
-    app.delete("/v1/schedules/mid").await.assert_problem(StatusCode::NOT_FOUND, "not_found");
-    app.get("/v1/schedules/mid").await.assert_problem(StatusCode::NOT_FOUND, "not_found");
-    assert_eq!(app.get("/v1/schedules").await.json()["items"].as_array().expect("items").len(), 2);
+    app.delete("/v1/schedules/mid")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
+    app.get("/v1/schedules/mid")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(
+        app.get("/v1/schedules").await.json()["items"]
+            .as_array()
+            .expect("items")
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -318,26 +441,41 @@ async fn trigger_starts_a_run_now() {
 
     let s = app.get("/v1/schedules/t").await.json();
     assert_eq!(s["last_run_id"], second["run"]["id"]);
-    assert_eq!(s["last_fire_at"], Value::Null, "trigger does not touch last_fire_at");
+    assert_eq!(
+        s["last_fire_at"],
+        Value::Null,
+        "trigger does not touch last_fire_at"
+    );
     assert_eq!(s["paused"], true);
 
     let runs = app.get("/v1/runs?schedule_id=t").await.json();
     assert_eq!(runs["items"].as_array().expect("items").len(), 2);
 
     // Deleting the schedule leaves its runs alone.
-    app.delete("/v1/schedules/t").await.assert_status(StatusCode::NO_CONTENT);
+    app.delete("/v1/schedules/t")
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
     let r = app.run(&id_of(run)).await;
     assert_eq!(r["schedule_id"], "t");
-    assert_eq!(app.get("/v1/runs?schedule_id=t").await.json()["items"].as_array().expect("items").len(), 2);
+    assert_eq!(
+        app.get("/v1/runs?schedule_id=t").await.json()["items"]
+            .as_array()
+            .expect("items")
+            .len(),
+        2
+    );
     assert_invariants(&app.db_path);
 }
 
 #[tokio::test]
 async fn schedules_fire_with_overlap_skip() {
     let app = TestApp::new().await;
-    app.put("/v1/schedules/tick", json!({ "cron": "* * * * * *", "workflow": "tick" }))
-        .await
-        .assert_status(StatusCode::CREATED);
+    app.put(
+        "/v1/schedules/tick",
+        json!({ "cron": "* * * * * *", "workflow": "tick" }),
+    )
+    .await
+    .assert_status(StatusCode::CREATED);
     let run = app
         .eventually(Duration::from_secs(5), "first firing", || async {
             let items = app.get("/v1/runs?schedule_id=tick").await.json()["items"].clone();
@@ -365,7 +503,9 @@ async fn schedules_fire_with_overlap_skip() {
 
     // Finish it: the next firing starts a new run.
     let t = app.poll_run("tick", &id, Duration::from_secs(5)).await;
-    app.complete_run(&id, &lease_of(&t), json!(null)).await.assert_status(StatusCode::OK);
+    app.complete_run(&id, &lease_of(&t), json!(null))
+        .await
+        .assert_status(StatusCode::OK);
     app.eventually(Duration::from_secs(5), "second firing", || async {
         let n = app.get("/v1/runs?schedule_id=tick").await.json()["items"]
             .as_array()
@@ -375,11 +515,17 @@ async fn schedules_fire_with_overlap_skip() {
     .await;
 
     // Pausing stops firings.
-    app.post_empty("/v1/schedules/tick/pause").await.assert_status(StatusCode::OK);
+    app.post_empty("/v1/schedules/tick/pause")
+        .await
+        .assert_status(StatusCode::OK);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let n = app.get("/v1/runs?schedule_id=tick").await.json()["items"].as_array().map_or(0, Vec::len);
+    let n = app.get("/v1/runs?schedule_id=tick").await.json()["items"]
+        .as_array()
+        .map_or(0, Vec::len);
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let m = app.get("/v1/runs?schedule_id=tick").await.json()["items"].as_array().map_or(0, Vec::len);
+    let m = app.get("/v1/runs?schedule_id=tick").await.json()["items"]
+        .as_array()
+        .map_or(0, Vec::len);
     assert_eq!(n, m, "paused schedules do not fire");
     assert_invariants(&app.db_path);
 }
@@ -407,5 +553,7 @@ async fn schedules_fire_with_overlap_allow() {
         assert_eq!(full["input"], json!({"x": 1}));
         assert!(keys.insert(full["idempotency_key"].as_str().expect("key").to_owned()));
     }
-    app.delete("/v1/schedules/many").await.assert_status(StatusCode::NO_CONTENT);
+    app.delete("/v1/schedules/many")
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
 }

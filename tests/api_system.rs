@@ -33,26 +33,45 @@ async fn auth_token_is_enforced_on_the_api_and_metrics() {
         "/metrics",
         "/v1/runs/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
     ] {
-        for auth in [None, Some("Bearer wrong"), Some("Bearer s3cret2"), Some("Basic s3cret"), Some("s3cret"), Some("Bearer ")] {
+        for auth in [
+            None,
+            Some("Bearer wrong"),
+            Some("Bearer s3cret2"),
+            Some("Basic s3cret"),
+            Some("s3cret"),
+            Some("Bearer "),
+        ] {
             let r = app.send(raw(Method::GET, uri, auth)).await;
             r.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
         }
         let r = app.send(raw(Method::GET, uri, Some("Bearer s3cret"))).await;
-        assert!(r.status == StatusCode::OK || r.status == StatusCode::NOT_FOUND, "{uri}: {}", r.status);
+        assert!(
+            r.status == StatusCode::OK || r.status == StatusCode::NOT_FOUND,
+            "{uri}: {}",
+            r.status
+        );
         let r = app.send(raw(Method::GET, uri, Some("bearer s3cret"))).await;
-        assert!(r.status == StatusCode::OK || r.status == StatusCode::NOT_FOUND, "{uri}: {}", r.status);
+        assert!(
+            r.status == StatusCode::OK || r.status == StatusCode::NOT_FOUND,
+            "{uri}: {}",
+            r.status
+        );
     }
     // Mutations too, before the body is even looked at.
     let req = Request::post("/v1/runs")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"workflow":"w"}"#))
         .expect("request");
-    app.send(req).await.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+    app.send(req)
+        .await
+        .assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
     let req = Request::post("/v1/runs")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("garbage"))
         .expect("request");
-    app.send(req).await.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+    app.send(req)
+        .await
+        .assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
     // The authenticated helper works.
     app.start_simple("w").await;
 
@@ -69,7 +88,9 @@ async fn no_auth_token_means_open_access() {
     let r = app.send(raw(Method::GET, "/v1/runs", None)).await;
     r.assert_status(StatusCode::OK);
     // A token sent anyway is ignored.
-    let r = app.send(raw(Method::GET, "/v1/runs", Some("Bearer whatever"))).await;
+    let r = app
+        .send(raw(Method::GET, "/v1/runs", Some("Bearer whatever")))
+        .await;
     r.assert_status(StatusCode::OK);
 }
 
@@ -91,7 +112,11 @@ async fn openapi_document_is_served_and_matches_the_checked_in_file() {
     r.assert_status(StatusCode::OK);
     assert!(r.content_type().starts_with("application/json"));
     let served = r.json();
-    assert!(served["openapi"].as_str().is_some_and(|v| v.starts_with("3.1")));
+    assert!(
+        served["openapi"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("3.1"))
+    );
     let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json"))
         .expect("read openapi.json");
     let file: Value = serde_json::from_str(&file).expect("parse openapi.json");
@@ -129,15 +154,27 @@ async fn ui_can_be_disabled() {
         ..AppOptions::default()
     })
     .await;
-    app.get("/").await.assert_problem(StatusCode::NOT_FOUND, "not_found");
-    app.get("/ui").await.assert_problem(StatusCode::NOT_FOUND, "not_found");
+    app.get("/")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
+    app.get("/ui")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
 }
 
 #[tokio::test]
 async fn unknown_routes_are_problem_json() {
     let app = TestApp::new().await;
-    for uri in ["/nope", "/v1", "/v1/unknown", "/v2/runs", "/v1/runs/a/b/c/d"] {
-        app.get(uri).await.assert_problem(StatusCode::NOT_FOUND, "not_found");
+    for uri in [
+        "/nope",
+        "/v1",
+        "/v1/unknown",
+        "/v2/runs",
+        "/v1/runs/a/b/c/d",
+    ] {
+        app.get(uri)
+            .await
+            .assert_problem(StatusCode::NOT_FOUND, "not_found");
     }
     // Unknown routes are not revealed to unauthenticated callers either way.
     let r = app.call(Method::PATCH, "/v1/runs", None).await;
@@ -153,7 +190,9 @@ async fn request_bodies_over_the_limit_are_rejected() {
     .await;
     let big = "x".repeat(2048);
     // With a Content-Length header (what real clients send).
-    let r = app.post("/v1/runs", json!({ "workflow": "w", "input": big })).await;
+    let r = app
+        .post("/v1/runs", json!({ "workflow": "w", "input": big }))
+        .await;
     r.assert_problem(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
     // Without Content-Length (e.g. a chunked upload).
     let body = serde_json::to_vec(&json!({ "workflow": "w", "input": big })).expect("json");
@@ -161,7 +200,9 @@ async fn request_bodies_over_the_limit_are_rejected() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body))
         .expect("request");
-    app.send(req).await.assert_problem(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    app.send(req)
+        .await
+        .assert_problem(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
     // Optional bodies (cancel) are limited too.
     let id = app.start_simple("w").await;
     let r = app
@@ -183,9 +224,14 @@ async fn stats_and_workers() {
     let a = app.start_simple("alpha").await;
     app.start_simple("alpha").await;
     let b = app.start_simple("beta").await;
-    app.post_empty(&format!("/v1/runs/{b}/cancel")).await.assert_status(StatusCode::OK);
+    app.post_empty(&format!("/v1/runs/{b}/cancel"))
+        .await
+        .assert_status(StatusCode::OK);
     let t = app
-        .poll_with(&["alpha"], json!({ "worker_id": "zz-worker", "queue": "default" }))
+        .poll_with(
+            &["alpha"],
+            json!({ "worker_id": "zz-worker", "queue": "default" }),
+        )
         .await
         .pop()
         .expect("task");
@@ -202,9 +248,12 @@ async fn stats_and_workers() {
     )
     .await
     .assert_status(StatusCode::OK);
-    app.put("/v1/schedules/s1", json!({ "cron": "@daily", "workflow": "alpha" }))
-        .await
-        .assert_status(StatusCode::CREATED);
+    app.put(
+        "/v1/schedules/s1",
+        json!({ "cron": "@daily", "workflow": "alpha" }),
+    )
+    .await
+    .assert_status(StatusCode::CREATED);
 
     let r = app.get("/v1/stats").await;
     r.assert_status(StatusCode::OK);
@@ -248,8 +297,12 @@ async fn metrics_exposition() {
     let app = TestApp::new().await;
     let id = app.start_simple("w").await;
     let t = app.poll_one("w").await.expect("task");
-    app.complete_step(&id, &lease_of(&t), "s", json!(1)).await.assert_status(StatusCode::OK);
-    app.complete_run(&id, &lease_of(&t), json!(1)).await.assert_status(StatusCode::OK);
+    app.complete_step(&id, &lease_of(&t), "s", json!(1))
+        .await
+        .assert_status(StatusCode::OK);
+    app.complete_run(&id, &lease_of(&t), json!(1))
+        .await
+        .assert_status(StatusCode::OK);
     app.start_simple("w").await;
     app.get("/v1/runs/missing").await; // a 4xx
 
@@ -267,7 +320,10 @@ async fn metrics_exposition() {
     assert_eq!(value("chibitempo_runs_created_total"), 2.0);
     assert_eq!(value("chibitempo_runs_leased_total"), 1.0);
     assert_eq!(value("chibitempo_steps_completed_total"), 1.0);
-    assert_eq!(value("chibitempo_runs_finished_total{status=\"completed\"}"), 1.0);
+    assert_eq!(
+        value("chibitempo_runs_finished_total{status=\"completed\"}"),
+        1.0
+    );
     assert_eq!(value("chibitempo_runs{status=\"pending\"}"), 1.0);
     assert_eq!(value("chibitempo_runs{status=\"completed\"}"), 1.0);
     assert_eq!(value("chibitempo_runs{status=\"running\"}"), 0.0);
@@ -280,7 +336,10 @@ async fn metrics_exposition() {
     // Every sample has HELP and TYPE lines.
     for line in text.lines().filter(|l| !l.starts_with('#')) {
         let name = line.split(['{', ' ']).next().expect("name");
-        assert!(text.contains(&format!("# TYPE {name} ")), "no TYPE for {name}");
+        assert!(
+            text.contains(&format!("# TYPE {name} ")),
+            "no TYPE for {name}"
+        );
     }
 }
 
@@ -293,11 +352,16 @@ async fn poll_waiters_gauge_counts_long_polls() {
     };
     app.eventually(std::time::Duration::from_secs(3), "poll waiter", || async {
         let text = app.get("/metrics").await.text();
-        text.lines().any(|l| l == "chibitempo_poll_waiters 1").then_some(())
+        text.lines()
+            .any(|l| l == "chibitempo_poll_waiters 1")
+            .then_some(())
     })
     .await;
     app.start_simple("w").await;
     assert_eq!(poller.await.expect("poller").len(), 1);
     let text = app.get("/metrics").await.text();
-    assert!(text.lines().any(|l| l == "chibitempo_poll_waiters 0"), "{text}");
+    assert!(
+        text.lines().any(|l| l == "chibitempo_poll_waiters 0"),
+        "{text}"
+    );
 }

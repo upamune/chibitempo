@@ -50,7 +50,10 @@ async fn execute(s: &Shared, task: Value) {
             let out = match steps.get(&key) {
                 Some(st) if st["status"] == "completed" => st["output"].clone(),
                 _ => {
-                    let r = s.app.complete_step(&id, &lease, &key, json!(n * 10 + i)).await;
+                    let r = s
+                        .app
+                        .complete_step(&id, &lease, &key, json!(n * 10 + i))
+                        .await;
                     if r.status != StatusCode::OK {
                         return Err(r);
                     }
@@ -79,7 +82,11 @@ async fn execute(s: &Shared, task: Value) {
             if st["status"] != "completed" {
                 forget(s, &id);
                 let r = s.app.suspend(&id, &lease).await;
-                return if r.status == StatusCode::OK { Ok(None) } else { Err(r) };
+                return if r.status == StatusCode::OK {
+                    Ok(None)
+                } else {
+                    Err(r)
+                };
             }
             sum += st["output"].as_u64().expect("signal payload");
         }
@@ -119,7 +126,11 @@ async fn worker(s: Arc<Shared>, idx: usize) {
         let mut handles = Vec::new();
         for t in tasks {
             let id = task_run_id(&t);
-            let prev = s.held.lock().expect("lock").insert(id.clone(), lease_of(&t));
+            let prev = s
+                .held
+                .lock()
+                .expect("lock")
+                .insert(id.clone(), lease_of(&t));
             assert!(prev.is_none(), "run {id} leased twice concurrently");
             let s = s.clone();
             handles.push(tokio::spawn(async move { execute(&s, t).await }));
@@ -176,7 +187,10 @@ async fn concurrent_workers_complete_every_run_exactly_once() {
                 tokio::time::sleep(delay).await;
                 let r = s
                     .app
-                    .post(&format!("/v1/runs/{id}/signals"), json!({ "name": "go", "payload": 1000, "idempotency_key": "once" }))
+                    .post(
+                        &format!("/v1/runs/{id}/signals"),
+                        json!({ "name": "go", "payload": 1000, "idempotency_key": "once" }),
+                    )
                     .await;
                 r.assert_status(StatusCode::ACCEPTED);
             })
@@ -220,7 +234,10 @@ async fn concurrent_workers_complete_every_run_exactly_once() {
         assert_eq!(count_events(&events, "run.completed"), 1);
         assert_eq!(count_events(&events, "run.created"), 1);
         assert_eq!(
-            events.iter().filter(|e| e["type"] == "step.completed" && e["step_key"] != "go").count(),
+            events
+                .iter()
+                .filter(|e| e["type"] == "step.completed" && e["step_key"] != "go")
+                .count(),
             STEPS,
             "each run step recorded exactly once"
         );
@@ -236,7 +253,10 @@ async fn concurrent_workers_complete_every_run_exactly_once() {
             assert_eq!(suspended, 0);
         }
         // Event ids strictly increase.
-        let eids: Vec<i64> = events.iter().map(|e| e["id"].as_i64().expect("id")).collect();
+        let eids: Vec<i64> = events
+            .iter()
+            .map(|e| e["id"].as_i64().expect("id"))
+            .collect();
         assert!(eids.windows(2).all(|w| w[0] < w[1]));
     }
     assert_invariants(&shared.app.db_path);
@@ -295,7 +315,8 @@ async fn concurrent_heartbeats_cancels_and_completions_stay_consistent() {
         h.await.expect("race");
     }
     let stats = app.get("/v1/stats").await.json();
-    let total = stats["runs"]["completed"].as_i64().expect("n") + stats["runs"]["cancelled"].as_i64().expect("n");
+    let total = stats["runs"]["completed"].as_i64().expect("n")
+        + stats["runs"]["cancelled"].as_i64().expect("n");
     assert_eq!(total, n as i64);
     assert_eq!(stats["runs"]["running"], 0);
     assert_invariants(&app.db_path);

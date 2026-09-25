@@ -2263,7 +2263,10 @@ async fn concurrent_shutdowns_wait_for_the_database_to_close() {
     h.engine.shutdown().await;
     // The WAL is checkpointed and removed only when the last connection closes.
     let wal = db::wal_path(&h.dir.path().join("test.db"));
-    assert!(!wal.exists(), "second shutdown returned before the database was closed");
+    assert!(
+        !wal.exists(),
+        "second shutdown returned before the database was closed"
+    );
     slow.await.expect("join").expect("queued write drained");
     first.await.expect("join");
     h.engine.shutdown().await;
@@ -2356,7 +2359,10 @@ async fn list_runs_queries_use_their_indexes() {
         (&["status = ?"], "runs_status (status=?)"),
         (&["status = ?", "id < ?"], "runs_status (status=? AND id<?)"),
         (&["workflow = ?"], "runs_workflow (workflow=?)"),
-        (&["workflow = ?", "id < ?"], "runs_workflow (workflow=? AND id<?)"),
+        (
+            &["workflow = ?", "id < ?"],
+            "runs_workflow (workflow=? AND id<?)",
+        ),
         (&["queue = ?", "id < ?"], "runs_queue (queue=? AND id<?)"),
         (&["schedule_id = ?"], "runs_schedule (schedule_id=?)"),
         (&["parent_run_id = ?"], "runs_parent (parent_run_id=?)"),

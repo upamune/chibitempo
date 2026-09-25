@@ -154,7 +154,10 @@ pub fn router(engine: Arc<Engine>, metrics: Arc<Metrics>, cfg: &HttpConfig) -> R
     }
 
     app.fallback(not_found)
-        .layer(middleware::from_fn_with_state(state.clone(), count_requests))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            count_requests,
+        ))
         // Enforced by the body extractors (not by a middleware that answers on
         // its own) so that oversized bodies get a `payload_too_large` problem.
         .layer(DefaultBodyLimit::max(cfg.max_body_bytes))
@@ -179,13 +182,20 @@ async fn not_found() -> ApiError {
 }
 
 /// Constant-time bearer token check.
-async fn require_auth(State(s): State<AppState>, req: Request, next: Next) -> Result<Response, ApiError> {
+async fn require_auth(
+    State(s): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
     if let Some(expected) = &s.auth_token {
         let provided = req
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
             .unwrap_or("");
         if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
             return Err(ApiError::unauthorized());

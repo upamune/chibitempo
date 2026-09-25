@@ -22,7 +22,10 @@ use serde_json::json;
 use common::*;
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 async fn bench(sync: SyncMode) {
@@ -46,7 +49,10 @@ async fn bench(sync: SyncMode) {
             tokio::spawn(async move {
                 for n in (s..runs).step_by(starters) {
                     let r = app
-                        .post("/v1/runs", json!({ "workflow": "bench", "input": {"n": n} }))
+                        .post(
+                            "/v1/runs",
+                            json!({ "workflow": "bench", "input": {"n": n} }),
+                        )
                         .await;
                     r.assert_status(StatusCode::CREATED);
                 }

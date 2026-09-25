@@ -59,10 +59,28 @@ async fn start_run_creates_a_pending_run() {
 
     // Every documented field is present.
     for field in [
-        "id", "workflow", "queue", "status", "attempt", "idempotency_key", "parent_run_id",
-        "parent_step_key", "schedule_id", "metadata", "error", "wake_at", "timeout_ms",
-        "deadline_at", "worker_id", "lease_expires_at", "created_at", "updated_at",
-        "started_at", "completed_at", "input", "output",
+        "id",
+        "workflow",
+        "queue",
+        "status",
+        "attempt",
+        "idempotency_key",
+        "parent_run_id",
+        "parent_step_key",
+        "schedule_id",
+        "metadata",
+        "error",
+        "wake_at",
+        "timeout_ms",
+        "deadline_at",
+        "worker_id",
+        "lease_expires_at",
+        "created_at",
+        "updated_at",
+        "started_at",
+        "completed_at",
+        "input",
+        "output",
     ] {
         assert!(run.get(field).is_some(), "missing field {field}");
     }
@@ -98,7 +116,9 @@ async fn start_run_payloads_are_passed_through_verbatim() {
         json!([]),
         json!({"nested": {"deep": [1, {"x": "y"}]}}),
     ] {
-        let run = app.start(json!({ "workflow": "w", "input": input.clone() })).await;
+        let run = app
+            .start(json!({ "workflow": "w", "input": input.clone() }))
+            .await;
         assert_eq!(run["input"], input);
         assert_eq!(app.run(&id_of(&run)).await["input"], input);
     }
@@ -132,23 +152,35 @@ async fn start_run_idempotency_key_returns_the_existing_run() {
     let second = second.json();
     assert_eq!(second["created"], false);
     assert_eq!(second["run"], first["run"]);
-    assert_eq!(app.event_types(&id_of(&first["run"])).await, ["run.created"]);
+    assert_eq!(
+        app.event_types(&id_of(&first["run"])).await,
+        ["run.created"]
+    );
     assert_eq!(app.metrics.runs_created.get(), 1);
 
     // The key is still honoured once the run is terminal.
-    app.post(&format!("/v1/runs/{}/cancel", id_of(&first["run"])), json!({}))
-        .await
-        .assert_status(StatusCode::OK);
+    app.post(
+        &format!("/v1/runs/{}/cancel", id_of(&first["run"])),
+        json!({}),
+    )
+    .await
+    .assert_status(StatusCode::OK);
     let third = app
-        .post("/v1/runs", json!({ "workflow": "w", "idempotency_key": "order-42" }))
+        .post(
+            "/v1/runs",
+            json!({ "workflow": "w", "idempotency_key": "order-42" }),
+        )
         .await;
     third.assert_status(StatusCode::OK);
     assert_eq!(third.json()["run"]["status"], "cancelled");
 
     // A different key creates a new run.
-    app.post("/v1/runs", json!({ "workflow": "w", "idempotency_key": "order-43" }))
-        .await
-        .assert_status(StatusCode::CREATED);
+    app.post(
+        "/v1/runs",
+        json!({ "workflow": "w", "idempotency_key": "order-43" }),
+    )
+    .await
+    .assert_status(StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -244,12 +276,24 @@ async fn start_run_validation() {
         ("DEL in workflow", json!({ "workflow": "a\u{7f}b" })),
         ("empty queue", json!({ "workflow": "w", "queue": "" })),
         ("long queue", json!({ "workflow": "w", "queue": long(257) })),
-        ("control queue", json!({ "workflow": "w", "queue": "q\u{0}" })),
-        ("empty idempotency key", json!({ "workflow": "w", "idempotency_key": "" })),
-        ("long idempotency key", json!({ "workflow": "w", "idempotency_key": long(513) })),
+        (
+            "control queue",
+            json!({ "workflow": "w", "queue": "q\u{0}" }),
+        ),
+        (
+            "empty idempotency key",
+            json!({ "workflow": "w", "idempotency_key": "" }),
+        ),
+        (
+            "long idempotency key",
+            json!({ "workflow": "w", "idempotency_key": long(513) }),
+        ),
         ("negative delay", json!({ "workflow": "w", "delay_ms": -1 })),
         ("zero timeout", json!({ "workflow": "w", "timeout_ms": 0 })),
-        ("negative timeout", json!({ "workflow": "w", "timeout_ms": -5 })),
+        (
+            "negative timeout",
+            json!({ "workflow": "w", "timeout_ms": -5 }),
+        ),
         (
             "start_at and delay_ms",
             json!({ "workflow": "w", "delay_ms": 10, "start_at": "2030-01-01T00:00:00Z" }),
@@ -257,8 +301,14 @@ async fn start_run_validation() {
         ("unknown field", json!({ "workflow": "w", "priority": 1 })),
         ("missing workflow", json!({ "input": 1 })),
         ("wrong type", json!({ "workflow": 5 })),
-        ("bad timestamp", json!({ "workflow": "w", "start_at": "tomorrow" })),
-        ("fractional delay", json!({ "workflow": "w", "delay_ms": 1.5 })),
+        (
+            "bad timestamp",
+            json!({ "workflow": "w", "start_at": "tomorrow" }),
+        ),
+        (
+            "fractional delay",
+            json!({ "workflow": "w", "delay_ms": 1.5 }),
+        ),
         ("not an object", json!([1, 2])),
     ];
     for (what, body) in cases {
@@ -270,14 +320,17 @@ async fn start_run_validation() {
     // Boundaries that are valid.
     app.start(json!({ "workflow": long(256), "queue": long(256), "idempotency_key": long(512) }))
         .await;
-    app.start(json!({ "workflow": "unicode \u{3042}\u{1F600}" })).await;
+    app.start(json!({ "workflow": "unicode \u{3042}\u{1F600}" }))
+        .await;
 
     // Malformed JSON and a missing content type are problems too.
     let req = axum::http::Request::post("/v1/runs")
         .header("content-type", "application/json")
         .body(axum::body::Body::from("{\"workflow\": "))
         .expect("request");
-    app.send(req).await.assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
+    app.send(req)
+        .await
+        .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
     let req = axum::http::Request::post("/v1/runs")
         .body(axum::body::Body::from("{\"workflow\": \"w\"}"))
         .expect("request");
@@ -302,14 +355,18 @@ async fn get_run_not_found_is_a_problem() {
         "/v1/runs/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/events",
         "/v1/runs/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/wait?timeout_ms=0",
     ] {
-        app.get(uri).await.assert_problem(StatusCode::NOT_FOUND, "not_found");
+        app.get(uri)
+            .await
+            .assert_problem(StatusCode::NOT_FOUND, "not_found");
     }
     for uri in ["cancel", "retry"] {
         app.post_empty(&format!("/v1/runs/nope/{uri}"))
             .await
             .assert_problem(StatusCode::NOT_FOUND, "not_found");
     }
-    app.delete("/v1/runs/nope").await.assert_problem(StatusCode::NOT_FOUND, "not_found");
+    app.delete("/v1/runs/nope")
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
     app.post("/v1/runs/nope/signals", json!({ "name": "s" }))
         .await
         .assert_problem(StatusCode::NOT_FOUND, "not_found");
@@ -320,12 +377,20 @@ async fn list_runs_orders_newest_first_and_paginates() {
     let app = TestApp::new().await;
     let mut ids = Vec::new();
     for i in 0..7 {
-        ids.push(app.start_simple(if i % 2 == 0 { "even" } else { "odd" }).await);
+        ids.push(
+            app.start_simple(if i % 2 == 0 { "even" } else { "odd" })
+                .await,
+        );
     }
     ids.reverse(); // newest first
 
     let all = app.get("/v1/runs").await.json();
-    let got: Vec<String> = all["items"].as_array().expect("items").iter().map(id_of).collect();
+    let got: Vec<String> = all["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(id_of)
+        .collect();
     assert_eq!(got, ids);
     assert_eq!(all["next_cursor"], Value::Null);
     // Summaries do not carry payloads.
@@ -363,13 +428,31 @@ async fn list_runs_orders_newest_first_and_paginates() {
     assert_eq!(page["next_cursor"], Value::Null);
 
     // Filter by workflow, paginated.
-    let even: Vec<String> = ids.iter().enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, id)| id.clone()).collect();
+    let even: Vec<String> = ids
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 0)
+        .map(|(_, id)| id.clone())
+        .collect();
     let page = app.get("/v1/runs?workflow=even&limit=2").await.json();
-    let first: Vec<String> = page["items"].as_array().expect("items").iter().map(id_of).collect();
+    let first: Vec<String> = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(id_of)
+        .collect();
     assert_eq!(first, even[..2]);
     let c = page["next_cursor"].as_str().expect("cursor");
-    let page = app.get(&format!("/v1/runs?workflow=even&limit=2&cursor={c}")).await.json();
-    let second: Vec<String> = page["items"].as_array().expect("items").iter().map(id_of).collect();
+    let page = app
+        .get(&format!("/v1/runs?workflow=even&limit=2&cursor={c}"))
+        .await
+        .json();
+    let second: Vec<String> = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(id_of)
+        .collect();
     assert_eq!(second, even[2..]);
     assert_eq!(page["next_cursor"], Value::Null);
 }
@@ -385,21 +468,59 @@ async fn list_runs_filters() {
         .assert_status(StatusCode::OK);
 
     let ids = |v: Value| -> Vec<String> {
-        v["items"].as_array().expect("items").iter().map(id_of).collect()
+        v["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(id_of)
+            .collect()
     };
-    assert_eq!(ids(app.get("/v1/runs?workflow=a").await.json()), [id_of(&c), id_of(&a)]);
-    assert_eq!(ids(app.get("/v1/runs?queue=q2").await.json()), [id_of(&c), id_of(&b)]);
-    assert_eq!(ids(app.get("/v1/runs?status=cancelled").await.json()), [id_of(&b)]);
-    assert_eq!(ids(app.get("/v1/runs?status=pending").await.json()), [id_of(&c), id_of(&a)]);
-    assert_eq!(ids(app.get("/v1/runs?status=pending&queue=q1").await.json()), [id_of(&a)]);
-    assert_eq!(ids(app.get("/v1/runs?workflow=a&queue=q2&status=pending").await.json()), [id_of(&c)]);
+    assert_eq!(
+        ids(app.get("/v1/runs?workflow=a").await.json()),
+        [id_of(&c), id_of(&a)]
+    );
+    assert_eq!(
+        ids(app.get("/v1/runs?queue=q2").await.json()),
+        [id_of(&c), id_of(&b)]
+    );
+    assert_eq!(
+        ids(app.get("/v1/runs?status=cancelled").await.json()),
+        [id_of(&b)]
+    );
+    assert_eq!(
+        ids(app.get("/v1/runs?status=pending").await.json()),
+        [id_of(&c), id_of(&a)]
+    );
+    assert_eq!(
+        ids(app.get("/v1/runs?status=pending&queue=q1").await.json()),
+        [id_of(&a)]
+    );
+    assert_eq!(
+        ids(app
+            .get("/v1/runs?workflow=a&queue=q2&status=pending")
+            .await
+            .json()),
+        [id_of(&c)]
+    );
     assert!(ids(app.get("/v1/runs?workflow=zzz").await.json()).is_empty());
     assert!(ids(app.get("/v1/runs?status=running").await.json()).is_empty());
     assert!(ids(app.get("/v1/runs?schedule_id=nope").await.json()).is_empty());
-    assert!(ids(app.get(&format!("/v1/runs?parent_run_id={}", id_of(&a))).await.json()).is_empty());
+    assert!(
+        ids(app
+            .get(&format!("/v1/runs?parent_run_id={}", id_of(&a)))
+            .await
+            .json())
+        .is_empty()
+    );
     // Percent-encoded filter values.
     let sp = app.start(json!({ "workflow": "with space/slash" })).await;
-    assert_eq!(ids(app.get("/v1/runs?workflow=with%20space%2Fslash").await.json()), [id_of(&sp)]);
+    assert_eq!(
+        ids(app
+            .get("/v1/runs?workflow=with%20space%2Fslash")
+            .await
+            .json()),
+        [id_of(&sp)]
+    );
 }
 
 #[tokio::test]
@@ -420,8 +541,12 @@ async fn list_runs_validation() {
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text());
         r.assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    app.get("/v1/runs?limit=1").await.assert_status(StatusCode::OK);
-    app.get("/v1/runs?limit=500").await.assert_status(StatusCode::OK);
+    app.get("/v1/runs?limit=1")
+        .await
+        .assert_status(StatusCode::OK);
+    app.get("/v1/runs?limit=500")
+        .await
+        .assert_status(StatusCode::OK);
 
     // A cursor returned by the server stays usable after that run is deleted.
     let older = app.start_simple("w").await;
@@ -429,8 +554,12 @@ async fn list_runs_validation() {
     let page = app.get("/v1/runs?limit=1").await.json();
     assert_eq!(id_of(&page["items"][0]), newest);
     let cursor = page["next_cursor"].as_str().expect("cursor").to_owned();
-    app.post_empty(&format!("/v1/runs/{newest}/cancel")).await.assert_status(StatusCode::OK);
-    app.delete(&format!("/v1/runs/{newest}")).await.assert_status(StatusCode::NO_CONTENT);
+    app.post_empty(&format!("/v1/runs/{newest}/cancel"))
+        .await
+        .assert_status(StatusCode::OK);
+    app.delete(&format!("/v1/runs/{newest}"))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
     let page = app.get(&format!("/v1/runs?limit=1&cursor={cursor}")).await;
     page.assert_status(StatusCode::OK);
     assert_eq!(id_of(&page.json()["items"][0]), older);
@@ -456,7 +585,9 @@ async fn list_events_paginates_in_ascending_order() {
             .await
             .assert_status(StatusCode::OK);
     }
-    app.complete_run(&id, &lease, json!("done")).await.assert_status(StatusCode::OK);
+    app.complete_run(&id, &lease, json!("done"))
+        .await
+        .assert_status(StatusCode::OK);
     // run.created, run.started, 10 x step.completed, run.completed
     let all = app.events(&id).await;
     assert_eq!(all.len(), 13);
@@ -467,7 +598,10 @@ async fn list_events_paginates_in_ascending_order() {
         assert_eq!(e["step_key"], format!("s{i}"));
     }
 
-    let page = app.get(&format!("/v1/runs/{id}/events?limit=5")).await.json();
+    let page = app
+        .get(&format!("/v1/runs/{id}/events?limit=5"))
+        .await
+        .json();
     let items = page["items"].as_array().expect("items");
     assert_eq!(items.len(), 5);
     assert_eq!(page["next_after"], ids[4]);
@@ -524,12 +658,18 @@ async fn cancel_pending_run() {
         .to_owned();
     let before = now_ms();
     let r = app
-        .post(&format!("/v1/runs/{id}/cancel"), json!({ "reason": "user request" }))
+        .post(
+            &format!("/v1/runs/{id}/cancel"),
+            json!({ "reason": "user request" }),
+        )
         .await;
     r.assert_status(StatusCode::OK);
     let run = r.json();
     assert_eq!(run["status"], "cancelled");
-    assert_eq!(run["error"], json!({ "name": "RunCancelled", "message": "user request" }));
+    assert_eq!(
+        run["error"],
+        json!({ "name": "RunCancelled", "message": "user request" })
+    );
     assert!(ms(&run["completed_at"]) >= before);
     assert_eq!(run["wake_at"], Value::Null);
     assert_eq!(run["deadline_at"], Value::Null);
@@ -539,14 +679,20 @@ async fn cancel_pending_run() {
 
     // Idempotent: the same run comes back unchanged.
     let again = app
-        .post(&format!("/v1/runs/{id}/cancel"), json!({ "reason": "other" }))
+        .post(
+            &format!("/v1/runs/{id}/cancel"),
+            json!({ "reason": "other" }),
+        )
         .await;
     again.assert_status(StatusCode::OK);
     assert_eq!(again.json(), run);
 
     let events = app.events(&id).await;
     assert_eq!(count_events(&events, "run.cancelled"), 1);
-    assert_eq!(event(&events, "run.cancelled")["data"]["reason"], "user request");
+    assert_eq!(
+        event(&events, "run.cancelled")["data"]["reason"],
+        "user request"
+    );
     assert_eq!(app.metrics.runs_cancelled.get(), 1);
 
     // It is no longer claimable.
@@ -561,13 +707,18 @@ async fn cancel_without_reason_and_body_forms() {
     let id = app.start_simple("w").await;
     let r = app.post_empty(&format!("/v1/runs/{id}/cancel")).await;
     r.assert_status(StatusCode::OK);
-    assert_eq!(r.json()["error"], json!({ "name": "RunCancelled", "message": "cancelled" }));
+    assert_eq!(
+        r.json()["error"],
+        json!({ "name": "RunCancelled", "message": "cancelled" })
+    );
     // Empty object / explicit null reason.
     let id = app.start_simple("w").await;
     let r = app.post(&format!("/v1/runs/{id}/cancel"), json!({})).await;
     assert_eq!(r.json()["error"]["message"], "cancelled");
     let id = app.start_simple("w").await;
-    let r = app.post(&format!("/v1/runs/{id}/cancel"), json!({ "reason": null })).await;
+    let r = app
+        .post(&format!("/v1/runs/{id}/cancel"), json!({ "reason": null }))
+        .await;
     assert_eq!(r.json()["error"]["message"], "cancelled");
     // Unknown fields and garbage are rejected.
     let id = app.start_simple("w").await;
@@ -578,7 +729,9 @@ async fn cancel_without_reason_and_body_forms() {
         .header("content-type", "application/json")
         .body(axum::body::Body::from("not json"))
         .expect("request");
-    app.send(req).await.assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
+    app.send(req)
+        .await
+        .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
     assert_eq!(app.run(&id).await["status"], "pending");
 }
 
@@ -587,7 +740,9 @@ async fn cancel_finished_runs_is_invalid_state() {
     let app = TestApp::new().await;
     let id = app.start_simple("w").await;
     let t = app.poll_one("w").await.expect("task");
-    app.complete_run(&id, &lease_of(&t), json!(1)).await.assert_status(StatusCode::OK);
+    app.complete_run(&id, &lease_of(&t), json!(1))
+        .await
+        .assert_status(StatusCode::OK);
     app.post(&format!("/v1/runs/{id}/cancel"), json!({}))
         .await
         .assert_problem(StatusCode::CONFLICT, "invalid_state");
@@ -611,7 +766,10 @@ async fn cancel_running_run_revokes_the_lease() {
     let id = app.start_simple("w").await;
     let t = app.poll_one("w").await.expect("task");
     let lease = lease_of(&t);
-    let run = app.post(&format!("/v1/runs/{id}/cancel"), json!({})).await.json();
+    let run = app
+        .post(&format!("/v1/runs/{id}/cancel"), json!({}))
+        .await
+        .json();
     assert_eq!(run["status"], "cancelled");
     assert_eq!(run["lease_expires_at"], Value::Null);
     assert_eq!(run["worker_id"], "w1", "last worker is kept");
@@ -642,11 +800,15 @@ async fn cancel_running_run_revokes_the_lease() {
 #[tokio::test]
 async fn retry_run_requeues_failed_runs_and_clears_failed_steps() {
     let app = TestApp::new().await;
-    let run = app.start(json!({ "workflow": "w", "timeout_ms": 600_000 })).await;
+    let run = app
+        .start(json!({ "workflow": "w", "timeout_ms": 600_000 }))
+        .await;
     let id = id_of(&run);
     let t = app.poll_one("w").await.expect("task");
     let lease = lease_of(&t);
-    app.complete_step(&id, &lease, "ok", json!("kept")).await.assert_status(StatusCode::OK);
+    app.complete_step(&id, &lease, "ok", json!("kept"))
+        .await
+        .assert_status(StatusCode::OK);
     app.post(
         &format!("/v1/runs/{id}/steps/fail"),
         json!({ "lease_id": lease, "key": "bad", "attempt": 1, "error": { "name": "E", "message": "boom" } }),
@@ -684,7 +846,10 @@ async fn retry_run_requeues_failed_runs_and_clears_failed_steps() {
     let steps = app.steps(&id).await;
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0]["key"], "ok");
-    assert_eq!(event(&app.events(&id).await, "run.retried")["run_id"], id.as_str());
+    assert_eq!(
+        event(&app.events(&id).await, "run.retried")["run_id"],
+        id.as_str()
+    );
 
     // Retrying a pending run again is invalid.
     app.post_empty(&format!("/v1/runs/{id}/retry"))
@@ -711,7 +876,9 @@ async fn retry_run_requeues_failed_runs_and_clears_failed_steps() {
 async fn retry_cancelled_run() {
     let app = TestApp::new().await;
     let id = app.start_simple("w").await;
-    app.post_empty(&format!("/v1/runs/{id}/cancel")).await.assert_status(StatusCode::OK);
+    app.post_empty(&format!("/v1/runs/{id}/cancel"))
+        .await
+        .assert_status(StatusCode::OK);
     let run = app.post_empty(&format!("/v1/runs/{id}/retry")).await.json();
     assert_eq!(run["status"], "pending");
     assert_eq!(run["deadline_at"], Value::Null, "no timeout configured");
@@ -733,22 +900,31 @@ async fn delete_run_only_when_terminal() {
         .await
         .assert_problem(StatusCode::CONFLICT, "invalid_state");
     let lease = lease_of(&t);
-    app.complete_step(&id, &lease, "a", json!(1)).await.assert_status(StatusCode::OK);
+    app.complete_step(&id, &lease, "a", json!(1))
+        .await
+        .assert_status(StatusCode::OK);
     app.post(
         &format!("/v1/runs/{id}/steps/wait-signal"),
         json!({ "lease_id": lease, "key": "sig", "signal": "go" }),
     )
     .await
     .assert_status(StatusCode::OK);
-    app.post(&format!("/v1/runs/{id}/signals"), json!({ "name": "buffered" }))
+    app.post(
+        &format!("/v1/runs/{id}/signals"),
+        json!({ "name": "buffered" }),
+    )
+    .await
+    .assert_status(StatusCode::ACCEPTED);
+    app.complete_run(&id, &lease, json!(null))
         .await
-        .assert_status(StatusCode::ACCEPTED);
-    app.complete_run(&id, &lease, json!(null)).await.assert_status(StatusCode::OK);
+        .assert_status(StatusCode::OK);
 
     let r = app.delete(&format!("/v1/runs/{id}")).await;
     r.assert_status(StatusCode::NO_CONTENT);
     assert!(r.body.is_empty());
-    app.get(&format!("/v1/runs/{id}")).await.assert_problem(StatusCode::NOT_FOUND, "not_found");
+    app.get(&format!("/v1/runs/{id}"))
+        .await
+        .assert_problem(StatusCode::NOT_FOUND, "not_found");
     app.get(&format!("/v1/runs/{id}/steps"))
         .await
         .assert_problem(StatusCode::NOT_FOUND, "not_found");
@@ -766,7 +942,10 @@ async fn delete_run_only_when_terminal() {
         )
         .await
         .json();
-    assert_eq!(hb["leases"][0], json!({ "run_id": id, "ok": false, "lease_expires_at": null, "run_status": null }));
+    assert_eq!(
+        hb["leases"][0],
+        json!({ "run_id": id, "ok": false, "lease_expires_at": null, "run_status": null })
+    );
     assert_invariants(&app.db_path);
 }
 
@@ -803,7 +982,10 @@ async fn send_signal_buffers_and_deduplicates() {
     // The same idempotency key on another run is independent.
     let other = app.start_simple("w").await;
     let r = app
-        .post(&format!("/v1/runs/{other}/signals"), json!({ "name": "approve", "idempotency_key": "k1" }))
+        .post(
+            &format!("/v1/runs/{other}/signals"),
+            json!({ "name": "approve", "idempotency_key": "k1" }),
+        )
         .await
         .json();
     assert_eq!(r["duplicate"], false);
@@ -845,7 +1027,9 @@ async fn send_signal_validation_and_terminal_runs() {
             .await
             .assert_problem(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    app.post_empty(&format!("/v1/runs/{id}/cancel")).await.assert_status(StatusCode::OK);
+    app.post_empty(&format!("/v1/runs/{id}/cancel"))
+        .await
+        .assert_status(StatusCode::OK);
     app.post(&format!("/v1/runs/{id}/signals"), json!({ "name": "s" }))
         .await
         .assert_problem(StatusCode::CONFLICT, "invalid_state");
@@ -877,7 +1061,9 @@ async fn wait_run_returns_when_the_run_finishes() {
         let id = id.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            let r = app.get(&format!("/v1/runs/{id}/wait?timeout_ms=10000")).await;
+            let r = app
+                .get(&format!("/v1/runs/{id}/wait?timeout_ms=10000"))
+                .await;
             (r.json(), started.elapsed())
         })
     };
@@ -889,11 +1075,16 @@ async fn wait_run_returns_when_the_run_finishes() {
     let (run, elapsed) = waiter.await.expect("waiter");
     assert_eq!(run["status"], "completed");
     assert_eq!(run["output"], json!({"answer": 42}));
-    assert!(elapsed < Duration::from_secs(5), "woken promptly: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "woken promptly: {elapsed:?}"
+    );
 
     // Terminal runs return immediately, even with a long timeout.
     let started = Instant::now();
-    let r = app.get(&format!("/v1/runs/{id}/wait?timeout_ms=60000")).await;
+    let r = app
+        .get(&format!("/v1/runs/{id}/wait?timeout_ms=60000"))
+        .await;
     assert_eq!(r.json()["status"], "completed");
     assert!(started.elapsed() < Duration::from_secs(1));
 
@@ -905,7 +1096,9 @@ async fn wait_run_returns_when_the_run_finishes() {
         tokio::spawn(async move { app.get(&format!("/v1/runs/{id2}/wait")).await.json() })
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
-    app.post_empty(&format!("/v1/runs/{id2}/cancel")).await.assert_status(StatusCode::OK);
+    app.post_empty(&format!("/v1/runs/{id2}/cancel"))
+        .await
+        .assert_status(StatusCode::OK);
     let run = tokio::time::timeout(Duration::from_secs(5), waiter)
         .await
         .expect("woken")
@@ -929,12 +1122,16 @@ async fn many_concurrent_waiters_are_all_woken() {
         let app = app.clone();
         let id = id.clone();
         waiters.push(tokio::spawn(async move {
-            app.get(&format!("/v1/runs/{id}/wait?timeout_ms=20000")).await.json()
+            app.get(&format!("/v1/runs/{id}/wait?timeout_ms=20000"))
+                .await
+                .json()
         }));
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let t = app.poll_one("w").await.expect("task");
-    app.complete_run(&id, &lease_of(&t), json!(7)).await.assert_status(StatusCode::OK);
+    app.complete_run(&id, &lease_of(&t), json!(7))
+        .await
+        .assert_status(StatusCode::OK);
     for w in waiters {
         let run = tokio::time::timeout(Duration::from_secs(5), w)
             .await

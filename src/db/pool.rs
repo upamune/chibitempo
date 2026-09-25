@@ -26,7 +26,11 @@ struct PoolInner {
 
 impl PoolInner {
     fn checkout(&self) -> Result<Connection> {
-        let conn = self.idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let conn = self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
         conn.ok_or_else(|| {
             if self.permits.is_closed() {
                 // `close` ran between acquiring the permit and the checkout.

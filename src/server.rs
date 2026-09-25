@@ -50,7 +50,9 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         "chibitempo listening"
     );
     if http_cfg.auth_token.is_none() && !args.listen.ip().is_loopback() {
-        warn!("listening on a non-loopback address without --auth-token; anyone who can reach this port controls the server");
+        warn!(
+            "listening on a non-loopback address without --auth-token; anyone who can reach this port controls the server"
+        );
     }
 
     let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
@@ -105,7 +107,11 @@ async fn shutdown_signal() {
 /// Safe to run while the server is running (WAL readers never block writers).
 pub fn backup(db: &Path, dest: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(db.exists(), "database {} does not exist", db.display());
-    anyhow::ensure!(!dest.exists(), "destination {} already exists", dest.display());
+    anyhow::ensure!(
+        !dest.exists(),
+        "destination {} already exists",
+        dest.display()
+    );
     let conn = rusqlite::Connection::open_with_flags(
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
