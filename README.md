@@ -392,7 +392,7 @@ JSON のラッパー: `run start` / `schedule trigger` は `{run, created, dashb
 
 HTTPS(TLS 終端のリバースプロキシの後ろのサーバー)に接続するには `cargo build --release --features tls` でビルドしてください。
 既定のビルドと Docker イメージは平文の HTTP だけです(TLS を入れるとバイナリが約 1.4 MB 増えるため。静的リンクのビルドでも使えます)。
-GitHub のリリースで配布する静的バイナリ([deploy/github-workflows/release.yml](deploy/github-workflows/release.yml))は `--features tls` 付きでビルドしています。
+GitHub のリリースで配布する静的バイナリ([.github/workflows/release.yml](.github/workflows/release.yml))は `--features tls` 付きでビルドしています。
 `localhost` は名前解決せずにループバックアドレスへ接続します。それ以外のホスト名は OS の名前解決を使うので、
 静的リンク版を NSS の無い環境(Docker イメージの中など)で使うときは IP アドレスか `localhost` を指定してください。
 
@@ -582,7 +582,7 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compos
 
 #### CI でのビルドと公開
 
-[deploy/github-workflows/docker.yml](deploy/github-workflows/docker.yml) は、イメージをビルドして次の順に処理します。
+[.github/workflows/docker.yml](.github/workflows/docker.yml) は、イメージをビルドして次の順に処理します。
 
 1. 起動テスト: 読み取り専用・capability 無しで起動して API を叩き、graceful stop の終了コードと、トークン無しでは起動を拒否することを確認
 2. Trivy でスキャン: 結果を GitHub の Code scanning に送り、修正版のある HIGH / CRITICAL があれば失敗させる
@@ -696,7 +696,8 @@ make check     # CI と同じ一式
 | `sdk/typescript/` | TypeScript SDK(生成クライアント + ワーカーランタイム) |
 | `ui/index.html` | Web UI(サーバーに埋め込まれる単一ファイル。`build.rs` がビルド時に gzip 圧縮) |
 | `build.rs` | Web UI をビルド時に gzip 圧縮し、内容のハッシュから ETag を作る |
-| `deploy/` | systemd ユニット、Docker Compose の設定、GitHub Actions のワークフロー |
+| `deploy/` | systemd ユニット、Docker Compose の設定 |
+| `.github/workflows/` | CI、リリース、Docker イメージの GitHub Actions ワークフロー |
 | `docs/DESIGN.md` | 設計とセマンティクスの仕様 |
 
-CI、リリース、Docker イメージの GitHub Actions ワークフローは `deploy/github-workflows/` にあります。有効にするには `.github/workflows/` に移動してください。
+CI、リリース、Docker イメージの GitHub Actions ワークフローは `.github/workflows/` にあります。GitHub Actions はこのディレクトリのワークフローを検出して実行します。
