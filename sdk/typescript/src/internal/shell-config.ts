@@ -32,6 +32,7 @@ export const RESERVED_ENV = [
   'CHIBITEMPO_WORKFLOW',
   'CHIBITEMPO_STEP_KEY',
   'CHIBITEMPO_ATTEMPT',
+  'CHIBITEMPO_RUN_ATTEMPT',
   'CHIBITEMPO_IDEMPOTENCY_KEY',
 ] as const;
 
@@ -68,9 +69,20 @@ export interface ShellJob {
   readonly inputEnv?: InputEnv;
   readonly cwd?: string;
   readonly killGracePeriod?: Duration;
+  /** Bytes of stdout and of stderr kept in each step's recorded output (the end of it). */
+  readonly outputTailBytes?: number;
+  /** Which output lines of the commands are logged (see {@link LogOutput}). */
+  readonly logOutput?: LogOutput;
   readonly schedules: readonly ShellJobSchedule[];
   readonly steps: readonly ShellStep[];
 }
+
+/**
+ * Which output lines of a command are logged (at info level, rate limited):
+ * `true` all, `"stderr"` only those written to stderr, `false` none. The
+ * recorded output tail of the step does not depend on it.
+ */
+export type LogOutput = boolean | 'stderr';
 
 /**
  * The variables a run's input (`env`) may set for fixed steps: a list of
@@ -156,6 +168,14 @@ function parseText(value: unknown, path: string): string {
 function parseBoolean(value: unknown, path: string): boolean {
   if (typeof value !== 'boolean') {
     throw new ShellConfigError(path, `expected true or false, got ${describe(value)}`);
+  }
+  return value;
+}
+
+/** `true`, `false` or `"stderr"` (see {@link LogOutput}). */
+export function parseLogOutput(value: unknown, path: string): LogOutput {
+  if (value !== true && value !== false && value !== 'stderr') {
+    throw new ShellConfigError(path, `expected true, false or "stderr", got ${describe(value)}`);
   }
   return value;
 }
@@ -282,7 +302,7 @@ export function parseRetry(value: unknown, path: string): RetryPolicy {
   return policy;
 }
 
-const STEP_KEYS = ['name', 'run', 'cwd', 'env', 'timeout', 'retry', 'continueOnError'];
+const STEP_KEYS = ['name', 'run', 'cwd', 'env', 'timeout', 'retry', 'continueOnError', 'outputTailBytes', 'logOutput'];
 
 /** One shell step. Relative `cwd`s are resolved against `baseDir` when given. */
 export function parseStep(value: unknown, path: string, baseDir?: string): ShellStep {
@@ -304,6 +324,10 @@ export function parseStep(value: unknown, path: string, baseDir?: string): Shell
   if (retry !== undefined) step.retry = retry;
   const continueOnError = optional(obj, 'continueOnError', path, parseBoolean);
   if (continueOnError !== undefined) step.continueOnError = continueOnError;
+  const outputTailBytes = optional(obj, 'outputTailBytes', path, parseTailBytes);
+  if (outputTailBytes !== undefined) step.outputTailBytes = outputTailBytes;
+  const logOutput = optional(obj, 'logOutput', path, parseLogOutput);
+  if (logOutput !== undefined) step.logOutput = logOutput;
   return step;
 }
 
@@ -485,6 +509,8 @@ const JOB_KEYS = [
   'inputEnv',
   'cwd',
   'killGracePeriod',
+  'outputTailBytes',
+  'logOutput',
   'schedules',
   'steps',
 ];
@@ -521,6 +547,10 @@ function parseJob(
   if (cwd !== undefined) job.cwd = cwd;
   const killGracePeriod = optional(obj, 'killGracePeriod', path, (v, p) => parseDuration(v, p));
   if (killGracePeriod !== undefined) job.killGracePeriod = killGracePeriod;
+  const outputTailBytes = optional(obj, 'outputTailBytes', path, parseTailBytes);
+  if (outputTailBytes !== undefined) job.outputTailBytes = outputTailBytes;
+  const logOutput = optional(obj, 'logOutput', path, parseLogOutput);
+  if (logOutput !== undefined) job.logOutput = logOutput;
   const schedules = optional(obj, 'schedules', path, (v, p) => {
     if (!Array.isArray(v)) {
       throw new ShellConfigError(p, `expected an array of schedules, got ${describe(v)}`);

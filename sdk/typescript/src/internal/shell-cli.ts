@@ -243,18 +243,24 @@ export function loadConfig(file: string): ShellJobsConfig {
   }
 }
 
-/** The workflow of a job of a job file. */
-export function jobWorkflow(job: ShellJob): AnyWorkflow {
+/**
+ * The workflow of a job of a job file. `defaultConcurrency`: its
+ * `concurrency` if the job has none.
+ */
+export function jobWorkflow(job: ShellJob, defaultConcurrency?: number): AnyWorkflow {
+  const concurrency = job.concurrency ?? defaultConcurrency;
   return defineShellWorkflow({
     name: job.name,
     ...(job.queue === undefined ? {} : { queue: job.queue }),
-    ...(job.concurrency === undefined ? {} : { concurrency: job.concurrency }),
+    ...(concurrency === undefined ? {} : { concurrency }),
     ...(job.timeout === undefined ? {} : { timeout: job.timeout }),
     ...(job.retry === undefined ? {} : { retry: job.retry }),
     ...(job.env === undefined ? {} : { env: job.env }),
     ...(job.inputEnv === undefined ? {} : { inputEnv: job.inputEnv }),
     ...(job.cwd === undefined ? {} : { cwd: job.cwd }),
     ...(job.killGracePeriod === undefined ? {} : { killGracePeriod: job.killGracePeriod }),
+    ...(job.outputTailBytes === undefined ? {} : { outputTailBytes: job.outputTailBytes }),
+    ...(job.logOutput === undefined ? {} : { logOutput: job.logOutput }),
     steps: job.steps,
     schedules: job.schedules.map((s) => ({
       id: s.id,
@@ -329,17 +335,55 @@ function logger(values: Values): Logger {
   });
 }
 
+/**
+ * The workflows of the jobs of a job file by queue, for workers running
+ * `concurrency` runs at once each. Where a queue has several jobs, a job
+ * without a `concurrency` of its own may take all but one of them
+ * (`max(1, concurrency - 1)`), so that a backlog of one job cannot hold up
+ * the others' runs; this, and jobs without a timeout, are logged.
+ */
+export function queueWorkflows(config: ShellJobsConfig, concurrency: number, log: Logger): Map<string, AnyWorkflow[]> {
+  const jobsByQueue = new Map<string, ShellJob[]>();
+  for (const job of config.jobs) {
+    const queue = job.queue ?? 'default';
+    jobsByQueue.set(queue, [...(jobsByQueue.get(queue) ?? []), job]);
+  }
+  const byQueue = new Map<string, AnyWorkflow[]>();
+  for (const [queue, jobs] of jobsByQueue) {
+    const shared = Math.max(1, concurrency - 1);
+    const limited = jobs.length > 1 && shared < concurrency ? jobs.filter((job) => job.concurrency === undefined) : [];
+    if (limited.length > 0) {
+      log.info(
+        `jobs without a concurrency of their own run at most ${shared} of the ${concurrency} runs of queue ${queue} at once, so that the other jobs of the queue can start`,
+        { queue, jobs: limited.map((job) => job.name), concurrency: shared },
+      );
+    }
+    byQueue.set(
+      queue,
+      jobs.map((job) => jobWorkflow(job, limited.includes(job) ? shared : undefined)),
+    );
+  }
+  const unbounded = config.jobs.filter(
+    (job) => job.timeout === undefined && job.steps.some((step) => step.timeout === undefined),
+  );
+  if (unbounded.length > 0) {
+    log.warn(
+      'jobs without a timeout: a command that hangs keeps its run (and a slot of the worker) until the run is cancelled; give the job a "timeout" (or each of its steps)',
+      { jobs: unbounded.map((job) => job.name) },
+    );
+  }
+  return byQueue;
+}
+
 /** Runs one worker per queue of the job file until SIGINT / SIGTERM. */
 async function runWorkers(config: ShellJobsConfig, values: Values, io: CliIo): Promise<number> {
   const log = logger(values);
   const concurrency = positiveInteger(values.concurrency, 'concurrency') ?? DEFAULT_CONCURRENCY;
   const shutdownGraceMs = duration(values['shutdown-grace'], 'shutdown-grace');
   const leaseMs = duration(values.lease, 'lease');
-  const byQueue = new Map<string, AnyWorkflow[]>();
+  const byQueue = queueWorkflows(config, concurrency, log);
   let killGraceMs = 10_000;
   for (const job of config.jobs) {
-    const queue = job.queue ?? 'default';
-    byQueue.set(queue, [...(byQueue.get(queue) ?? []), jobWorkflow(job)]);
     if (job.killGracePeriod !== undefined) {
       killGraceMs = Math.max(killGraceMs, toMillis(job.killGracePeriod));
     }

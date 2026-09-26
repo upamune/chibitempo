@@ -190,7 +190,7 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     expect(w.log).toMatch(/INFO {2}finished .*step=three stream=stdout/);
   });
 
-  it('resumes after the worker is killed with SIGKILL during step two, without re-running step one', async () => {
+  it('resumes after the worker is killed with SIGKILL during step two, without re-running step one; the command is stopped first', async () => {
     const config = jobFile([
       {
         name: 'e2e-crash',
@@ -198,7 +198,12 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
           { name: 'one', run: 'echo one >> "$SIDE/log"' },
           {
             name: 'two',
-            run: 'echo two-start >> "$SIDE/log"; echo $$ > "$SIDE/pid"; if [ ! -f "$SIDE/release" ]; then sleep 60; fi; echo two-done >> "$SIDE/log"',
+            run: [
+              'echo "two-start $CHIBITEMPO_ATTEMPT $CHIBITEMPO_RUN_ATTEMPT" >> "$SIDE/log"',
+              `trap 'echo two-stopped >> "$SIDE/log"; exit 143' TERM`,
+              'if [ "$CHIBITEMPO_RUN_ATTEMPT" = 1 ]; then sleep 60 & echo "$$ $!" > "$SIDE/pids.tmp"; mv "$SIDE/pids.tmp" "$SIDE/pids"; wait; fi',
+              'echo two-done >> "$SIDE/log"',
+            ].join('; '),
           },
           { name: 'three', run: 'echo three >> "$SIDE/log"' },
         ],
@@ -208,26 +213,22 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     const handle = client.getHandle<unknown>(
       (await cli(server.url, ['start', 'e2e-crash', '--config', config])).stdout.trim(),
     );
-    await waitFor(() => lines().includes('two-start') && existsSync(join(side, 'pid')), 20_000, 'step two to start');
-    await doomed.kill('SIGKILL');
-    // The command outlives a worker killed with SIGKILL (under systemd the
-    // unit's cgroup is killed with it); stop it like that here.
-    const group = Number(readLines(join(side, 'pid'))[0]);
-    try {
-      process.kill(-group, 'SIGKILL');
-    } catch {
-      // already gone
-    }
-    writeFileSync(join(side, 'release'), '');
-
+    await waitFor(() => existsSync(join(side, 'pids')), 20_000, 'step two to start');
+    const [command = 0, background = 0] = (readLines(join(side, 'pids'))[0] ?? '').split(' ').map(Number);
+    // Another worker takes the run over once its lease has expired.
     worker(config);
+    const killedAt = Date.now();
+    await doomed.kill('SIGKILL');
+    // Without systemd to kill the unit's cgroup: the orphan guard in the
+    // command's process group stops it (SIGTERM, here at once).
+    await waitFor(() => !isRunning(command) && !isRunning(background), 5_000, 'the command to be stopped');
+    expect(Date.now() - killedAt).toBeLessThan(3_000);
+
     await expect(handle.result({ timeout: '30s' })).resolves.toMatchObject({ steps: [{ name: 'one' }, {}, {}] });
-    const log = lines();
-    expect(log.filter((l) => l === 'one')).toHaveLength(1);
-    expect(log.filter((l) => l === 'two-start')).toHaveLength(2);
-    expect(log.filter((l) => l === 'two-done')).toHaveLength(1);
-    expect(log.filter((l) => l === 'three')).toHaveLength(1);
-    expect((await handle.describe()).attempt).toBeGreaterThanOrEqual(2);
+    // The interrupted attempt is not counted, the take-over is; and the
+    // two copies of step two did not overlap.
+    expect(lines()).toEqual(['one', 'two-start 1 1', 'two-stopped', 'two-start 1 2', 'two-done', 'three']);
+    expect((await handle.describe()).attempt).toBe(2);
   });
 
   it('fires cron schedules and prunes them once the file no longer declares them', async () => {

@@ -1,11 +1,22 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { type ChildProcess, spawn } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CONFIG_ENV, EXIT, jobWorkflow, loadConfig, main } from '../../src/internal/shell-cli.js';
+import { CONFIG_ENV, EXIT, jobWorkflow, loadConfig, main, queueWorkflows } from '../../src/internal/shell-cli.js';
 import { checkInputEnv, parseInputEnv, parseJobsConfig } from '../../src/internal/shell-config.js';
-import { LineSplitter, TailBuffer } from '../../src/internal/shell-process.js';
+import { MAX_STDOUT_BACKLOG, OutputLogLimiter, TokenBucket } from '../../src/internal/shell-log.js';
+import { guardArgs, LineSplitter, TailBuffer } from '../../src/internal/shell-process.js';
 import {
   defineShellWorkflow,
   runningShellCommands,
@@ -15,7 +26,7 @@ import {
   type ShellWorkflowOutput,
   waitForShellCommands,
 } from '../../src/shell.js';
-import { createHarness, delay, type Harness } from '../support/harness.js';
+import { captureLogger, createHarness, delay, type Harness, type LogEntry } from '../support/harness.js';
 
 const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -57,6 +68,42 @@ async function waitUntil(predicate: () => boolean, what: string, timeoutMs = 5_0
 
 function pidFrom(file: string): number {
   return Number(readFileSync(file, 'utf8').trim());
+}
+
+const linux = existsSync('/proc/self/stat');
+
+/** The processes of process group `pgid` that have not terminated. */
+function groupMembers(pgid: number): number[] {
+  const members: number[] = [];
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) {
+      continue;
+    }
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+      // After "(<comm>) ": state, ppid, pgrp, ...
+      const [state, , pgrp] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (Number(pgrp) === pgid && state !== 'Z') {
+        members.push(Number(entry));
+      }
+    } catch {
+      // gone
+    }
+  }
+  return members;
+}
+
+/**
+ * Starts `/bin/sh -c <command>` under the orphan guard from a separate
+ * Node.js process standing in for a worker, which holds the guard's pipe and
+ * can be killed.
+ */
+function startGuarded(command: string, killGraceMs: number): ChildProcess {
+  const script = `const { spawn } = require('node:child_process');
+spawn('/bin/sh', JSON.parse(process.argv[1]), { stdio: ['ignore', 'ignore', 'ignore', 'pipe'], detached: true });
+setInterval(() => {}, 60_000);`;
+  const args = guardArgs('/bin/sh', ['-c', command], killGraceMs, null);
+  return spawn(process.execPath, ['-e', script, JSON.stringify(args)], { stdio: 'ignore' });
 }
 
 describe('TailBuffer', () => {
@@ -110,6 +157,99 @@ describe('LineSplitter', () => {
     splitter.push(Buffer.from('x'.repeat(20_000)));
     splitter.end();
     expect(lines.map((l) => l.length)).toEqual([8192, 8192, 3616]);
+  });
+});
+
+describe('output log limits', () => {
+  it('TokenBucket starts full, refills at its rate and holds at most its burst', () => {
+    let now = 0;
+    const bucket = new TokenBucket(10, 3, () => now);
+    const takeAll = (): boolean[] => [bucket.take(), bucket.take(), bucket.take(), bucket.take()];
+    expect(takeAll()).toEqual([true, true, true, false]);
+    now += 100; // one token
+    expect(bucket.available()).toBe(true);
+    expect(takeAll()).toEqual([true, false, false, false]);
+    now += 60_000;
+    expect(takeAll()).toEqual([true, true, true, false]);
+  });
+
+  it('logs the lines of a step within its limit, drops the others and reports their number per stream', () => {
+    let now = 0;
+    const logged: string[] = [];
+    const reports: string[] = [];
+    const limiter = new OutputLogLimiter(
+      (stream, line) => logged.push(`${stream}:${line}`),
+      (stream, dropped) => reports.push(`${stream}:${dropped}`),
+      { rate: 10, burst: 5, shared: new TokenBucket(1_000, 1_000, () => now), backlog: () => 0, clock: () => now },
+    );
+    for (let i = 1; i <= 20; i++) {
+      limiter.line(i % 2 === 0 ? 'stderr' : 'stdout', String(i));
+    }
+    expect(logged).toEqual(['stdout:1', 'stderr:2', 'stdout:3', 'stderr:4', 'stdout:5']);
+    now += 200; // two more lines
+    limiter.line('stdout', 'a');
+    limiter.line('stdout', 'b');
+    limiter.line('stdout', 'c');
+    expect(logged.slice(5)).toEqual(['stdout:a', 'stdout:b']);
+    limiter.end();
+    expect(reports).toEqual(['stdout:8', 'stderr:8']);
+    // Nothing more to report.
+    limiter.end();
+    expect(reports).toHaveLength(2);
+  });
+
+  it('shares a limit between the steps of the process, and logs nothing while stdout is backed up', () => {
+    const now = 0;
+    const shared = new TokenBucket(1, 3, () => now);
+    let backlog = 0;
+    const logged: string[] = [];
+    const dropped: number[] = [];
+    const limiter = (name: string): OutputLogLimiter =>
+      new OutputLogLimiter(
+        (_stream, line) => logged.push(`${name}:${line}`),
+        (_stream, n) => dropped.push(n),
+        { shared, backlog: () => backlog, clock: () => now },
+      );
+    const [a, b] = [limiter('a'), limiter('b')];
+    a.line('stdout', '1');
+    a.line('stdout', '2');
+    b.line('stdout', '1');
+    b.line('stdout', '2');
+    expect(logged).toEqual(['a:1', 'a:2', 'b:1']);
+    b.end();
+    expect(dropped).toEqual([1]);
+    // A backlog above the limit drops lines without using up tokens.
+    const c = new OutputLogLimiter(
+      (_stream, line) => logged.push(`c:${line}`),
+      (_stream, n) => dropped.push(n),
+      { shared: new TokenBucket(1, 1, () => now), backlog: () => backlog, clock: () => now },
+    );
+    backlog = MAX_STDOUT_BACKLOG + 1;
+    c.line('stdout', 'x');
+    backlog = MAX_STDOUT_BACKLOG;
+    c.line('stdout', 'y');
+    c.end();
+    expect(logged.slice(3)).toEqual(['c:y']);
+    expect(dropped).toEqual([1, 1]);
+  });
+
+  it('reports dropped lines periodically while the command runs', async () => {
+    const reports: number[] = [];
+    const limiter = new OutputLogLimiter(
+      () => {},
+      (_stream, n) => reports.push(n),
+      { rate: 0, burst: 1, shared: new TokenBucket(1_000, 1_000), backlog: () => 0, reportIntervalMs: 30 },
+    );
+    for (let i = 0; i < 4; i++) {
+      limiter.line('stdout', 'x');
+    }
+    expect(reports).toEqual([]);
+    await waitUntil(() => reports.length === 1, 'the first report');
+    expect(reports).toEqual([3]);
+    limiter.line('stdout', 'x');
+    await waitUntil(() => reports.length === 2, 'the second report');
+    limiter.end();
+    expect(reports).toEqual([3, 1]);
   });
 });
 
@@ -257,17 +397,114 @@ describe('runShellCommand', () => {
     await waitUntil(() => !alive(pidFrom(pidFile)), 'the background process to be killed');
   });
 
-  it('leaves a process detached as documented (setsid -f, streams redirected) running', async () => {
-    const marker = join(dir, 'detached');
-    const result = await runShellCommand({
-      run: `command -v setsid >/dev/null || exit 0; setsid -f sh -c 'sleep 0.3; touch "${marker}"' </dev/null >/dev/null 2>&1 || exit 0; echo detached`,
+  it('leaves a process detached as documented (setsid -f -w, streams redirected) running, every time', {
+    timeout: 60_000,
+  }, async () => {
+    const probe = await runShellCommand({
+      run: 'command -v setsid >/dev/null && setsid -f -w true </dev/null >/dev/null 2>&1 && echo ok || true',
     });
-    if (result.stdoutTail !== 'detached\n') {
-      return; // no setsid with -f here
+    if (probe.stdoutTail !== 'ok\n') {
+      return; // no setsid with -f and -w here
     }
-    // The step did not wait for it, and it was not killed with the group.
-    expect(result.durationMs).toBeLessThan(250);
-    await waitUntil(() => existsSync(marker), 'the detached process to finish');
+    // `setsid -f` alone returns before the child has left the group, which
+    // is killed when the command exits: under load, a good part of these
+    // would be lost (9 to 47 of 100 with 8 busy loops on 4 CPUs). Ten at a time
+    // for the load.
+    const markers = Array.from({ length: 100 }, (_, i) => join(dir, `detached-${i}`));
+    for (let batch = 0; batch < markers.length; batch += 10) {
+      const results = await Promise.all(
+        markers.slice(batch, batch + 10).map((marker) =>
+          runShellCommand({
+            run: `setsid -f -w sh -c '(sleep 2; touch "${marker}") </dev/null >/dev/null 2>&1 &' </dev/null >/dev/null 2>&1; echo detached`,
+          }),
+        ),
+      );
+      // The steps did not wait for the detached processes.
+      for (const result of results) {
+        expect(result.stdoutTail).toBe('detached\n');
+        expect(result.durationMs).toBeLessThan(2_000);
+      }
+    }
+    await waitUntil(() => markers.every((marker) => existsSync(marker)), 'the detached processes to finish', 15_000);
+  });
+
+  it.skipIf(!linux)(
+    'runs the command in place of its guard: its own pid and process group, no extra descriptors, a raised oom_score_adj',
+    async () => {
+      const own = Number(readFileSync('/proc/self/oom_score_adj', 'utf8'));
+      const show =
+        'read -r _ _ _ _ pgrp _ < /proc/$$/stat; echo "$$ $pgrp"; [ -e /proc/$$/fd/3 ] && echo fd3 || echo no-fd3; cat /proc/$$/oom_score_adj';
+      const result = await runShellCommand({ run: show });
+      const [ids, fd, oom] = result.stdoutTail.trim().split('\n');
+      const [pid, pgrp] = (ids ?? '').split(' ');
+      // The group leader of a new group, i.e. the process spawned.
+      expect(pgrp).toBe(pid);
+      expect(fd).toBe('no-fd3');
+      expect(Number(oom)).toBe(Math.max(own, 500));
+      expect((await runShellCommand({ run: 'cat /proc/$$/oom_score_adj', oomScoreAdj: null })).stdoutTail).toBe(
+        `${own}\n`,
+      );
+      expect((await runShellCommand({ run: 'cat /proc/$$/oom_score_adj', oomScoreAdj: 900 })).stdoutTail).toBe(
+        `${Math.max(own, 900)}\n`,
+      );
+      await expect(runShellCommand({ run: 'true', oomScoreAdj: 2000 })).rejects.toThrow(RangeError);
+      // Arguments reach the program unchanged, through the guard's shell.
+      expect((await runShellCommand({ run: ['printf', '[%s]', '', ' a ', '$1', '"'] })).stdoutTail).toBe(
+        '[][ a ][$1]["]',
+      );
+      // Nothing of it is left once the command has exited.
+      await waitUntil(() => groupMembers(Number(pid)).length === 0, 'the group to be empty');
+    },
+  );
+
+  it.skipIf(!linux)('stops the command when the process that started it dies (orphan guard)', async () => {
+    const pids = join(dir, 'pids');
+    const record = `echo "$$ $!" > "${pids}.tmp"; mv "${pids}.tmp" "${pids}"`;
+    // Stops on SIGTERM: at once, well within the kill grace period.
+    let runner = startGuarded(`sleep 30 & ${record}; wait`, 3_000);
+    try {
+      await waitUntil(() => existsSync(pids), 'the command to start');
+      const [command = 0, background = 0] = readFileSync(pids, 'utf8').trim().split(' ').map(Number);
+      expect(alive(command) && alive(background)).toBe(true);
+      const killedAt = Date.now();
+      runner.kill('SIGKILL');
+      await waitUntil(() => !alive(command) && !alive(background), 'the command to be stopped');
+      expect(Date.now() - killedAt).toBeLessThan(2_000);
+      rmSync(pids);
+      // Ignores SIGTERM: SIGKILL after the kill grace period, the guard included.
+      runner = startGuarded(`trap '' TERM; sleep 30 & ${record}; wait; wait`, 500);
+      await waitUntil(() => existsSync(pids), 'the second command to start');
+      const [stubborn = 0, child = 0] = readFileSync(pids, 'utf8').trim().split(' ').map(Number);
+      const secondKilledAt = Date.now();
+      runner.kill('SIGKILL');
+      await waitUntil(() => groupMembers(stubborn).length === 0, 'the whole group to be killed');
+      expect(Date.now() - secondKilledAt).toBeGreaterThanOrEqual(400);
+      expect(alive(child)).toBe(false);
+    } finally {
+      runner.kill('SIGKILL');
+    }
+  });
+
+  it('reports a program it cannot execute as spawn would, and looks programs up on the PATH it is given', async () => {
+    const notExecutable = join(dir, 'script.sh');
+    writeFileSync(notExecutable, '#!/bin/sh\necho script ran\n');
+    const failed = (await runShellCommand({ run: [notExecutable] }).catch((e: unknown) => e)) as ShellCommandFailed;
+    expect(failed).toBeInstanceOf(ShellCommandFailed);
+    expect(failed.data.code).toBe('EACCES');
+    expect(failed.message).toBe(`command could not be started: spawn ${notExecutable} EACCES`);
+    const directory = (await runShellCommand({ run: [dir] }).catch((e: unknown) => e)) as ShellCommandFailed;
+    expect(directory.data.code).toBe('EACCES');
+    const missing = (await runShellCommand({ run: ['no-such-program-anywhere'] }).catch(
+      (e: unknown) => e,
+    )) as ShellCommandFailed;
+    expect(missing.data.code).toBe('ENOENT');
+    chmodSync(notExecutable, 0o755);
+    expect((await runShellCommand({ run: ['./script.sh'], cwd: dir })).stdoutTail).toBe('script ran\n');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'my-tool'), '#!/bin/sh\necho "tool $1"\n', { mode: 0o755 });
+    const onPath = await runShellCommand({ run: ['my-tool', 'x'], env: { PATH: `${bin}:${process.env['PATH']}` } });
+    expect(onPath.stdoutTail).toBe('tool x\n');
   });
 
   it('lets callers wait for commands still running', async () => {
@@ -293,6 +530,11 @@ describe('job files', () => {
     for (const job of config.jobs) {
       expect(jobWorkflow(job).name).toBe(job.name);
     }
+    // Every job of the example is bounded in time: no warning.
+    const logs: LogEntry[] = [];
+    const byQueue = queueWorkflows(config, 4, captureLogger(logs));
+    expect(logs.map((l) => l.level)).toEqual(['info']);
+    expect(byQueue.get('shell')?.map((w) => w.concurrency)).toEqual([1, 3, 3]);
   });
 
   it('keeps the inputs of the example to plain values', () => {
@@ -343,6 +585,79 @@ describe('job files', () => {
       'jobs.json',
     );
     expect(config.jobs[0]?.schedules.map((s) => s.id)).toEqual(['j:1', 'j:2']);
+  });
+
+  it('takes logOutput and outputTailBytes for jobs and steps', () => {
+    const config = parseJobsConfig(
+      JSON.stringify({
+        jobs: [
+          {
+            name: 'j',
+            logOutput: 'stderr',
+            outputTailBytes: 100,
+            steps: [
+              { name: 'a', run: 'true', logOutput: false, outputTailBytes: 0 },
+              { name: 'b', run: 'true', logOutput: true },
+            ],
+          },
+        ],
+      }),
+      'jobs.json',
+    );
+    const job = config.jobs[0];
+    expect([job?.logOutput, job?.outputTailBytes]).toEqual(['stderr', 100]);
+    expect(job?.steps.map((s) => [s.logOutput, s.outputTailBytes])).toEqual([
+      [false, 0],
+      [true, undefined],
+    ]);
+  });
+
+  it('lets jobs without a concurrency of their own take all but one slot of a shared queue, and warns about jobs without a timeout', () => {
+    const quick = { name: 's', run: 'true' };
+    const config = parseJobsConfig(
+      JSON.stringify({
+        jobs: [
+          { name: 'backlog', queue: 'q', steps: [quick] },
+          { name: 'limited', queue: 'q', concurrency: 4, timeout: '1h', steps: [quick] },
+          { name: 'step-timeouts', queue: 'q', steps: [{ ...quick, timeout: '1m' }] },
+          { name: 'alone', steps: [quick] },
+        ],
+      }),
+      'jobs.json',
+    );
+    const logs: LogEntry[] = [];
+    const byQueue = queueWorkflows(config, 4, captureLogger(logs));
+    expect([...byQueue].map(([queue, wfs]) => [queue, wfs.map((w) => [w.name, w.concurrency])])).toEqual([
+      [
+        'q',
+        [
+          ['backlog', 3],
+          ['limited', 4],
+          ['step-timeouts', 3],
+        ],
+      ],
+      ['default', [['alone', undefined]]],
+    ]);
+    expect(logs).toEqual([
+      {
+        level: 'info',
+        message: expect.stringContaining('at most 3 of the 4 runs of queue q at once'),
+        fields: { queue: 'q', jobs: ['backlog', 'step-timeouts'], concurrency: 3 },
+      },
+      {
+        level: 'warn',
+        message: expect.stringContaining('jobs without a timeout'),
+        fields: { jobs: ['backlog', 'alone'] },
+      },
+    ]);
+    // With a single slot there is none to keep free.
+    const single: LogEntry[] = [];
+    expect(
+      queueWorkflows(config, 1, captureLogger(single))
+        .get('q')
+        ?.map((w) => w.concurrency),
+    ).toEqual([undefined, 4, undefined]);
+    expect(single.map((l) => l.level)).toEqual(['warn']);
   });
 
   const step = { name: 's', run: 'true' };
@@ -429,6 +744,18 @@ describe('job files', () => {
       'bad continueOnError',
       { jobs: [{ name: 'j', steps: [{ ...step, continueOnError: 'yes' }] }] },
       'jobs[0].steps[0].continueOnError: expected true or false',
+    ],
+    ['bad logOutput', job({ logOutput: 'stdout' }), 'jobs[0].logOutput: expected true, false or "stderr"'],
+    ['bad outputTailBytes', job({ outputTailBytes: 1.5 }), 'jobs[0].outputTailBytes: expected an integer between 0'],
+    [
+      'bad logOutput of a step',
+      { jobs: [{ name: 'j', steps: [{ ...step, logOutput: 1 }] }] },
+      'jobs[0].steps[0].logOutput: expected true, false or "stderr"',
+    ],
+    [
+      'bad outputTailBytes of a step',
+      { jobs: [{ name: 'j', steps: [{ ...step, outputTailBytes: -1 }] }] },
+      'jobs[0].steps[0].outputTailBytes: expected an integer between 0',
     ],
     ['schedule without cron', job({ schedules: [{}] }), 'jobs[0].schedules[0].cron: required'],
     ['bad schedule id', job({ schedules: [{ id: 'a b', cron: '@daily' }] }), 'jobs[0].schedules[0].id: expected'],
@@ -611,7 +938,7 @@ describe('defineShellWorkflow', () => {
         {
           name: 'show',
           env: { LAYER: 'step' },
-          run: 'echo "$CHIBITEMPO_RUN_ID|$CHIBITEMPO_WORKFLOW|$CHIBITEMPO_STEP_KEY|$CHIBITEMPO_ATTEMPT|$CHIBITEMPO_IDEMPOTENCY_KEY"; echo "$LAYER $FROM_DEF token=$CHIBITEMPO_AUTH_TOKEN"',
+          run: 'echo "$CHIBITEMPO_RUN_ID|$CHIBITEMPO_WORKFLOW|$CHIBITEMPO_STEP_KEY|$CHIBITEMPO_ATTEMPT|$CHIBITEMPO_RUN_ATTEMPT|$CHIBITEMPO_IDEMPOTENCY_KEY"; echo "$LAYER $FROM_DEF token=$CHIBITEMPO_AUTH_TOKEN"',
         },
         { name: 'second', run: ['echo', 'two'] },
       ],
@@ -627,7 +954,7 @@ describe('defineShellWorkflow', () => {
     expect(steps.map((s) => s.key)).toEqual(['show', 'second']);
     const recorded = steps[0]?.output as { stdoutTail: string; exitCode: number };
     expect(recorded.exitCode).toBe(0);
-    expect(recorded.stdoutTail).toBe(`${handle.id}|shell-env|show|1|${handle.id}:show\ninput d token=\n`);
+    expect(recorded.stdoutTail).toBe(`${handle.id}|shell-env|show|1|1|${handle.id}:show\ninput d token=\n`);
     // Output lines are logged with the step name.
     expect(h.logs.some((l) => l.message === 'two' && l.fields?.['step'] === 'second')).toBe(true);
   });
@@ -788,6 +1115,86 @@ describe('defineShellWorkflow', () => {
     expect(h.server.callsOf('failStep')).toHaveLength(0);
   });
 
+  it('passes the run attempt: CHIBITEMPO_ATTEMPT does not count an attempt cut short, CHIBITEMPO_RUN_ATTEMPT does', async () => {
+    const seen = join(dir, 'seen');
+    const wf = defineShellWorkflow({
+      name: 'shell-run-attempt',
+      killGracePeriod: '1s',
+      steps: [
+        {
+          name: 'long',
+          run: `echo "$CHIBITEMPO_ATTEMPT $CHIBITEMPO_RUN_ATTEMPT" >> "${seen}"; [ "$CHIBITEMPO_RUN_ATTEMPT" -gt 1 ] || sleep 30`,
+        },
+      ],
+    });
+    const first = h.startWorker([wf], { shutdownGraceMs: 50 });
+    const handle = await h.client.start(wf);
+    await waitUntil(() => existsSync(seen), 'the command to start');
+    // The worker stops the command and hands the run back, as after a lost lease.
+    await first.shutdown();
+    h.startWorker([wf]);
+    await handle.result();
+    expect(readFileSync(seen, 'utf8')).toBe('1 1\n1 2\n');
+    expect(h.server.callsOf('failStep')).toHaveLength(0);
+  });
+
+  it('logs at most the rate limit of output lines, reports the others, and still records the end of all of it', async () => {
+    const wf = defineShellWorkflow({
+      name: 'shell-flood',
+      steps: [{ name: 'flood', run: 'i=0; while [ $i -lt 5000 ]; do i=$((i + 1)); echo "line $i"; done' }],
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await handle.result();
+    const logged = h.logs.filter((l) => l.fields?.['step'] === 'flood' && l.message.startsWith('line '));
+    const reports = h.logs.filter((l) => l.fields?.['step'] === 'flood' && l.fields?.['suppressed'] !== undefined);
+    const suppressed = reports.reduce((n, l) => n + Number(l.fields?.['suppressed']), 0);
+    expect(logged.length).toBeGreaterThan(0);
+    // The burst, and what the rate refilled while the command ran.
+    expect(logged.length).toBeLessThan(1_500);
+    expect(logged.length + suppressed).toBe(5_000);
+    expect(reports.at(-1)?.message).toMatch(/^\d+ lines suppressed \(stdout\)$/);
+    expect(reports.at(-1)?.fields).toMatchObject({ stream: 'stdout' });
+    const recorded = h.server.stepsOf(handle.id)[0]?.output as { stdoutTail: string };
+    expect(recorded.stdoutTail.endsWith('line 4999\nline 5000\n')).toBe(true);
+  });
+
+  it('logs only stderr or no output lines as logOutput of the job file, job or step says', async () => {
+    const config = parseJobsConfig(
+      JSON.stringify({
+        jobs: [
+          {
+            name: 'shell-log-output',
+            logOutput: 'stderr',
+            outputTailBytes: 4,
+            steps: [
+              { name: 'job-default', run: 'echo out-1; echo err-1 >&2' },
+              { name: 'quiet', run: 'echo out-2; echo err-2 >&2', logOutput: false, outputTailBytes: 6 },
+              { name: 'all', run: 'echo out-3; echo err-3 >&2', logOutput: true },
+            ],
+          },
+        ],
+      }),
+      'jobs.json',
+    );
+    const job = config.jobs[0];
+    if (job === undefined) {
+      throw new Error('no job');
+    }
+    const wf = jobWorkflow(job);
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await handle.result();
+    const logged = h.logs.filter((l) => /^(out|err)-\d$/.test(l.message)).map((l) => l.message);
+    expect(logged.sort()).toEqual(['err-1', 'err-3', 'out-3']);
+    // The recorded tails do not depend on it.
+    expect(h.server.stepsOf(handle.id).map((s) => (s.output as { stdoutTail: string }).stdoutTail)).toEqual([
+      't-1\n',
+      'out-2\n',
+      't-3\n',
+    ]);
+  });
+
   it('validates its options when defined', () => {
     expect(() => defineShellWorkflow({ name: 'x', steps: [] })).toThrow(
       'workflow "x": steps: expected at least one step',
@@ -804,6 +1211,12 @@ describe('defineShellWorkflow', () => {
     expect(() => defineShellWorkflow({ name: 'x', env: { 'A-B': '1' } })).toThrow(ShellConfigError);
     expect(() => defineShellWorkflow({ name: 'x', killGracePeriod: 'later' })).toThrow('killGracePeriod');
     expect(() => defineShellWorkflow({ name: 'x', outputTailBytes: -1 })).toThrow('outputTailBytes');
+    expect(() => defineShellWorkflow({ name: 'x', logOutput: 'stdout' as never })).toThrow(
+      'workflow "x": logOutput: expected true, false or "stderr"',
+    );
+    expect(() =>
+      defineShellWorkflow({ name: 'x', steps: [{ name: 'a', run: 'true', logOutput: 0 as never }] }),
+    ).toThrow('workflow "x": steps[0].logOutput');
     expect(() => defineShellWorkflow({ name: '', steps: [{ name: 'a', run: 'true' }] })).toThrow(RangeError);
   });
 });

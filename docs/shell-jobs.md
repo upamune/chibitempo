@@ -58,10 +58,23 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
   キャンセル・タイムアウト・ワーカーの停止ではグループ全体に SIGTERM(猶予後に SIGKILL)が送られます。停止による中断は失敗として数えられず、
   run は中断したステップから再開します。run がサーバーに返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に動くことはありません。
   ワーカーの停止中は新しいステップを始めず、次のステップの手前で run を返却します。
-- 出力は 1 行ずつワーカーのログに流れ、各ステップの結果として終了コード・所要時間・stdout / stderr の末尾 4 KiB が記録されます
+- ワーカーが `kill -9` や OOM killer で突然死んだときも、コマンドのプロセスグループにいる小さな見張り(`chibitempo-guard`)が
+  ワーカーとのパイプが閉じたことに気づき、グループに SIGTERM(`killGracePeriod` 後に SIGKILL)を送ります。run はリースが切れてから
+  別のワーカーで再実行されるので、SIGTERM で終わるコマンドは再実行と並走しません(SIGTERM を無視するコマンドのために、`killGracePeriod` は
+  `--lease` より短くしてください)。コマンドは Linux では `oom_score_adj` 500 で動くので、メモリ不足のときはワーカーより先に止められます。
+- コマンドが終わると、グループに残ったプロセスも止められます。ステップより長く動かし続けるプロセスは、
+  `setsid -f -w sh -c 'cmd </dev/null >/dev/null 2>&1 &' </dev/null >/dev/null 2>&1` のように切り離してください
+  (`-w` が無いと、切り離す前にグループごと止められることがあります。詳しくは [コマンドの実行のされ方](../sdk/typescript/README.md#コマンドの実行のされ方))。
+- 出力は 1 行ずつワーカーのログに流れ、各ステップの結果として終了コード・所要時間・stdout / stderr の末尾(`outputTailBytes`、既定 4 KiB)が記録されます
   (ダッシュボードの Run 詳細で見られます)。失敗は `ShellCommandFailed` エラー(終了コード・シグナル・出力の末尾付き)としてリトライされます。
-- コマンドには `CHIBITEMPO_RUN_ID`、`CHIBITEMPO_STEP_KEY`、`CHIBITEMPO_ATTEMPT`、`CHIBITEMPO_IDEMPOTENCY_KEY` が渡されるので、
-  2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。
+  ログに流す行はステップごとに毎秒 100 行(一度に 1,000 行まで)、ワーカー全体で毎秒 250 行までで、超えた分は捨てて 5 秒ごとに
+  `1234 lines suppressed (stdout)` と数だけを出します(`tar -v` のような大量の出力でワーカーのメモリが溢れないように)。
+  ジョブやステップの `"logOutput": "stderr"` で stderr だけ、`false` で出さないようにもできます。記録される末尾はどの設定でも同じです。
+- コマンドには `CHIBITEMPO_RUN_ID`、`CHIBITEMPO_STEP_KEY`、`CHIBITEMPO_ATTEMPT`、`CHIBITEMPO_RUN_ATTEMPT`、`CHIBITEMPO_IDEMPOTENCY_KEY` が渡されるので、
+  2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。`CHIBITEMPO_ATTEMPT` は結果が記録された試行だけを数え、
+  ワーカーのクラッシュで中断した試行は数えません。クラッシュ後の引き継ぎも数えるのは `CHIBITEMPO_RUN_ATTEMPT`(run がワーカーに渡された回数)です。
+- 同じキューに複数のジョブがあるとき、`concurrency` を指定していないジョブは `--concurrency` − 1(最低 1)までしか同時に動かず、
+  1 つのジョブに溜まった run が他のジョブを待たせません。`timeout` がジョブにもステップにも無いジョブは、止まったコマンドが枠を占有し続けるので起動時に警告します。
 - run の入力(`start -e KEY=VALUE` など)で上書きできる環境変数は、ジョブの `inputEnv` に列挙したものだけです
   (`PATH` や `LD_PRELOAD` で固定のコマンドに任意の処理を実行させられないようにするため)。`inputEnv` を `{ "KEEP": "[1-9][0-9]{0,2}" }`
   のようなオブジェクトにすると値も正規表現で制限できます。入力の値はそのままコマンドに渡るので、必ず引用符で囲み、`$((...))` や `eval` には使わないでください。
@@ -102,7 +115,8 @@ BindReadOnlyPaths=/srv/app/data
 - ユニットはサーバーと同じトークンファイル `/etc/chibitempo/auth-token` を読み込みます(無いと起動しません)。
   サーバーのユニットとトークンの作り方は [運用ガイドの systemd](operations.md#systemd) を参照してください。
 - `jobs.json` を変更したら `sudo systemctl restart chibitempo-shell` で読み込み直します。実行中のステップはサーバーに返却され、新しいプロセスが続きから再開します。
-- `chibitempo-shell` のワーカーを `SIGKILL` で止めると、実行中のコマンドは孤児プロセスとして残ります(systemd で動かせばユニットの停止時に cgroup ごと止まります)。
+- `chibitempo-shell` のワーカーを `SIGKILL` で止めると、実行中のコマンドは見張りによって `killGracePeriod` 以内に止められます。
+  ステップから `setsid` で切り離したプロセスのようにグループの外に出たものも含めて止まるのは、systemd で動かしたときです(ユニットの停止時に cgroup ごと止まります)。
 
 ## リファレンス
 

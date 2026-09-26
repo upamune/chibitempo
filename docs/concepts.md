@@ -100,7 +100,8 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
   大きなデータはファイルやオブジェクトストレージに置き、パスや URL を渡してください。
 - 1 つの run が無限に長く続くワークフロー(continue-as-new)はサポートしていません。定期的な処理は cron スケジュールで新しい run として起動してください。
 - ワーカーの公式 SDK は TypeScript だけです(プロトコルは HTTP なので、[他の言語](http-api.md#他の言語の-sdk)でも実装できます)。シェルスクリプトは `chibitempo-shell` で動かせます。
-- `chibitempo-shell` のワーカーを `SIGKILL` で止めると、実行中のコマンドは孤児プロセスとして残ります([systemd で動かせば](shell-jobs.md#systemd-で常駐させる)ユニットの停止時に cgroup ごと止まります)。
+- `chibitempo-shell` のワーカーを `SIGKILL` で止めると、実行中のコマンドはプロセスグループ内の見張りが `killGracePeriod` 以内に止めますが、
+  グループの外に出たプロセス(`setsid` で切り離したものなど)は残ります([systemd で動かせば](shell-jobs.md#systemd-で常駐させる)ユニットの停止時に cgroup ごと止まります)。
 
 ## 関連ドキュメント
 

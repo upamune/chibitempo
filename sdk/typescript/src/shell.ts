@@ -33,14 +33,17 @@ import {
   checkInputEnv,
   expectObject,
   type InputEnv,
+  type LogOutput,
   parseDuration,
   parseEnv,
   parseInputEnv,
+  parseLogOutput,
   parseSteps,
   parseTailBytes,
   type RESERVED_ENV,
   ShellConfigError,
 } from './internal/shell-config.js';
+import { OutputLogLimiter } from './internal/shell-log.js';
 import {
   DEFAULT_KILL_GRACE_MS,
   DEFAULT_TAIL_BYTES,
@@ -52,7 +55,7 @@ import {
 import type { RetryPolicy } from './retry.js';
 import { defineWorkflow, type ScheduleDefinition, type WorkflowContext, type WorkflowDefinition } from './workflow.js';
 
-export { type InputEnv, ShellConfigError } from './internal/shell-config.js';
+export { type InputEnv, type LogOutput, ShellConfigError } from './internal/shell-config.js';
 export {
   killShellCommands,
   runningShellCommands,
@@ -91,6 +94,10 @@ export interface ShellStep {
    * output. Default `false`.
    */
   readonly continueOnError?: boolean;
+  /** Bytes of stdout and of stderr kept in the recorded output. Default: the workflow's `outputTailBytes`. */
+  readonly outputTailBytes?: number;
+  /** Which output lines are logged. Default: the workflow's `logOutput`. */
+  readonly logOutput?: LogOutput;
 }
 
 /** Input of a shell workflow run. */
@@ -170,29 +177,42 @@ export interface ShellWorkflowOptions {
   readonly killGracePeriod?: Duration;
   /** Bytes of stdout and of stderr kept in each step's recorded output (the end of it). Default 4096. */
   readonly outputTailBytes?: number;
-  /** Log every output line of the commands at info level (with the step name). Default `true`. */
-  readonly logOutput?: boolean;
+  /**
+   * Log the output lines of the commands at info level (with the step name
+   * and stream): `true` all (default), `"stderr"` only stderr, `false` none.
+   * At most 100 lines per second per step (bursts of 1,000) and 250 per
+   * second per process are logged, and none while more than 1 MiB waits to
+   * be written to stdout; the others are dropped, and their number is
+   * logged every 5 s (`<n> lines suppressed (stdout)`). The recorded output
+   * tail is not affected.
+   */
+  readonly logOutput?: LogOutput;
 }
 
 /**
  * Defines a workflow whose steps are shell commands. Each step runs as a
  * durable `ctx.step` named after it: in its own process group, with
- * `/dev/null` as stdin, its output logged line by line and its last bytes
- * (`outputTailBytes`) recorded as the step output
- * `{ exitCode, durationMs, stdoutTail, stderrTail }`. A non-zero exit, a
- * signal or a timeout fails the attempt with `ShellCommandFailed` (exit code,
- * signal and output tails in its `data`), which is retried by the retry
- * policy. Cancelling the run, losing its lease or stopping the worker sends
- * SIGTERM to the command's process group, then SIGKILL after
- * `killGracePeriod`.
+ * `/dev/null` as stdin, its output logged line by line (rate limited, see
+ * `logOutput`) and its last bytes (`outputTailBytes`) recorded as the step
+ * output `{ exitCode, durationMs, stdoutTail, stderrTail }`. A non-zero
+ * exit, a signal or a timeout fails the attempt with `ShellCommandFailed`
+ * (exit code, signal and output tails in its `data`), which is retried by
+ * the retry policy. Cancelling the run, losing its lease or stopping the
+ * worker sends SIGTERM to the command's process group, then SIGKILL after
+ * `killGracePeriod`; so does a guard in the group if the worker process
+ * dies (see {@link runShellCommand}).
  *
  * Commands get the worker's environment (without `CHIBITEMPO_AUTH_TOKEN`),
  * then `env` of the definition, of the step and of the run input (later
  * ones win), and `CHIBITEMPO_RUN_ID`, `CHIBITEMPO_WORKFLOW`,
- * `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` and
- * `CHIBITEMPO_IDEMPOTENCY_KEY` (`<run id>:<step key>`, stable across
- * attempts) so that scripts can make their effects idempotent: a step runs
- * at least once, and again if the worker dies before its result is recorded.
+ * `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` (the attempt of the step,
+ * counting only attempts whose failure was recorded: an attempt cut short
+ * by a crash of the worker is not counted), `CHIBITEMPO_RUN_ATTEMPT` (how
+ * many times the run has been leased to a worker, `ctx.attempt`: it grows
+ * with every take-over after a crash) and `CHIBITEMPO_IDEMPOTENCY_KEY`
+ * (`<run id>:<step key>`, stable across attempts) so that scripts can make
+ * their effects idempotent: a step runs at least once, and again if the
+ * worker dies before its result is recorded.
  *
  * @throws {ShellConfigError} (a `TypeError`) / {RangeError} for invalid options.
  */
@@ -225,7 +245,8 @@ export function defineShellWorkflow(
     options.outputTailBytes === undefined
       ? DEFAULT_TAIL_BYTES
       : check(() => parseTailBytes(options.outputTailBytes, 'outputTailBytes'));
-  const logOutput = options.logOutput ?? true;
+  const logOutput =
+    options.logOutput === undefined ? true : check(() => parseLogOutput(options.logOutput, 'logOutput'));
   // A schedule's input is checked like any run's, but better now than at every fire.
   options.schedules?.forEach((schedule, i) => {
     if (schedule.input !== undefined) {
@@ -248,23 +269,49 @@ export function defineShellWorkflow(
           const result = await ctx.step(
             step.name,
             step.retry === undefined ? {} : { retry: step.retry },
-            ({ signal, runId, stepKey, attempt, idempotencyKey }) =>
-              runShellCommand({
-                run: step.run,
-                cwd: step.cwd ?? options.cwd,
-                env: commandEnv([baseEnv, step.env, runEnv], {
-                  CHIBITEMPO_RUN_ID: runId,
-                  CHIBITEMPO_WORKFLOW: ctx.workflow,
-                  CHIBITEMPO_STEP_KEY: stepKey,
-                  CHIBITEMPO_ATTEMPT: String(attempt),
-                  CHIBITEMPO_IDEMPOTENCY_KEY: idempotencyKey,
-                }),
-                timeoutMs: step.timeout === undefined ? undefined : toMillis(step.timeout),
-                killGraceMs,
-                tailBytes,
-                signal,
-                onOutput: logOutput ? (stream, line) => ctx.log.info(line, { step: step.name, stream }) : undefined,
-              }),
+            async ({ signal, runId, stepKey, attempt, idempotencyKey }) => {
+              const logged = step.logOutput ?? logOutput;
+              const limiter =
+                logged === false
+                  ? undefined
+                  : new OutputLogLimiter(
+                      (stream, line) => ctx.log.info(line, { step: step.name, stream }),
+                      (stream, suppressed) =>
+                        ctx.log.info(`${suppressed} lines suppressed (${stream})`, {
+                          step: step.name,
+                          stream,
+                          suppressed,
+                        }),
+                    );
+              try {
+                return await runShellCommand({
+                  run: step.run,
+                  cwd: step.cwd ?? options.cwd,
+                  env: commandEnv([baseEnv, step.env, runEnv], {
+                    CHIBITEMPO_RUN_ID: runId,
+                    CHIBITEMPO_WORKFLOW: ctx.workflow,
+                    CHIBITEMPO_STEP_KEY: stepKey,
+                    CHIBITEMPO_ATTEMPT: String(attempt),
+                    CHIBITEMPO_RUN_ATTEMPT: String(ctx.attempt),
+                    CHIBITEMPO_IDEMPOTENCY_KEY: idempotencyKey,
+                  }),
+                  timeoutMs: step.timeout === undefined ? undefined : toMillis(step.timeout),
+                  killGraceMs,
+                  tailBytes: step.outputTailBytes ?? tailBytes,
+                  signal,
+                  onOutput:
+                    limiter === undefined
+                      ? undefined
+                      : (stream, line) => {
+                          if (logged === true || stream === 'stderr') {
+                            limiter.line(stream, line);
+                          }
+                        },
+                });
+              } finally {
+                limiter?.end();
+              }
+            },
           );
           summaries.push({ name: step.name, ok: true, exitCode: result.exitCode, durationMs: result.durationMs });
         } catch (err) {

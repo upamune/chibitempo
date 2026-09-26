@@ -1383,7 +1383,8 @@ operations that can answer it.
       e.g. bash evaluates a variable inside `$((...))` as an expression that
       can run commands. Without fixed steps every run brings its own
       (whoever can start runs can then run any command on the worker). A step is
-      `{ name, run, cwd?, env?, timeout?, retry?, continueOnError? }`:
+      `{ name, run, cwd?, env?, timeout?, retry?, continueOnError?,
+      outputTailBytes?, logOutput? }` (the last two over the definition's):
       `run` is a string for `/bin/sh -c` or an argument vector executed
       directly; `name` is the step key (1-512 characters, unique). Options,
       steps and schedule inputs are validated when the workflow is defined,
@@ -1391,12 +1392,28 @@ operations that can answer it.
       whose message names the field, e.g. `input.steps[0].run`).
     * Each step is one `ctx.step(name, { retry }, fn)`. `fn` spawns the
       command in a new session and process group (`setsid`), with stdin
-      `/dev/null` and stdout / stderr piped; their lines are logged at
+      `/dev/null` and stdout / stderr piped; on Linux its `oom_score_adj`
+      is raised to 500 (never lowered; `runShellCommand`'s `oomScoreAdj`,
+      `null` to leave it), so that under memory pressure the kernel kills a
+      command rather than the worker and the leases of all its runs.
+      Output lines are logged at
       `info` with `step` and `stream` fields (lines longer than 8192
       characters are split; the console logger's text format writes control
       characters other than tab as `\xNN`, so output cannot forge log lines
-      or send escape sequences to a terminal), and the last `outputTailBytes` (4096) bytes of
-      each, cut at a UTF-8 character boundary, are kept. Exit code 0: the
+      or send escape sequences to a terminal): all of them with `logOutput`
+      `true` (default), those of stderr with `"stderr"`, none with `false`.
+      Logging is rate limited, since a command can write lines far faster
+      than a log takes them (a million lines of `tar -v` used to exhaust the
+      worker's heap, and journald drops a service's messages beyond 10,000
+      per 30 s, other jobs' included): each step logs at most 100 lines/s
+      (token bucket, bursts of 1,000), the process 250 lines/s (bursts of
+      2,000, i.e. at most 9,500 per 30 s), and nothing while more than
+      1 MiB waits to be written to stdout; lines over the limits are
+      dropped (the command is never paused) and counted, and every 5 s at
+      most, and when the command ends, one line `<n> lines suppressed
+      (<stream>)` (field `suppressed`) reports them. The last `outputTailBytes` (4096) bytes of
+      each stream, cut at a UTF-8 character boundary, are kept whatever was
+      logged. Exit code 0: the
       step output is `{ exitCode, durationMs, stdoutTail, stderrTail }`.
       Otherwise the attempt fails with `ShellCommandFailed` (name
       `ShellCommandFailed`, message with the exit code or signal and the
@@ -1407,11 +1424,45 @@ operations that can answer it.
       their own by then are not in it); the output pipes are then read to
       the end (or closed after 2 s if a process outside the group holds
       them, which then dies of SIGPIPE on its next write). A process meant to
-      outlive its step must therefore be detached in the foreground with all
-      standard streams redirected (`setsid -f cmd </dev/null >/dev/null
-      2>&1`: with `setsid cmd &` the shell may exit, and the group be killed,
-      before `setsid` has left it), or better be started by the service
-      manager.
+      outlive its step must therefore be detached with all standard streams
+      redirected, such that the step's command returns only once it has left
+      the group: `setsid -f -w sh -c 'cmd </dev/null >/dev/null 2>&1 &'
+      </dev/null >/dev/null 2>&1` (`-w` waits for the new session's shell,
+      which has started `cmd` in the background by then; plain `setsid -f
+      cmd` returns right after forking and `setsid cmd &` at once, so the
+      group can be killed before the child has called `setsid()`: 9 to 47 of 100
+      detached processes were lost under CPU load). Better, such processes
+      are started by the service manager.
+    * Orphan guard: a worker killed by SIGKILL or the OOM killer runs no
+      `exit` handler, and its commands, in sessions of their own, would keep
+      running next to the new attempt of their step once another worker
+      takes the run over. So the command is spawned as `/bin/sh -c GUARD
+      chibitempo-guard <kill grace s> <oom_score_adj> <file> <args...>` with
+      an extra pipe (a socket pair) as fd 3, whose other end only the worker
+      holds. The script raises its `oom_score_adj`, forks the guard from a
+      subshell that exits at once (so the guard is no child of the command,
+      which may wait for all its children), closes fd 3 and `exec`s the
+      command: pid, process group, exit status and signal handling are the
+      command's own (argument vectors keep their `argv[0]`; a program that
+      cannot be executed is reported as `spawn` would, `ENOENT` /
+      `EACCES`). The guard stays in the command's process group, moves to
+      `/`, redirects its standard streams to `/dev/null`, ignores SIGHUP,
+      SIGINT and SIGTERM, and blocks reading fd 3. When the command has
+      exited, the worker writes `ok` and closes its end; the guard exits
+      (and is killed with the group anyway). When the worker dies first, the
+      kernel closes its end: the guard reads end-of-file and sends SIGTERM to
+      its process group, then SIGKILL after `killGracePeriod`, itself
+      included (with lease-based take-over after 2/3 to 1 lease, a command
+      that exits on SIGTERM never overlaps the new attempt; one that ignores
+      it may, for `killGracePeriod` longer than the lease). Processes that
+      left the group, and the guard itself being killed, are not covered
+      (the systemd unit's cgroup is). Without `/bin/sh`, for programs whose
+      name starts with `-` (bash's `exec` would parse it as an option), and
+      when the worker is PID 1 of its PID namespace (the kernel kills the
+      namespace with it, and it would not reap the guards), commands run
+      unguarded, as before. `PR_SET_PDEATHSIG` would need a native addon or
+      `setpriv` and covers only the direct child, not the processes a shell
+      starts; a subreaper does not help when the worker itself dies.
     * The step `timeout` is enforced inside the step function, not by
       `ctx.step`: SIGTERM to the process group, SIGKILL after
       `killGracePeriod` (default 10 s), and the attempt fails
@@ -1425,17 +1476,23 @@ operations that can answer it.
       reuses the run's slot or releases the run, so a stopped command and a
       new attempt of its step never run at once. When the process exits,
       the process groups of commands still running are killed (`SIGKILL`,
-      from an `exit` handler; `killShellCommands()` does the same).
+      from an `exit` handler; `killShellCommands()` does the same); when it
+      dies without running it, the orphan guard stops them.
     * Environment: the worker's own without `CHIBITEMPO_AUTH_TOKEN`
       (`CHIBITEMPO_URL` and `CHIBITEMPO_AUTH_TOKEN_FILE` stay, so a step can
       start other jobs; `chibitempo-shell` sets them from its `--url` /
       `--token-file` options too, and `CHIBITEMPO_SHELL_CONFIG` to the
       absolute path of its job file), then `env` of the definition, of the step and of
       the run input (later ones win), then `CHIBITEMPO_RUN_ID`,
-      `CHIBITEMPO_WORKFLOW`, `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` and
+      `CHIBITEMPO_WORKFLOW`, `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT`
+      (the step context's `attempt`: it counts only attempts whose outcome
+      was recorded, not one cut short by a crash or a lost lease),
+      `CHIBITEMPO_RUN_ATTEMPT` (`ctx.attempt`, how many times the run has
+      been leased to a worker: it grows with every take-over) and
       `CHIBITEMPO_IDEMPOTENCY_KEY` (`<run id>:<step key>`), which cannot be
       configured. Steps are at-least-once: scripts use these to make their
-      effects idempotent.
+      effects idempotent, and `CHIBITEMPO_RUN_ATTEMPT` to give up on a
+      command that keeps killing its worker.
     * A step that failed for good ends the run with `StepFailedError`,
       unless it has `continueOnError`, then the next step runs. The run
       output is `{ steps: [{ name, ok, exitCode, durationMs, error? }] }`.
@@ -1446,8 +1503,10 @@ operations that can answer it.
     * `chibitempo-shell [run] --config <file>` runs a worker for the jobs of
       a JSON file `{ env?, jobs: [...] }`; a job is `{ name, description?,
       queue?, concurrency?, timeout?, retry?, env?, inputEnv?, cwd?,
-      killGracePeriod?, schedules?: [{ id?, cron, timezone?,
-      overlapPolicy?, catchupWindow?, timeout?, paused?, env? }], steps }`
+      killGracePeriod?, outputTailBytes?, logOutput?, schedules?: [{ id?,
+      cron, timezone?, overlapPolicy?, catchupWindow?, timeout?, paused?,
+      env? }], steps }` (steps as above, including `outputTailBytes` and
+      `logOutput`)
       (fixed steps; the file's `env` is under each job's; a schedule's
       `env` becomes the input of its runs and must be allowed by
       `inputEnv`; a schedule's id defaults to the job name, or
@@ -1456,7 +1515,15 @@ operations that can answer it.
       `//` are comments), as are duplicate job names, step names within a
       job and schedule ids; every error names its field
       (`jobs.json: jobs[1].steps[0].run: ...`). One `Worker` per queue
-      (`--concurrency`, default 4, applies to each); `--prune-schedules`,
+      (`--concurrency`, default 4, applies to each). So that a backlog of
+      one job cannot take all slots of its queue's worker and hold up the
+      other jobs' runs (for backlog × duration ÷ slots), where a queue has
+      two or more jobs, those without a `concurrency` of their own get
+      `max(1, --concurrency − 1)`, which leaves a slot for the others
+      (logged at startup). Jobs with no
+      `timeout`, neither their own nor on every step, are named in a
+      warning at startup: a command that hangs holds its run and a slot
+      until the run is cancelled. `--prune-schedules`,
       `--shutdown-grace`, `--lease`, `--worker-id`, `--log-level`,
       `--log-format` map onto the worker options; `--url`, `--token`,
       `--token-file` default to `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`,

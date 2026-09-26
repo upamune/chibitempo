@@ -517,13 +517,15 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `name` | ワークフロー名(必須、サーバー全体で一意) |
 | `description` | 説明(任意) |
 | `queue` | キュー(既定 `default`)。キューごとに 1 つのワーカーが動く |
-| `concurrency` | このジョブを同時に実行する run の最大数(ワーカーごと) |
-| `timeout` | run 全体のタイムアウト(`"4h"` など) |
+| `concurrency` | このジョブを同時に実行する run の最大数(ワーカーごと)。同じキューにジョブが 2 つ以上あるとき、指定の無いジョブは `--concurrency` − 1(最低 1)になります。1 つのジョブに溜まった run が枠を埋めて、他のジョブの run を待たせないようにするためです(起動時にログに出ます) |
+| `timeout` | run 全体のタイムアウト(`"4h"` など)。ジョブにもステップにも無いと、止まったコマンドが run とワーカーの枠をキャンセルされるまで占有し続けるので、起動時に警告します |
 | `retry` | ステップの既定リトライポリシー `{ maxAttempts, initialInterval, backoffCoefficient, maxInterval, nonRetryableErrors }` |
 | `env` | 全ステップの環境変数 |
 | `inputEnv` | run の入力(`start -e` や `--input`)で上書きしてよい環境変数。名前のリスト、または名前と値の正規表現のオブジェクト(`{ "KEEP": "[0-9]{1,3}" }`。値全体が一致する必要があり、`""` は任意の値)。既定は空(下記「セキュリティ」) |
 | `cwd` | 作業ディレクトリ。相対パスは定義ファイルのディレクトリ基準(既定はワーカーのカレントディレクトリ) |
 | `killGracePeriod` | 停止時に SIGTERM を送ってから SIGKILL するまでの猶予(既定 `"10s"`) |
+| `outputTailBytes` | 各ステップの結果に記録する stdout / stderr それぞれの末尾のバイト数(既定 4096、0〜1048576) |
+| `logOutput` | コマンドの出力の行をワーカーのログに流すか: `true`(既定、すべて)、`"stderr"`(stderr だけ)、`false`(流さない)。流す行数には上限があります(下記「コマンドの実行のされ方」)。記録される出力の末尾はこの設定によらず同じです |
 | `schedules` | cron スケジュールの配列 `{ id?, cron, timezone?, overlapPolicy?, catchupWindow?, timeout?, paused?, env? }`。`id` の既定はジョブ名(複数あるときは `<name>:1`, `<name>:2`, ...)。`env` はそのスケジュールが起動する run の入力になる |
 | `steps` | ステップの配列(必須、1 つ以上) |
 
@@ -535,6 +537,7 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `timeout` | 1 回の試行の上限。超えるとプロセスグループに SIGTERM(猶予後 SIGKILL)を送り、リトライ対象の失敗になる |
 | `retry` | このステップのリトライポリシー(ジョブの `retry` と既定値にフィールド単位で上書き) |
 | `continueOnError` | `true` なら、リトライを使い切って失敗しても run を失敗させずに次のステップへ進む |
+| `outputTailBytes` / `logOutput` | このステップだけの値(ジョブの値より優先) |
 
 未知のフィールドはエラーになります(`//` で始まるキーはコメントとして無視)。エラーメッセージには
 `jobs.json: jobs[1].steps[0].run: expected a command string ...` のようにフィールドのパスが含まれます。
@@ -545,21 +548,43 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 ### コマンドの実行のされ方
 
 - コマンドは独立したプロセスグループ(新しいセッション)で起動され、stdin は `/dev/null` です。
-- stdout / stderr は 1 行ずつワーカーのログに出力されます(`step` と `stream` フィールド付き)。
-- ステップの結果として `{ exitCode, durationMs, stdoutTail, stderrTail }` が記録されます(各出力の末尾 4 KiB、UTF-8 の文字境界で切り詰め)。
+  Linux では `oom_score_adj` を 500 に上げて起動するので、メモリが足りなくなるとカーネルはワーカーではなくコマンドを止めます
+  (ワーカーが止められると、同じワーカーの他の run もリースを失うため)。
+- stdout / stderr は 1 行ずつワーカーのログに出力されます(`step` と `stream` フィールド付き。`logOutput` で stderr だけ・出さないも選べます)。
+  `tar -v` や `rsync -av` のように大量の行を書くコマンドでワーカーのメモリが溢れたり、journald のレート制限で他のジョブのログまで
+  消えたりしないよう、ログに流す行数には上限があります: ステップごとに毎秒 100 行(一度に 1,000 行まで)、ワーカー全体で毎秒 250 行
+  (一度に 2,000 行まで。journald の既定の上限である 30 秒あたり 10,000 件を下回る)で、ワーカーの stdout に書き出し待ちが 1 MiB を超えている間は
+  流しません。超えた行は捨て、5 秒ごと(とコマンドの終了時)に `1234 lines suppressed (stdout)` のように捨てた行数を 1 行で出します。
+  結果として記録される出力の末尾(下記)は、この上限にも `logOutput` にも影響されません。
+- ステップの結果として `{ exitCode, durationMs, stdoutTail, stderrTail }` が記録されます(各出力の末尾 `outputTailBytes`、既定 4 KiB。UTF-8 の文字境界で切り詰め)。
   ダッシュボードや `client.runs.steps(runId)` で確認できます。
 - 終了コードが 0 以外・シグナルでの終了・タイムアウトは `ShellCommandFailed` エラーになり、リトライポリシーに従って再試行されます。
   エラーの `data` に `exitCode`、`signal`、`timedOut`、`stdoutTail`、`stderrTail` が入ります。
 - コマンドが終了した時点で、そのプロセスグループに残っているプロセス(`&` でバックグラウンドに回したものなど)は SIGKILL されます。
   また、コマンドの終了から 2 秒後に stdout / stderr のパイプを閉じるので、それを持ったまま残ったプロセスは次の書き込みで
   SIGPIPE により終了します。ステップより長生きするプロセスは、できれば専用の systemd ユニットなどサービスマネージャーから
-  起動してください。どうしてもステップから切り離す場合は、`&` ではなく前景で `setsid -f cmd </dev/null >/dev/null 2>&1` のように
-  新しいセッションで起動し、3 つの標準入出力をすべてリダイレクトしてください(`setsid cmd &` では `setsid` が新しいセッションに
-  移る前にシェルが終了してグループごと SIGKILL されることがあります)。同梱の systemd ユニットでは、そうしたプロセスも
-  ユニットの cgroup に属するので、ユニットの停止・再起動で止まります。
+  起動してください。どうしてもステップから切り離す場合は、次のように前景の `setsid -f -w` で新しいセッションのシェルを起動し、
+  そのシェルからバックグラウンドで起動して、3 つの標準入出力をすべてリダイレクトしてください。
+
+  ```sh
+  setsid -f -w sh -c 'cmd </dev/null >/dev/null 2>&1 &' </dev/null >/dev/null 2>&1
+  ```
+
+  `-w` を付けると、`setsid` は新しいセッションのシェルが `cmd` を起動して終わるまで待つので、ステップのコマンドが終わる時点で
+  `cmd` は確実にグループの外にいます。`-w` の無い `setsid -f cmd` はフォークした直後に戻り、`setsid cmd &` はすぐに次へ進むので、
+  子が新しいセッションに移る前にステップのコマンドが終了し、グループごと SIGKILL されることがあります(負荷の高いマシンでは
+  100 回中 9〜47 回)。同梱の systemd ユニットでは、そうしたプロセスもユニットの cgroup に属するので、ユニットの停止・再起動で止まります。
 - run のキャンセル、リースの喪失、ワーカーの停止ではプロセスグループ全体に SIGTERM を送り、`killGracePeriod` 後に SIGKILL します。
   この中断は失敗した試行としては数えられず、run は別のワーカー(再起動後のワーカー)で中断したステップから再開します。
   run が返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に実行されることはありません。
+- ワーカー自身が `kill -9` や OOM killer で突然死んだ場合も、コマンドは残りません。コマンドのプロセスグループには小さな見張り
+  (`ps` では `/bin/sh -c ... chibitempo-guard`)がいて、ワーカーとの間のパイプが閉じたことに気づくと、グループ全体に SIGTERM を、
+  `killGracePeriod` 後に SIGKILL を送ります(コマンドは見張りのシェルを置き換えて `exec` されるので、PID・終了コード・シグナルの扱いは
+  見張りが無い場合と同じです)。run はリースが切れた後(既定で 20〜30 秒後)に別のワーカーで再実行されるので、SIGTERM で終わる
+  コマンドは再実行と重なりません。SIGTERM を無視するコマンドが再実行と重ならないようにするには、`killGracePeriod` を `--lease` より
+  短くしてください。グループから出たプロセス(上の `setsid`)や、`ssh` の先・`docker run` のコンテナのようにワーカーの外で動く処理は
+  止まりません。`/bin/sh` が無い環境と、ワーカーがコンテナの PID 1 の場合(そのときはコンテナの終了でコマンドも止まります)は
+  見張りを使いません。
 - ワーカーの停止中(`--shutdown-grace` の間)は新しいステップを開始しません。実行中のコマンドは最後まで実行され、
   次のステップの手前で run が返却されます。
 
@@ -570,13 +595,16 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `CHIBITEMPO_RUN_ID` | run の ID |
 | `CHIBITEMPO_WORKFLOW` | ジョブ(ワークフロー)名 |
 | `CHIBITEMPO_STEP_KEY` | ステップキー(ステップ名) |
-| `CHIBITEMPO_ATTEMPT` | このステップの試行回数(1 から) |
+| `CHIBITEMPO_ATTEMPT` | このステップの試行回数(1 から)。数えるのは結果(失敗)が記録された試行だけで、ワーカーのクラッシュやリースの喪失で中断した試行は数えません |
+| `CHIBITEMPO_RUN_ATTEMPT` | この run がワーカーに渡された回数(1 から、`ctx.attempt`)。クラッシュ後の引き継ぎのたびに増えるので、同じステップの再実行に気づけます |
 | `CHIBITEMPO_IDEMPOTENCY_KEY` | `<run ID>:<ステップキー>`。リトライや再開をまたいで同じ値 |
 | `CHIBITEMPO_SHELL_CONFIG` | ワーカーの定義ファイルの絶対パス(`chibitempo-shell` のワーカーのみ。`start` の `--config` の既定値) |
 
 ステップは **at-least-once** です(コマンドが終わってから結果が記録されるまでの間にワーカーが落ちると、もう一度実行されます)。
 `CHIBITEMPO_RUN_ID` / `CHIBITEMPO_IDEMPOTENCY_KEY` を出力ファイル名や外部 API の冪等キーに使い、
 2 回実行されても問題ないスクリプトにしてください(例: `[ -s "$out" ] && exit 0` で完成済みの成果物を再利用する)。
+ワーカーを落とすコマンドの再実行を打ち切るには、`CHIBITEMPO_ATTEMPT` ではなく `CHIBITEMPO_RUN_ATTEMPT` を見てください
+(例: `[ "$CHIBITEMPO_RUN_ATTEMPT" -le 5 ] || { echo "taken over too often" >&2; exit 1; }`)。
 ワーカー自身の `CHIBITEMPO_AUTH_TOKEN` はコマンドには渡されません。代わりに `chibitempo-shell` のワーカーは、接続先とトークンファイル
 (`--url` / `--token-file` で指定した場合も)を `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN_FILE` として、定義ファイルの絶対パスを
 `CHIBITEMPO_SHELL_CONFIG` としてコマンドに渡します。そのため、ステップから `chibitempo-shell start other-job` を呼ぶと、同じサーバーに、
@@ -594,7 +622,7 @@ chibitempo-shell validate --config <file>          定義ファイルを検証�
 | オプション | 説明 |
 |---|---|
 | `--url` / `--token` / `--token-file` | 接続先とトークン(既定は `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN` / `CHIBITEMPO_AUTH_TOKEN_FILE`)。`--token` は `ps` から見えるので `--token-file` を推奨 |
-| `--concurrency <n>` | 同時に実行する run の数(キューごと、既定 4) |
+| `--concurrency <n>` | 同時に実行する run の数(キューごと、既定 4)。ジョブが 2 つ以上あるキューでは、`concurrency` の無いジョブは 1 つ少ない数まで |
 | `--prune-schedules` | このファイルのジョブのスケジュールのうち、ファイルに無くなったものを起動時に削除する |
 | `--shutdown-grace <time>` | 停止時(SIGTERM / SIGINT / SIGHUP)に実行中のステップの完了を待つ時間(既定 30s)。この間は新しいステップを始めない。過ぎたらコマンドを止め、終了したら run をサーバーに返却する。2 回目の SIGTERM / SIGINT で猶予を打ち切り、3 回目で残ったコマンドを SIGKILL する |
 | `--lease <time>` / `--worker-id <id>` | リース期間(既定 30s)/ ワーカー ID |
@@ -618,8 +646,8 @@ chibitempo-shell validate --config <file>          定義ファイルを検証�
   コマンドの中では必ず `"$KEEP"` のように引用符で囲んでください。`$((KEEP + 1))` のような算術展開には使わないでください
   (`/bin/sh` が bash の環境では値が式として評価され、`KEEP='a[$(コマンド)]'` でコマンドが実行されます)。`eval` や引用符なしの展開も同様です。
 - サーバーは `--auth-token` 付きで起動し、ワーカーにはトークンを `--token-file` / `CHIBITEMPO_AUTH_TOKEN_FILE`(systemd の `LoadCredential`)で渡してください。
-- ワーカーを `kill -9` した場合、実行中のコマンドは孤児プロセスとして残ります。systemd で動かせばユニットの停止・再起動時に
-  cgroup ごと止まります(同梱のユニットは `KillMode=mixed`)。
+- ワーカーを `kill -9` した場合、実行中のコマンドは見張りによって止められます(上記「コマンドの実行のされ方」)。グループの外に出たプロセスも
+  含めて確実に止めるには systemd で動かしてください。ユニットの停止・再起動時に cgroup ごと止まります(同梱のユニットは `KillMode=mixed`)。
 
 ### TypeScript から使う(`chibitempo/shell`)
 
@@ -643,7 +671,9 @@ await new Worker({ client: new Client(), workflows: [backup] }).run();
 `steps` を省略すると、run ごとに入力でステップを渡すワークフローになります(`client.start(wf, { steps: [...] })`)。
 この場合は run を開始できる人がワーカー上で任意のコマンドを実行できるので、信頼できるクライアントだけで使ってください。
 自前のワークフローの中でコマンドを実行したい場合は `runShellCommand({ run, cwd, env, timeoutMs, signal, onOutput })` を
-`ctx.step` の中で呼べます(プロセスグループの停止、出力の末尾の記録、`ShellCommandFailed` は同じです)。
+`ctx.step` の中で呼べます(プロセスグループの停止、見張り、`oom_score_adj`(`oomScoreAdj` で変更、`null` で継承のまま)、出力の末尾の記録、
+`ShellCommandFailed` は同じです)。ステップから子プロセスを起動するときは、`child_process` を直接使うよりこちらを使ってください。
+`spawn` の `signal` による中止は直接の子に SIGTERM を送るだけで、ワーカーが SIGKILL されると子は再実行と並んで動き続けます。
 `env` を省略した場合も、ワーカーの `CHIBITEMPO_AUTH_TOKEN` はコマンドに渡されません(必要なら `env` で明示的に渡してください)。
 
 ## Client API
