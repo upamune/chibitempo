@@ -83,8 +83,32 @@ sudo install -o "$USER" -m 0600 /etc/chibitempo/auth-token ~/.config/chibitempo/
 CHIBITEMPO_AUTH_TOKEN_FILE=~/.config/chibitempo/token chibitempo server status
 ```
 
+### TypeScript のワーカー
+
 TypeScript のワーカーを systemd で動かすためのテンプレートは
 [deploy/systemd/chibitempo-worker@.service](../deploy/systemd/chibitempo-worker@.service) です。
+インスタンスごとに `/opt/<インスタンス名>` のプロジェクトを動かし、既定では JavaScript にコンパイルした `worker.js` を実行します。
+[クイックスタート](../README.md#2-ワークフローとワーカーを書く)の `worker.ts` は、Node.js 22.18 以上なら drop-in で `ExecStart` を置き換えてそのまま動かせます。
+
+```sh
+sudo cp -r ../my-jobs /opt/jobs      # node_modules ごと。インスタンス名 jobs → /opt/jobs
+sudo install -m 0644 deploy/systemd/chibitempo-worker@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl edit chibitempo-worker@jobs     # worker.ts をそのまま動かす場合: 下の drop-in を書く
+sudo systemctl enable --now chibitempo-worker@jobs
+```
+
+```ini
+# sudo systemctl edit chibitempo-worker@jobs
+[Service]
+ExecStart=
+ExecStart=/usr/bin/env node worker.ts
+```
+
+`tsc` でコンパイルする場合、`./workflows.ts` のような `.ts` で終わる import は `rewriteRelativeImportExtensions`(TypeScript 5.7 以降)で `.js` に書き換えます。
+ジョブが読み書きするディレクトリは drop-in の `ReadWritePaths=` / `BindReadOnlyPaths=` で許可してください(ユニットの先頭のコメントに例があります)。
+
+### シェルジョブ
 
 シェルジョブ(`chibitempo-shell`)用のユニット [deploy/systemd/chibitempo-shell.service](../deploy/systemd/chibitempo-shell.service) の
 インストールとサンドボックスの調整は [シェルジョブの systemd の節](shell-jobs.md#systemd-で常駐させる) を参照してください。
