@@ -43,6 +43,8 @@
       "name": "scratch-cleanup",
       "description": "Delete scratch files older than a week, every hour",
       "queue": "shell",
+      "//logOutput": "find -print names every file it deletes: log only errors (each step's output still keeps the last 4 KiB)",
+      "logOutput": "stderr",
       "schedules": [{ "cron": "7 * * * *" }],
       "steps": [
         {

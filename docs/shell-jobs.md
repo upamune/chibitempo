@@ -65,8 +65,11 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
 - コマンドが終わると、グループに残ったプロセスも止められます。ステップより長く動かし続けるプロセスは、
   `setsid -f -w sh -c 'cmd </dev/null >/dev/null 2>&1 &' </dev/null >/dev/null 2>&1` のように切り離してください
   (`-w` が無いと、切り離す前にグループごと止められることがあります。詳しくは [コマンドの実行のされ方](../sdk/typescript/README.md#コマンドの実行のされ方))。
-- 出力は 1 行ずつワーカーのログに流れ、各ステップの結果として終了コード・所要時間・stdout / stderr の末尾 4 KiB が記録されます
+- 出力は 1 行ずつワーカーのログに流れ、各ステップの結果として終了コード・所要時間・stdout / stderr の末尾(`outputTailBytes`、既定 4 KiB)が記録されます
   (ダッシュボードの Run 詳細で見られます)。失敗は `ShellCommandFailed` エラー(終了コード・シグナル・出力の末尾付き)としてリトライされます。
+  ログに流す行はステップごとに毎秒 100 行(一度に 1,000 行まで)、ワーカー全体で毎秒 250 行までで、超えた分は捨てて 5 秒ごとに
+  `1234 lines suppressed (stdout)` と数だけを出します(`tar -v` のような大量の出力でワーカーのメモリが溢れないように)。
+  ジョブやステップの `"logOutput": "stderr"` で stderr だけ、`false` で出さないようにもできます。記録される末尾はどの設定でも同じです。
 - コマンドには `CHIBITEMPO_RUN_ID`、`CHIBITEMPO_STEP_KEY`、`CHIBITEMPO_ATTEMPT`、`CHIBITEMPO_RUN_ATTEMPT`、`CHIBITEMPO_IDEMPOTENCY_KEY` が渡されるので、
   2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。`CHIBITEMPO_ATTEMPT` は結果が記録された試行だけを数え、
   ワーカーのクラッシュで中断した試行は数えません。クラッシュ後の引き継ぎも数えるのは `CHIBITEMPO_RUN_ATTEMPT`(run がワーカーに渡された回数)です。

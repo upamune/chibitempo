@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CONFIG_ENV, EXIT, jobWorkflow, loadConfig, main } from '../../src/internal/shell-cli.js';
 import { checkInputEnv, parseInputEnv, parseJobsConfig } from '../../src/internal/shell-config.js';
+import { MAX_STDOUT_BACKLOG, OutputLogLimiter, TokenBucket } from '../../src/internal/shell-log.js';
 import { guardArgs, LineSplitter, TailBuffer } from '../../src/internal/shell-process.js';
 import {
   defineShellWorkflow,
@@ -156,6 +157,99 @@ describe('LineSplitter', () => {
     splitter.push(Buffer.from('x'.repeat(20_000)));
     splitter.end();
     expect(lines.map((l) => l.length)).toEqual([8192, 8192, 3616]);
+  });
+});
+
+describe('output log limits', () => {
+  it('TokenBucket starts full, refills at its rate and holds at most its burst', () => {
+    let now = 0;
+    const bucket = new TokenBucket(10, 3, () => now);
+    const takeAll = (): boolean[] => [bucket.take(), bucket.take(), bucket.take(), bucket.take()];
+    expect(takeAll()).toEqual([true, true, true, false]);
+    now += 100; // one token
+    expect(bucket.available()).toBe(true);
+    expect(takeAll()).toEqual([true, false, false, false]);
+    now += 60_000;
+    expect(takeAll()).toEqual([true, true, true, false]);
+  });
+
+  it('logs the lines of a step within its limit, drops the others and reports their number per stream', () => {
+    let now = 0;
+    const logged: string[] = [];
+    const reports: string[] = [];
+    const limiter = new OutputLogLimiter(
+      (stream, line) => logged.push(`${stream}:${line}`),
+      (stream, dropped) => reports.push(`${stream}:${dropped}`),
+      { rate: 10, burst: 5, shared: new TokenBucket(1_000, 1_000, () => now), backlog: () => 0, clock: () => now },
+    );
+    for (let i = 1; i <= 20; i++) {
+      limiter.line(i % 2 === 0 ? 'stderr' : 'stdout', String(i));
+    }
+    expect(logged).toEqual(['stdout:1', 'stderr:2', 'stdout:3', 'stderr:4', 'stdout:5']);
+    now += 200; // two more lines
+    limiter.line('stdout', 'a');
+    limiter.line('stdout', 'b');
+    limiter.line('stdout', 'c');
+    expect(logged.slice(5)).toEqual(['stdout:a', 'stdout:b']);
+    limiter.end();
+    expect(reports).toEqual(['stdout:8', 'stderr:8']);
+    // Nothing more to report.
+    limiter.end();
+    expect(reports).toHaveLength(2);
+  });
+
+  it('shares a limit between the steps of the process, and logs nothing while stdout is backed up', () => {
+    const now = 0;
+    const shared = new TokenBucket(1, 3, () => now);
+    let backlog = 0;
+    const logged: string[] = [];
+    const dropped: number[] = [];
+    const limiter = (name: string): OutputLogLimiter =>
+      new OutputLogLimiter(
+        (_stream, line) => logged.push(`${name}:${line}`),
+        (_stream, n) => dropped.push(n),
+        { shared, backlog: () => backlog, clock: () => now },
+      );
+    const [a, b] = [limiter('a'), limiter('b')];
+    a.line('stdout', '1');
+    a.line('stdout', '2');
+    b.line('stdout', '1');
+    b.line('stdout', '2');
+    expect(logged).toEqual(['a:1', 'a:2', 'b:1']);
+    b.end();
+    expect(dropped).toEqual([1]);
+    // A backlog above the limit drops lines without using up tokens.
+    const c = new OutputLogLimiter(
+      (_stream, line) => logged.push(`c:${line}`),
+      (_stream, n) => dropped.push(n),
+      { shared: new TokenBucket(1, 1, () => now), backlog: () => backlog, clock: () => now },
+    );
+    backlog = MAX_STDOUT_BACKLOG + 1;
+    c.line('stdout', 'x');
+    backlog = MAX_STDOUT_BACKLOG;
+    c.line('stdout', 'y');
+    c.end();
+    expect(logged.slice(3)).toEqual(['c:y']);
+    expect(dropped).toEqual([1, 1]);
+  });
+
+  it('reports dropped lines periodically while the command runs', async () => {
+    const reports: number[] = [];
+    const limiter = new OutputLogLimiter(
+      () => {},
+      (_stream, n) => reports.push(n),
+      { rate: 0, burst: 1, shared: new TokenBucket(1_000, 1_000), backlog: () => 0, reportIntervalMs: 30 },
+    );
+    for (let i = 0; i < 4; i++) {
+      limiter.line('stdout', 'x');
+    }
+    expect(reports).toEqual([]);
+    await waitUntil(() => reports.length === 1, 'the first report');
+    expect(reports).toEqual([3]);
+    limiter.line('stdout', 'x');
+    await waitUntil(() => reports.length === 2, 'the second report');
+    limiter.end();
+    expect(reports).toEqual([3, 1]);
   });
 });
 
@@ -488,6 +582,31 @@ describe('job files', () => {
     expect(config.jobs[0]?.schedules.map((s) => s.id)).toEqual(['j:1', 'j:2']);
   });
 
+  it('takes logOutput and outputTailBytes for jobs and steps', () => {
+    const config = parseJobsConfig(
+      JSON.stringify({
+        jobs: [
+          {
+            name: 'j',
+            logOutput: 'stderr',
+            outputTailBytes: 100,
+            steps: [
+              { name: 'a', run: 'true', logOutput: false, outputTailBytes: 0 },
+              { name: 'b', run: 'true', logOutput: true },
+            ],
+          },
+        ],
+      }),
+      'jobs.json',
+    );
+    const job = config.jobs[0];
+    expect([job?.logOutput, job?.outputTailBytes]).toEqual(['stderr', 100]);
+    expect(job?.steps.map((s) => [s.logOutput, s.outputTailBytes])).toEqual([
+      [false, 0],
+      [true, undefined],
+    ]);
+  });
+
   const step = { name: 's', run: 'true' };
   const job = (extra: object) => ({ jobs: [{ name: 'j', steps: [step], ...extra }] });
   const cases: Array<[string, unknown, string]> = [
@@ -572,6 +691,18 @@ describe('job files', () => {
       'bad continueOnError',
       { jobs: [{ name: 'j', steps: [{ ...step, continueOnError: 'yes' }] }] },
       'jobs[0].steps[0].continueOnError: expected true or false',
+    ],
+    ['bad logOutput', job({ logOutput: 'stdout' }), 'jobs[0].logOutput: expected true, false or "stderr"'],
+    ['bad outputTailBytes', job({ outputTailBytes: 1.5 }), 'jobs[0].outputTailBytes: expected an integer between 0'],
+    [
+      'bad logOutput of a step',
+      { jobs: [{ name: 'j', steps: [{ ...step, logOutput: 1 }] }] },
+      'jobs[0].steps[0].logOutput: expected true, false or "stderr"',
+    ],
+    [
+      'bad outputTailBytes of a step',
+      { jobs: [{ name: 'j', steps: [{ ...step, outputTailBytes: -1 }] }] },
+      'jobs[0].steps[0].outputTailBytes: expected an integer between 0',
     ],
     ['schedule without cron', job({ schedules: [{}] }), 'jobs[0].schedules[0].cron: required'],
     ['bad schedule id', job({ schedules: [{ id: 'a b', cron: '@daily' }] }), 'jobs[0].schedules[0].id: expected'],
@@ -954,6 +1085,63 @@ describe('defineShellWorkflow', () => {
     expect(h.server.callsOf('failStep')).toHaveLength(0);
   });
 
+  it('logs at most the rate limit of output lines, reports the others, and still records the end of all of it', async () => {
+    const wf = defineShellWorkflow({
+      name: 'shell-flood',
+      steps: [{ name: 'flood', run: 'i=0; while [ $i -lt 5000 ]; do i=$((i + 1)); echo "line $i"; done' }],
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await handle.result();
+    const logged = h.logs.filter((l) => l.fields?.['step'] === 'flood' && l.message.startsWith('line '));
+    const reports = h.logs.filter((l) => l.fields?.['step'] === 'flood' && l.fields?.['suppressed'] !== undefined);
+    const suppressed = reports.reduce((n, l) => n + Number(l.fields?.['suppressed']), 0);
+    expect(logged.length).toBeGreaterThan(0);
+    // The burst, and what the rate refilled while the command ran.
+    expect(logged.length).toBeLessThan(1_500);
+    expect(logged.length + suppressed).toBe(5_000);
+    expect(reports.at(-1)?.message).toMatch(/^\d+ lines suppressed \(stdout\)$/);
+    expect(reports.at(-1)?.fields).toMatchObject({ stream: 'stdout' });
+    const recorded = h.server.stepsOf(handle.id)[0]?.output as { stdoutTail: string };
+    expect(recorded.stdoutTail.endsWith('line 4999\nline 5000\n')).toBe(true);
+  });
+
+  it('logs only stderr or no output lines as logOutput of the job file, job or step says', async () => {
+    const config = parseJobsConfig(
+      JSON.stringify({
+        jobs: [
+          {
+            name: 'shell-log-output',
+            logOutput: 'stderr',
+            outputTailBytes: 4,
+            steps: [
+              { name: 'job-default', run: 'echo out-1; echo err-1 >&2' },
+              { name: 'quiet', run: 'echo out-2; echo err-2 >&2', logOutput: false, outputTailBytes: 6 },
+              { name: 'all', run: 'echo out-3; echo err-3 >&2', logOutput: true },
+            ],
+          },
+        ],
+      }),
+      'jobs.json',
+    );
+    const job = config.jobs[0];
+    if (job === undefined) {
+      throw new Error('no job');
+    }
+    const wf = jobWorkflow(job);
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await handle.result();
+    const logged = h.logs.filter((l) => /^(out|err)-\d$/.test(l.message)).map((l) => l.message);
+    expect(logged.sort()).toEqual(['err-1', 'err-3', 'out-3']);
+    // The recorded tails do not depend on it.
+    expect(h.server.stepsOf(handle.id).map((s) => (s.output as { stdoutTail: string }).stdoutTail)).toEqual([
+      't-1\n',
+      'out-2\n',
+      't-3\n',
+    ]);
+  });
+
   it('validates its options when defined', () => {
     expect(() => defineShellWorkflow({ name: 'x', steps: [] })).toThrow(
       'workflow "x": steps: expected at least one step',
@@ -970,6 +1158,12 @@ describe('defineShellWorkflow', () => {
     expect(() => defineShellWorkflow({ name: 'x', env: { 'A-B': '1' } })).toThrow(ShellConfigError);
     expect(() => defineShellWorkflow({ name: 'x', killGracePeriod: 'later' })).toThrow('killGracePeriod');
     expect(() => defineShellWorkflow({ name: 'x', outputTailBytes: -1 })).toThrow('outputTailBytes');
+    expect(() => defineShellWorkflow({ name: 'x', logOutput: 'stdout' as never })).toThrow(
+      'workflow "x": logOutput: expected true, false or "stderr"',
+    );
+    expect(() =>
+      defineShellWorkflow({ name: 'x', steps: [{ name: 'a', run: 'true', logOutput: 0 as never }] }),
+    ).toThrow('workflow "x": steps[0].logOutput');
     expect(() => defineShellWorkflow({ name: '', steps: [{ name: 'a', run: 'true' }] })).toThrow(RangeError);
   });
 });

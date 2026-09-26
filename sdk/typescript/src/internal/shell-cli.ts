@@ -255,6 +255,8 @@ export function jobWorkflow(job: ShellJob): AnyWorkflow {
     ...(job.inputEnv === undefined ? {} : { inputEnv: job.inputEnv }),
     ...(job.cwd === undefined ? {} : { cwd: job.cwd }),
     ...(job.killGracePeriod === undefined ? {} : { killGracePeriod: job.killGracePeriod }),
+    ...(job.outputTailBytes === undefined ? {} : { outputTailBytes: job.outputTailBytes }),
+    ...(job.logOutput === undefined ? {} : { logOutput: job.logOutput }),
     steps: job.steps,
     schedules: job.schedules.map((s) => ({
       id: s.id,

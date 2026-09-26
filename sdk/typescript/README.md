@@ -462,6 +462,8 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `inputEnv` | run の入力(`start -e` や `--input`)で上書きしてよい環境変数。名前のリスト、または名前と値の正規表現のオブジェクト(`{ "KEEP": "[0-9]{1,3}" }`。値全体が一致する必要があり、`""` は任意の値)。既定は空(下記「セキュリティ」) |
 | `cwd` | 作業ディレクトリ。相対パスは定義ファイルのディレクトリ基準(既定はワーカーのカレントディレクトリ) |
 | `killGracePeriod` | 停止時に SIGTERM を送ってから SIGKILL するまでの猶予(既定 `"10s"`) |
+| `outputTailBytes` | 各ステップの結果に記録する stdout / stderr それぞれの末尾のバイト数(既定 4096、0〜1048576) |
+| `logOutput` | コマンドの出力の行をワーカーのログに流すか: `true`(既定、すべて)、`"stderr"`(stderr だけ)、`false`(流さない)。流す行数には上限があります(下記「コマンドの実行のされ方」)。記録される出力の末尾はこの設定によらず同じです |
 | `schedules` | cron スケジュールの配列 `{ id?, cron, timezone?, overlapPolicy?, catchupWindow?, timeout?, paused?, env? }`。`id` の既定はジョブ名(複数あるときは `<name>:1`, `<name>:2`, ...)。`env` はそのスケジュールが起動する run の入力になる |
 | `steps` | ステップの配列(必須、1 つ以上) |
 
@@ -473,6 +475,7 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `timeout` | 1 回の試行の上限。超えるとプロセスグループに SIGTERM(猶予後 SIGKILL)を送り、リトライ対象の失敗になる |
 | `retry` | このステップのリトライポリシー(ジョブの `retry` と既定値にフィールド単位で上書き) |
 | `continueOnError` | `true` なら、リトライを使い切って失敗しても run を失敗させずに次のステップへ進む |
+| `outputTailBytes` / `logOutput` | このステップだけの値(ジョブの値より優先) |
 
 未知のフィールドはエラーになります(`//` で始まるキーはコメントとして無視)。エラーメッセージには
 `jobs.json: jobs[1].steps[0].run: expected a command string ...` のようにフィールドのパスが含まれます。
@@ -485,8 +488,13 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 - コマンドは独立したプロセスグループ(新しいセッション)で起動され、stdin は `/dev/null` です。
   Linux では `oom_score_adj` を 500 に上げて起動するので、メモリが足りなくなるとカーネルはワーカーではなくコマンドを止めます
   (ワーカーが止められると、同じワーカーの他の run もリースを失うため)。
-- stdout / stderr は 1 行ずつワーカーのログに出力されます(`step` と `stream` フィールド付き)。
-- ステップの結果として `{ exitCode, durationMs, stdoutTail, stderrTail }` が記録されます(各出力の末尾 4 KiB、UTF-8 の文字境界で切り詰め)。
+- stdout / stderr は 1 行ずつワーカーのログに出力されます(`step` と `stream` フィールド付き。`logOutput` で stderr だけ・出さないも選べます)。
+  `tar -v` や `rsync -av` のように大量の行を書くコマンドでワーカーのメモリが溢れたり、journald のレート制限で他のジョブのログまで
+  消えたりしないよう、ログに流す行数には上限があります: ステップごとに毎秒 100 行(一度に 1,000 行まで)、ワーカー全体で毎秒 250 行
+  (一度に 2,000 行まで。journald の既定の上限である 30 秒あたり 10,000 件を下回る)で、ワーカーの stdout に書き出し待ちが 1 MiB を超えている間は
+  流しません。超えた行は捨て、5 秒ごと(とコマンドの終了時)に `1234 lines suppressed (stdout)` のように捨てた行数を 1 行で出します。
+  結果として記録される出力の末尾(下記)は、この上限にも `logOutput` にも影響されません。
+- ステップの結果として `{ exitCode, durationMs, stdoutTail, stderrTail }` が記録されます(各出力の末尾 `outputTailBytes`、既定 4 KiB。UTF-8 の文字境界で切り詰め)。
   ダッシュボードや `client.runs.steps(runId)` で確認できます。
 - 終了コードが 0 以外・シグナルでの終了・タイムアウトは `ShellCommandFailed` エラーになり、リトライポリシーに従って再試行されます。
   エラーの `data` に `exitCode`、`signal`、`timedOut`、`stdoutTail`、`stderrTail` が入ります。

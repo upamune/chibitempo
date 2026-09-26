@@ -1113,7 +1113,8 @@ handlers.
       e.g. bash evaluates a variable inside `$((...))` as an expression that
       can run commands. Without fixed steps every run brings its own
       (whoever can start runs can then run any command on the worker). A step is
-      `{ name, run, cwd?, env?, timeout?, retry?, continueOnError? }`:
+      `{ name, run, cwd?, env?, timeout?, retry?, continueOnError?,
+      outputTailBytes?, logOutput? }` (the last two over the definition's):
       `run` is a string for `/bin/sh -c` or an argument vector executed
       directly; `name` is the step key (1-512 characters, unique). Options,
       steps and schedule inputs are validated when the workflow is defined,
@@ -1129,8 +1130,20 @@ handlers.
       `info` with `step` and `stream` fields (lines longer than 8192
       characters are split; the console logger's text format writes control
       characters other than tab as `\xNN`, so output cannot forge log lines
-      or send escape sequences to a terminal), and the last `outputTailBytes` (4096) bytes of
-      each, cut at a UTF-8 character boundary, are kept. Exit code 0: the
+      or send escape sequences to a terminal): all of them with `logOutput`
+      `true` (default), those of stderr with `"stderr"`, none with `false`.
+      Logging is rate limited, since a command can write lines far faster
+      than a log takes them (a million lines of `tar -v` used to exhaust the
+      worker's heap, and journald drops a service's messages beyond 10,000
+      per 30 s, other jobs' included): each step logs at most 100 lines/s
+      (token bucket, bursts of 1,000), the process 250 lines/s (bursts of
+      2,000, i.e. at most 9,500 per 30 s), and nothing while more than
+      1 MiB waits to be written to stdout; lines over the limits are
+      dropped (the command is never paused) and counted, and every 5 s at
+      most, and when the command ends, one line `<n> lines suppressed
+      (<stream>)` (field `suppressed`) reports them. The last `outputTailBytes` (4096) bytes of
+      each stream, cut at a UTF-8 character boundary, are kept whatever was
+      logged. Exit code 0: the
       step output is `{ exitCode, durationMs, stdoutTail, stderrTail }`.
       Otherwise the attempt fails with `ShellCommandFailed` (name
       `ShellCommandFailed`, message with the exit code or signal and the
@@ -1220,8 +1233,10 @@ handlers.
     * `chibitempo-shell [run] --config <file>` runs a worker for the jobs of
       a JSON file `{ env?, jobs: [...] }`; a job is `{ name, description?,
       queue?, concurrency?, timeout?, retry?, env?, inputEnv?, cwd?,
-      killGracePeriod?, schedules?: [{ id?, cron, timezone?,
-      overlapPolicy?, catchupWindow?, timeout?, paused?, env? }], steps }`
+      killGracePeriod?, outputTailBytes?, logOutput?, schedules?: [{ id?,
+      cron, timezone?, overlapPolicy?, catchupWindow?, timeout?, paused?,
+      env? }], steps }` (steps as above, including `outputTailBytes` and
+      `logOutput`)
       (fixed steps; the file's `env` is under each job's; a schedule's
       `env` becomes the input of its runs and must be allowed by
       `inputEnv`; a schedule's id defaults to the job name, or
