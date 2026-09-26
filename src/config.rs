@@ -224,6 +224,12 @@ pub struct ServeArgs {
     #[arg(long, env = "CHIBITEMPO_NO_LEASE_GRACE")]
     pub no_lease_grace: bool,
 
+    /// Schedule a failed step's retry at least this long after the failure
+    /// (e.g. `1s`, `500ms`), whatever delay the worker asks for; `0`
+    /// disables the floor.
+    #[arg(long, env = "CHIBITEMPO_MIN_RETRY_DELAY", default_value = "1s", value_parser = parse_duration)]
+    pub min_retry_delay: Duration,
+
     /// Disable the embedded web UI.
     #[arg(long, env = "CHIBITEMPO_NO_UI")]
     pub no_ui: bool,
@@ -259,6 +265,7 @@ impl ServeArgs {
             task_budget_bytes: crate::engine::DEFAULT_TASK_BUDGET_BYTES,
             max_lease_expiries: self.max_lease_expiries,
             lease_grace: !self.no_lease_grace,
+            min_retry_delay: self.min_retry_delay,
         }
     }
 

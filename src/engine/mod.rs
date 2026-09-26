@@ -103,6 +103,10 @@ pub struct EngineConfig {
     /// planned (the server or the machine was stopped or frozen), before
     /// expiring any: live workers get a lease period to reconnect.
     pub lease_grace: bool,
+    /// Retries of a failed step are scheduled at least this long after the
+    /// failure (`fail_step` raises a smaller `retry_delay_ms`). Zero
+    /// disables the floor.
+    pub min_retry_delay: Duration,
 }
 
 /// Default of [`EngineConfig::max_history_bytes`] (32 MiB).
@@ -113,6 +117,9 @@ pub const DEFAULT_TASK_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Default of [`EngineConfig::max_lease_expiries`].
 pub const DEFAULT_MAX_LEASE_EXPIRIES: u32 = 5;
+
+/// Default of [`EngineConfig::min_retry_delay`] (1 s).
+pub const DEFAULT_MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 impl EngineConfig {
     /// Defaults suitable for tests: given db path, everything else default.
@@ -129,6 +136,7 @@ impl EngineConfig {
             task_budget_bytes: DEFAULT_TASK_BUDGET_BYTES,
             max_lease_expiries: DEFAULT_MAX_LEASE_EXPIRIES,
             lease_grace: true,
+            min_retry_delay: DEFAULT_MIN_RETRY_DELAY,
         }
     }
 }
@@ -184,6 +192,8 @@ struct Inner {
     max_lease_expiries: i64,
     /// [`EngineConfig::lease_grace`].
     lease_grace: bool,
+    /// [`EngineConfig::min_retry_delay`] in ms.
+    min_retry_delay_ms: i64,
     /// Memory for tasks being handed out (claimed, not yet serialized).
     task_budget: Arc<ByteBudget>,
     /// Long-polls per queue.
@@ -701,6 +711,9 @@ impl Engine {
             max_history_bytes: i64::try_from(config.max_history_bytes).unwrap_or(i64::MAX),
             max_lease_expiries: i64::from(config.max_lease_expiries),
             lease_grace: config.lease_grace,
+            min_retry_delay_ms: i64::try_from(config.min_retry_delay.as_millis())
+                .unwrap_or(i64::MAX)
+                .min(validate::MAX_TIMESTAMP_MS),
             task_budget: ByteBudget::new(
                 i64::try_from(config.task_budget_bytes).unwrap_or(i64::MAX),
             ),
@@ -1239,9 +1252,13 @@ impl Engine {
         if req.attempt == 0 {
             return Err(EngineError::invalid("attempt must be at least 1"));
         }
+        // A retry comes at least `--min-retry-delay` after the failure: a step
+        // failing at once with no delay would otherwise spin (a write, an
+        // fsync and an event per attempt, forever with unlimited attempts).
+        let min_delay = self.inner.min_retry_delay_ms;
         let retry_delay_ms = req
             .retry_delay_ms
-            .map(|d| validate::duration_ms_u64("retry_delay_ms", d))
+            .map(|d| validate::duration_ms_u64("retry_delay_ms", d).map(|d| d.max(min_delay)))
             .transpose()?;
         let run_id = run_id.to_owned();
         self.inner

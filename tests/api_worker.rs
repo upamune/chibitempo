@@ -725,8 +725,9 @@ async fn fail_step_retry_then_complete() {
     assert_eq!(step["error"], err("TypeError", "nope"));
     assert_eq!(step["completed_at"], Value::Null);
     assert_eq!(step["seq"], Value::Null, "an open step has no seq");
+    // 200 ms is raised to the server's --min-retry-delay (default 1 s).
     let wake = ms(&step["wake_at"]);
-    assert_between(wake, before + 200, now_ms() + 200);
+    assert_between(wake, before + 1000, now_ms() + 1000);
 
     // Duplicate report of attempt 1: unchanged.
     let dup = app

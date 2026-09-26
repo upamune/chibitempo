@@ -2344,6 +2344,50 @@ async fn run_timeout_fails_the_run_and_cancels_children() {
     );
 }
 
+/// Step retries come at least `--min-retry-delay` after the failure, and
+/// their events carry only the error's name and the start of its message
+/// (the step keeps the whole error).
+#[tokio::test]
+async fn retries_have_a_minimum_delay_and_brief_events() {
+    for (floor, asked, expected) in [(1_000, 0, 1_000), (1_000, 2_500, 2_500), (0, 0, 0)] {
+        let h = manual_with(|c| c.min_retry_delay = Duration::from_millis(floor)).await;
+        let id = h.start("wf").await.summary.id;
+        let task = h.claim("wf").await;
+        let message = format!("{}é{}", "x".repeat(1_023), "y".repeat(5_000));
+        let error = ErrorInfo {
+            stack: Some("s".repeat(10_000)),
+            data: Some(json(r#"{"body":"big"}"#)),
+            ..error("UpstreamError", &message)
+        };
+        let step = h
+            .engine
+            .fail_step(
+                &id,
+                FailStepRequest {
+                    lease_id: task.lease_id.clone(),
+                    key: "call".to_owned(),
+                    attempt: 1,
+                    error: error.clone(),
+                    retry_delay_ms: Some(asked),
+                },
+            )
+            .await
+            .expect("fail step");
+        assert_eq!(step.status, StepStatus::Retrying);
+        assert_eq!(ms(&step.wake_at), Some(h.now() + expected as i64));
+        let stored = step.error.expect("error");
+        assert_eq!(stored.message, message);
+        assert_eq!(stored.stack, error.stack);
+        let data = last_event(&h, &id, RunEventType::StepRetryScheduled).await;
+        // "é" (two bytes) would end at byte 1025: cut before it.
+        assert_eq!(
+            data["error"],
+            serde_json::json!({"name": "UpstreamError", "message": "x".repeat(1_023)})
+        );
+        assert_eq!(data["attempt"], 1);
+    }
+}
+
 #[tokio::test]
 async fn happy_path_history() {
     let h = manual().await;

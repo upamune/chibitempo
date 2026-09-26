@@ -627,6 +627,23 @@ pub(crate) fn complete_step(
     Ok(step)
 }
 
+/// Longest error name and message (in bytes, each) that a
+/// `step.retry_scheduled` event keeps.
+pub(crate) const RETRY_EVENT_MESSAGE_BYTES: usize = 1024;
+
+/// The longest prefix of `s` of at most `max` bytes that ends on a
+/// character boundary.
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// A validated `fail_step` request.
 pub(crate) struct FailStepArgs<'a> {
     pub(crate) key: &'a str,
@@ -704,9 +721,23 @@ pub(crate) fn fail_step(
             rows::step,
         )?;
     if status == StepStatus::Retrying {
+        // A step failing over and over (with a large stack or error data
+        // each time) must not grow the run's history by its full error per
+        // attempt: the event keeps the name and the start of the message,
+        // the step keeps the last error in full.
+        let brief = JsonObject::new()
+            .str(
+                "name",
+                truncate_utf8(&args.error.name, RETRY_EVENT_MESSAGE_BYTES),
+            )
+            .str(
+                "message",
+                truncate_utf8(&args.error.message, RETRY_EVENT_MESSAGE_BYTES),
+            )
+            .finish();
         let data = JsonObject::new()
             .int("attempt", args.attempt)
-            .raw("error", &error_json)
+            .raw("error", &brief)
             .time("wake_at", wake_at)
             .finish();
         tx.event(

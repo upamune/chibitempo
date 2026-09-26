@@ -179,9 +179,12 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     expect(steps[2]?.output).toMatchObject({ exitCode: 0, stdoutTail: 'finished\n', stderrTail: '' });
     const events = await client.runs.events(runId, { limit: 1000 });
     const retry = events.items.find((e) => e.type === 'step.retry_scheduled');
-    expect(retry?.data).toMatchObject({
-      error: { name: 'ShellCommandFailed', data: { exitCode: 3, stderrTail: 'not ready yet\n' } },
-    });
+    // The retry event keeps the error's name and message only (the step
+    // row holds the whole error, data included, until the step resolves).
+    const retryError = (retry?.data as { error?: Record<string, unknown> } | undefined)?.error;
+    expect(retryError).toEqual({ name: 'ShellCommandFailed', message: expect.any(String) });
+    expect(retryError?.['message']).toContain('exited with code 3');
+    expect(retryError?.['message']).toContain('not ready yet');
     // Output lines are logged with the step.
     await waitFor(() => w.log.includes('finished'), 5_000, 'the output to be logged');
     expect(w.log).toMatch(/INFO {2}finished .*step=three stream=stdout/);
