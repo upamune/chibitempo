@@ -232,6 +232,17 @@ ALTER TABLE schedules ADD COLUMN paused_reason TEXT;
     r#"
 ALTER TABLE runs ADD COLUMN lease_expiries INTEGER NOT NULL DEFAULT 0;
 "#,
+    // 12: descendant cascades too large for one write job: the root whose
+    // remaining non-terminal descendants the timer loop still has to
+    // cancel, in bounded jobs (docs/DESIGN.md §4.3). A crash leaves the row,
+    // so the cancellation continues after a restart.
+    r#"
+CREATE TABLE cascade_pending (
+  root_id    TEXT PRIMARY KEY,
+  reason     TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+"#,
 ];
 
 /// Schema version of a fully migrated database.
@@ -484,9 +495,10 @@ mod tests {
         assert_eq!(row, (true, None));
     }
 
-    /// Runs from before version 11 start without lease expiries.
+    /// Runs from before version 11 start without lease expiries, and the
+    /// pending cascades of version 12 start empty.
     #[test]
-    fn upgrading_from_version_10_adds_lease_expiries() {
+    fn upgrading_from_version_10_adds_lease_expiries_and_cascades() {
         let conn = Connection::open_in_memory().expect("open");
         for sql in &MIGRATIONS[..10] {
             conn.execute_batch(sql).expect("old migration");
@@ -508,5 +520,9 @@ mod tests {
             })
             .expect("run");
         assert_eq!(expiries, 0);
+        let pending: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cascade_pending", [], |r| r.get(0))
+            .expect("cascades");
+        assert_eq!(pending, 0);
     }
 }

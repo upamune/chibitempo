@@ -542,23 +542,32 @@ pub(crate) struct Due {
     pub(crate) lease_expiry: Option<i64>,
     pub(crate) deadline: Option<i64>,
     pub(crate) schedule: Option<i64>,
+    /// When the oldest pending descendant cascade was started (due at once).
+    pub(crate) cascade: Option<i64>,
 }
 
 impl Due {
-    /// The earliest of all three.
+    /// The earliest of them all.
     pub(crate) fn earliest(&self) -> Option<i64> {
-        [self.lease_expiry, self.deadline, self.schedule]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.lease_expiry,
+            self.deadline,
+            self.schedule,
+            self.cascade,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 
-/// The next due times; each subquery is a single partial-index lookup.
+/// The next due times; each subquery is a single partial-index lookup (or
+/// a look into the tiny `cascade_pending`).
 pub(crate) const NEXT_DUE_SQL: &str = "SELECT \
      (SELECT MIN(lease_expires_at) FROM runs INDEXED BY runs_lease WHERE status = 'running'), \
      (SELECT MIN(deadline_at) FROM runs WHERE deadline_at IS NOT NULL), \
-     (SELECT MIN(next_fire_at) FROM schedules WHERE next_fire_at IS NOT NULL)";
+     (SELECT MIN(next_fire_at) FROM schedules WHERE next_fire_at IS NOT NULL), \
+     (SELECT MIN(created_at) FROM cascade_pending)";
 
 /// Reads the next due times.
 pub(crate) fn next_due(conn: &Connection) -> Result<Due> {
@@ -567,6 +576,7 @@ pub(crate) fn next_due(conn: &Connection) -> Result<Due> {
             lease_expiry: row.get(0)?,
             deadline: row.get(1)?,
             schedule: row.get(2)?,
+            cascade: row.get(3)?,
         })
     })?)
 }

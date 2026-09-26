@@ -2131,6 +2131,177 @@ async fn cancel_retry_and_delete_state_rules() {
     assert_eq!(code(h.engine.retry_run(&tid).await), ErrorCode::NotFound);
 }
 
+/// Starts `n` child runs (workflow `child`) of the leased run of `task`
+/// in one write job. Returns their ids in creation order.
+async fn invoke_many(h: &Harness, task: &Task, n: usize) -> Vec<String> {
+    let run_id = task.run.summary.id.clone();
+    let lease_id = task.lease_id.clone();
+    h.engine
+        .inner
+        .write(move |tx| {
+            (0..n)
+                .map(|i| {
+                    let key = format!("child-{i}");
+                    let args = worker::InvokeArgs {
+                        key: &key,
+                        workflow: "child",
+                        queue: DEFAULT_QUEUE,
+                        input: None,
+                        timeout_ms: None,
+                        metadata: None,
+                    };
+                    let step = worker::invoke_step(tx, &run_id, &lease_id, &args)?;
+                    Ok(step.child_run_id.expect("child"))
+                })
+                .collect()
+        })
+        .await
+        .expect("invoke")
+}
+
+/// Runs of `ids` per status.
+async fn statuses(h: &Harness, ids: &[String]) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for id in ids {
+        let status = h.run(id).await.summary.status;
+        *counts.entry(status.as_str().to_owned()).or_default() += 1;
+    }
+    counts
+}
+
+async fn pending_cascades(h: &Harness) -> Vec<String> {
+    h.engine
+        .inner
+        .read(|conn| {
+            Ok(conn
+                .prepare("SELECT root_id FROM cascade_pending ORDER BY created_at")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?)
+        })
+        .await
+        .expect("cascades")
+}
+
+/// A run with more descendants than one write job cancels: the first
+/// `CASCADE_INLINE` (parents first) go at once, the timer loop cancels the
+/// rest in bounded jobs. Meanwhile the run cannot be retried, and what the
+/// remaining descendants do (start children) is cancelled with them.
+#[tokio::test]
+async fn large_cascades_are_finished_by_the_timer_loop() {
+    let h = manual().await;
+    h.start("parent").await;
+    let parent = h.claim("parent").await;
+    let pid = parent.run.summary.id.clone();
+    let children = invoke_many(&h, &parent, 600).await;
+
+    let cancelled = h.cancel(&pid, Some("enough")).await.expect("cancel");
+    assert_eq!(cancelled.summary.status, RunStatus::Cancelled);
+    let counts = statuses(&h, &children).await;
+    assert_eq!(counts["cancelled"], runs::CASCADE_INLINE);
+    assert_eq!(counts["pending"], 600 - runs::CASCADE_INLINE);
+    // Oldest first.
+    assert_eq!(
+        h.run(&children[runs::CASCADE_INLINE - 1])
+            .await
+            .summary
+            .status,
+        RunStatus::Cancelled
+    );
+    assert_eq!(pending_cascades(&h).await, std::slice::from_ref(&pid));
+    assert_eq!(
+        code(h.engine.retry_run(&pid).await),
+        ErrorCode::InvalidState
+    );
+
+    // A remaining child still runs meanwhile and starts a child of its own.
+    let child = h.claim("child").await;
+    assert_eq!(child.run.summary.id, children[runs::CASCADE_INLINE]);
+    let grandchild = h
+        .invoke(&child, "g", "grandchild")
+        .await
+        .expect("invoke")
+        .child_run_id
+        .expect("grandchild");
+
+    h.tick().await;
+    let counts = statuses(&h, &children).await;
+    assert_eq!(counts.get("cancelled"), Some(&600), "{counts:?}");
+    let run = h.run(&children[599]).await;
+    assert_eq!(
+        run.summary.error.expect("error").message,
+        "parent run cancelled"
+    );
+    assert_eq!(
+        h.run(&grandchild).await.summary.status,
+        RunStatus::Cancelled
+    );
+    assert!(pending_cascades(&h).await.is_empty());
+    assert_eq!(h.metrics().runs_cancelled.get(), 1 + 600 + 1);
+    assert_eq!(
+        code(h.complete_step(&child, "x", "1").await),
+        ErrorCode::LeaseLost
+    );
+    h.engine.retry_run(&pid).await.expect("retry");
+    assert_derived_counters(&h).await;
+}
+
+/// A pending cascade is in the database: after a crash the timer loop of
+/// the next process finishes it.
+#[tokio::test]
+async fn a_pending_cascade_survives_a_restart() {
+    let h = manual().await;
+    h.start("parent").await;
+    let parent = h.claim("parent").await;
+    let pid = parent.run.summary.id.clone();
+    let children = invoke_many(&h, &parent, 300).await;
+    h.complete_run(&parent, "1").await.expect("complete");
+    assert_eq!(statuses(&h, &children).await["pending"], 300 - 256);
+    drop(h.engine);
+    let h = open_at(h.dir, h.clock).await;
+    assert_eq!(pending_cascades(&h).await, [pid]);
+    h.tick().await;
+    assert_eq!(statuses(&h, &children).await["cancelled"], 300);
+    let run = h.run(&children[299]).await;
+    assert_eq!(
+        run.summary.error.expect("error").message,
+        "parent run finished"
+    );
+    assert!(pending_cascades(&h).await.is_empty());
+}
+
+/// One pass cancels at most `CASCADE_JOBS_PER_PASS` jobs of `CASCADE_BATCH`
+/// runs, then asks for the next pass right away (other timer work runs in
+/// between).
+#[tokio::test]
+async fn cascade_jobs_are_bounded_per_pass() {
+    let h = manual().await;
+    h.start("parent").await;
+    let parent = h.claim("parent").await;
+    let pid = parent.run.summary.id.clone();
+    let n = runs::CASCADE_INLINE + 10 * runs::CASCADE_BATCH + 44;
+    let children = invoke_many(&h, &parent, n).await;
+    h.cancel(&pid, None).await.expect("cancel");
+    let mut state = TimerState::new(h.now());
+    let next = h
+        .engine
+        .inner
+        .run_timers(&mut state)
+        .await
+        .expect("timer pass");
+    assert_eq!(next, h.now(), "more to do");
+    let counts = statuses(&h, &children).await;
+    assert_eq!(counts["pending"], 44);
+    let next = h
+        .engine
+        .inner
+        .run_timers(&mut state)
+        .await
+        .expect("timer pass");
+    assert!(next > h.now());
+    assert_eq!(statuses(&h, &children).await["cancelled"], n);
+    assert!(pending_cascades(&h).await.is_empty());
+}
+
 #[tokio::test]
 async fn run_timeout_fails_the_run_and_cancels_children() {
     let h = manual().await;

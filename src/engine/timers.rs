@@ -1,6 +1,7 @@
 //! The timer loop (`docs/DESIGN.md` §4.3): lease expiry (with a grace period
-//! after a stall), run timeouts, schedule firing, retention, returning free
-//! pages to the file system and periodic `PRAGMA optimize`.
+//! after a stall), run timeouts, large descendant cascades, schedule firing,
+//! retention, returning free pages to the file system and periodic
+//! `PRAGMA optimize`.
 //!
 //! The loop sleeps until the earliest due item (capped at [`MAX_SLEEP_MS`]) and
 //! is woken early through `Inner::timer_wake` whenever a commit may have moved
@@ -22,7 +23,7 @@ use tokio::task::JoinHandle;
 use super::Inner;
 use super::json::JsonObject;
 use super::reads;
-use super::runs::{Finish, error_json, finish_run};
+use super::runs::{self, CASCADE_BATCH, Finish, error_json, finish_run};
 use super::schedules::{self, FireOutcome};
 use super::tx::{Stat, Tx};
 use crate::db;
@@ -43,6 +44,9 @@ const LEASE_BATCH: usize = 500;
 const DEADLINE_BATCH: usize = 100;
 const SCHEDULE_BATCH: usize = 100;
 pub(crate) const PURGE_BATCH: usize = 100;
+/// Jobs of pending descendant cascades per pass ([`CASCADE_BATCH`] runs
+/// each); a larger backlog continues in the next pass, right away.
+const CASCADE_JOBS_PER_PASS: usize = 10;
 /// Purge jobs per pass. Retention first enabled (or lowered) on a large
 /// database, or a long downtime, leaves a backlog that is purged over several
 /// passes instead of holding up lease expiry, deadlines and schedules.
@@ -176,6 +180,12 @@ impl Inner {
             self.batches(DEADLINE_BATCH, |tx| expire_deadlines(tx, DEADLINE_BATCH))
                 .await?;
         }
+        // After the deadlines, whose runs may have started one.
+        let cascades = if due.cascade.is_some() {
+            self.drain_cascades().await?
+        } else {
+            Progress::Done
+        };
         if due.schedule.is_some_and(|t| t <= now) {
             self.fire_schedules().await?;
         }
@@ -202,6 +212,10 @@ impl Inner {
             // spinning.
             next = next.min(if t <= now { now + RETRY_DELAY_MS } else { t });
         }
+        if cascades == Progress::More {
+            // Continue right after this pass, as housekeeping does.
+            next = now;
+        }
         next = next.min(state.next_housekeeping_at);
         Ok(next.min(state.next_optimize_at))
     }
@@ -214,6 +228,21 @@ impl Inner {
         let at = self.clock.now_ms();
         self.batches(LEASE_BATCH, move |tx| extend_leases(tx, at, LEASE_BATCH))
             .await
+    }
+
+    /// Works off pending descendant cascades, at most
+    /// [`CASCADE_JOBS_PER_PASS`] jobs per pass.
+    async fn drain_cascades(self: &Arc<Self>) -> Result<Progress> {
+        for _ in 0..CASCADE_JOBS_PER_PASS {
+            if !self
+                .write(|tx| runs::continue_cascade(tx, CASCADE_BATCH))
+                .await?
+                || self.is_shutting_down()
+            {
+                return Ok(Progress::Done);
+            }
+        }
+        Ok(Progress::More)
     }
 
     /// Runs `job` repeatedly while it processes full batches.
