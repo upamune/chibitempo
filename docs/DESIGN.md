@@ -648,6 +648,29 @@ costs server memory and counts against `--max-connections`).
         older runs wait behind newer runs of quieter workflows.
       * `fifo`: `ORDER BY wake_at, id` across all workflows (a global FIFO).
 
+      **Suspects**: a run with `lease_expiries >= 2` (the worker processes
+      holding it died twice in a row before it recorded anything; `>= 1`
+      when `--max-lease-expiries` is 2) may be a poison run (4.3). A claim
+      leases at most one suspect (the first in the order above; the others
+      stay claimable), and none for a worker that holds a `running` one
+      already (`runs_lease` scan by `worker_id`): for such a worker the
+      `runs_ready` scans leave suspects out (`AND lease_expiries < n`, a
+      table lookup per row, only then). Other runs go out as usual. Before,
+      the next worker process claimed every run that the crashed one held
+      at once, the poison run among them, and died again: a run that merely
+      shared the process expired in lockstep with the poison run and failed
+      with `LeaseExpiredRepeatedly` in the same round (3 out of 3 trials).
+      Kept apart from the poison run once both are suspects, such a run
+      makes progress, which resets its count, while the poison run keeps
+      expiring on its own: with a single poison run, the other runs' counts
+      stay at or below the suspect threshold, below the limit. The first
+      expiry does not make a suspect, so an ordinary crash or a power loss
+      is recovered from in parallel as before; in a crash loop, a worker
+      runs one suspect at a time until it records progress. Progress that
+      resets a count notifies the queue, so the worker's waiting poll can
+      take the next suspect. A poll may therefore return fewer tasks than
+      `max_tasks` while runs are ready.
+
       For each selected run:
       * `status=running`, `wake_at=NULL`, `wake_pending=0`, `attempt=attempt+1`,
         `lease_id = new UUID`, `lease_ms`, `lease_expires_at = now + lease_ms`,
@@ -747,7 +770,8 @@ would stay `running` until their leases expire.
 still valid. A successful lease-authenticated call extends the lease to
 `max(lease_expires_at, now + lease_ms)`. Every successful one except
 `heartbeat` is progress: it sets `lease_expiries = 0` (4.3), in the same
-job, so a call that fails leaves the count alone.
+job, so a call that fails leaves the count alone. Resetting a count above 0
+notifies the run's queue (its worker may take a suspect now, 4.2 poll).
 
 Leases fence writes, not execution: a run has at most one valid lease, so
 only one attempt's results are recorded, but the server cannot stop code
@@ -893,9 +917,12 @@ processes, each in bounded batches (≤ 500 rows per write job):
    (whose `wake_at` is then `null`), children cancelled, parent
    propagation, as any failure. The count is per run: a run sharing the
    crashing worker's process that records nothing between the crashes is
-   counted as well (it has no other way to tell who killed the process), so
-   it may fail with it; one that makes progress in between starts over.
-   Together with the grace above, a restart or a freeze of the server does
+   counted as well (the server cannot tell who killed the process). From
+   the second expiry in a row a run is a *suspect*, and polls keep
+   suspects apart (4.2): the poison run goes on expiring on its own, while
+   a run that only shared its process gets one of its own, makes progress
+   and starts over, so it does not reach the limit along with the poison
+   run. Together with the grace above, a restart or a freeze of the server does
    not count as an expiry of runs whose workers are alive.
 2. **Run timeouts**: non-terminal runs with `deadline_at <= now` → `failed`
    with `error = {name:"RunTimedOut", message:"run exceeded its timeout of <timeout_ms> ms"}`,

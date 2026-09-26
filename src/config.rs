@@ -239,7 +239,9 @@ pub struct ServeArgs {
     /// times in a row without progress in between: the workers executing
     /// it keep dying (a run that crashes its worker). Every expiry after
     /// the first delays the next claim (5 s, 10 s, 20 s, ... up to 5
-    /// minutes). `0`: never fail, only delay.
+    /// minutes), and from the second a worker gets such runs one at a
+    /// time, so that the runs that only shared its process make progress
+    /// apart from the one that crashes it. `0`: never fail, only delay.
     #[arg(long, env = "CHIBITEMPO_MAX_LEASE_EXPIRIES", default_value_t = DEFAULT_MAX_LEASE_EXPIRIES)]
     pub max_lease_expiries: u32,
 

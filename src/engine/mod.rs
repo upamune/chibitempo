@@ -398,6 +398,7 @@ impl Inner {
             max_history_bytes: self.max_history_bytes,
             budget: Arc::clone(&self.task_budget),
             dispatch_order: self.dispatch_order,
+            suspect_after: worker::suspect_after(self.max_lease_expiries),
         };
         Ok((spec, Duration::from_millis(wait_ms)))
     }

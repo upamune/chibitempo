@@ -45,7 +45,43 @@ pub(crate) struct PollSpec {
     pub(crate) budget: Arc<ByteBudget>,
     /// How the ready runs of several workflows are ordered.
     pub(crate) dispatch_order: DispatchOrder,
+    /// Consecutive lease expiries from which a run is a suspect
+    /// ([`suspect_after`]).
+    pub(crate) suspect_after: i64,
 }
+
+/// A run whose lease expired this many times in a row without progress is
+/// a *suspect*: the worker processes that held it died twice (or more)
+/// while it ran, and it may be what killed them (a poison run). A poll
+/// hands out at most one suspect, and none to a worker that holds one
+/// already, until that one records progress or its lease ends.
+///
+/// Without that, the runs that shared the crashing process were claimed
+/// again together with the poison run by the next worker process, died
+/// with it again and again, and reached `--max-lease-expiries` in the same
+/// round (measured: a run held at the first crash failed with
+/// `LeaseExpiredRepeatedly` in 3 out of 3 trials). Kept apart, an innocent
+/// run makes progress and starts over, while the poison run keeps expiring
+/// on its own. The first expiry does not make a suspect: after an ordinary
+/// crash (or a power loss) every run the process held is claimed again at
+/// once and in parallel, as before.
+const SUSPECT_AFTER: i64 = 2;
+
+/// [`SUSPECT_AFTER`], or less when `--max-lease-expiries` (`max`; `0`: no
+/// limit) is that low, so that a run held by a crashing worker is kept
+/// apart before it can reach the limit.
+pub(crate) fn suspect_after(max: i64) -> i64 {
+    if max > 0 {
+        SUSPECT_AFTER.min(max - 1).max(1)
+    } else {
+        SUSPECT_AFTER
+    }
+}
+
+/// Whether worker `?1` holds a running suspect (lease expiries `>= ?2`).
+/// Scans the small `runs_lease` index, which holds exactly the running runs.
+pub(crate) const HOLDS_SUSPECT_SQL: &str = "SELECT EXISTS (SELECT 1 FROM runs \
+     INDEXED BY runs_lease WHERE status = 'running' AND worker_id = ?1 AND lease_expiries >= ?2)";
 
 /// A poll stops leasing further runs once the tasks gathered so far carry
 /// this many bytes of input and step history (it always returns at least
@@ -76,6 +112,13 @@ fn internal(msg: &str) -> EngineError {
 pub(crate) const READY_SQL: &str = "SELECT wake_at, id FROM runs INDEXED BY runs_ready \
      WHERE queue = ?1 AND workflow = ?2 AND wake_at IS NOT NULL \
      ORDER BY wake_at, id LIMIT ?3";
+
+/// [`READY_SQL`] without suspects (lease expiries `>= ?4`), for a worker
+/// that holds one: the same range scan, reading each row's count from the
+/// table (only while a worker holds a suspect, i.e. in a crash loop).
+pub(crate) const READY_NO_SUSPECTS_SQL: &str = "SELECT wake_at, id FROM runs \
+     INDEXED BY runs_ready WHERE queue = ?1 AND workflow = ?2 AND wake_at IS NOT NULL \
+     AND lease_expiries < ?4 ORDER BY wake_at, id LIMIT ?3";
 
 /// Outcome of [`probe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +157,8 @@ type Ready = (i64, String, usize);
 /// Claims up to `max_tasks` claimable runs while honouring per-workflow
 /// limits, in the poll's [`DispatchOrder`]: oldest first within each
 /// workflow, and across workflows either the least busy one first
-/// ([`fair_order`]) or oldest first.
+/// ([`fair_order`]) or oldest first. At most one of them is a suspect
+/// ([`SUSPECT_AFTER`]), and none if the worker holds one already.
 ///
 /// One range scan of the covering `runs_ready` index per workflow returns the
 /// oldest ready runs of that workflow (and, past `now`, the next wake-up), so
@@ -123,10 +167,33 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
     let now = tx.now;
     let mut ready: Vec<Ready> = Vec::new();
     let mut next_wake_at: Option<i64> = None;
+    // A worker that holds a suspect gets no other: they are left out of the
+    // scan, so that they do not take the places of runs it may take.
+    // Otherwise the first suspect in claim order goes out, and the others
+    // wait for other workers or later polls.
+    let mut suspect_taken: bool = tx
+        .conn
+        .prepare_cached(HOLDS_SUSPECT_SQL)?
+        .query_row(params![spec.worker_id, spec.suspect_after], |row| {
+            row.get(0)
+        })?;
     {
-        let mut stmt = tx.conn.prepare_cached(READY_SQL)?;
+        let mut stmt = tx.conn.prepare_cached(if suspect_taken {
+            READY_NO_SUSPECTS_SQL
+        } else {
+            READY_SQL
+        })?;
         for (index, workflow) in spec.workflows.iter().enumerate() {
-            let mut rows = stmt.query(params![spec.queue, workflow.name, workflow.limit])?;
+            let mut rows = if suspect_taken {
+                stmt.query(params![
+                    spec.queue,
+                    workflow.name,
+                    workflow.limit,
+                    spec.suspect_after
+                ])?
+            } else {
+                stmt.query(params![spec.queue, workflow.name, workflow.limit])?
+            };
             while let Some(row) = rows.next()? {
                 let wake_at: i64 = row.get(0)?;
                 if wake_at > now {
@@ -158,12 +225,18 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
     // leased, before or after).
     let mut sizes = Vec::with_capacity(ready.len());
     for (wake_at, run_id, index) in &ready {
-        let (history_bytes, input_bytes, queue, has_timeout): (i64, i64, String, bool) = tx
+        let (history_bytes, input_bytes, queue, has_timeout, lease_expiries): (
+            i64,
+            i64,
+            String,
+            bool,
+            i64,
+        ) = tx
             .conn
             .prepare_cached(
                 "SELECT history_bytes, \
                  (SELECT octet_length(input) FROM run_inputs WHERE run_id = ?1), queue, \
-                 timeout_ms IS NOT NULL FROM runs WHERE id = ?1",
+                 timeout_ms IS NOT NULL, lease_expiries FROM runs WHERE id = ?1",
             )?
             .query_row([run_id], |row| {
                 Ok((
@@ -171,6 +244,7 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
                     row.get::<_, Option<i64>>(1)?.unwrap_or(0),
                     row.get(2)?,
                     row.get(3)?,
+                    row.get(4)?,
                 ))
             })?;
         let default_timeout = spec.workflows[*index]
@@ -192,6 +266,12 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
                 .execute(params![run_id, timeout_ms])?;
             if time_out_run(tx, run_id, timeout_ms)? {
                 tx.notify_queue(&queue);
+            }
+        } else if lease_expiries >= spec.suspect_after {
+            // Only the first suspect; the others stay claimable.
+            if !suspect_taken {
+                suspect_taken = true;
+                sizes.push((run_id, *index, history_bytes + input_bytes));
             }
         } else {
             sizes.push((run_id, *index, history_bytes + input_bytes));
@@ -507,9 +587,11 @@ pub(crate) enum LeaseCheck {
 /// reaped yet is still valid. With `progress` (every lease-authenticated call
 /// but a heartbeat: the worker records a step, suspends, releases or
 /// finishes the run) the run's consecutive lease expiries start over; the
-/// write is rolled back with the job if the call fails.
+/// write is rolled back with the job if the call fails. Starting over also
+/// wakes the queue's long-polls: a worker that held a suspect
+/// ([`SUSPECT_AFTER`]) may take the next one now.
 pub(crate) fn check_lease(
-    tx: &Tx<'_>,
+    tx: &mut Tx<'_>,
     run_id: &str,
     lease_id: &str,
     progress: bool,
@@ -518,21 +600,31 @@ pub(crate) fn check_lease(
         .conn
         .prepare_cached(
             "UPDATE runs SET lease_expires_at = MAX(lease_expires_at, ?3 + lease_ms), \
-             updated_at = ?3, lease_expiries = CASE WHEN ?4 THEN 0 ELSE lease_expiries END \
-             WHERE id = ?1 AND status = 'running' AND lease_id = ?2 \
-             RETURNING queue, wake_pending, lease_expires_at, history_bytes",
+             updated_at = ?3 WHERE id = ?1 AND status = 'running' AND lease_id = ?2 \
+             RETURNING queue, wake_pending, lease_expires_at, history_bytes, lease_expiries",
         )?
-        .query_row(params![run_id, lease_id, tx.now, progress], |row| {
-            Ok(Held {
-                queue: row.get(0)?,
-                wake_pending: row.get(1)?,
-                lease_expires_at: row.get(2)?,
-                history_bytes: row.get(3)?,
-            })
+        .query_row(params![run_id, lease_id, tx.now], |row| {
+            Ok((
+                Held {
+                    queue: row.get(0)?,
+                    wake_pending: row.get(1)?,
+                    lease_expires_at: row.get(2)?,
+                    history_bytes: row.get(3)?,
+                },
+                row.get::<_, i64>(4)?,
+            ))
         })
         .optional()?;
     Ok(match held {
-        Some(held) => LeaseCheck::Held(held),
+        Some((held, lease_expiries)) => {
+            if progress && lease_expiries > 0 {
+                tx.conn
+                    .prepare_cached("UPDATE runs SET lease_expiries = 0 WHERE id = ?1")?
+                    .execute([run_id])?;
+                tx.notify_queue(&held.queue);
+            }
+            LeaseCheck::Held(held)
+        }
         None => match run_status(tx.conn, run_id)? {
             Some(status) => LeaseCheck::Lost(status),
             None => LeaseCheck::Missing,
@@ -542,7 +634,7 @@ pub(crate) fn check_lease(
 
 /// [`check_lease`] with progress, as an error: 404 for a missing run, 409
 /// `lease_lost` otherwise.
-pub(crate) fn lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<Held> {
+pub(crate) fn lease(tx: &mut Tx<'_>, run_id: &str, lease_id: &str) -> Result<Held> {
     match check_lease(tx, run_id, lease_id, true)? {
         LeaseCheck::Held(held) => Ok(held),
         LeaseCheck::Lost(RunStatus::Running) => Err(EngineError::LeaseLost(format!(
@@ -559,7 +651,7 @@ pub(crate) fn lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<Held> {
 /// `heartbeat`: checks and extends every lease in one job. A heartbeat is
 /// not progress: a run whose worker keeps it alive without recording
 /// anything is not a crash loop, and its lease does not expire.
-pub(crate) fn heartbeat(tx: &Tx<'_>, leases: &[LeaseRef]) -> Result<Vec<LeaseStatus>> {
+pub(crate) fn heartbeat(tx: &mut Tx<'_>, leases: &[LeaseRef]) -> Result<Vec<LeaseStatus>> {
     leases
         .iter()
         .map(|l| {

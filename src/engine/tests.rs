@@ -1338,6 +1338,157 @@ async fn unlimited_lease_expiries_only_delay() {
     assert_eq!(timers::lease_expiry_delay_ms(60), 300_000);
 }
 
+/// A poll of `workflows` by worker `worker_id` (up to 10 tasks, a 1 s
+/// lease).
+async fn lease_briefly(h: &Harness, worker_id: &str, workflows: &[&str]) -> Vec<Task> {
+    let mut req = poll_req(workflows, 10, 0);
+    req.worker_id = worker_id.to_owned();
+    req.lease_ms = Some(1_000);
+    h.engine.poll(req).await.expect("poll").tasks
+}
+
+/// A poison run kills every worker process that executes it; another run
+/// shares the process at the first crashes. The processes claimed both
+/// together each time, so both reached `--max-lease-expiries` in the same
+/// round. Once both are suspects (after the second crash; the first when
+/// the limit is 2), the server hands them to a worker one at a time: the
+/// other run gets a process of its own, completes, and never reaches the
+/// limit, while the poison run does.
+#[tokio::test]
+async fn a_run_held_along_with_a_poison_run_does_not_reach_the_limit() {
+    assert_eq!(worker::suspect_after(0), 2);
+    assert_eq!(worker::suspect_after(5), 2);
+    assert_eq!(worker::suspect_after(3), 2);
+    assert_eq!(worker::suspect_after(2), 1);
+    assert_eq!(worker::suspect_after(1), 1);
+    for max in [5_i64, 3, 2] {
+        let h = manual_with(|c| c.max_lease_expiries = max as u32).await;
+        let innocent = h.start("innocent").await.summary.id;
+        let poison = h.start("poison").await.summary.id;
+        let mut crashes_together = 0;
+        let mut highest = 0;
+        for process in 1.. {
+            assert!(process < 200, "max {max}: no end");
+            let tasks =
+                lease_briefly(&h, &format!("process-{process}"), &["innocent", "poison"]).await;
+            let leased = ids_of_tasks(&tasks);
+            if leased.contains(&poison.as_str()) {
+                // The poison run kills the process: its leases expire.
+                if leased.contains(&innocent.as_str()) {
+                    crashes_together += 1;
+                }
+                h.advance(1_000);
+                h.tick().await;
+            } else if let Some(task) = tasks.iter().find(|t| t.run.summary.id == innocent) {
+                h.complete_step(task, "a", "1").await.expect("step");
+                h.complete_run(task, "1").await.expect("complete");
+            } else {
+                // Nothing claimable before the delayed next claim.
+                h.advance(1_000);
+                h.tick().await;
+            }
+            highest = highest.max(h.run(&innocent).await.summary.lease_expiries);
+            if h.run(&poison).await.summary.status.is_terminal() {
+                break;
+            }
+        }
+        let run = h.run(&poison).await;
+        assert_eq!(run.summary.status, RunStatus::Failed, "max {max}");
+        assert_eq!(run.summary.lease_expiries, max, "max {max}");
+        assert_eq!(
+            run.summary.error.expect("error").name,
+            "LeaseExpiredRepeatedly"
+        );
+        let suspect_after = worker::suspect_after(max);
+        assert_eq!(crashes_together, suspect_after, "max {max}");
+        assert_eq!(highest, suspect_after, "max {max}");
+        // The other run completes (at the latest once the poison run is gone).
+        if h.run(&innocent).await.summary.status != RunStatus::Completed {
+            let task = h.claim("innocent").await;
+            h.complete_run(&task, "1").await.expect("complete");
+        }
+        assert_eq!(h.run(&innocent).await.summary.lease_expiries, 0);
+        assert_derived_counters(&h).await;
+    }
+}
+
+/// A poll hands out at most one suspect, and none to a worker that holds
+/// one; other runs go out as usual. Progress of the held suspect wakes
+/// the worker's long-poll, which may then take the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_gets_one_suspect_at_a_time() {
+    let h = manual().await;
+    let a = h.start("wf").await.summary.id;
+    let b = h.start("wf").await.summary.id;
+    // Held together at two crashes in a row: both are suspects.
+    for process in ["process-1", "process-2"] {
+        assert_eq!(lease_briefly(&h, process, &["wf"]).await.len(), 2);
+        h.advance(1_000);
+        h.tick().await;
+    }
+    for id in [&a, &b] {
+        assert_eq!(h.run(id).await.summary.lease_expiries, 2);
+    }
+    h.advance(timers::lease_expiry_delay_ms(2));
+    let fresh = h.start("wf").await.summary.id;
+    // A worker that stays alive (a long lease).
+    let steady = |wait_ms| {
+        let mut req = poll_req(&["wf"], 10, wait_ms);
+        req.worker_id = "steady".to_owned();
+        req.lease_ms = Some(600_000);
+        req
+    };
+
+    // One suspect (the first in claim order) and the fresh run.
+    let tasks = h.engine.poll(steady(0)).await.expect("poll").tasks;
+    assert_eq!(tasks.len(), 2, "{:?}", ids_of_tasks(&tasks));
+    assert!(ids_of_tasks(&tasks).contains(&fresh.as_str()));
+    let held = tasks
+        .iter()
+        .find(|t| t.run.summary.id != fresh)
+        .expect("a suspect");
+    let other = if held.run.summary.id == a { &b } else { &a };
+    // Not the other one to the same worker while it holds a suspect, but
+    // new runs ...
+    let newer = h.start("wf").await.summary.id;
+    let tasks = h.engine.poll(steady(0)).await.expect("poll").tasks;
+    assert_eq!(ids_of_tasks(&tasks), [newer.as_str()]);
+    assert!(
+        h.engine
+            .poll(steady(0))
+            .await
+            .expect("poll")
+            .tasks
+            .is_empty()
+    );
+    // ... and the other one to another worker, which dies too.
+    assert_eq!(
+        ids_of_tasks(&lease_briefly(&h, "process-3", &["wf"]).await),
+        [other.as_str()]
+    );
+    h.advance(1_000);
+    h.tick().await;
+    assert_eq!(h.run(other).await.summary.lease_expiries, 3);
+    h.advance(timers::lease_expiry_delay_ms(3));
+
+    // The steady worker waits; the step its suspect records wakes it up.
+    let engine = h.engine.clone();
+    let poller = tokio::spawn(async move { engine.poll(steady(5_000)).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!poller.is_finished());
+    let started = std::time::Instant::now();
+    h.complete_step(held, "a", "1").await.expect("step");
+    let tasks = tokio::time::timeout(Duration::from_secs(5), poller)
+        .await
+        .expect("poll returned")
+        .expect("join")
+        .expect("poll")
+        .tasks;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(ids_of_tasks(&tasks), [other.as_str()]);
+    assert_eq!(h.run(&held.run.summary.id).await.summary.lease_expiries, 0);
+}
+
 /// Leases that ran out while the server was down are extended by their
 /// lease duration when it starts again, before the first timer pass: a live
 /// worker reconnects and keeps its run. `lease_grace: false` expires them

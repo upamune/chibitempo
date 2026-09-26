@@ -52,3 +52,5 @@ OpenAPI 3.1 仕様から任意のジェネレーターでクライアントを�
 - `503` と `507` はサーバーがリクエストを処理しなかったことを示します。heartbeat やポーリングは `Retry-After` の時間だけ待って送り直してください。
 - ステップのリトライ間隔は最短 1 秒に引き上げられます(`--min-retry-delay`)。進捗(heartbeat 以外の呼び出し)のないままリースが続けて切れた run は、
   再実行を遅らされ、`--max-lease-expiries` 回目に `LeaseExpiredRepeatedly` で失敗します(Run の `lease_expiries`、`run.lease_expired` イベントの `consecutive`)。
+  続けて 2 回切れた run は 1 つのワーカーに一度に 1 つしか渡さないので、配れる run があっても、ポーリングが `max_tasks` より少ないタスクを
+  返すことがあります。空いたスロットの分は、続けてポーリングしてください。

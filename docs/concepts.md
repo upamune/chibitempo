@@ -82,7 +82,8 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
 - **配る順番。** 同じキューの run は、既定では実行中の run が少ないワークフローから順に配ります(同じワークフローの中は古い順)。
   あるワークフローが大量に溜まっていても、別のワークフローの run は待たされません。`--dispatch-order fifo` でワークフローを問わず古い順になります。
 - **ワーカーを落とす run。** 進捗のないままリースが続けて切れた run は、再実行を遅らせ、5 回目(`--max-lease-expiries`)で
-  `LeaseExpiredRepeatedly` として失敗させます([運用ガイド](operations.md#ワーカーを落とす-run))。
+  `LeaseExpiredRepeatedly` として失敗させます。続けて 2 回切れた run は 1 つのワーカーに一度に 1 つしか渡さないので、
+  同じプロセスで巻き添えになった run は、その後は別に動いて進捗を記録し、一緒に失敗することはありません([運用ガイド](operations.md#ワーカーを落とす-run))。
 - **リトライの間隔** は最短 1 秒です(`--min-retry-delay`)。`step.retry_scheduled` イベントにはエラーの名前とメッセージ(1 KiB まで)だけが入り、
   スタックやデータを含むエラー全体はステップに残ります。
 - **冪等性。** `idempotency_key` 付きの run 開始とシグナル送信は重複しません(run のキーはサーバー全体で一意。別のワークフローの run が
