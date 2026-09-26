@@ -382,6 +382,11 @@ await worker.run();
 - 実行中のすべての run のリースを 1 本の heartbeat でまとめて延長します。リースを失った run は abort されます。
   heartbeat のタイムアウトはリースの残り時間に収まるように決まり、失敗したらすぐにバックオフ付きで再送するので、
   1 回の応答の遅れでリースを失うことはありません。
+- heartbeat はワークフローのコードと同じイベントループで送られます。ステップの中の同期処理(`execSync`、巨大な `JSON.parse`、
+  zlib の `*Sync`)がイベントループを約 2/3·`leaseMs`(既定で 20 秒)以上止めると、その Worker のすべての run がリースを失い、
+  実行中のステップは最初からやり直しになります(別のワーカーがいれば、止まっていた側の実行と並走することもあります)。重い同期処理は `worker_threads` か
+  子プロセスで動かし、外部コマンドは `chibitempo/shell` の `runShellCommand` で起動してください。`leaseMs` を短くすると
+  落ちたワーカーからの引き継ぎは速くなります(最後の heartbeat から 2/3〜1×`leaseMs`)が、GC やスワップで誤ってリースを失いやすくなります。
 - **graceful shutdown**: `SIGINT` / `SIGTERM`(または `worker.shutdown()`)でポーリングを止め、
   実行中の run を最大 `shutdownGraceMs` 待ちます。この間、run は**新しいステップを開始しません**。実行中のステップは
   最後まで実行されて記録され、次のステップの手前で run はサーバーに返却されます(次のワーカーがそのステップから始めます)。
@@ -497,7 +502,9 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
   ユニットの cgroup に属するので、ユニットの停止・再起動で止まります。
 - run のキャンセル、リースの喪失、ワーカーの停止ではプロセスグループ全体に SIGTERM を送り、`killGracePeriod` 後に SIGKILL します。
   この中断は失敗した試行としては数えられず、run は別のワーカー(再起動後のワーカー)で中断したステップから再開します。
-  run が返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に実行されることはありません。
+  run が返却されるのはコマンドが終了した後なので、止めたコマンドとそのステップの次の試行が同時に動くことはありません
+  (例外は、ワーカーが systemd の外で `SIGKILL` や OOM で落ちたときと、リースより長く止まったとき。
+  [並走させたくないステップ](https://github.com/upamune/chibitempo/blob/HEAD/docs/shell-jobs.md#並走させたくないステップ))。
 - ワーカーの停止中(`--shutdown-grace` の間)は新しいステップを開始しません。実行中のコマンドは最後まで実行され、
   次のステップの手前で run が返却されます。
 
@@ -514,7 +521,8 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 
 ステップは **at-least-once** です(コマンドが終わってから結果が記録されるまでの間にワーカーが落ちると、もう一度実行されます)。
 `CHIBITEMPO_RUN_ID` / `CHIBITEMPO_IDEMPOTENCY_KEY` を出力ファイル名や外部 API の冪等キーに使い、
-2 回実行されても問題ないスクリプトにしてください(例: `[ -s "$out" ] && exit 0` で完成済みの成果物を再利用する)。
+2 回実行されても問題ないスクリプトにしてください(例: `[ -s "$out" ] && exit 0` で完成済みの成果物を再利用する。
+並走したコピー同士にも効かせるには `flock` と組み合わせます: [並走させたくないステップ](https://github.com/upamune/chibitempo/blob/HEAD/docs/shell-jobs.md#並走させたくないステップ))。
 ワーカー自身の `CHIBITEMPO_AUTH_TOKEN` はコマンドには渡されません。代わりに `chibitempo-shell` のワーカーは、接続先とトークンファイル
 (`--url` / `--token-file` で指定した場合も)を `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN_FILE` として、定義ファイルの絶対パスを
 `CHIBITEMPO_SHELL_CONFIG` としてコマンドに渡します。そのため、ステップから `chibitempo-shell start other-job` を呼ぶと、同じサーバーに、

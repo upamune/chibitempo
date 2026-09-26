@@ -56,7 +56,9 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
 
 - `run` が文字列なら `/bin/sh -c` で、配列ならシェルを通さずに実行します。コマンドは独立したプロセスグループで動き、
   キャンセル・タイムアウト・ワーカーの停止ではグループ全体に SIGTERM(猶予後に SIGKILL)が送られます。停止による中断は失敗として数えられず、
-  run は中断したステップから再開します。run がサーバーに返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に動くことはありません。
+  run は中断したステップから再開します。この場合 run がサーバーに返却されるのはコマンドが終了した後なので、止めたコマンドと再開したステップが同時に動くことはありません。
+  例外は、ワーカーが systemd の外で SIGKILL や OOM で落ちたとき(コマンドが孤児として残る)と、ワーカーのプロセスがリースより長く止まったとき
+  (SIGSTOP やスワップ。同じキューに別のワーカーがいる場合)で、同じステップが一時的に 2 か所で動くことがあります([並走させたくないステップ](#並走させたくないステップ))。
   ワーカーの停止中は新しいステップを始めず、次のステップの手前で run を返却します。
 - 出力は 1 行ずつワーカーのログに流れ、各ステップの結果として終了コード・所要時間・stdout / stderr の末尾 4 KiB が記録されます
   (ダッシュボードの Run 詳細で見られます)。失敗は `ShellCommandFailed` エラー(終了コード・シグナル・出力の末尾付き)としてリトライされます。
@@ -68,6 +70,34 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
 - ステップから `chibitempo-shell start other-job` を呼ぶと、ワーカーと同じサーバー・トークンファイルで、同じ定義ファイルのジョブのキューとタイムアウトで
   run を開始できます(ワーカーが `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN_FILE` / `CHIBITEMPO_SHELL_CONFIG` をコマンドに渡します)。
 - TypeScript からは `import { defineShellWorkflow } from 'chibitempo/shell'` で同じことができます。
+
+## 並走させたくないステップ
+
+ステップは at-least-once で、上の例外では前の試行のコマンドがまだ動いているうちに同じステップが再開します。同じ出力先に書くコマンド
+(`tar`、`rsync`、`pg_dump > file`)が並走すると、壊れた成果物のまま成功と記録されることがあります。ステップの先頭で `flock` のロックを取ると、
+前の試行が残っていても、それが終わるのを待ってから始まります。
+
+```sh
+#!/bin/sh
+# /usr/local/bin/archive.sh(jobs.json のステップの "run": "/usr/local/bin/archive.sh" から呼ぶ)
+set -eu
+# ステップ(run ID とステップ名)ごとのロック。前の試行のコマンドがまだ動いていれば、終わるまで待つ
+exec 9>"${LOCK_DIR:-/tmp}/chibitempo-$(printf %s "$CHIBITEMPO_IDEMPOTENCY_KEY" | tr / _).lock"
+flock 9
+out="$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz"
+[ -s "$out" ] && exit 0            # 前の試行が完成させていれば何もしない
+tar -czf "$out.tmp" -C "$SOURCE" .
+mv "$out.tmp" "$out"               # 完成したものだけが $out になる
+```
+
+- ロックは、ファイルディスクリプタ 9 を受け継いだプロセス(`tar` のような子プロセスも含む)がすべて終わるまで保持されます。
+  ワーカーが落ちて孤児になったコマンドも、終わるまでロックを持ち続けます。
+- ロックなしの `[ -s "$out" ] && exit 0` は、並走したコピー同士には効きません(どちらもまだ完成していないのを見て書き始めます)。
+  ロックと組み合わせ、一時ファイルに書いてから `mv` してください。
+- ロックファイルは、同じジョブを実行しうるすべてのワーカーから見える場所に置きます。systemd のユニットの `/tmp` はユニット専用
+  (`PrivateTmp=yes`)なので、ワーカーが 1 つのユニットの中だけならそのままで構いません。別のユニットや手で起動したワーカーも同じキューを
+  処理するなら、共有するディレクトリを `ReadWritePaths=` で許可して `LOCK_DIR` に指定してください。
+- 外部 API には `$CHIBITEMPO_IDEMPOTENCY_KEY` を冪等キーとして渡してください。
 
 ## systemd で常駐させる
 
@@ -102,7 +132,11 @@ BindReadOnlyPaths=/srv/app/data
 - ユニットはサーバーと同じトークンファイル `/etc/chibitempo/auth-token` を読み込みます(無いと起動しません)。
   サーバーのユニットとトークンの作り方は [運用ガイドの systemd](operations.md#systemd) を参照してください。
 - `jobs.json` を変更したら `sudo systemctl restart chibitempo-shell` で読み込み直します。実行中のステップはサーバーに返却され、新しいプロセスが続きから再開します。
-- `chibitempo-shell` のワーカーを `SIGKILL` で止めると、実行中のコマンドは孤児プロセスとして残ります(systemd で動かせばユニットの停止時に cgroup ごと止まります)。
+- systemd の下では、ワーカーが `SIGKILL` や OOM で落ちても、残ったコマンドは再起動の前に cgroup ごと止められます。systemd の外(tmux、nohup)で
+  動かすときは `kill -9` を使わず、Ctrl-C か `SIGTERM` で止めてください(2 回目で猶予を飛ばし、3 回目でコマンドを強制終了します)。
+  `SIGKILL` や OOM で落ちると、実行中のコマンドは孤児プロセスとして残ります。
+- ユニットは、あるジョブのコマンドがメモリ不足で強制終了されても他のジョブを止めない設定(`OOMPolicy=continue`)と、CPU とディスクが
+  混んでいるときの取り分を小さくする設定(`CPUWeight=20`、`IOWeight=20`)にしてあります(詳しくは [運用ガイドの noisy neighbor](operations.md#noisy-neighbor-対策))。
 
 ## リファレンス
 

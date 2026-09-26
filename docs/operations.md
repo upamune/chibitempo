@@ -8,6 +8,8 @@
 - [セキュリティ](#セキュリティ)
 - [systemd](#systemd)
 - [Docker](#docker)
+- [クラッシュとリース](#クラッシュとリース)
+- [noisy neighbor 対策](#noisy-neighbor-対策)
 - [バックアップとリストア](#バックアップとリストア)
 - [メトリクスとヘルスチェック](#メトリクスとヘルスチェック)
 - [データの保持とアップグレード](#データの保持とアップグレード)
@@ -180,6 +182,74 @@ gh attestation verify oci://ghcr.io/upamune/chibitempo:202609261014-164feea --ow
 ベースイメージのダイジェスト、Actions のコミット SHA、Rust のツールチェーン(`rust-toolchain.toml`)、crate、npm パッケージは
 [.github/dependabot.yml](../.github/dependabot.yml) で自動更新されます。新しいリリースは 7 日の待機期間の後に提案され、セキュリティ更新はすぐに作られます。
 ツールチェーンを上げるプルリクエストでは、Dockerfile のビルド用イメージ(`RUST_IMAGE`)も同じリリースに合わせてください。
+
+## クラッシュとリース
+
+ワーカーやサーバーが落ちたときの動きと、運用上の注意です(保証の定義は[仕組みと概念](concepts.md#保証とセマンティクス)にあります)。
+
+- **ワーカーは systemd で動かす。** `chibitempo-shell` と TypeScript のワーカーは、同梱のユニット(`KillMode=mixed`)で常駐させてください。
+  ワーカーが `SIGKILL` や OOM で落ちても、残ったコマンドや子プロセスは再起動の前に cgroup ごと止められるので、再開したステップと並走しません。
+  tmux や nohup で動かすときは `kill -9` を使わず、Ctrl-C か `SIGTERM` で止めてください(`chibitempo-shell` は 2 回目で猶予を飛ばし、3 回目でコマンドを強制終了します)。
+- **引き継ぎまでの時間。** 落ちたワーカーの run は、最後の heartbeat からリース期間の 2/3〜1 倍(既定の 30 秒なら 20〜30 秒)で別のワーカー
+  (または再起動したワーカー)に渡り、中断したステップを最初から実行し直します。完了済みのステップは再実行しません。
+  リース期間は SDK の `leaseMs`、`chibitempo-shell` の `--lease` です。短くすると引き継ぎは速くなりますが、GC・スワップ・重い同期処理で
+  誤ってリースを失いやすくなるので、20 秒より短くしないでください。戻ってこないワーカーの run をすぐに引き継がせるには、
+  `chibitempo run describe <run-id>` で `worker_id` を確かめて `chibitempo api POST /v1/worker/deregister -d '{"worker_id":"<id>"}'` を実行します。
+- **ワーカーを落とすワークフローには run のタイムアウトを。** 大量のメモリを使う、ネイティブモジュールで落ちる、`process.exit` を呼ぶといった
+  ワークフローは、引き継がれるたびにワーカーを落とし、同じワーカーの他の run も巻き添えにします。ステップの `maxAttempts` はクラッシュで
+  中断した試行を数えないので、これでは止まりません。run の `timeout`(`chibitempo run start --timeout`、`defineWorkflow({ timeout })`、
+  ジョブ定義の `timeout`)を付けておくと、その時間で `RunTimedOut` になります。
+- **副作用は at-least-once。** 外部 API には `StepContext.idempotencyKey` / `$CHIBITEMPO_IDEMPOTENCY_KEY` を渡し、ファイルは一時ファイルに
+  書いてから `mv` してください。ワーカーがリースより長く止まったときなどは同じステップが一時的に並走しうるので、並走させたくない
+  シェルステップは `flock` で直列化します([例](shell-jobs.md#並走させたくないステップ))。
+- **サーバーの再起動。** `systemctl restart chibitempo`(数秒)は透過で、実行中のステップはそのまま続きます。リース期間の 2/3 ほど
+  (既定で 20 秒)を超えて止めると、実行中のステップは最初からやり直しになるので、数時間かかるジョブが動いている間は長く止めないでください。
+- **ディスクと時計。** `--synchronous` は既定の `full` のままにし(成功を返した操作は電源断でも残ります)、DB を NFS などの
+  ネットワークファイルシステムに置かないでください。リース・sleep・スケジュール・タイムアウトは壁時計を使います。RTC のないマシン
+  (Raspberry Pi など)では `sudo systemctl enable systemd-time-wait-sync` で、時計が合ってからサーバーが起動するようにしてください
+  (`chibitempo.service` は `time-sync.target` の後に起動します)。
+
+## noisy neighbor 対策
+
+同じマシンのジョブ同士や、ほかのプロセスとの資源の取り合いを抑える方法です。
+
+- **一括投入・backfill・長いジョブを分ける。** あるワークフローの run を大量に投入すると、同じキュー・同じ Worker の他のワークフローが
+  その後ろで待たされます。`defineWorkflow({ concurrency })`(`chibitempo-shell` ではジョブの `concurrency`)で同時実行数を抑えるか、
+  別のキュー・別の Worker に分けてください。
+- **すべてのワークフローとシェルジョブにタイムアウトを。** 止まったまま進まない run や終わらないコマンドは、heartbeat がリースを延長し続けるので
+  回収されず、ワーカーのスロットを占有し続けます。run の `timeout` とステップの `timeout` を付けてください。
+- **重い同期処理はイベントループの外で。** 数秒以上 CPU を使う同期処理(zlib の `*Sync`、巨大な JSON、画像処理)は `worker_threads` か
+  子プロセスで動かし、重いワークフローは専用の `chibitempo-worker@` インスタンスに分けてください。heartbeat はワークフローと同じ
+  イベントループで送られるので、それを約 2/3·`leaseMs` 止めると、同じ Worker のすべての run がリースを失います。
+- **リトライの間隔。** `maxAttempts: Infinity` と 0 秒の間隔を組み合わせないでください。失敗し続ける run が毎秒何百回もリトライして
+  サーバーの CPU とディスクを使い続け、終わらないので保持期間でも消えません。
+- **ディスク。** DB はバックアップ先とは別のファイルシステムに置いてください。SD カードや HDD、バックアップと共有するディスクで、
+  隣の IO のために commit が遅くなるときは `--synchronous normal` も選べます(fsync の待ちが減る代わりに、電源断で直近のコミットが
+  巻き戻ることがあります。プロセスのクラッシュでは失われません)。
+
+同梱の systemd ユニットは次の資源設定をしています。
+
+| ユニット | 設定 | 効果 |
+|---|---|---|
+| `chibitempo.service` | `CPUWeight=200`、`IOWeight=200`、`MemoryLow=64M` | CPU とディスクが混んでいるとき、通常のサービス(100)の 2 倍を受け取る。メモリが逼迫しても作業領域を回収されにくい |
+| `chibitempo-shell.service` | `CPUWeight=20`、`IOWeight=20`、`OOMPolicy=continue`、`MemoryMax=1G`、`TasksMax=512` | ジョブの取り分を小さくする。1 つのコマンドがメモリ不足で強制終了されても、ユニット全体(他のジョブ)を止めない |
+| `chibitempo-worker@.service` | `OOMPolicy=continue`、`MemoryMax=512M`、`TasksMax=256` | 同上(強制終了されたのがワーカー自身なら再起動し、run は引き継がれる) |
+
+- `Nice=` と `IOSchedulingPriority=` はユニットの中での順位付けにしか効きません(コマンドは独立したセッションで動き、autogroup のあるカーネルでは
+  セッションごとに CPU が配分されるため)。ホスト全体での配分は `CPUWeight` / `IOWeight` が決めます。`CPUWeight` を設定すると
+  `system.slice` の cpu コントローラが有効になり、ホスト全体の CPU 配分が weight に従うようになります。
+- `IOWeight` が効くのは、ディスクの I/O スケジューラが BFQ(`cat /sys/block/<デバイス>/queue/scheduler`)のときか、io.cost が有効なときだけです。
+  `none` や `mq-deadline` のディスクでサーバーの IO の遅れを抑えたいときは、drop-in で `IODeviceLatencyTargetSec=` を設定できます
+  (目標値はデバイスに合わせます。速い SSD なら数 ms、SD カードや HDD なら数十 ms)。
+
+```ini
+# sudo systemctl edit chibitempo
+[Service]
+IODeviceLatencyTargetSec=/dev/mmcblk0 50ms
+```
+
+Docker イメージと [compose.yaml](../deploy/docker/compose.yaml) は `MALLOC_ARENA_MAX=2` を設定しています(大きなリクエストの後に解放したメモリを、
+常駐させずに再利用するため。systemd のユニットも同じです)。
 
 ## バックアップとリストア
 
