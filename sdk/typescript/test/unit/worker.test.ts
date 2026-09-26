@@ -92,7 +92,7 @@ describe('Worker configuration', () => {
       {
         level: 'warn',
         message: expect.stringMatching(
-          /^none of the 2 workflows of this worker limits its concurrency, so a backlog of one of them .* set defineWorkflow\(\{ concurrency \}\)/,
+          /^none of the 2 workflows of this worker limits its concurrency, so long-running runs of one of them can take all 10 slots of this worker, and the runs of the others wait until a slot frees up .* set defineWorkflow\(\{ concurrency \}\)/,
         ),
         fields: { workflows: ['x', 'y'], concurrency: 10 },
       },

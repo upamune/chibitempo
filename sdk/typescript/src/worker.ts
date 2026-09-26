@@ -354,9 +354,13 @@ export class Worker {
 
   /**
    * Warns when two or more workflows share this worker and none of them
-   * limits its concurrency: runs are claimed in the order they became
-   * ready, across workflows, so a backlog of one (a bulk start, a backfill)
-   * delays the runs of all others until it is worked off.
+   * limits its concurrency. The server hands out the runs of the least busy
+   * workflow first, so a backlog of one (a bulk start, a backfill) no longer
+   * holds up the others; but long-running runs of one workflow can still
+   * take every slot of this worker, and the others wait until a slot frees
+   * up. A server that hands out runs oldest first (`--dispatch-order fifo`,
+   * or one older than fair dispatch) also makes them wait until a backlog is
+   * worked off.
    */
   private warnAboutUnlimitedWorkflows(): void {
     const workflows = [...this.workflows.values()];
@@ -364,7 +368,7 @@ export class Worker {
       return;
     }
     this.logger.warn(
-      `none of the ${workflows.length} workflows of this worker limits its concurrency, so a backlog of one of them (a bulk start, a backfill) delays the runs of all others until it is worked off; set defineWorkflow({ concurrency }) on the workflows that can pile up, or give them a queue and Worker of their own`,
+      `none of the ${workflows.length} workflows of this worker limits its concurrency, so long-running runs of one of them can take all ${this.concurrency} slots of this worker, and the runs of the others wait until a slot frees up (with a server that hands out runs oldest first, --dispatch-order fifo or an older version, also until a backlog of one of them is worked off); set defineWorkflow({ concurrency }) on the workflows that can pile up or run long, or give them a queue and Worker of their own`,
       { workflows: workflows.map((w) => w.name), concurrency: this.concurrency },
     );
   }

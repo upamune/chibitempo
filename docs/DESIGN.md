@@ -1353,9 +1353,11 @@ operations that can answer it.
     other than `default` warns at start
     about each of its workflows that declares no queue (`client.start` /
     `ctx.invoke` would put their runs on `default`), and a worker with two or
-    more workflows none of which sets `concurrency` warns once: runs are
-    claimed in the order they became ready across workflows, so a backlog of
-    one delays all others. `workerId` must be
+    more workflows none of which sets `concurrency` warns once: with fair
+    dispatch (4.2) a backlog of one no longer holds up the others, but
+    long-running runs of one can still take every slot of the worker, and
+    the others wait until a slot frees up (with `--dispatch-order fifo` or
+    an older server, also until a backlog of one is worked off). `workerId` must be
     unique per `Worker` instance, also between
     two Workers of one process (the default `<hostname>:<pid>:<random>` is):
     deregistration releases every run leased to the id. `run()` rejects
