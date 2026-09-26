@@ -5247,8 +5247,14 @@ async fn list_runs_queries_use_their_indexes() {
 #[tokio::test]
 async fn hot_queries_use_their_indexes() {
     let h = manual().await;
-    let cases: [(&str, &[&str]); 17] = [
+    let cases: [(&str, &[&str]); 19] = [
         (worker::READY_SQL, &["COVERING INDEX runs_ready"]),
+        // The same range scan, in order (reading `lease_expiries` per row).
+        (
+            worker::READY_NO_SUSPECTS_SQL,
+            &["SEARCH runs USING INDEX runs_ready (queue=? AND workflow=?"],
+        ),
+        (worker::HOLDS_SUSPECT_SQL, &["runs_lease"]),
         (
             worker::RUNNING_COUNT_SQL,
             &["SEARCH run_counts USING PRIMARY KEY (workflow=? AND status=?)"],
@@ -5301,7 +5307,7 @@ async fn hot_queries_use_their_indexes() {
             "full table scan: {sql}\n{plan}"
         );
         // Rows come out of the index in the order asked for.
-        if sql == reads::STEPS_AFTER_SEQ_SQL {
+        if sql == reads::STEPS_AFTER_SEQ_SQL || sql == worker::READY_NO_SUSPECTS_SQL {
             assert!(!plan.contains("TEMP B-TREE"), "{sql}\n{plan}");
         }
         // The statistics never look at `runs` (its size is unbounded) and
