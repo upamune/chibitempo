@@ -12,15 +12,17 @@ make lint           # lint-rust(rustfmt、clippy、rustdoc。全 feature)、次�
 make sdk            # SDK のビルド、型チェック、lint
 make sdk-test       # SDK の単体テスト
 make e2e            # 実サーバーに対する SDK の E2E テスト
+make test-scripts   # scripts/ のシェルスクリプトのテスト(sh だけで動く)
 make openapi        # openapi.json と TypeScript クライアント(src/gen)の再生成
 make openapi-check  # openapi.json と src/gen が最新か(target/ に生成して比較。CI と同じ検査)
-make check          # cargo と npm だけで動く一式: lint、test、openapi-check、sdk、sdk-test、e2e
+make check          # cargo と npm だけで動く一式: lint、test、test-scripts、openapi-check、sdk、sdk-test、e2e
 make check-all      # check に加えて lint-all、msrv、test-tls、licenses(別途インストールするツールを使う。下記)
 ```
 
 `make check-all` は CI(`ci.yml`)の検査のうち、静的リンクのリリースビルド(`static-build` ジョブ)以外を実行します
 (CI はさらに SDK を Node.js 22 と 24 で動かし、zizmor のオンラインの監査も行います)。
 SDK の npm の依存(Biome を含む)は、`package.json` か `package-lock.json` が前回の `npm ci` より新しいときに入れ直します。
+cargo を実行するレシピの行は `+` で始まるので、`make -j` では cargo が make の jobserver を共有します(その行は `make -n` でも実行されます)。
 
 ## リポジトリ構成
 
@@ -63,7 +65,7 @@ Dependabot が Action を更新してツールのバージョンが変わった�
 
 | make | ツール | 対象 |
 |---|---|---|
-| `lint-deny` | [cargo-deny](https://embarkstudios.github.io/cargo-deny/) | 依存クレートのライセンス、脆弱性勧告(RustSec)、重複、取得元(方針は `deny.toml`)。CI では、新しい勧告で無関係なプルリクエストが失敗しないよう、勧告はプルリクエストでは警告だけにして `main` への push で失敗させます(ライセンス、重複、取得元は常に失敗) |
+| `lint-deny` | [cargo-deny](https://embarkstudios.github.io/cargo-deny/) | 依存クレートのライセンス、脆弱性勧告(RustSec)、重複、取得元(方針は `deny.toml`)。CI では、新しい勧告で無関係なプルリクエストが失敗しないよう、勧告は `Cargo.lock` を変えないプルリクエストでは警告(注記)だけにし、`Cargo.lock` を変えるプルリクエストと `main` への push では失敗させます(ライセンス、重複、取得元は常に失敗) |
 | `lint-actions` | [actionlint](https://github.com/rhysd/actionlint)([shellcheck](https://www.shellcheck.net/) を使用)、[zizmor](https://docs.zizmor.sh/) | ワークフローとその `run:` のスクリプト、ワークフローと Dependabot 設定のセキュリティ監査 |
 | `lint-docker` | [hadolint](https://github.com/hadolint/hadolint) | Dockerfile |
 | `lint-text` | [typos](https://github.com/crate-ci/typos)、[editorconfig-checker](https://github.com/editorconfig-checker/editorconfig-checker) | スペルミス(意図した綴りは `.typos.toml`)、`.editorconfig` の規則、`sdk/typescript/LICENSE` がルートの `LICENSE` と同じこと |

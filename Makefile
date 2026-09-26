@@ -34,27 +34,32 @@ TYPOS_VERSION := 1.50.2
 EDITORCONFIG_CHECKER_VERSION := 4.0.1
 CARGO_ABOUT_VERSION := 0.9.2
 
+# Recipe lines that run cargo builds start with `+`: under `make -j`, make
+# then passes its jobserver on to cargo (which shares make's job slots instead
+# of warning "failed to connect to jobserver"). Such lines also run under
+# `make -n`.
+
 # $(call tool,COMMAND,VERSION,HOW TO INSTALL): stops with the install hint when
 # COMMAND is missing, and notes when its version is not the one CI uses.
 tool = @command -v $(1) >/dev/null 2>&1 || { echo "$(1) is not installed (CI uses $(2)). $(3)" >&2; exit 1; }; \
 	$(1) --version 2>&1 | grep -qF '$(2)' || echo "note: CI uses $(1) $(2), found: $$($(1) --version 2>&1 | head -n 1)" >&2
 
-.PHONY: help build release static docker docker-run test test-tls lint lint-rust lint-biome fmt fmt-rust \
-	fmt-biome lint-deny lint-actions lint-docker lint-text lint-versions lint-all msrv licenses openapi \
-	openapi-check \
+.PHONY: help build release static docker docker-run test test-tls test-scripts lint lint-rust lint-biome fmt \
+	fmt-rust fmt-biome lint-deny lint-actions lint-docker lint-text lint-versions lint-all msrv licenses \
+	openapi openapi-check \
 	sdk sdk-build sdk-test e2e check check-all run clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
 
 build: ## Debug build of the server
-	$(CARGO) build
+	+$(CARGO) build
 
 release: ## Optimized build (target/release/chibitempo)
-	$(CARGO) build --release
+	+$(CARGO) build --release
 
 static: ## Fully static binary (static glibc; runs on any x86_64 Linux)
-	RUSTFLAGS='-C target-feature=+crt-static' $(CARGO) build --release --target $(STATIC_TARGET)
+	+RUSTFLAGS='-C target-feature=+crt-static' $(CARGO) build --release --target $(STATIC_TARGET)
 	@ls -l target/$(STATIC_TARGET)/release/chibitempo
 
 docker: ## Build the Docker image (IMAGE=chibitempo:dev)
@@ -72,10 +77,13 @@ docker-run: ## Run the image hardened on 127.0.0.1:7777 (needs CHIBITEMPO_AUTH_T
 	  -e CHIBITEMPO_AUTH_TOKEN $(IMAGE)
 
 test: ## Rust tests (default features)
-	$(CARGO) test
+	+$(CARGO) test
 
 test-tls: ## Rust tests of the library and CLI with the tls feature (as released)
-	$(CARGO) test --features tls --lib --test cli
+	+$(CARGO) test --features tls --lib --test cli
+
+test-scripts: ## Tests of scripts/ (check-tool-versions.sh, third-party-licenses.sh; needs only sh)
+	sh scripts/test-scripts.sh
 
 # ---- Formatters and linters. `lint` and `fmt` need only cargo and npm. ----
 
@@ -83,8 +91,8 @@ lint: lint-rust lint-biome ## lint-rust, then lint-biome
 
 lint-rust: ## rustfmt check, clippy (all targets and features; warnings are errors), rustdoc
 	$(CARGO) fmt --all --check
-	$(CARGO) clippy --all-targets --all-features -- -D warnings
-	RUSTDOCFLAGS='-D warnings' $(CARGO) doc --no-deps --all-features --document-private-items
+	+$(CARGO) clippy --all-targets --all-features -- -D warnings
+	+RUSTDOCFLAGS='-D warnings' $(CARGO) doc --no-deps --all-features --document-private-items
 
 lint-biome: $(NODE_MODULES) ## Biome: format and lint check of the SDK, the Web UI and JSON files
 	$(BIOME) ci --error-on-warnings
@@ -118,7 +126,7 @@ lint-docker: ## Dockerfile (hadolint)
 	hadolint Dockerfile
 
 lint-text: ## Spelling (typos), .editorconfig rules, the SDK's copy of LICENSE
-	$(call tool,typos,$(TYPOS_VERSION),Install it with: cargo +stable install --locked typos-cli@$(TYPOS_VERSION) (it needs a newer Rust than rust-toolchain.toml pins) or brew install typos-cli)
+	$(call tool,typos,$(TYPOS_VERSION),Install it with: rustup update stable && cargo +stable install --locked typos-cli@$(TYPOS_VERSION) (it needs a newer Rust than rust-toolchain.toml pins) or brew install typos-cli)
 	$(call tool,editorconfig-checker,$(EDITORCONFIG_CHECKER_VERSION),Install it with: go install github.com/editorconfig-checker/editorconfig-checker/v4/cmd/editorconfig-checker@v$(EDITORCONFIG_CHECKER_VERSION) (or brew install editorconfig-checker))
 	typos
 	editorconfig-checker
@@ -133,7 +141,7 @@ lint-all: lint lint-deny lint-actions lint-docker lint-text lint-versions ## lin
 # since older compilers warn differently (e.g. unknown_lints for newer lints).
 msrv: ## cargo check (all targets and features) with the oldest supported Rust (rust-version; uses rustup)
 	rustup toolchain install $(MSRV) --profile minimal --no-self-update
-	RUSTUP_TOOLCHAIN=$(MSRV) $(CARGO) check --locked --all-targets --all-features
+	+RUSTUP_TOOLCHAIN=$(MSRV) $(CARGO) check --locked --all-targets --all-features
 
 licenses: ## License notices of the release binary (cargo-about; glibc's files from Debian/Ubuntu) -> target/licenses/
 	$(call tool,cargo-about,$(CARGO_ABOUT_VERSION),Install it with: cargo install --locked cargo-about@$(CARGO_ABOUT_VERSION) --features cli)
@@ -143,14 +151,14 @@ licenses: ## License notices of the release binary (cargo-about; glibc's files f
 # ---- OpenAPI document and TypeScript SDK ----
 
 openapi: $(NODE_MODULES) ## Regenerate openapi.json and the TypeScript client (src/gen)
-	$(CARGO) run --quiet -- openapi -o openapi.json
+	+$(CARGO) run --quiet -- openapi -o openapi.json
 	cd $(SDK_DIR) && npm run generate
 
 # CI's two drift checks, generating into target/openapi-check: the working
 # tree is left alone (uncommitted files that are up to date pass).
 openapi-check: $(NODE_MODULES) ## openapi.json and src/gen are up to date (regenerated into target/ and compared)
 	@rm -rf target/openapi-check && mkdir -p target/openapi-check
-	$(CARGO) run --locked --quiet -- openapi -o target/openapi-check/openapi.json
+	+$(CARGO) run --locked --quiet -- openapi -o target/openapi-check/openapi.json
 	@cmp -s openapi.json target/openapi-check/openapi.json || { echo "openapi.json is out of date: run make openapi" >&2; exit 1; }
 	cd $(SDK_DIR) && node_modules/.bin/openapi-ts --silent --output $(CURDIR)/target/openapi-check/gen
 	@diff -r $(SDK_DIR)/src/gen target/openapi-check/gen >/dev/null || { echo "$(SDK_DIR)/src/gen is out of date: run make openapi" >&2; exit 1; }
@@ -169,7 +177,7 @@ e2e: build sdk-build ## SDK end-to-end tests against the debug server binary
 
 # ---- All checks ----
 
-check: lint test openapi-check sdk sdk-test e2e ## Needs only cargo and npm: lint, test, openapi-check, sdk, sdk-test, e2e
+check: lint test test-scripts openapi-check sdk sdk-test e2e ## Needs only cargo and npm: lint, test, test-scripts, openapi-check, sdk, sdk-test, e2e
 
 check-all: check lint-all msrv test-tls licenses ## check, lint-all, msrv, test-tls, licenses: ci.yml's checks but the static build
 
