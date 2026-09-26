@@ -1,6 +1,7 @@
 # Template for running a TypeScript worker next to the server, sandboxed.
 # One instance per worker project, installed in /opt/<name> and compiled to
-# JavaScript (Node cannot run worker.ts directly), e.g. /opt/jobs/worker.js:
+# JavaScript, e.g. /opt/jobs/worker.js (Node.js 22.18 or later can also run
+# worker.ts as is: override ExecStart in a drop-in, see docs/operations.md):
 #
 #   sudo systemctl enable --now chibitempo-worker@jobs
 #

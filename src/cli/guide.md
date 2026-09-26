@@ -381,8 +381,11 @@ another says it is not available in read-only mode).
 
 ```sh
 claude mcp add chibitempo -- chibitempo mcp
-claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 -e CHIBITEMPO_AUTH_TOKEN_FILE=/etc/chibitempo/token -- chibitempo mcp
+claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 -e CHIBITEMPO_AUTH_TOKEN_FILE="$HOME/.config/chibitempo/token" -- chibitempo mcp
 ```
+
+The token file must be readable by the user the MCP client runs as; a systemd
+server's `/etc/chibitempo/auth-token` is root's, so copy it (mode 0600) first.
 
 * `--command-timeout` / `CHIBITEMPO_COMMAND_TIMEOUT` bound each tool call, not the
   server's lifetime; a wait ends a little before that deadline (0.5 s, or a
