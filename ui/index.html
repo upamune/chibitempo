@@ -2735,6 +2735,11 @@ function RunView(id) {
     add('Workflow', h('a', { href: `#/runs?workflow=${enc(r.workflow)}` }, r.workflow));
     add('Queue', h('code', null, r.queue));
     add('Attempt', String(r.attempt));
+    // Absent from older servers; 0 is the normal case and not shown.
+    if (r.lease_expiries > 0) {
+      add('Lease expiries', `${r.lease_expiries} in a row without progress`,
+        h('div', { class: 'muted small' }, 'its workers stopped heartbeating; at the server\'s --max-lease-expiries it fails'));
+    }
     // Relative time plus the absolute time underneath.
     const full = (iso) => [timeEl(iso), iso && h('div', { class: 'muted small' }, fmtAbs(Date.parse(iso)))];
     add('Created', full(r.created_at));

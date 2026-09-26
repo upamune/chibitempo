@@ -274,9 +274,11 @@ chibitempo commands --json                    # the command catalog
 
 * Run: `{id, workflow, queue, status, attempt, idempotency_key, parent_run_id,
   parent_step_key, schedule_id, metadata, error, wake_at, timeout_ms, deadline_at,
-  worker_id, lease_expires_at, created_at, updated_at, started_at, completed_at,
-  input, output}`; `error` is `{name, message, stack?, data?}` or null. Summaries
-  (lists, `--summary`) have no `input` / `output`. `attempt`: see Concepts.
+  worker_id, lease_expires_at, lease_expiries, created_at, updated_at, started_at,
+  completed_at, input, output}`; `error` is `{name, message, stack?, data?}` or null.
+  Summaries (lists, `--summary`) have no `input` / `output`. `attempt`: see Concepts.
+  `lease_expiries`: leases that expired in a row without progress (0 normally;
+  absent from older servers).
 * Step: `{key, kind, status, attempts, output, error, wake_at, signal, child_run_id,
   created_at, updated_at, completed_at, seq}`. Event: `{id, run_id, type, step_key, data, at}`.
   `run.retried` and `run.completed` events carry no data (`data: null`): the output
@@ -336,7 +338,11 @@ unfinished runs) or, for `run execute`, `run show --follow` and `run trace
   Then fix the cause and `run retry <id>`: completed steps are not repeated. In text
   mode `run describe` also shows `Lease expiries` when the run's leases expired
   several times in a row without progress (whatever runs it keeps dying), if the
-  server reports it.
+  server reports it. Errors the server sets itself: `RunTimedOut` (the run's
+  timeout; a run started without `--timeout` gets the workflow's own timeout when a
+  worker that declares one claims it) and `LeaseExpiredRepeatedly` (the run's
+  workers died that many times in a row while executing it: look for a crash or an
+  out-of-memory kill in the worker's log before retrying).
 * **A worker died** (killed, crashed, its machine gone): its runs stay `running`
   until their leases expire (30 s by default). `chibitempo worker deregister
   <worker-id>` (the id from `worker list` or the run's `worker_id`) makes them
@@ -377,7 +383,9 @@ unfinished runs) or, for `run execute`, `run show --follow` and `run trace
   defaults) but keeps the paused state unless `--paused` is given; `schedule
   update` keeps what you do not change.
 * Child runs are retried through their parent (`run retry <child>` is exit 4 while
-  the parent exists).
+  the parent exists). Cancelling or failing a run with more than 256 descendants
+  finishes the rest in the background within seconds; until then `run retry` of
+  that run is exit 4 too.
 * Payloads are JSON up to the server's body limit (default 4 MiB). The server
   handles only so many large bodies (64 KiB or more) at once; others wait, and after
   10 s get exit 6 with code `unavailable` (HTTP 503; the request was not processed).

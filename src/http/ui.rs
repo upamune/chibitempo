@@ -435,6 +435,23 @@ mod tests {
     }
 
     #[test]
+    fn run_summary_shows_consecutive_lease_expiries() {
+        let summary = &INDEX_HTML[INDEX_HTML
+            .find("function renderSummary")
+            .expect("run summary")..];
+        let summary = &summary[..summary.find("\n  }\n").expect("end of renderSummary")];
+        // Older servers do not send the field: `undefined > 0` is false.
+        assert!(
+            summary.contains("if (r.lease_expiries > 0)"),
+            "the summary shows lease_expiries only when above 0"
+        );
+        assert!(
+            summary
+                .contains("add('Lease expiries', `${r.lease_expiries} in a row without progress`")
+        );
+    }
+
+    #[test]
     fn paused_schedules_show_their_reason_as_text() {
         // `h()` appends strings as text nodes, and nothing parses markup.
         for sink in [
