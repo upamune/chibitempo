@@ -7,3 +7,8 @@
 !src/
 !ui/
 !skills/
+# The license texts in the image: LICENSE and the crates' notices (cargo-about).
+!LICENSE
+!about.toml
+!about.hbs
+!scripts/third-party-licenses.sh

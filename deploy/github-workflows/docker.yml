@@ -27,6 +27,11 @@ on:
       - build.rs
       - "src/**"
       - "ui/**"
+      - "skills/**"
+      - LICENSE
+      - about.toml
+      - about.hbs
+      - scripts/third-party-licenses.sh
       - ".github/workflows/docker.yml"
   workflow_dispatch:
 
@@ -110,6 +115,10 @@ jobs:
           curl -fsS -X POST -H 'Authorization: Bearer ci' -H 'Content-Type: application/json' \
             -d '{"workflow":"smoke"}' http://127.0.0.1:7777/v1/runs
           test "$(docker inspect smoke --format '{{.Config.User}}')" = 65532:65532
+          # The licenses: chibitempo's and the notices of the crates in it.
+          docker cp smoke:/usr/share/doc/chibitempo - | tar -xvf - -C "$RUNNER_TEMP"
+          test "$(head -n 1 "$RUNNER_TEMP/chibitempo/LICENSE")" = 'MIT License'
+          test "$(head -n 1 "$RUNNER_TEMP/chibitempo/THIRD_PARTY_LICENSES")" = 'Third-party software in chibitempo'
           docker stop smoke
           test "$(docker inspect smoke --format '{{.State.ExitCode}}')" = 0
           # Without a token the image must refuse to listen on 0.0.0.0.

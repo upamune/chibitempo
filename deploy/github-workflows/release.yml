@@ -26,6 +26,8 @@ jobs:
       - run: rustup toolchain install --no-self-update
       # Embeds the dependency list so scanners can audit the released binary.
       - run: cargo install --locked cargo-auditable --version 0.7.6
+      # Collects the license notices of the crates in the binary (about.toml).
+      - run: cargo install --locked cargo-about --version 0.9.2 --features cli
       # With `tls`: the released CLI reaches servers behind an HTTPS reverse
       # proxy (the default build and the Docker image speak plain HTTP only).
       - name: Build (static glibc, see Dockerfile; with TLS for the client)
@@ -43,6 +45,8 @@ jobs:
           name="chibitempo-${GITHUB_REF_NAME}-x86_64-linux-static"
           mkdir -p "dist/$name"
           cp target/x86_64-unknown-linux-gnu/release/chibitempo LICENSE README.md openapi.json "dist/$name/"
+          # The licenses of the crates compiled into the binary (as built above).
+          scripts/third-party-licenses.sh "dist/$name/THIRD_PARTY_LICENSES" --features tls
           cp -r deploy "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

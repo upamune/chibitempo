@@ -8,8 +8,10 @@
 #     -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo
 #
 # Runtime contents: /usr/local/bin/chibitempo, /etc/passwd + /etc/group (for
-# the unprivileged user 65532), an empty /data volume. No shell, no libc files,
-# no package manager. The time zone database used by cron schedules is
+# the unprivileged user 65532), an empty /data volume, and the licenses in
+# /usr/share/doc/chibitempo: LICENSE and THIRD_PARTY_LICENSES (the notices of
+# the crates compiled into the binary). No shell, no libc files, no package
+# manager. The time zone database used by cron schedules is
 # compiled into the binary. The only writable path is /data, so the container
 # runs fine with --read-only.
 #
@@ -40,6 +42,11 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG CARGO_AUDITABLE_VERSION=0.7.6
 RUN cargo install --locked --quiet cargo-auditable --version "${CARGO_AUDITABLE_VERSION}"
 
+# cargo-about collects the license notices of the crates compiled into the
+# binary (about.toml), which the image carries next to the binary.
+ARG CARGO_ABOUT_VERSION=0.9.2
+RUN cargo install --locked --quiet cargo-about --version "${CARGO_ABOUT_VERSION}" --features cli
+
 # Static glibc rather than musl: the program never needs NSS (no DNS lookups,
 # no user database), which is the one thing a static glibc cannot do, and
 # glibc's allocator and string routines give about 1.8x the throughput of musl
@@ -63,6 +70,18 @@ RUN mkdir src \
  && echo 'fn main() {}' > src/main.rs \
  && : > src/lib.rs \
  && cargo auditable build --release --locked --target "$(cat /rust-target)" \
+ && rm -rf src
+
+# The license notices (default features, as built below), also from Cargo.toml
+# and Cargo.lock alone: regenerated when the dependencies change.
+COPY LICENSE about.toml about.hbs ./
+COPY scripts/third-party-licenses.sh scripts/
+RUN mkdir src \
+ && echo 'fn main() {}' > src/main.rs \
+ && : > src/lib.rs \
+ && install -d -m 0755 /rootfs/usr/share/doc/chibitempo \
+ && sh scripts/third-party-licenses.sh /rootfs/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES \
+ && install -m 0644 LICENSE /rootfs/usr/share/doc/chibitempo/LICENSE \
  && rm -rf src
 
 COPY build.rs ./

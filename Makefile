@@ -20,6 +20,8 @@ ZIZMOR_VERSION := 1.30.1
 HADOLINT_VERSION := 2.15.1
 TYPOS_VERSION := 1.50.3
 EDITORCONFIG_CHECKER_VERSION := 4.0.2
+# Collects the license notices of the crates in the binary (`make licenses`).
+CARGO_ABOUT_VERSION := 0.9.2
 
 # $(call tool,COMMAND,VERSION,HOW TO INSTALL): stops with the install hint when
 # COMMAND is missing, and notes when its version is not the one CI uses.
@@ -27,7 +29,7 @@ tool = @command -v $(1) >/dev/null 2>&1 || { echo "$(1) is not installed (CI use
 	$(1) --version 2>&1 | grep -qF '$(2)' || echo "note: CI uses $(1) $(2), found: $$($(1) --version 2>&1 | head -n 1)" >&2
 
 .PHONY: help build release static docker docker-run test test-tls lint lint-biome fmt \
-	lint-deny lint-actions lint-docker lint-text lint-all msrv openapi sdk sdk-test e2e check run clean
+	lint-deny lint-actions lint-docker lint-text lint-all msrv licenses openapi sdk sdk-test e2e check run clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -107,6 +109,11 @@ lint-all: lint lint-deny lint-actions lint-docker lint-text ## Every linter, inc
 msrv: ## Check with the minimum supported Rust (rust-version in Cargo.toml; uses rustup)
 	rustup toolchain install $(MSRV) --profile minimal --no-self-update
 	RUSTUP_TOOLCHAIN=$(MSRV) $(CARGO) check --all-targets --all-features
+
+licenses: ## License notices of the crates in the release binary (cargo-about) -> target/THIRD_PARTY_LICENSES
+	$(call tool,cargo-about,$(CARGO_ABOUT_VERSION),Install it with: cargo install --locked cargo-about@$(CARGO_ABOUT_VERSION) --features cli)
+	@mkdir -p target
+	scripts/third-party-licenses.sh target/THIRD_PARTY_LICENSES --features tls
 
 # ---- OpenAPI document and TypeScript SDK ----
 

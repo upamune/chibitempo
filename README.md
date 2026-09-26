@@ -560,7 +560,7 @@ docker run -d --name chibitempo --restart unless-stopped \
 Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compose.yaml) にあります(トークンは secret ファイルで渡し、
 読み取り専用のルートファイルシステム、全 capability の削除、`no-new-privileges`、メモリと PID の上限を設定済み)。
 
-イメージの中身は静的リンクされたバイナリ 1 つだけです。
+イメージの中身は静的リンクされたバイナリ 1 つと、`/usr/share/doc/chibitempo/` のライセンス文書(`LICENSE` と、バイナリに含まれる crate のライセンス表示 `THIRD_PARTY_LICENSES`)だけです。
 
 | | |
 |---|---|
@@ -729,3 +729,8 @@ CI、リリース、Docker イメージの GitHub Actions ワークフローは 
 ただし SDK の `sdk/typescript/src/gen/client/` と `sdk/typescript/src/gen/core/` は、`npm run generate` が
 [@hey-api/openapi-ts](https://github.com/hey-api/openapi-ts) からコピーする HTTP クライアントのランタイムで、
 © Hey API(MIT License)です。ライセンス全文は [sdk/typescript/THIRD_PARTY_NOTICES.md](sdk/typescript/THIRD_PARTY_NOTICES.md) にあり、npm パッケージにも含まれます。
+
+バイナリには多数の crate(MIT、Apache-2.0、ISC、BSD-3-Clause などのライセンス)が静的リンクされています。それらのライセンス表示は
+[cargo-about](https://github.com/EmbarkStudios/cargo-about) でビルド時に生成し(設定は `about.toml`、テンプレートは `about.hbs`)、
+リリースのアーカイブには `THIRD_PARTY_LICENSES` として、Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として同梱しています。
+手元では `make licenses` で `target/THIRD_PARTY_LICENSES`(`--features tls` のリリース構成)に生成できます。依存の更新で古くなるため、生成物はリポジトリに含めません。

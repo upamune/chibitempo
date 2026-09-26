@@ -1,0 +1,54 @@
+# cargo-about (https://embarkstudios.github.io/cargo-about/): the license
+# notices of the crates compiled into chibitempo, which the release archive and
+# the Docker image carry as THIRD_PARTY_LICENSES. `make licenses` writes the
+# file (template: about.hbs) to target/THIRD_PARTY_LICENSES. It is generated
+# at build time, never committed: dependency updates would make a copy stale.
+
+# The licenses allowed in the dependency tree: the same list as `allow` in
+# deny.toml (which `make lint-deny` and CI check), in the order in which a
+# crate's choice of licenses is resolved (e.g. "MIT OR Apache-2.0" is listed
+# under MIT).
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+# The platforms of the release binary and the Docker image.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# Not compiled into the binary: the dependencies of the build script (which
+# compresses the embedded Web UI) and of the tests.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# chibitempo itself: just its LICENSE (a scan of the repository would also
+# find the TypeScript SDK's license files, which do not apply to the binary).
+[chibitempo.clarify]
+license = "MIT"
+
+[[chibitempo.clarify.files]]
+path = "LICENSE"
+checksum = "676a86bbdf5f58974a96b989c07e40bbc3fef811b291e995f70f37373e7ed218"
+
+# ring (tls) states "Apache-2.0 AND ISC", and its sources carry many more
+# license headers than the crate's license files: use exactly those two files
+# (the Apache-2.0 part of LICENSE-BoringSSL: the Go and Chromium licenses after
+# it cover test tooling that is not compiled into ring). A new ring release
+# with changed files fails the checksums: check the files, then update them.
+[ring.clarify]
+license = "Apache-2.0 AND ISC"
+
+[[ring.clarify.files]]
+path = "LICENSE-other-bits"
+license = "ISC"
+checksum = "f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f"
+
+[[ring.clarify.files]]
+path = "LICENSE-BoringSSL"
+license = "Apache-2.0"
+checksum = "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1"
+start = "                                 Apache License"
+end = "limitations under the License."
