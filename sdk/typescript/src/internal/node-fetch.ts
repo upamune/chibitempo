@@ -19,16 +19,44 @@ export const DEFAULT_MAX_SOCKETS = 128;
 /** See {@link NodeFetchOptions.idleSocketMs}. */
 export const DEFAULT_IDLE_SOCKET_MS = 5_000;
 
-/** Sockets that already have the listener of {@link guardSocket}. */
+/** Sockets already prepared by {@link guardSocket}. */
 const guardedSockets = new WeakSet<object>();
 
 /**
- * Gives a socket an `error` listener of its own. Node detaches a request's
- * listener when the socket goes back to the keep-alive pool, but a write
- * of that request can still fail afterwards (EPIPE when the server closed
- * the connection early): without a listener, that error would be thrown
- * as an uncaught exception and end the process. The request itself has
- * already been settled (or fails through its own listener).
+ * Write errors that mean the server closed the connection, possibly right
+ * after answering: a server rejects a body it will not read (413 over its
+ * limit) as soon as it has the headers, then closes the connection while the
+ * body is still being sent.
+ */
+const CLOSED_BY_PEER: ReadonlySet<string | undefined> = new Set(['EPIPE', 'ECONNRESET']);
+
+/**
+ * How long a connection whose write failed with one of {@link CLOSED_BY_PEER}
+ * stays open for the response that the server may have sent before closing
+ * it. Once it has closed, all that remains is what already arrived, so the
+ * connection normally ends on its own right away.
+ */
+const WRITE_FAILURE_GRACE_MS = 1_000;
+
+/** The first write error of each connection that {@link guardSocket} kept open. */
+const writeFailures = new WeakMap<Socket, Error>();
+
+/**
+ * Prepares a socket (once) for the connection being closed by the server
+ * while a request body is still being written:
+ *
+ * - The response may already have arrived, but not been read yet, when the
+ *   write fails. Node would destroy the socket on the write error, losing the
+ *   response (the request then fails with EPIPE / ECONNRESET instead of, say,
+ *   the server's 413). Such an error is recorded instead and the rest of the
+ *   body dropped, so that the socket reads on: the request gets the response,
+ *   or fails with the recorded error when the connection ends without one
+ *   (or is still open after {@link WRITE_FAILURE_GRACE_MS}).
+ * - An `error` listener of its own: Node detaches a request's listener when
+ *   the socket goes back to the keep-alive pool, and without a listener an
+ *   error would be thrown as an uncaught exception and end the process. The
+ *   request itself has already been settled (or fails through its own
+ *   listener).
  */
 function guardSocket(socket: Socket): void {
   if (guardedSockets.has(socket)) {
@@ -36,6 +64,27 @@ function guardSocket(socket: Socket): void {
   }
   guardedSockets.add(socket);
   socket.on('error', () => {});
+  const keepReading =
+    (callback: (err?: Error | null) => void) =>
+    (err?: Error | null): void => {
+      if (!err || !CLOSED_BY_PEER.has((err as NodeJS.ErrnoException).code)) {
+        callback(err);
+        return;
+      }
+      if (!writeFailures.has(socket)) {
+        writeFailures.set(socket, err);
+        const timer = setTimeout(() => socket.destroy(err), WRITE_FAILURE_GRACE_MS);
+        timer.unref();
+        socket.once('close', () => clearTimeout(timer));
+      }
+      callback();
+    };
+  const write = socket._write.bind(socket);
+  socket._write = (chunk, encoding, callback) => write(chunk, encoding, keepReading(callback));
+  const writev = socket._writev?.bind(socket);
+  if (writev !== undefined) {
+    socket._writev = (chunks, callback) => writev(chunks, keepReading(callback));
+  }
 }
 
 /** Statuses whose responses have no body (`new Response` rejects one). */
@@ -83,8 +132,14 @@ export function createNodeFetch(options: NodeFetchOptions): typeof fetch {
       headers['content-length'] = String(body.byteLength);
     }
     return new Promise<Response>((resolve, reject) => {
+      let socket: Socket | undefined;
+      /** The connection broke while the request was being written (see guardSocket). */
+      const writeFailed = (): boolean => socket !== undefined && writeFailures.has(socket);
       const fail = (err: unknown): void => {
-        reject(request.signal.aborted ? request.signal.reason : new TypeError('fetch failed', { cause: err }));
+        // Without a response, a write error that guardSocket held back is
+        // the reason, not how the connection ended afterwards.
+        const cause = (socket && writeFailures.get(socket)) ?? err;
+        reject(request.signal.aborted ? request.signal.reason : new TypeError('fetch failed', { cause }));
       };
       const req = (url.protocol === 'https:' ? https : http).request(
         url,
@@ -96,7 +151,7 @@ export function createNodeFetch(options: NodeFetchOptions): typeof fetch {
           // closes it without reading the rest of the body, often without
           // saying so (`Connection: close`). Do not hand such a connection back
           // to the pool, where the next request would be written onto it.
-          if (!req.writableFinished || res.statusCode === 413 || res.statusCode === 408) {
+          if (!req.writableFinished || writeFailed() || res.statusCode === 413 || res.statusCode === 408) {
             req.shouldKeepAlive = false;
           }
           const chunks: Buffer[] = [];
@@ -124,15 +179,19 @@ export function createNodeFetch(options: NodeFetchOptions): typeof fetch {
             } catch (err) {
               fail(err);
             }
-            if (!req.writableFinished) {
-              // Stop sending the rest of a body nobody reads.
+            if (!req.writableFinished || writeFailed()) {
+              // Stop sending the rest of a body nobody reads, and close a
+              // connection that the server has closed.
               req.destroy();
             }
           });
         },
       );
       req.on('error', fail);
-      req.on('socket', guardSocket);
+      req.on('socket', (s) => {
+        socket = s;
+        guardSocket(s);
+      });
       req.end(body);
     });
   }) as typeof fetch;

@@ -212,6 +212,78 @@ describe('the default transport on Node.js (node:http)', () => {
     });
   });
 
+  describe('a connection that the server closes before the request could be written', () => {
+    /**
+     * A raw server that answers GET requests (keep-alive) and hands out its
+     * end of each connection, so that a test can make the server answer and
+     * close a connection at a chosen moment.
+     */
+    async function keepAliveServer(): Promise<{ url: string; sockets: net.Socket[]; close: () => void }> {
+      const sockets: net.Socket[] = [];
+      const raw = net.createServer((socket) => {
+        sockets.push(socket);
+        socket.on('error', () => {});
+        let head = '';
+        socket.on('data', (chunk: Buffer) => {
+          head += chunk.toString('latin1');
+          if (head.startsWith('GET') && head.includes('\r\n\r\n')) {
+            head = '';
+            const body = JSON.stringify(stats);
+            socket.write(
+              `HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body}`,
+            );
+          }
+        });
+      });
+      await new Promise<void>((resolve) => raw.listen(0, '127.0.0.1', resolve));
+      raw.unref();
+      return { url: `http://127.0.0.1:${(raw.address() as AddressInfo).port}`, sockets, close: () => raw.close() };
+    }
+
+    /**
+     * Opens a keep-alive connection, then (in one tick, before the client can
+     * read anything) lets the server send `response` on it and reset it, and
+     * starts a run with `input`: the client picks the idle connection, and
+     * writing the request fails (ECONNRESET) before the client has read what
+     * the server sent. This is the order in which a real server's early 413
+     * sometimes arrives: it answers once it has the headers and closes the
+     * connection while the client is still writing a large body.
+     */
+    async function startOnResetConnection(response: string, input: unknown): Promise<unknown> {
+      const raw = await keepAliveServer();
+      try {
+        const client = new Client({ baseUrl: raw.url });
+        await client.stats();
+        expect(raw.sockets).toHaveLength(1);
+        const socket = raw.sockets[0] as net.Socket;
+        socket.write(response);
+        socket.resetAndDestroy();
+        const outcome = await client.start('w', input).catch((e: unknown) => e);
+        // The request went out on the connection that was reset.
+        expect(raw.sockets).toHaveLength(1);
+        return outcome;
+      } finally {
+        raw.close();
+      }
+    }
+
+    it('returns the response that arrived before the connection was closed', async () => {
+      const problem = JSON.stringify({ type: 'about:blank', title: 'Payload Too Large', status: 413 });
+      const err = await startOnResetConnection(
+        `HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/problem+json\r\ncontent-length: ${problem.length}\r\n\r\n${problem}`,
+        'x'.repeat(5_000_000),
+      );
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err).toMatchObject({ status: 413 });
+    });
+
+    it('fails with the write error when no response arrived', async () => {
+      const err = await startOnResetConnection('', 'x');
+      expect(err).toBeInstanceOf(ConnectionError);
+      expect((err as Error).message).toMatch(/write (ECONNRESET|EPIPE)/);
+    });
+  });
+
   it('is not used when a fetch is passed', async () => {
     let calls = 0;
     const client = new Client({
