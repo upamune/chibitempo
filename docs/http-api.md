@@ -30,6 +30,7 @@ curl -sS -X POST http://127.0.0.1:7777/v1/runs \
 - ロングポーリング(`poll`, `wait`)は、サーバーが接続を他のクライアントに回す必要があるときなどに早めに(空の結果で)返ることがあります。クライアントはそのまま再度呼び出してください(SDK は自動で行います)。
 - 64 KiB 以上のリクエストボディは、サーバー全体の予算(`--max-inflight-body-bytes`、既定 32 MiB)の空きを待ちます。10 秒待っても空かなければ
   `503 unavailable` と `Retry-After: 1` を返し、ボディを読まずに接続を閉じます(リクエストは処理されていないので、そのまま再試行できます)。
+  ボディ全体は `--body-deadline`(既定 60 秒)以内に届く必要があり、超えると `408 request_timeout` になります。
 - ディスクの空きが `--min-free-disk` を下回っている間、`POST /v1/runs`、`POST /v1/runs/{id}/signals`、
   `POST /v1/schedules/{id}/trigger` は `507 insufficient_storage` と `Retry-After: 10` を返し、スケジュールは発火しません。それ以外(ワーカーの操作、キャンセル、削除など)は
   通常どおり動きます([ディスクの空き容量](operations.md#ディスクの空き容量))。

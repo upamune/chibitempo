@@ -799,7 +799,7 @@ async fn low_disk_space_refuses_new_work_with_507() {
     );
 }
 
-// ----- request body budget -----------------------------------------------------
+// ----- request bodies: budget and deadline ------------------------------------
 
 /// A request body fed through a channel, one chunk per message, of unknown
 /// length (like `Transfer-Encoding: chunked`); it ends when the sender is
@@ -894,4 +894,33 @@ async fn large_request_bodies_share_a_budget_small_ones_never_wait() {
     let uploaded = upload.await.expect("join");
     assert_eq!(uploaded.status(), StatusCode::CREATED);
     waiting.await.assert_status(StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_request_body_must_arrive_within_the_deadline() {
+    use axum::body::Bytes;
+    use std::time::{Duration, Instant};
+
+    let app = TestApp::build(AppOptions {
+        body_deadline: Some(Duration::from_millis(400)),
+        ..AppOptions::default()
+    })
+    .await;
+    // A body that trickles in (never pausing long enough for the 30 s
+    // timeout between chunks).
+    let (req, tx) = streamed("/v1/runs", None);
+    let feeder = tokio::spawn(async move {
+        while tx.send(Bytes::from_static(b" ")).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let started = Instant::now();
+    let r = app.send(req).await;
+    r.assert_problem(StatusCode::REQUEST_TIMEOUT, "request_timeout");
+    assert_eq!(r.headers[header::CONNECTION], "close");
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    feeder.abort();
+    // Bodies that arrive in time are unaffected.
+    app.start_simple("w").await;
 }

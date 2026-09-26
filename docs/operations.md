@@ -36,6 +36,7 @@
 | `--retention` | `CHIBITEMPO_RETENTION` | `30d` | 終了した run を削除するまでの期間(`0` で無期限) |
 | `--max-body-bytes` | `CHIBITEMPO_MAX_BODY_BYTES` | `4194304` | リクエストボディの上限 |
 | `--max-inflight-body-bytes` | `CHIBITEMPO_MAX_INFLIGHT_BODY_BYTES` | `33554432` | 受信・処理中のリクエストボディ全体のバイト予算(64 KiB 以上のボディが対象。空きを最大 10 秒待ち、なければ `503` と `Retry-After: 1`。`0` で無効) |
+| `--body-deadline` | `CHIBITEMPO_BODY_DEADLINE` | `60s` | リクエストボディ全体を受け取り終えるまでの期限(超えると `408`。`0` で無効) |
 | `--min-free-disk` | `CHIBITEMPO_MIN_FREE_DISK` | `256MiB` | DB のファイルシステムの空きがこれを下回ると新しい仕事を `507` で断る([ディスクの空き容量](#ディスクの空き容量)。`0` で無効) |
 | `--max-history-bytes` | `CHIBITEMPO_MAX_HISTORY_BYTES` | `33554432` | 1 つの run のステップ履歴(結果・エラー)の合計サイズ上限 |
 | `--no-ui` | `CHIBITEMPO_NO_UI` | | Web UI を無効にする |

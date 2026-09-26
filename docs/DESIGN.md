@@ -942,7 +942,11 @@ operations that can answer it.
   arrive within 15 s of the connection becoming ready for one (this also
   closes idle keep-alive connections; handler time, e.g. long-polls, does not
   count), a request body may not stall for more than 30 s between chunks
-  (`408 request_timeout`), a response may not make progress for 30 s
+  and must be complete within `--body-deadline` (default 60 s, `0`: no
+  limit) of the request head, however steadily it trickles in (`408
+  request_timeout`; otherwise a body sent a byte every few seconds holds
+  its connection slot, and its body budget reservation, forever), a
+  response may not make progress for 30 s
   because the client does not read it (the connection is closed: a client
   that pipelines requests, even unauthenticated ones, and never reads would
   otherwise hold its slot forever), a request head may take at most 32 KiB

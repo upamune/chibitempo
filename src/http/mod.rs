@@ -23,7 +23,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use tower_http::catch_panic::CatchPanicLayer;
-use tower_http::timeout::RequestBodyTimeoutLayer;
+use tower_http::timeout::{RequestBodyDeadlineLayer, RequestBodyTimeoutLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::openapi::path::{Operation, ParameterIn};
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
@@ -60,6 +60,9 @@ pub struct HttpConfig {
     /// Server-wide budget for request bodies being received and processed
     /// (see [`budget`]); `0` disables it.
     pub max_inflight_body_bytes: usize,
+    /// A request body must be complete this long after its request head
+    /// arrived (`408 request_timeout`); `None` sets no such limit.
+    pub body_deadline: Option<Duration>,
 }
 
 /// A request body must keep arriving: a pause longer than this between two
@@ -69,6 +72,9 @@ const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default of `--max-inflight-body-bytes` (32 MiB: eight bodies of the
 /// default 4 MiB limit, which take about 4x their size in memory).
 pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default of `--body-deadline`.
+pub const DEFAULT_BODY_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(OpenApi)]
 #[openapi(
@@ -255,24 +261,32 @@ pub fn router(engine: Arc<Engine>, metrics: Arc<Metrics>, cfg: &HttpConfig) -> R
         ));
     }
 
-    app.layer(middleware::from_fn_with_state(
-        state.clone(),
-        count_requests,
-    ))
-    // Enforced by the body extractors (not by a middleware that answers on
-    // its own) so that oversized bodies get a `payload_too_large` problem.
-    .layer(DefaultBodyLimit::max(cfg.max_body_bytes))
-    .layer(RequestBodyTimeoutLayer::new(REQUEST_BODY_TIMEOUT))
-    .layer(TraceLayer::new_for_http())
-    .layer(CatchPanicLayer::custom(|_| {
-        let err = ApiError::new(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::Internal,
-            "internal server error",
-        );
-        axum::response::IntoResponse::into_response(err)
-    }))
-    .with_state(state)
+    app = app
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            count_requests,
+        ))
+        // Enforced by the body extractors (not by a middleware that answers
+        // on its own) so that oversized bodies get a `payload_too_large`
+        // problem.
+        .layer(DefaultBodyLimit::max(cfg.max_body_bytes))
+        .layer(RequestBodyTimeoutLayer::new(REQUEST_BODY_TIMEOUT));
+    if let Some(deadline) = cfg.body_deadline {
+        // A body trickling in (a byte every few seconds) never stalls for
+        // the timeout above, but would hold its connection slot and its
+        // budget reservation forever.
+        app = app.layer(RequestBodyDeadlineLayer::new(deadline));
+    }
+    app.layer(TraceLayer::new_for_http())
+        .layer(CatchPanicLayer::custom(|_| {
+            let err = ApiError::new(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "internal server error",
+            );
+            axum::response::IntoResponse::into_response(err)
+        }))
+        .with_state(state)
 }
 
 async fn not_found() -> ApiError {

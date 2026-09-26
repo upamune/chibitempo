@@ -207,6 +207,12 @@ pub struct ServeArgs {
           default_value_t = crate::http::DEFAULT_MAX_INFLIGHT_BODY_BYTES)]
     pub max_inflight_body_bytes: usize,
 
+    /// A request body must have arrived completely this long after its
+    /// request head (408 otherwise), however steadily it trickles in; a
+    /// pause of 30 s between two chunks ends it anyway. 0 disables it.
+    #[arg(long, env = "CHIBITEMPO_BODY_DEADLINE", default_value = "60s", value_parser = parse_duration)]
+    pub body_deadline: Duration,
+
     /// Free space on the database's file system below which new work is
     /// refused with 507 insufficient_storage: starting runs, sending signals
     /// and triggering schedules; schedules do not fire. Finishing,
@@ -283,6 +289,7 @@ impl ServeArgs {
             enable_ui: !self.no_ui,
             allowed_hosts: self.allowed_hosts.clone(),
             max_inflight_body_bytes: self.max_inflight_body_bytes,
+            body_deadline: (!self.body_deadline.is_zero()).then_some(self.body_deadline),
         })
     }
 }
