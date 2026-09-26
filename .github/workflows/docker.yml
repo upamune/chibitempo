@@ -31,6 +31,12 @@ on:
       - build.rs
       - "src/**"
       - "ui/**"
+      - "skills/**"
+      - LICENSE
+      - about.toml
+      - about.hbs
+      - scripts/third-party-licenses.sh
+      - deploy/docker/compose.yaml
       - ".github/workflows/docker.yml"
   workflow_dispatch:
 
@@ -131,6 +137,26 @@ jobs:
           curl -fsS -X POST -H 'Authorization: Bearer ci' -H 'Content-Type: application/json' \
             -d '{"workflow":"smoke"}' http://127.0.0.1:7777/v1/runs
           test "$(docker inspect smoke --format '{{.Config.User}}')" = 65532:65532
+          case "$(docker inspect smoke --format '{{json .Config.Env}}')" in
+            *'"MALLOC_ARENA_MAX=2"'*) ;;
+            *) echo "the image does not set MALLOC_ARENA_MAX=2" >&2; exit 1 ;;
+          esac
+          # The licenses: chibitempo's, the notices of the crates, the Rust
+          # standard library and the statically linked glibc in it, and
+          # glibc's license and copyright file.
+          docker cp smoke:/usr/share/doc/chibitempo - | tar -xvf - -C "$RUNNER_TEMP"
+          doc="$RUNNER_TEMP/chibitempo"
+          test "$(head -n 1 "$doc/LICENSE")" = 'MIT License'
+          test "$(head -n 1 "$doc/THIRD_PARTY_LICENSES")" = 'Third-party software in chibitempo'
+          grep -q '^GNU C Library (glibc) (LGPL-2.1-or-later)$' "$doc/THIRD_PARTY_LICENSES"
+          grep -Eq '^  glibc [0-9]+[.][0-9]+ [(]' "$doc/THIRD_PARTY_LICENSES"
+          if grep -n -e '<year>' -e '<copyright holders>' -e '@[A-Z_][A-Z_]*@' "$doc/THIRD_PARTY_LICENSES"; then
+            echo "THIRD_PARTY_LICENSES has a placeholder" >&2
+            exit 1
+          fi
+          grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$doc/LGPL-2.1"
+          grep -q 'Version 2.1, February 1999' "$doc/LGPL-2.1"
+          grep -q '^Upstream-Name: GNU C Library' "$doc/glibc-copyright"
           docker stop smoke
           test "$(docker inspect smoke --format '{{.State.ExitCode}}')" = 0
           # Without a token the image must refuse to listen on 0.0.0.0.
@@ -138,6 +164,8 @@ jobs:
             echo "the image started without an auth token" >&2
             exit 1
           fi
+          # The Compose file is valid for this image.
+          CHIBITEMPO_IMAGE="$LOCAL_TAG" docker compose -f deploy/docker/compose.yaml config --quiet
 
       # 3. Scan before publishing. The binary is built with cargo-auditable,
       #    so Trivy sees every crate compiled into it.
