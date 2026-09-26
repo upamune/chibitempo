@@ -62,6 +62,9 @@ pub struct Gauges {
     pub poll_waiters: u64,
     pub db_size_bytes: u64,
     pub wal_size_bytes: u64,
+    /// Free space on the database's file system at the last sample (see
+    /// [`crate::disk`]); `None` until it is known.
+    pub disk_free_bytes: Option<u64>,
 }
 
 impl Metrics {
@@ -222,6 +225,13 @@ impl Metrics {
             "Size of the SQLite WAL file.",
             g.wal_size_bytes,
         );
+        if let Some(free) = g.disk_free_bytes {
+            gauge(
+                "disk_free_bytes",
+                "Free space on the database's file system (sampled every 10 s).",
+                free,
+            );
+        }
         if let Some(rss) = resident_memory_bytes() {
             let _ = writeln!(
                 out,

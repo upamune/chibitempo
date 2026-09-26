@@ -25,9 +25,12 @@ curl -sS -X POST http://127.0.0.1:7777/v1/runs \
 
 - 時刻は RFC 3339(UTC)、期間はミリ秒の整数で、フィールド名は `_ms` で終わります。ユーザーのペイロード(`input`, `output`, シグナルの `payload`,
   `metadata`)は任意の JSON で、サーバーは中身を解釈せずにそのまま保存します。
-- エラーは RFC 9457 の `application/problem+json`(`{type, title, status, detail, code}`)で返ります。`code`(`not_found`, `lease_lost`, `invalid_state`, `idempotency_conflict`, `request_timeout`, `payload_too_large` など)で分岐できます。
+- エラーは RFC 9457 の `application/problem+json`(`{type, title, status, detail, code}`)で返ります。`code`(`not_found`, `lease_lost`, `invalid_state`, `idempotency_conflict`, `request_timeout`, `payload_too_large`, `insufficient_storage` など)で分岐できます。
   `code` と HTTP ステータスの対応表は DESIGN.md の [§5 Error mapping](DESIGN.md#5-error-mapping) にあります。
 - ロングポーリング(`poll`, `wait`)は、サーバーが接続を他のクライアントに回す必要があるときなどに早めに(空の結果で)返ることがあります。クライアントはそのまま再度呼び出してください(SDK は自動で行います)。
+- ディスクの空きが `--min-free-disk` を下回っている間、`POST /v1/runs`、`POST /v1/runs/{id}/signals`、
+  `POST /v1/schedules/{id}/trigger` は `507 insufficient_storage` と `Retry-After: 10` を返し、スケジュールは発火しません。それ以外(ワーカーの操作、キャンセル、削除など)は
+  通常どおり動きます([ディスクの空き容量](operations.md#ディスクの空き容量))。
 - サーバーが同時に保持する大きなレスポンス(タスク、終了した run、ステップ一覧)の合計はタスク予算(既定 32 MiB)で制限されます。予算が埋まっている間、
   `/v1/runs/wait` は終了した run の返却を待ち(存在しない ID はすぐ返します)、`/v1/runs/{id}/steps` は空きが出るまで待ちます。
 - `--auth-token` を指定すると `/v1/*` と `/metrics` に `Authorization: Bearer <token>` が必要になります(`/healthz`, `/readyz`, `/openapi.json`, `/docs`, UI の HTML は認証不要)。

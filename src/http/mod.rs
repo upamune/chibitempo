@@ -92,6 +92,7 @@ with an auth token. Errors are returned as RFC 9457 `application/problem+json`."
             error::RequestTimeout,
             error::InternalError,
             error::ServiceUnavailable,
+            error::InsufficientStorage,
         ),
     ),
     modifiers(&SecurityAddon),

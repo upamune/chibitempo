@@ -5,7 +5,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 
 use super::AppState;
-use super::error::{ApiResult, BadRequest, NotFound, Unauthorized};
+use super::error::{ApiResult, BadRequest, InsufficientStorage, NotFound, Unauthorized};
 use super::extract::{ApiJson, ApiPath, OptionalJson};
 use crate::model::*;
 
@@ -149,6 +149,9 @@ pub async fn resume_schedule(
 ///
 /// Starts a run from the schedule's definition immediately, regardless of the
 /// cron expression, paused state or overlap policy.
+///
+/// Refused with `507 insufficient_storage` while the free space of the
+/// server's disk is below its `--min-free-disk` watermark.
 #[utoipa::path(
     post,
     path = "/v1/schedules/{schedule_id}/trigger",
@@ -159,6 +162,7 @@ pub async fn resume_schedule(
         (status = 201, description = "Run started", body = StartRunResponse),
         (status = 401, response = Unauthorized),
         (status = 404, response = NotFound),
+        (status = 507, response = InsufficientStorage),
     )
 )]
 pub async fn trigger_schedule(

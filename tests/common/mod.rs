@@ -46,6 +46,8 @@ pub struct AppOptions {
     pub retention: Option<Duration>,
     pub synchronous: SyncMode,
     pub allowed_hosts: Vec<String>,
+    /// `--min-free-disk` (`0`: never refuse; the tests' default).
+    pub min_free_disk_bytes: u64,
 }
 
 impl Default for AppOptions {
@@ -58,6 +60,7 @@ impl Default for AppOptions {
             retention: None,
             synchronous: SyncMode::Full,
             allowed_hosts: Vec::new(),
+            min_free_disk_bytes: 0,
         }
     }
 }
@@ -83,6 +86,7 @@ impl TestApp {
         cfg.default_lease = opts.default_lease;
         cfg.retention = opts.retention;
         cfg.synchronous = opts.synchronous;
+        cfg.min_free_disk_bytes = opts.min_free_disk_bytes;
         cfg.cache_size_kib = 1024;
         let metrics = Arc::new(Metrics::default());
         let engine = Engine::open(cfg, metrics.clone())

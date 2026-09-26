@@ -196,6 +196,16 @@ pub struct ServeArgs {
     #[arg(long, env = "CHIBITEMPO_MAX_BODY_BYTES", default_value_t = 4 * 1024 * 1024)]
     pub max_body_bytes: usize,
 
+    /// Free space on the database's file system below which new work is
+    /// refused with 507 insufficient_storage: starting runs, sending signals
+    /// and triggering schedules; schedules do not fire. Finishing,
+    /// cancelling and deleting runs (and the retention purge) go on, so that
+    /// space can be freed. Sampled every 10 s. Bytes, or with K, M, G, T
+    /// (powers of 1024, e.g. 256M); 0 disables the check.
+    #[arg(long, env = "CHIBITEMPO_MIN_FREE_DISK", default_value = "256MiB",
+          value_parser = crate::disk::parse_size, value_name = "SIZE")]
+    pub min_free_disk: u64,
+
     /// Maximum size in bytes of a run's step history (step outputs, errors and
     /// keys plus 256 bytes per step). Every claim loads and ships the whole
     /// history, so this bounds the memory one run can take (tasks handed out
@@ -239,6 +249,7 @@ impl ServeArgs {
             retention: (!self.retention.is_zero()).then_some(self.retention),
             max_history_bytes: self.max_history_bytes,
             task_budget_bytes: crate::engine::DEFAULT_TASK_BUDGET_BYTES,
+            min_free_disk_bytes: self.min_free_disk,
         }
     }
 

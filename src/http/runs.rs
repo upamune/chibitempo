@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 
 use super::AppState;
-use super::error::{ApiResult, BadRequest, Conflict, NotFound, Unauthorized};
+use super::error::{ApiResult, BadRequest, Conflict, InsufficientStorage, NotFound, Unauthorized};
 use super::extract::{ApiJson, ApiPath, ApiQuery, OptionalJson};
 use super::json::SizedJson;
 use super::serve::{YieldSignal, yield_requested};
@@ -20,6 +20,9 @@ use crate::model::*;
 /// existing run (`200`, `created: false`) instead of creating a duplicate; a
 /// key already used by a run of another workflow is a `409 idempotency_conflict`
 /// whose problem document names the existing run in `run_id`.
+///
+/// Refused with `507 insufficient_storage` while the free space of the
+/// server's disk is below its `--min-free-disk` watermark.
 #[utoipa::path(
     post,
     path = "/v1/runs",
@@ -32,6 +35,7 @@ use crate::model::*;
         (status = 400, response = BadRequest),
         (status = 401, response = Unauthorized),
         (status = 409, response = Conflict),
+        (status = 507, response = InsufficientStorage),
     )
 )]
 pub async fn start_run(
@@ -258,6 +262,9 @@ pub async fn retry_run(
 /// retry. The key identifies the signal: with the same `name` the first
 /// delivery stands whatever the payload; a key already used for a signal of
 /// another name is a `409 idempotency_conflict`.
+///
+/// Refused with `507 insufficient_storage` while the free space of the
+/// server's disk is below its `--min-free-disk` watermark.
 #[utoipa::path(
     post,
     path = "/v1/runs/{run_id}/signals",
@@ -272,6 +279,7 @@ pub async fn retry_run(
         (status = 401, response = Unauthorized),
         (status = 404, response = NotFound),
         (status = 409, response = Conflict),
+        (status = 507, response = InsufficientStorage),
     )
 )]
 pub async fn send_signal(

@@ -695,6 +695,7 @@ async fn metrics_exposition() {
     assert_eq!(value("chibitempo_workers"), 1.0);
     assert_eq!(value("chibitempo_poll_waiters"), 0.0);
     assert!(value("chibitempo_db_size_bytes") > 0.0);
+    assert!(value("chibitempo_disk_free_bytes") > 0.0);
     assert!(value("chibitempo_db_write_batches_total") >= 1.0);
     assert!(value("chibitempo_http_errors_total{class=\"4xx\"}") >= 1.0);
     assert!(value("chibitempo_http_requests_total") >= 6.0);
@@ -728,5 +729,72 @@ async fn poll_waiters_gauge_counts_long_polls() {
     assert!(
         text.lines().any(|l| l == "chibitempo_poll_waiters 0"),
         "{text}"
+    );
+}
+
+// ----- free disk space (`--min-free-disk`) -----------------------------------
+
+#[tokio::test]
+async fn low_disk_space_refuses_new_work_with_507() {
+    // A watermark far above any disk: the free space is always below it.
+    let app = TestApp::build(AppOptions {
+        min_free_disk_bytes: 1 << 62,
+        ..AppOptions::default()
+    })
+    .await;
+    let r = app
+        .post("/v1/runs", json!({ "workflow": "w" }))
+        .await
+        .assert_problem(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage");
+    assert!(
+        r["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("--min-free-disk")),
+        "{r}"
+    );
+    let r = app.post("/v1/runs", json!({ "workflow": "w" })).await;
+    assert_eq!(r.headers[header::RETRY_AFTER], "10");
+    app.post_empty("/v1/schedules/nightly/trigger")
+        .await
+        .assert_problem(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage");
+    app.post("/v1/runs/nope/signals", json!({ "name": "go" }))
+        .await
+        .assert_problem(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage");
+
+    // Workers keep working, reads too.
+    let poll = app
+        .post(
+            "/v1/worker/poll",
+            json!({ "worker_id": "w1", "workflows": [{ "name": "w" }], "wait_ms": 0 }),
+        )
+        .await;
+    poll.assert_status(StatusCode::OK);
+    app.get("/v1/runs").await.assert_status(StatusCode::OK);
+    app.post("/v1/worker/deregister", json!({ "worker_id": "w1" }))
+        .await
+        .assert_status(StatusCode::OK);
+    // Workers declare their schedules before they poll: accepted (they do
+    // not fire meanwhile).
+    app.put(
+        "/v1/schedules/nightly",
+        json!({ "cron": "@daily", "workflow": "w" }),
+    )
+    .await
+    .assert_status(StatusCode::CREATED);
+
+    // Ready (heartbeats must keep reaching it), with the reason in the body.
+    let r = app.get("/readyz").await;
+    r.assert_status(StatusCode::OK);
+    let text = r.text();
+    assert!(
+        text.starts_with("degraded: not enough free disk space"),
+        "{text}"
+    );
+    let metrics = app.get("/metrics").await.text();
+    assert!(
+        metrics
+            .lines()
+            .any(|l| l.starts_with("chibitempo_disk_free_bytes ")),
+        "{metrics}"
     );
 }

@@ -4385,3 +4385,117 @@ async fn descendant_query_plan_does_not_depend_on_statistics() {
     );
     assert!(!plan.contains("SCAN r"), "{plan}");
 }
+
+// ----- free disk space watermark (`--min-free-disk`) ------------------------
+
+const MIB: u64 = 1024 * 1024;
+
+/// An engine whose watermark is 256 MiB; the tests set the free space by
+/// hand (`DiskWatermark::record`: no monitor runs without the timer loop).
+async fn watermarked() -> Harness {
+    manual_with(|c| c.min_free_disk_bytes = 256 * MIB).await
+}
+
+#[tokio::test]
+async fn low_disk_space_refuses_new_work_but_not_progress() {
+    let h = watermarked().await;
+    h.upsert("nightly", "0 3 * * *", |_| {})
+        .await
+        .expect("schedule");
+    let running = h.start("w").await;
+    let doomed = h.start("other").await;
+    let finished = h.start("done").await;
+    let task = h.claim("w").await;
+    let done = h.claim("done").await;
+    h.complete_run(&done, "1").await.expect("complete");
+
+    h.engine.disk().record(Some(100 * MIB));
+    let full = |r: Result<()>| {
+        let err = r.expect_err("refused");
+        assert_eq!(err.code(), ErrorCode::InsufficientStorage);
+        assert!(err.to_string().contains("100.0 MiB"), "{err}");
+    };
+    full(h.engine.start_run(start_req("w")).await.map(|_| ()));
+    full(
+        h.signal(&running.summary.id, "go", "1", Some("k"))
+            .await
+            .map(|_| ()),
+    );
+    full(h.engine.trigger_schedule("nightly").await.map(|_| ()));
+    // Schedules can still be declared (a restarting worker does so before
+    // it polls); they do not fire meanwhile.
+    h.upsert("hourly", "0 * * * *", |_| {})
+        .await
+        .expect("schedule");
+
+    // Everything that finishes, releases or removes work goes on.
+    h.engine
+        .heartbeat(HeartbeatRequest {
+            worker_id: "worker-1".to_owned(),
+            leases: vec![LeaseRef {
+                run_id: running.summary.id.clone(),
+                lease_id: task.lease_id.clone(),
+            }],
+        })
+        .await
+        .expect("heartbeat");
+    h.complete_step(&task, "a", "1").await.expect("step");
+    h.complete_run(&task, "2").await.expect("complete run");
+    h.cancel(&doomed.summary.id, None).await.expect("cancel");
+    h.engine
+        .delete_run(&finished.summary.id)
+        .await
+        .expect("delete");
+    h.pause("nightly", None).await.expect("pause");
+    h.engine.delete_schedule("nightly").await.expect("delete");
+    assert!(h.poll(&["w"], 1).await.is_empty());
+
+    // Once there is room again, new work is accepted.
+    h.engine.disk().record(Some(300 * MIB));
+    h.start("w").await;
+    h.engine.trigger_schedule("hourly").await.expect("trigger");
+}
+
+#[tokio::test]
+async fn schedules_wait_while_disk_space_is_low() {
+    let h = watermarked().await;
+    h.upsert("minutely", "* * * * *", |_| {})
+        .await
+        .expect("schedule");
+    h.engine.disk().record(Some(MIB));
+    h.advance(3 * MINUTE);
+    let mut state = TimerState::new(h.now());
+    let next = h
+        .engine
+        .inner
+        .run_timers(&mut state)
+        .await
+        .expect("timer pass");
+    assert!(h.runs_of_schedule("minutely").await.is_empty());
+    // It looks again once the free space was sampled again, not in a loop.
+    let interval = crate::disk::SAMPLE_INTERVAL.as_millis() as i64;
+    assert_eq!(next, h.now() + interval);
+    let schedule = h.engine.get_schedule("minutely").await.expect("get");
+    assert!(ms(&schedule.next_fire_at).expect("due") <= h.now());
+    assert_eq!(h.metrics().schedule_skips.get(), 0);
+
+    // Room again: the latest occurrence fires, once (like after an outage).
+    h.engine.disk().record(Some(300 * MIB));
+    h.tick().await;
+    assert_eq!(h.runs_of_schedule("minutely").await.len(), 1);
+    assert_eq!(h.metrics().schedule_fires.get(), 1);
+    let schedule = h.engine.get_schedule("minutely").await.expect("get");
+    assert!(ms(&schedule.next_fire_at).expect("next") > h.now());
+}
+
+#[tokio::test]
+async fn the_watermark_is_off_by_default_and_the_free_space_a_gauge() {
+    let h = manual().await;
+    h.engine.disk().record(Some(0));
+    h.start("w").await;
+    let gauges = h.engine.gauges().await.expect("gauges");
+    assert_eq!(gauges.disk_free_bytes, Some(0));
+    h.engine.disk().record(None);
+    let gauges = h.engine.gauges().await.expect("gauges");
+    assert_eq!(gauges.disk_free_bytes, None);
+}

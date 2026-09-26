@@ -124,7 +124,7 @@
           "runs"
         ],
         "summary": "Start a run.",
-        "description": "Creates a new run of `workflow` that will be picked up by a worker polling\n`queue`. With `idempotency_key`, starting the same key twice returns the\nexisting run (`200`, `created: false`) instead of creating a duplicate; a\nkey already used by a run of another workflow is a `409 idempotency_conflict`\nwhose problem document names the existing run in `run_id`.",
+        "description": "Creates a new run of `workflow` that will be picked up by a worker polling\n`queue`. With `idempotency_key`, starting the same key twice returns the\nexisting run (`200`, `created: false`) instead of creating a duplicate; a\nkey already used by a run of another workflow is a `409 idempotency_conflict`\nwhose problem document names the existing run in `run_id`.\n\nRefused with `507 insufficient_storage` while the free space of the\nserver's disk is below its `--min-free-disk` watermark.",
         "operationId": "startRun",
         "requestBody": {
           "content": {
@@ -180,6 +180,9 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
           }
         }
       }
@@ -615,7 +618,7 @@
           "runs"
         ],
         "summary": "Send a signal to a run.",
-        "description": "If the run is waiting for a signal with this name it is resumed immediately;\notherwise the signal is buffered until the workflow waits for it. With\n`idempotency_key`, sending the same key to the run again returns the\noriginal delivery (`200`, `duplicate: true`) without changes, even after\nthe run has finished, so a request whose response was lost is safe to\nretry. The key identifies the signal: with the same `name` the first\ndelivery stands whatever the payload; a key already used for a signal of\nanother name is a `409 idempotency_conflict`.",
+        "description": "If the run is waiting for a signal with this name it is resumed immediately;\notherwise the signal is buffered until the workflow waits for it. With\n`idempotency_key`, sending the same key to the run again returns the\noriginal delivery (`200`, `duplicate: true`) without changes, even after\nthe run has finished, so a request whose response was lost is safe to\nretry. The key identifies the signal: with the same `name` the first\ndelivery stands whatever the payload; a key already used for a signal of\nanother name is a `409 idempotency_conflict`.\n\nRefused with `507 insufficient_storage` while the free space of the\nserver's disk is below its `--min-free-disk` watermark.",
         "operationId": "sendSignal",
         "parameters": [
           {
@@ -685,6 +688,9 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
           }
         }
       }
@@ -1136,7 +1142,7 @@
           "schedules"
         ],
         "summary": "Trigger a schedule now.",
-        "description": "Starts a run from the schedule's definition immediately, regardless of the\ncron expression, paused state or overlap policy.",
+        "description": "Starts a run from the schedule's definition immediately, regardless of the\ncron expression, paused state or overlap policy.\n\nRefused with `507 insufficient_storage` while the free space of the\nserver's disk is below its `--min-free-disk` watermark.",
         "operationId": "triggerSchedule",
         "parameters": [
           {
@@ -1178,6 +1184,9 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
           }
         }
       }
@@ -2140,7 +2149,8 @@
           "payload_too_large",
           "request_timeout",
           "internal",
-          "unavailable"
+          "unavailable",
+          "insufficient_storage"
         ]
       },
       "ErrorInfo": {
@@ -3695,6 +3705,26 @@
       },
       "Forbidden": {
         "description": "Forbidden",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "InsufficientStorage": {
+        "description": "Insufficient storage",
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Seconds to wait before retrying"
+          }
+        },
         "content": {
           "application/problem+json": {
             "schema": {
