@@ -1,6 +1,6 @@
 # chibitempo TypeScript SDK
 
-[chibitempo](../../README.md) は 1 台のマシンで動く Temporal 風の durable execution エンジンです。
+[chibitempo](https://github.com/upamune/chibitempo#readme) は 1 台のマシンで動く Temporal 風の durable execution エンジンです。
 この SDK を使うと、ジョブ(ワークフロー)を TypeScript の普通の async 関数として書くだけで、
 各ステップの結果がサーバー(SQLite)にチェックポイントされ、ワーカーのクラッシュ・デプロイ・再起動の後も
 **最後に完了したステップから再開**できます。
@@ -38,6 +38,9 @@
 ```sh
 npm install chibitempo
 ```
+
+npm に公開されるまでは、リポジトリの `sdk/typescript` から `npm pack` で作ったパッケージを入れます
+(手順はリポジトリの README の [クイックスタート](https://github.com/upamune/chibitempo#2-ワークフローとワーカーを書く))。
 
 サーバーを起動しておきます(デフォルトは `http://127.0.0.1:7777`)。
 
@@ -92,16 +95,19 @@ const handle = await client.start(sendReport, { userId: 'u-123' }, { idempotency
 const result = await handle.result(); // { sent: boolean; rows: number } 型
 ```
 
+`'./workflows.js'` はコンパイル後の JavaScript を import します。Node.js 22.18 以上で `node worker.ts` のように
+TypeScript をそのまま実行する場合は `'./workflows.ts'` を import してください。
+
 `defineWorkflow` は呼び出した時点でオプション(ワークフロー名・キュー名、`concurrency`、リトライポリシー、
 `timeout` などの Duration、スケジュールの `id` / `cron`)を検証し、不正なら `RangeError` / `TypeError` を投げます。
 設定ミスは各 run の実行時ではなく、モジュールの読み込み時(ワーカーの起動時)に分かります。
 
-`examples/` に動かせるサンプルがあります(`npm run build` 後、Node.js 22.18 以降なら `node examples/basic.ts` で直接実行できます)。
+リポジトリの [`sdk/typescript/examples/`](https://github.com/upamune/chibitempo/tree/HEAD/sdk/typescript/examples) に動かせるサンプルがあります(`npm run build` 後、Node.js 22.18 以降なら `node examples/basic.ts` で直接実行できます)。
 
-- [`examples/basic.ts`](examples/basic.ts) — ステップ + durable sleep の基本形
-- [`examples/backup.ts`](examples/backup.ts) — `node:child_process` で `tar` を実行するバックアップ。リトライ、ステップタイムアウト、cron スケジュール
-- [`examples/approval.ts`](examples/approval.ts) — シグナルを使った承認フロー
-- [`examples/jobs.json`](examples/jobs.json) — `chibitempo-shell` 用のシェルジョブ定義(バックアップ、一時ファイルの掃除、ヘルスチェック)
+- [`examples/basic.ts`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/basic.ts) — ステップ + durable sleep の基本形
+- [`examples/backup.ts`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/backup.ts) — `node:child_process` で `tar` を実行するバックアップ。リトライ、ステップタイムアウト、cron スケジュール
+- [`examples/approval.ts`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/approval.ts) — シグナルを使った承認フロー
+- [`examples/jobs.json`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/jobs.json) — `chibitempo-shell` 用のシェルジョブ定義(バックアップ、一時ファイルの掃除、ヘルスチェック)
 
 ## 実行モデルと決定性のルール
 
@@ -437,8 +443,8 @@ chibitempo-shell --config jobs.json                 # ワーカーとして常�
 chibitempo-shell start nightly-backup --config jobs.json --wait
 ```
 
-より実践的な例(バックアップ・一時ファイルの掃除・ヘルスチェック)は [`examples/jobs.json`](examples/jobs.json)、
-systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo-shell.service` にあります。
+より実践的な例(バックアップ・一時ファイルの掃除・ヘルスチェック)は [`examples/jobs.json`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/jobs.json)、
+systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo-shell.service` にあります(手順は [シェルジョブ](https://github.com/upamune/chibitempo/blob/HEAD/docs/shell-jobs.md#systemd-で常駐させる))。
 
 ### ジョブ定義ファイル
 
