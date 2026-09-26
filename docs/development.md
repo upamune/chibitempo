@@ -12,15 +12,18 @@ make lint           # lint-rust(rustfmt、clippy、rustdoc。全 feature)、次�
 make sdk            # SDK のビルド、型チェック、lint
 make sdk-test       # SDK の単体テスト
 make e2e            # 実サーバーに対する SDK の E2E テスト
+make test-scripts   # scripts/ のシェルスクリプトと、deploy/ の設定のテスト(sh だけで動く)
 make openapi        # openapi.json と TypeScript クライアント(src/gen)の再生成
 make openapi-check  # openapi.json と src/gen が最新か(target/ に生成して比較。CI と同じ検査)
-make check          # cargo と npm だけで動く一式: lint、test、openapi-check、sdk、sdk-test、e2e
+make check          # cargo と npm だけで動く一式: lint、test、test-scripts、openapi-check、sdk、sdk-test、e2e
 make check-all      # check に加えて lint-all、msrv、test-tls、licenses(別途インストールするツールを使う。下記)
 ```
 
 `make check-all` は CI(`ci.yml`)の検査のうち、静的リンクのリリースビルド(`static-build` ジョブ)以外を実行します
 (CI はさらに SDK を Node.js 22 と 24 で動かし、zizmor のオンラインの監査も行います)。
 SDK の npm の依存(Biome を含む)は、`package.json` か `package-lock.json` が前回の `npm ci` より新しいときに入れ直します。
+cargo を実行するレシピの行は `+` で始まるので、`make -j` では cargo が make の jobserver を共有します(その行は `make -n` でも実行されます)。
+E2E テストが失敗すると、そのテストファイルのサーバーのログを `target/e2e-logs/` に残します(CI では artifact になります)。
 
 ## リポジトリ構成
 
@@ -63,20 +66,31 @@ Dependabot が Action を更新してツールのバージョンが変わった�
 
 | make | ツール | 対象 |
 |---|---|---|
-| `lint-deny` | [cargo-deny](https://embarkstudios.github.io/cargo-deny/) | 依存クレートのライセンス、脆弱性勧告(RustSec)、重複、取得元(方針は `deny.toml`)。CI では、新しい勧告で無関係なプルリクエストが失敗しないよう、勧告はプルリクエストでは警告だけにして `main` への push で失敗させます(ライセンス、重複、取得元は常に失敗) |
+| `lint-deny` | [cargo-deny](https://embarkstudios.github.io/cargo-deny/) | 依存クレートのライセンス、脆弱性勧告(RustSec)、重複、取得元(方針は `deny.toml`)。CI では、新しい勧告で無関係なプルリクエストが失敗しないよう、勧告は `Cargo.lock` を変えないプルリクエストでは警告(注記)だけにし、`Cargo.lock` を変えるプルリクエストと `main` への push では失敗させます(ライセンス、重複、取得元は常に失敗) |
 | `lint-actions` | [actionlint](https://github.com/rhysd/actionlint)([shellcheck](https://www.shellcheck.net/) を使用)、[zizmor](https://docs.zizmor.sh/) | ワークフローとその `run:` のスクリプト、ワークフローと Dependabot 設定のセキュリティ監査 |
 | `lint-docker` | [hadolint](https://github.com/hadolint/hadolint) | Dockerfile |
 | `lint-text` | [typos](https://github.com/crate-ci/typos)、[editorconfig-checker](https://github.com/editorconfig-checker/editorconfig-checker) | スペルミス(意図した綴りは `.typos.toml`)、`.editorconfig` の規則、`sdk/typescript/LICENSE` がルートの `LICENSE` と同じこと |
 | `lint-versions` | POSIX sh | Makefile、ワークフロー、Dockerfile、`rust-toolchain.toml` に書いたツールと Rust のバージョンが一致すること(`scripts/check-tool-versions.sh`) |
-| `licenses` | [cargo-about](https://github.com/EmbarkStudios/cargo-about) | リリースのバイナリに含まれる crate のライセンス表示を `target/THIRD_PARTY_LICENSES` に生成(下記) |
+| `licenses` | [cargo-about](https://github.com/EmbarkStudios/cargo-about) | リリースのバイナリのライセンス表示を `target/licenses/` に生成(下記。Debian か Ubuntu で実行する) |
 | `msrv` | rustup | `Cargo.toml` の `rust-version` のツールチェーンを入れて `cargo check` が通ること(古いコンパイラは警告の出方が違うので、CI と同じく警告はエラーにしない) |
 
 ## サードパーティのライセンス表示
 
-バイナリには多数の crate(MIT、Apache-2.0、ISC、BSD-3-Clause などのライセンス)が静的リンクされています。それらのライセンス表示は
+バイナリには多数の crate(MIT、Apache-2.0、ISC、BSD-3-Clause などのライセンス)と Rust の標準ライブラリが含まれ、リリースのバイナリと
+Docker イメージのバイナリには GNU C Library(glibc、LGPL-2.1-or-later)が静的リンクされています。それらのライセンス表示は
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) でビルド時に生成し(設定は `about.toml`、テンプレートは `about.hbs`、スクリプトは `scripts/third-party-licenses.sh`)、
 リリースのアーカイブには `THIRD_PARTY_LICENSES` として、Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として同梱しています。
-手元では `make licenses` で `target/THIRD_PARTY_LICENSES`(`--features tls` のリリース構成)に生成できます。依存の更新で古くなるため、生成物はリポジトリに含めません。
+最後の 2 つの節(Rust の標準ライブラリと glibc)には、ビルドした環境の Rust と glibc のバージョンを書き込みます。glibc の節には、ソースの入手先と、
+変更した glibc で再リンクする方法もあります。
+その隣に LGPL-2.1 の全文(`LGPL-2.1`)と glibc の著作権ファイル(`glibc-copyright`)をビルド環境(Debian / Ubuntu)からコピーします。
+手元では `make licenses` で `target/licenses/`(`--features tls` のリリース構成)に生成できます。依存の更新で古くなるため、生成物はリポジトリに含めません。
+
+スクリプトは、ライセンス表示が不完全になる次の場合に失敗します。
+
+- `about.toml` の clarification が crate のファイルと合わなくなった(crate の更新でライセンスファイルが変わった)
+- crate 自身の著作権表示が見つからず、ライセンスのテンプレート(`Copyright (c) <year> <copyright holders>`)になった。crate のライセンスファイルを読んで `about.toml` に clarification を足してください
+- ring のバージョンが変わった。ring のソースの ISC ヘッダーにある著作権者の一覧(`about.hbs`)を確かめ直して、一覧とバージョンを更新してください
+- glibc、LGPL-2.1 の全文、glibc の著作権ファイルが見つからない(Debian / Ubuntu 以外では `LGPL_2_1_FILE` と `GLIBC_COPYRIGHT_FILE` で指定できます)
 
 SDK の `src/gen/client/` と `src/gen/core/` は @hey-api/openapi-ts からコピーされるコード(© Hey API、MIT License)で、
 ライセンス全文は [sdk/typescript/THIRD_PARTY_NOTICES.md](../sdk/typescript/THIRD_PARTY_NOTICES.md) にあります。

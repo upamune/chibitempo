@@ -3,13 +3,12 @@ import {
   type AnyWorkflow,
   ApiError,
   type Client,
-  createConsoleLogger,
   defineWorkflow,
   RunFailedError,
   StepFailedError,
   Worker,
 } from '../../src/index.js';
-import { serverAvailable, TestServer } from './harness.js';
+import { recordingLogger, serverAvailable, TestServer } from './harness.js';
 
 /** Starts a worker for `workflows` against `client`; stopped by `stopAll`. */
 function workerPool(): { start(client: Client, workflows: AnyWorkflow[]): Worker; stopAll(): Promise<void> } {
@@ -21,7 +20,8 @@ function workerPool(): { start(client: Client, workflows: AnyWorkflow[]): Worker
         workflows,
         handleSignals: false,
         pollWaitMs: 1_000,
-        logger: createConsoleLogger({ level: 'error' }),
+        // Errors on the console; every line in the logs kept if a test fails.
+        logger: recordingLogger(),
       });
       workers.push(worker);
       void worker.run();

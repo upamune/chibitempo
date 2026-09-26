@@ -1,8 +1,10 @@
 # cargo-about (https://embarkstudios.github.io/cargo-about/): the license
 # notices of the crates compiled into chibitempo, which the release archive and
-# the Docker image carry as THIRD_PARTY_LICENSES. `make licenses` writes the
-# file (template: about.hbs) to target/THIRD_PARTY_LICENSES. It is generated
-# at build time, never committed: dependency updates would make a copy stale.
+# the Docker image carry as THIRD_PARTY_LICENSES. The template, about.hbs, adds
+# the notices of the statically linked GNU C Library and Rust standard
+# library. scripts/third-party-licenses.sh generates the file (`make licenses`:
+# into target/licenses/). It is generated at build time, never committed:
+# dependency updates would make a copy stale.
 
 # The licenses allowed in the dependency tree: the same list as `allow` in
 # deny.toml (which `make lint-deny` and CI check), in the order in which a
@@ -23,6 +25,10 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 # compresses the embedded Web UI) and of the tests.
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
+# cargo-about's built-in clarification of chrono, which puts the MIT and the
+# Apache-2.0 texts in one file (without it, chrono's section would be the MIT
+# template with "<year> <copyright holders>" instead of its copyright notice).
+workarounds = ["chrono"]
 
 # chibitempo itself: just its LICENSE (a scan of the repository would also
 # find the TypeScript SDK's license files, which do not apply to the binary).
@@ -33,11 +39,42 @@ license = "MIT"
 path = "LICENSE"
 checksum = "676a86bbdf5f58974a96b989c07e40bbc3fef811b291e995f70f37373e7ed218"
 
+# chrono-tz: like chrono, the MIT and Apache-2.0 texts in one file. The MIT
+# part, from the copyright notice on.
+[chrono-tz.clarify]
+license = "MIT OR Apache-2.0"
+
+[[chrono-tz.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "af5d5f7a5c24035099fb9763ebd6bb78f975a88daf9571f4bdb9395443904276"
+start = "Copyright (c) 2016-2024 Benjamin Sago"
+end = """OTHER DEALINGS IN THE
+SOFTWARE."""
+
+# siphasher ships only COPYING: the copyright notices and a pointer to the MIT
+# and Apache-2.0 licenses, whose files the crate does not include. about.hbs
+# adds the MIT permission notice under it.
+[siphasher.clarify]
+license = "MIT OR Apache-2.0"
+
+[[siphasher.clarify.files]]
+path = "COPYING"
+license = "MIT"
+checksum = "c962ee4d1d05ddc138b202b2540219ebc57893fcf97b364852094a9a94ce1365"
+
 # ring (tls) states "Apache-2.0 AND ISC", and its sources carry many more
 # license headers than the crate's license files: use exactly those two files
 # (the Apache-2.0 part of LICENSE-BoringSSL: the Go and Chromium licenses after
 # it cover test tooling that is not compiled into ring). A new ring release
 # with changed files fails the checksums: check the files, then update them.
+# The ISC headers of ring's sources that came from BoringSSL and other authors
+# name further copyright holders: about.hbs lists them under ring's ISC
+# section for the ring version it was checked against (any other version makes
+# scripts/third-party-licenses.sh fail until the list has been checked). ring
+# is only in the graph with --features tls (the release binaries); the Docker
+# image's default build leaves this clarification unused, and the script hides
+# cargo-about's warning about that.
 [ring.clarify]
 license = "Apache-2.0 AND ISC"
 

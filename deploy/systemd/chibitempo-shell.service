@@ -57,7 +57,17 @@
 # resumes them from the interrupted step (never while the old command still
 # runs). A step interrupted this way does not count as a failed attempt.
 # TimeoutStopSec covers both periods (plus a few seconds); whatever is left
-# after it is killed together with the unit's cgroup.
+# after it is killed together with the unit's cgroup. It must exceed
+# --shutdown-grace + the longest killGracePeriod + about 10s: 60s fits the
+# defaults and a killGracePeriod of up to 20s; raise it with them.
+#
+# Killed instead (SIGKILL, the OOM killer, a crash), chibitempo-shell cannot
+# stop its commands, but systemd kills whatever is left in the unit's cgroup
+# (the commands too, even those in a session of their own) before Restart=
+# starts the runner again, so they do not keep running next to the step's
+# next attempt. Run outside systemd (tmux, nohup), a killed runner leaves its
+# commands running while the step starts again: stop it with Ctrl-C or
+# SIGTERM instead (see docs/operations.md).
 
 [Unit]
 Description=chibitempo shell jobs
@@ -86,6 +96,10 @@ Restart=always
 RestartSec=5s
 KillMode=mixed
 TimeoutStopSec=60s
+# A command killed by the kernel's OOM killer fails its step (retried like any
+# failure); the other jobs keep running. The default, stop, would stop the
+# whole unit and interrupt every job.
+OOMPolicy=continue
 
 # The commands' working directory unless a job sets cwd, and scratch space
 # (/var/lib/chibitempo-shell).
@@ -98,7 +112,18 @@ WorkingDirectory=%S/chibitempo-shell
 MemoryHigh=768M
 MemoryMax=1G
 TasksMax=512
-# Keep the host responsive while backups run.
+# Keep the host responsive while backups run: when the CPU or the disk is
+# contended, the jobs get a fifth of the share of an ordinary service (weight
+# 100) and a tenth of the server's (chibitempo.service: 200). IOWeight only
+# takes effect with the BFQ I/O scheduler or io.cost on the device (see
+# docs/operations.md); CPUWeight always does.
+CPUWeight=20
+IOWeight=20
+# Nice and the I/O priority only order processes within a scheduling group:
+# this unit's cgroup when the cpu controller is on (CPUWeight above turns it
+# on), otherwise, on kernels with autogroup, each command's session, since
+# commands run in sessions of their own. IOSchedulingPriority only takes
+# effect with BFQ. Both are kept for the runner and the jobs among themselves.
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

@@ -9,8 +9,10 @@
 #
 # Runtime contents: /usr/local/bin/chibitempo, /etc/passwd + /etc/group (for
 # the unprivileged user 65532), an empty /data volume, and the licenses in
-# /usr/share/doc/chibitempo: LICENSE and THIRD_PARTY_LICENSES (the notices of
-# the crates compiled into the binary). No shell, no libc files, no package
+# /usr/share/doc/chibitempo: LICENSE, THIRD_PARTY_LICENSES (the notices of the
+# crates, the Rust standard library and the GNU C Library compiled into the
+# binary), and LGPL-2.1 and glibc-copyright (the license and the copyright file
+# of the statically linked glibc). No shell, no libc files, no package
 # manager. The time zone database used by cron schedules is
 # compiled into the binary. The only writable path is /data, so the container
 # runs fine with --read-only.
@@ -34,6 +36,27 @@
 # can do it). Override with --build-arg RUST_IMAGE=... (e.g. a registry mirror).
 ARG RUST_IMAGE=docker.io/library/rust:1.94-slim-trixie@sha256:cf09adf8c3ebaba10779e5c23ff7fe4df4cccdab8a91f199b0c142c53fef3e1a
 
+# The license notices, in a stage of their own: BuildKit builds it in
+# parallel with the binary, and a new cargo-about release does not rebuild the
+# dependencies below. cargo-about collects the notices of the crates compiled
+# into the binary (default features, as built below; about.toml) from
+# Cargo.toml and Cargo.lock alone, so they are regenerated only when the
+# dependencies change. The script also records this image's Rust and glibc
+# releases (the same as the build stage's) and copies glibc's license files.
+FROM ${RUST_IMAGE} AS licenses
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ARG CARGO_ABOUT_VERSION=0.9.2
+RUN cargo install --locked --quiet cargo-about --version "${CARGO_ABOUT_VERSION}" --features cli
+WORKDIR /src
+COPY Cargo.toml Cargo.lock LICENSE about.toml about.hbs ./
+COPY scripts/third-party-licenses.sh scripts/
+RUN mkdir src \
+ && echo 'fn main() {}' > src/main.rs \
+ && : > src/lib.rs \
+ && install -d -m 0755 /licenses \
+ && sh scripts/third-party-licenses.sh /licenses/THIRD_PARTY_LICENSES \
+ && install -m 0644 LICENSE /licenses/LICENSE
+
 FROM ${RUST_IMAGE} AS build
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
@@ -41,11 +64,6 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # scanners (Trivy, Grype, Syft) can report vulnerable crates in it.
 ARG CARGO_AUDITABLE_VERSION=0.7.6
 RUN cargo install --locked --quiet cargo-auditable --version "${CARGO_AUDITABLE_VERSION}"
-
-# cargo-about collects the license notices of the crates compiled into the
-# binary (about.toml), which the image carries next to the binary.
-ARG CARGO_ABOUT_VERSION=0.9.2
-RUN cargo install --locked --quiet cargo-about --version "${CARGO_ABOUT_VERSION}" --features cli
 
 # Static glibc rather than musl: the program never needs NSS (no DNS lookups,
 # no user database), which is the one thing a static glibc cannot do, and
@@ -72,18 +90,6 @@ RUN mkdir src \
  && cargo auditable build --release --locked --target "$(cat /rust-target)" \
  && rm -rf src
 
-# The license notices (default features, as built below), also from Cargo.toml
-# and Cargo.lock alone: regenerated when the dependencies change.
-COPY LICENSE about.toml about.hbs ./
-COPY scripts/third-party-licenses.sh scripts/
-RUN mkdir src \
- && echo 'fn main() {}' > src/main.rs \
- && : > src/lib.rs \
- && install -d -m 0755 /rootfs/usr/share/doc/chibitempo \
- && sh scripts/third-party-licenses.sh /rootfs/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES \
- && install -m 0644 LICENSE /rootfs/usr/share/doc/chibitempo/LICENSE \
- && rm -rf src
-
 COPY build.rs ./
 COPY src ./src
 COPY ui ./ui
@@ -105,6 +111,7 @@ RUN target="$(cat /rust-target)" \
  && install -d -m 0755 /rootfs/etc \
  && echo 'chibitempo:x:65532:65532:chibitempo:/data:/sbin/nologin' > /rootfs/etc/passwd \
  && echo 'chibitempo:x:65532:' > /rootfs/etc/group
+COPY --from=licenses /licenses/ /rootfs/usr/share/doc/chibitempo/
 
 FROM scratch
 
@@ -122,8 +129,12 @@ LABEL org.opencontainers.image.title="chibitempo" \
 
 COPY --from=build /rootfs/ /
 
+# MALLOC_ARENA_MAX: few malloc arenas, so that memory freed after a large
+# request is reused instead of staying resident (the binary is statically
+# linked glibc, like the release; chibitempo.service sets the same).
 ENV CHIBITEMPO_LISTEN=0.0.0.0:7777 \
-    CHIBITEMPO_DB=/data/chibitempo.db
+    CHIBITEMPO_DB=/data/chibitempo.db \
+    MALLOC_ARENA_MAX=2
 USER 65532:65532
 WORKDIR /data
 VOLUME ["/data"]

@@ -17,6 +17,11 @@
 # The SDK worker handles SIGTERM gracefully: it stops polling, lets running
 # steps finish (shutdownGraceMs, default 30s) and hands the rest back to the
 # server, where they resume from their last checkpoint on the next start.
+# That takes at most shutdownGraceMs + stepStopTimeoutMs (15s) + a few seconds
+# to hand runs back (about 52s with the defaults): TimeoutStopSec below is
+# above it; raise it with those options. Killed (SIGKILL, the OOM killer),
+# the worker cannot stop the child processes of its steps; KillMode=mixed
+# kills whatever is left in the unit's cgroup before the unit restarts.
 
 [Unit]
 Description=chibitempo worker (%i)
@@ -39,8 +44,12 @@ Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
 ExecStart=/usr/bin/env node --enable-source-maps worker.js
 Restart=always
 RestartSec=2s
-TimeoutStopSec=45s
+TimeoutStopSec=60s
 KillMode=mixed
+# A child process of a step killed by the kernel's OOM killer fails that step
+# (retried like any failure) instead of stopping the whole unit (the default,
+# stop). If the worker itself is killed, Restart= starts it again.
+OOMPolicy=continue
 
 # Scratch space the jobs may use (/var/lib/chibitempo-worker-<name>).
 StateDirectory=chibitempo-worker-%i

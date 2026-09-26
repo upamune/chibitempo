@@ -1,13 +1,19 @@
 {{!--
   cargo-about template of THIRD_PARTY_LICENSES (plain text; see about.toml).
   Triple braces: the license texts are copied as they are, not HTML-escaped.
+  scripts/third-party-licenses.sh fills in the @NAME@ fields (the glibc and
+  Rust releases of the build system) and fails when one is left over, or when
+  a crate's section is a license template ("<year>", "<copyright holders>")
+  instead of the crate's own notice.
 --}}
 Third-party software in chibitempo
 ==================================
 
 chibitempo is released under the MIT License (see LICENSE). Its binary is
 built from the Rust crates listed below (chibitempo itself included), which
-are distributed under the following licenses.
+are distributed under the following licenses. It also contains the Rust
+standard library and, statically linked, the GNU C Library: see the last two
+sections.
 
 Licenses (number of crates):
 {{#each overview}}
@@ -24,4 +30,105 @@ Used by:
 {{/each}}
 
 {{{text}}}
+{{#each used_by}}
+{{#if (eq crate.name "ring")}}
+{{#if (eq ../id "ISC")}}
+{{!--
+  The copyright lines of the ISC headers in ring's sources, other than Brian
+  Smith's (see LICENSE-other-bits above). Checked against ring 0.17.14 with
+  grep -rl 'Permission to use, copy, modify, and/or distribute' in its crate
+  directory; for any other version the script fails until they are checked
+  again (update the list and the version here).
+--}}
+{{#if (eq crate.version "0.17.14")}}
+
+ring's source files that came from BoringSSL, or from other contributors, name
+further copyright holders under the same ISC permission notice:
+
+  Copyright (c) 2014, Google Inc.
+  Copyright (c) 2014, Intel Corporation.
+  Copyright (c) 2015, Google Inc.
+  Copyright (c) 2019, Google Inc.
+  Copyright 2016 David Judd.
+  Copyright 2016 Simon Sapin.
+  Copyright 2018 Trent Clarke.
+  Portions Copyright (c) 2014, Google Inc.
+  Portions Copyright (c) 2014, 2015, Google Inc.
+  Portions Copyright (c) 2016, Google Inc.
+{{else}}
+@RING_ISC_COPYRIGHTS_UNCHECKED_FOR_THIS_VERSION@
+{{/if}}
+{{/if}}
+{{/if}}
+{{#if (eq crate.name "siphasher")}}
+{{#if (eq ../id "MIT")}}
+
+siphasher does not ship the text of the MIT License named above. It reads:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+{{/if}}
+{{/if}}
 {{/each}}
+{{/each}}
+
+--------------------------------------------------------------------------------
+Rust standard library (MIT OR Apache-2.0)
+
+The binary contains the Rust standard library (std, core, alloc and the
+crates they are built from) of @RUSTC_VERSION@.
+Copyright (c) The Rust Project Contributors. It is distributed under the MIT
+License or the Apache License 2.0, whose texts are reproduced above; the
+licenses of the crates it is built from are listed in the file COPYRIGHT of
+the Rust source code (https://github.com/rust-lang/rust).
+
+--------------------------------------------------------------------------------
+GNU C Library (glibc) (LGPL-2.1-or-later)
+
+The chibitempo binaries of the release archives and of the Docker image are
+statically linked with the GNU C Library (glibc):
+
+  glibc @GLIBC_VERSION@ (@GLIBC_BUILD@)
+
+The GNU C Library is free software; you can redistribute it and/or modify it
+under the terms of the GNU Lesser General Public License as published by the
+Free Software Foundation; either version 2.1 of the License, or (at your
+option) any later version. The GNU C Library is distributed in the hope that
+it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+Lesser General Public License for more details.
+
+  - The GNU Lesser General Public License version 2.1 is in the file LGPL-2.1
+    next to this file. glibc's copyright file, glibc-copyright (also next to
+    this file), names its authors and the terms of the parts of glibc that are
+    under other licenses.
+  - glibc's source code: the upstream release, glibc-@GLIBC_VERSION@ at
+    https://ftp.gnu.org/gnu/glibc/, and the glibc source package of the
+    distribution named above (`apt-get source glibc=<version>` on Debian and
+    Ubuntu; all their versions are archived at
+    https://snapshot.debian.org/package/glibc/ and
+    https://launchpad.net/ubuntu/+source/glibc).
+  - Relinking with a modified glibc (LGPL-2.1, section 6): chibitempo's
+    complete source code, including the build of the static binary (`make
+    static`, the Dockerfile), is at https://github.com/upamune/chibitempo,
+    tagged for each release. Build it with the modified library to get a
+    modified executable. For at least three years after each release, the
+    chibitempo maintainers also provide these materials on request, for no
+    more than the cost of providing them: the source code of that release and
+    of the glibc version it was built with (ask at
+    https://github.com/upamune/chibitempo/issues).

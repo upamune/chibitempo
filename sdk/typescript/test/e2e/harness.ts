@@ -5,15 +5,39 @@
  * The binary is taken from `CHIBITEMPO_BIN` (default: the cargo debug build at
  * `../../target/debug/chibitempo`). When it does not exist the suites are
  * skipped with a message.
+ *
+ * When a test fails (test/e2e/setup.ts calls {@link recordFailure}), the
+ * servers of its file keep their logs: {@link TestServer.dispose} copies the
+ * server log, the output of the worker processes and the lines of
+ * {@link recordingLogger} into `CHIBITEMPO_E2E_LOG_DIR` (default
+ * `target/e2e-logs` in the repository) instead of deleting them with the
+ * server's directory. The server logs at `CHIBITEMPO_E2E_SERVER_LOG` (an
+ * `--log` filter; default `info,tower_http=debug`, one line per request).
  */
 
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Client, type ClientOptions } from '../../src/index.js';
+import {
+  Client,
+  type ClientOptions,
+  createConsoleLogger,
+  type LogFields,
+  type Logger,
+  type LogLevel,
+} from '../../src/index.js';
 
 const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -22,6 +46,65 @@ export const SERVER_BIN = resolve(PACKAGE_DIR, process.env['CHIBITEMPO_BIN'] ?? 
 
 /** `true` if the server binary exists; suites use `describe.skipIf(!serverAvailable)`. */
 export const serverAvailable = existsSync(SERVER_BIN);
+
+/** The `--log` filter of the servers (see the module comment). */
+const SERVER_LOG_FILTER = process.env['CHIBITEMPO_E2E_SERVER_LOG'] || 'info,tower_http=debug';
+
+/** Where the logs of servers that saw a failed test are kept (read when a server is disposed). */
+export function e2eLogDir(): string {
+  return resolve(PACKAGE_DIR, process.env['CHIBITEMPO_E2E_LOG_DIR'] || '../../target/e2e-logs');
+}
+
+/** The tests of this file that failed so far (each test file has its own module instance). */
+const failedTests: string[] = [];
+
+/**
+ * Records a failed test (called by test/e2e/setup.ts): the servers running at
+ * that time keep their logs when they are disposed.
+ */
+export function recordFailure(test: string): void {
+  failedTests.push(test);
+}
+
+/** Output of the worker processes and the recording loggers of this file, kept with a failed test's logs. */
+const workerLogs: Array<{ name: string; text: () => string }> = [];
+
+/** Lines kept per recording logger: the most recent ones. */
+const RECORDED_LINES = 20_000;
+
+/**
+ * A logger for in-process workers that records every line (debug included)
+ * for the logs kept when a test fails, and prints those at `consoleLevel` and
+ * above (default: errors only) as the console logger does.
+ */
+export function recordingLogger(consoleLevel: LogLevel = 'error'): Logger {
+  const console = createConsoleLogger({ level: consoleLevel });
+  const lines: string[] = [];
+  workerLogs.push({ name: `worker-logger-${workerLogs.length + 1}.log`, text: () => `${lines.join('\n')}\n` });
+  const record =
+    (level: LogLevel) =>
+    (message: string, fields?: LogFields): void => {
+      lines.push(`${new Date().toISOString()} ${level} ${message}${fields ? ` ${safeJson(fields)}` : ''}`);
+      if (lines.length > RECORDED_LINES) {
+        lines.splice(0, lines.length - RECORDED_LINES);
+      }
+      console[level](message, fields);
+    };
+  return { debug: record('debug'), info: record('info'), warn: record('warn'), error: record('error') };
+}
+
+/** `args` without the value of `--auth-token`. */
+function redact(args: ReadonlyArray<string>): string[] {
+  return args.map((arg, i) => (args[i - 1] === '--auth-token' ? '<token>' : arg));
+}
+
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value, (_key, v: unknown) => (v instanceof Error ? { name: v.name, message: v.message } : v));
+  } catch {
+    return String(value);
+  }
+}
 
 /** Resolves after `ms` milliseconds. */
 export function delay(ms: number): Promise<void> {
@@ -67,6 +150,8 @@ export class TestServer {
   readonly url: string;
   private readonly extraArgs: ReadonlyArray<string>;
   private child: ChildProcess | undefined;
+  /** Failed tests recorded before this server started (those after it keep its log). */
+  private readonly failuresBefore = failedTests.length;
 
   private constructor(dir: string, port: number, extraArgs: ReadonlyArray<string>) {
     this.dir = dir;
@@ -117,10 +202,40 @@ export class TestServer {
     await this.spawn();
   }
 
-  /** Stops the server and removes its directory. */
-  async dispose(): Promise<void> {
+  /**
+   * Stops the server and removes its directory. If a test failed while it
+   * ran, its log is kept first (see the module comment); returns the
+   * directory it was copied to, if so.
+   */
+  async dispose(): Promise<string | undefined> {
     await this.stop();
+    const failed = failedTests.slice(this.failuresBefore);
+    const kept = failed.length > 0 ? this.keepLogs(failed) : undefined;
     rmSync(this.dir, { recursive: true, force: true });
+    return kept;
+  }
+
+  private keepLogs(failed: string[]): string | undefined {
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const dest = join(e2eLogDir(), `${stamp}-${basename(this.dir)}`);
+      mkdirSync(dest, { recursive: true });
+      if (existsSync(join(this.dir, 'server.log'))) {
+        copyFileSync(join(this.dir, 'server.log'), join(dest, 'server.log'));
+      }
+      writeFileSync(
+        join(dest, 'failed-tests.txt'),
+        `server: ${this.url} ${redact(this.extraArgs).join(' ')}\n${failed.map((t) => `failed: ${t}\n`).join('')}`,
+      );
+      for (const log of workerLogs) {
+        writeFileSync(join(dest, log.name), log.text());
+      }
+      process.stderr.write(`[e2e] a test failed: kept the server and worker logs in ${dest}\n`);
+      return dest;
+    } catch (err) {
+      process.stderr.write(`[e2e] could not keep the logs of ${this.dir}: ${String(err)}\n`);
+      return undefined;
+    }
   }
 
   /** The server's log output so far (for debugging failed tests). */
@@ -143,7 +258,7 @@ export class TestServer {
         '--db',
         this.dbPath,
         '--log',
-        'warn',
+        SERVER_LOG_FILTER,
         '--no-ui',
         ...this.extraArgs,
       ],
@@ -188,6 +303,7 @@ export class WorkerProcess {
       env: { ...process.env, CHIBITEMPO_URL: serverUrl, CHIBITEMPO_LOG_LEVEL: 'warn', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    workerLogs.push({ name: `worker-process-${workerLogs.length + 1}.log`, text: () => this.output });
     this.child.stdout?.on('data', (d: Buffer) => {
       this.output += d.toString();
     });

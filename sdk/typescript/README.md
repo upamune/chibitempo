@@ -436,7 +436,11 @@ await worker.run();
   切れたリースは失われています)。
 - `heartbeatThread: false` のとき、`Client` に独自の `fetch` を渡したとき、Node.js 以外のランタイム、スレッドを起動できない
   ときは(スレッドが異常終了したときもその時点から)、従来どおり event loop から heartbeat を送ります。この場合、
-  ステップが event loop をリースの約 2/3 より長く塞がないようにしてください。
+  ステップの中の同期処理(`execSync`、巨大な `JSON.parse`、zlib の `*Sync`)が event loop を約 2/3·`leaseMs`(既定で 20 秒)以上
+  止めると、その Worker のすべての run がリースを失い、実行中のステップは最初からやり直しになります(別のワーカーがいれば、
+  止まっていた側の実行と並走することもあります)。外部コマンドは `chibitempo/shell` の `runShellCommand` で起動してください。
+- `leaseMs` を短くすると落ちたワーカーからの引き継ぎは速くなります(最後の heartbeat から 2/3〜1×`leaseMs`)が、
+  スワップやネットワークの一時的な詰まり(スレッドを使わない場合は GC も)で誤ってリースを失いやすくなります。
 - ステップを始める前に、最後にサーバーが確認したリースの期限が過ぎていないか(または 1 秒以内に迫っていないか)を
   確かめます。過ぎていたら、その run だけの heartbeat でリースを確認してから始め、サーバーがもうリースを認めなければ
   (プロセスの凍結や event loop の停止の間に run が別のワーカーに渡った)ステップを始めずに実行を破棄します。
@@ -576,7 +580,9 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
   100 回中 9〜47 回)。同梱の systemd ユニットでは、そうしたプロセスもユニットの cgroup に属するので、ユニットの停止・再起動で止まります。
 - run のキャンセル、リースの喪失、ワーカーの停止ではプロセスグループ全体に SIGTERM を送り、`killGracePeriod` 後に SIGKILL します。
   この中断は失敗した試行としては数えられず、run は別のワーカー(再起動後のワーカー)で中断したステップから再開します。
-  run が返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に実行されることはありません。
+  run が返却されるのはコマンドが終了した後なので、止めたコマンドとそのステップの次の試行が同時に動くことはありません
+  (例外は、ワーカーがリースより長く止まったときと、次の項目の見張りが止められないプロセスが残ったとき。
+  [並走させたくないステップ](https://github.com/upamune/chibitempo/blob/HEAD/docs/shell-jobs.md#並走させたくないステップ))。
 - ワーカー自身が `kill -9` や OOM killer で突然死んだ場合も、コマンドは残りません。コマンドのプロセスグループには小さな見張り
   (`ps` では `/bin/sh -c ... chibitempo-guard`)がいて、ワーカーとの間のパイプが閉じたことに気づくと、グループ全体に SIGTERM を、
   `killGracePeriod` 後に SIGKILL を送ります(コマンドは見張りのシェルを置き換えて `exec` されるので、PID・終了コード・シグナルの扱いは
@@ -602,7 +608,8 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 
 ステップは **at-least-once** です(コマンドが終わってから結果が記録されるまでの間にワーカーが落ちると、もう一度実行されます)。
 `CHIBITEMPO_RUN_ID` / `CHIBITEMPO_IDEMPOTENCY_KEY` を出力ファイル名や外部 API の冪等キーに使い、
-2 回実行されても問題ないスクリプトにしてください(例: `[ -s "$out" ] && exit 0` で完成済みの成果物を再利用する)。
+2 回実行されても問題ないスクリプトにしてください(例: `[ -s "$out" ] && exit 0` で完成済みの成果物を再利用する。
+並走したコピー同士にも効かせるには `flock` と組み合わせます: [並走させたくないステップ](https://github.com/upamune/chibitempo/blob/HEAD/docs/shell-jobs.md#並走させたくないステップ))。
 ワーカーを落とすコマンドの再実行を打ち切るには、`CHIBITEMPO_ATTEMPT` ではなく `CHIBITEMPO_RUN_ATTEMPT` を見てください
 (例: `[ "$CHIBITEMPO_RUN_ATTEMPT" -le 5 ] || { echo "taken over too often" >&2; exit 1; }`)。
 ワーカー自身の `CHIBITEMPO_AUTH_TOKEN` はコマンドには渡されません。代わりに `chibitempo-shell` のワーカーは、接続先とトークンファイル
@@ -832,6 +839,8 @@ npm run format      # Biome で整形と安全な自動修正(設定はリポジ
   同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズとステップ履歴の上限、
   `chibitempo-shell`(リトライ、`kill -9` からの再開、cron、`start --wait` の終了コード)などを検証します。
   バイナリが無い場合はスキップされます。先に `cargo build` してください。
+  テストが失敗すると、そのファイルのサーバーのログ(既定で 1 リクエスト 1 行。`CHIBITEMPO_E2E_SERVER_LOG` で変えられる)と
+  ワーカーのログを `CHIBITEMPO_E2E_LOG_DIR`(既定はリポジトリの `target/e2e-logs/`)に残します。
 
 ## ライセンス
 

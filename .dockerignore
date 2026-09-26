@@ -7,7 +7,8 @@
 !src/
 !ui/
 !skills/
-# The license texts in the image: LICENSE and the crates' notices (cargo-about).
+# The license texts in the image: LICENSE and the notices of what the binary
+# is built from (cargo-about; glibc's license files come from the builder image).
 !LICENSE
 !about.toml
 !about.hbs

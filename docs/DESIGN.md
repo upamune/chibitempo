@@ -749,6 +749,18 @@ still valid. A successful lease-authenticated call extends the lease to
 `heartbeat` is progress: it sets `lease_expiries = 0` (4.3), in the same
 job, so a call that fails leaves the count alone.
 
+Leases fence writes, not execution: a run has at most one valid lease, so
+only one attempt's results are recorded, but the server cannot stop code
+that is already running. When a worker's lease expires while it cannot react
+(it was frozen, or its event loop blocked, for about 2/3 of the lease or
+longer, or it was cut off from the server), or when it is killed while
+processes that a step started keep running (outside a service manager that
+kills them with it), that step body can still be running while the run's
+next lease runs the same step. A live worker learns of the loss from its
+next heartbeat or lease-authenticated call and aborts the step (§3). Step
+bodies are therefore at-least-once and may briefly overlap; the user
+documentation says so and shows how to serialize a step (`flock`).
+
 **heartbeat** — for each `LeaseRef`: if valid, extend and report
 `ok: true, lease_expires_at`; otherwise `ok: false` with the run's status
 (`null` if gone). Updates the worker registry (`active_leases` = number of
