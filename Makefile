@@ -1,8 +1,17 @@
 # Common development tasks. `make help` lists them.
+#
+#   make check      needs only cargo and npm: lint, tests, drift checks, SDK, e2e
+#   make check-all  check, the separately installed linters, msrv, test-tls and
+#                   licenses: what ci.yml checks, except its static release build
+#                   (CI also runs the SDK on two Node.js versions and zizmor's
+#                   online audits)
 
 CARGO ?= cargo
 SDK_DIR := sdk/typescript
-# Biome is one of the SDK's devDependencies (`npm ci` installs it).
+# The SDK's npm dependencies (Biome among them), installed by `npm ci` when
+# package.json or package-lock.json is newer than this stamp. Every target
+# that needs them depends on it, so `make -j` installs once, before them.
+NODE_MODULES := $(SDK_DIR)/node_modules/.make-stamp
 BIOME := $(SDK_DIR)/node_modules/.bin/biome
 STATIC_TARGET := x86_64-unknown-linux-gnu
 IMAGE ?= chibitempo:dev
@@ -28,11 +37,12 @@ CARGO_ABOUT_VERSION := 0.9.2
 tool = @command -v $(1) >/dev/null 2>&1 || { echo "$(1) is not installed (CI uses $(2)). $(3)" >&2; exit 1; }; \
 	$(1) --version 2>&1 | grep -qF '$(2)' || echo "note: CI uses $(1) $(2), found: $$($(1) --version 2>&1 | head -n 1)" >&2
 
-.PHONY: help build release static docker docker-run test test-tls lint lint-biome fmt \
-	lint-deny lint-actions lint-docker lint-text lint-all msrv licenses openapi sdk sdk-test e2e check run clean
+.PHONY: help build release static docker docker-run test test-tls lint lint-rust lint-biome fmt fmt-rust \
+	fmt-biome lint-deny lint-actions lint-docker lint-text lint-all msrv licenses openapi openapi-check \
+	sdk sdk-build sdk-test e2e check check-all run clean
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
 
 build: ## Debug build of the server
 	$(CARGO) build
@@ -58,7 +68,7 @@ docker-run: ## Run the image hardened on 127.0.0.1:7777 (needs CHIBITEMPO_AUTH_T
 	  -p 127.0.0.1:7777:7777 -v chibitempo:/data \
 	  -e CHIBITEMPO_AUTH_TOKEN $(IMAGE)
 
-test: ## Rust tests
+test: ## Rust tests (default features)
 	$(CARGO) test
 
 test-tls: ## Rust tests of the library and CLI with the tls feature (as released)
@@ -66,27 +76,34 @@ test-tls: ## Rust tests of the library and CLI with the tls feature (as released
 
 # ---- Formatters and linters. `lint` and `fmt` need only cargo and npm. ----
 
-lint: lint-biome ## rustfmt, clippy, rustdoc (all features) and Biome
+lint: lint-rust lint-biome ## lint-rust, then lint-biome
+
+lint-rust: ## rustfmt check, clippy (all targets and features; warnings are errors), rustdoc
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --all-targets --all-features -- -D warnings
 	RUSTDOCFLAGS='-D warnings' $(CARGO) doc --no-deps --all-features --document-private-items
 
-lint-biome: $(BIOME) ## Biome: format and lint check of the SDK, the Web UI and JSON files
+lint-biome: $(NODE_MODULES) ## Biome: format and lint check of the SDK, the Web UI and JSON files
 	$(BIOME) ci --error-on-warnings
 
-$(BIOME):
-	@command -v npm >/dev/null 2>&1 || { echo "npm is not installed: Biome comes with the SDK's devDependencies (Node.js 22 or later)." >&2; exit 1; }
-	cd $(SDK_DIR) && npm ci
+fmt: fmt-rust fmt-biome ## fmt-rust, then fmt-biome
 
-fmt: $(BIOME) ## Format Rust (rustfmt), the SDK and JSON files (Biome, with its safe fixes)
+fmt-rust: ## Format the Rust code (rustfmt)
 	$(CARGO) fmt --all
+
+fmt-biome: $(NODE_MODULES) ## Format the SDK and JSON files (Biome, with its safe fixes)
 	$(BIOME) check --write
+
+$(NODE_MODULES): $(SDK_DIR)/package.json $(SDK_DIR)/package-lock.json
+	@command -v npm >/dev/null 2>&1 || { echo "npm is not installed: the SDK targets and Biome (one of the SDK's devDependencies) need Node.js 22 or later with npm." >&2; exit 1; }
+	cd $(SDK_DIR) && npm ci
+	@touch $@
 
 lint-deny: ## Dependencies: licenses, advisories, duplicates, sources (cargo-deny)
 	$(call tool,cargo-deny,$(CARGO_DENY_VERSION),Install it with: cargo install --locked cargo-deny@$(CARGO_DENY_VERSION))
 	$(CARGO) deny check --hide-inclusion-graph
 
-lint-actions: ## GitHub Actions workflows: actionlint (runs shellcheck) and zizmor
+lint-actions: ## GitHub Actions workflows: actionlint (runs shellcheck) and zizmor (offline audits)
 	$(call tool,actionlint,$(ACTIONLINT_VERSION),Install it with: go install github.com/rhysd/actionlint/cmd/actionlint@v$(ACTIONLINT_VERSION) (or brew install actionlint))
 	$(call tool,zizmor,$(ZIZMOR_VERSION),Install it with: pipx install zizmor==$(ZIZMOR_VERSION) (or brew install zizmor))
 	@command -v shellcheck >/dev/null 2>&1 || echo "note: shellcheck is not installed, so actionlint skips the run: scripts (CI checks them)" >&2
@@ -104,7 +121,7 @@ lint-text: ## Spelling (typos), .editorconfig rules, the SDK's copy of LICENSE
 	editorconfig-checker
 	@cmp -s LICENSE $(SDK_DIR)/LICENSE || { echo "$(SDK_DIR)/LICENSE differs from LICENSE: copy it over" >&2; exit 1; }
 
-lint-all: lint lint-deny lint-actions lint-docker lint-text ## Every linter, including the separately installed ones
+lint-all: lint lint-deny lint-actions lint-docker lint-text ## lint, lint-deny, lint-actions, lint-docker, lint-text
 
 msrv: ## Check with the minimum supported Rust (rust-version in Cargo.toml; uses rustup)
 	rustup toolchain install $(MSRV) --profile minimal --no-self-update
@@ -117,20 +134,36 @@ licenses: ## License notices of the crates in the release binary (cargo-about) -
 
 # ---- OpenAPI document and TypeScript SDK ----
 
-openapi: ## Regenerate openapi.json and the TypeScript client
+openapi: $(NODE_MODULES) ## Regenerate openapi.json and the TypeScript client (src/gen)
 	$(CARGO) run --quiet -- openapi -o openapi.json
 	cd $(SDK_DIR) && npm run generate
 
-sdk: ## Install, typecheck, lint and build the TypeScript SDK
-	cd $(SDK_DIR) && npm ci && npm run typecheck && npm run lint && npm run build
+# CI's two drift checks, generating into target/openapi-check: the working
+# tree is left alone (uncommitted files that are up to date pass).
+openapi-check: $(NODE_MODULES) ## openapi.json and src/gen are up to date (regenerated into target/ and compared)
+	@rm -rf target/openapi-check && mkdir -p target/openapi-check
+	$(CARGO) run --locked --quiet -- openapi -o target/openapi-check/openapi.json
+	@cmp -s openapi.json target/openapi-check/openapi.json || { echo "openapi.json is out of date: run make openapi" >&2; exit 1; }
+	cd $(SDK_DIR) && node_modules/.bin/openapi-ts --silent --output $(CURDIR)/target/openapi-check/gen
+	@diff -r $(SDK_DIR)/src/gen target/openapi-check/gen >/dev/null || { echo "$(SDK_DIR)/src/gen is out of date: run make openapi" >&2; exit 1; }
 
-sdk-test: ## SDK unit tests
+sdk: sdk-build ## Typecheck, lint (Biome) and build the TypeScript SDK
+	cd $(SDK_DIR) && npm run typecheck && npm run lint
+
+sdk-build: $(NODE_MODULES) ## Build the TypeScript SDK (dist/)
+	cd $(SDK_DIR) && npm run build
+
+sdk-test: $(NODE_MODULES) ## SDK unit tests and type tests
 	cd $(SDK_DIR) && npm test
 
-e2e: build ## SDK end-to-end tests against the debug server binary
-	cd $(SDK_DIR) && CHIBITEMPO_BIN=$(CURDIR)/target/debug/chibitempo npm run test:e2e
+e2e: build sdk-build ## SDK end-to-end tests against the debug server binary
+	cd $(SDK_DIR) && CHIBITEMPO_BIN=$(CURDIR)/target/debug/chibitempo node_modules/.bin/vitest run -c vitest.e2e.config.ts
 
-check: lint-all msrv test test-tls sdk sdk-test e2e ## Everything CI runs
+# ---- All checks ----
+
+check: lint test openapi-check sdk sdk-test e2e ## Needs only cargo and npm: lint, test, openapi-check, sdk, sdk-test, e2e
+
+check-all: check lint-all msrv test-tls licenses ## check, lint-all, msrv, test-tls, licenses: ci.yml's checks but the static build
 
 run: ## Run a development server on 127.0.0.1:7777
 	$(CARGO) run -- serve --db chibitempo.db
