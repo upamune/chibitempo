@@ -204,21 +204,29 @@ gh attestation verify oci://ghcr.io/upamune/chibitempo:202609261014-164feea --ow
 
 - **ワーカーは systemd で動かす。** `chibitempo-shell` と TypeScript のワーカーは、同梱のユニット(`KillMode=mixed`)で常駐させてください。
   ワーカーが `SIGKILL` や OOM で落ちても、残ったコマンドや子プロセスは再起動の前に cgroup ごと止められるので、再開したステップと並走しません。
+  systemd の外でも、`chibitempo-shell`(と `runShellCommand`)のコマンドはプロセスグループ内の見張りが `killGracePeriod` 以内に止めますが、
+  グループの外に出たプロセス(`setsid` で切り離したもの)や、ステップが `child_process` で直接起動した子プロセスは残ります。
   tmux や nohup で動かすときは `kill -9` を使わず、Ctrl-C か `SIGTERM` で止めてください(`chibitempo-shell` は 2 回目で猶予を飛ばし、3 回目でコマンドを強制終了します)。
+  端末や tmux のセッションを閉じたときの `SIGHUP` でも、Worker は同じように正常に停止します。
 - **引き継ぎまでの時間。** 落ちたワーカーの run は、最後の heartbeat からリース期間の 2/3〜1 倍(既定の 30 秒なら 20〜30 秒)で別のワーカー
   (または再起動したワーカー)に渡り、中断したステップを最初から実行し直します。完了済みのステップは再実行しません。
-  リース期間は SDK の `leaseMs`、`chibitempo-shell` の `--lease` です。短くすると引き継ぎは速くなりますが、GC・スワップ・重い同期処理で
-  誤ってリースを失いやすくなるので、20 秒より短くしないでください。戻ってこないワーカーの run をすぐに引き継がせるには、
-  `chibitempo run describe <run-id>` で `worker_id` を確かめて `chibitempo api POST /v1/worker/deregister -d '{"worker_id":"<id>"}'` を実行します。
+  リース期間は SDK の `leaseMs`、`chibitempo-shell` の `--lease` です。短くすると引き継ぎは速くなりますが、スワップやプロセスの凍結
+  (heartbeat スレッドを使わない Worker では GC や重い同期処理も)で誤ってリースを失いやすくなるので、20 秒より短くしないでください。
+  戻ってこないワーカーの run をすぐに引き継がせるには、`chibitempo run describe <run-id>` で `worker_id` を確かめて
+  `chibitempo worker deregister <worker-id>` を実行します(約 1 秒で別のワーカーが続きから再開します)。
 - **ワーカーを落とすワークフローには run のタイムアウトを。** 大量のメモリを使う、ネイティブモジュールで落ちる、`process.exit` を呼ぶといった
   ワークフローは、引き継がれるたびにワーカーを落とし、同じワーカーの他の run も巻き添えにします。ステップの `maxAttempts` はクラッシュで
-  中断した試行を数えないので、これでは止まりません。run の `timeout`(`chibitempo run start --timeout`、`defineWorkflow({ timeout })`、
-  ジョブ定義の `timeout`)を付けておくと、その時間で `RunTimedOut` になります。
+  中断した試行を数えないので、これでは止まりません。サーバーは進捗のないままリースが続けて切れた run の再実行を遅らせ、5 回目で
+  `LeaseExpiredRepeatedly` として失敗させます([ワーカーを落とす run](#ワーカーを落とす-run))。それより早く止めたいときは run の `timeout`
+  (`chibitempo run start --timeout`、`defineWorkflow({ timeout })`、ジョブ定義の `timeout`)を付けておくと、その時間で `RunTimedOut` になります。
+  引き継がれた回数はステップの中で `StepContext.runAttempt` / `$CHIBITEMPO_RUN_ATTEMPT` として見られます(`attempt` / `$CHIBITEMPO_ATTEMPT` は
+  クラッシュで中断した試行を数えません)。
 - **副作用は at-least-once。** 外部 API には `StepContext.idempotencyKey` / `$CHIBITEMPO_IDEMPOTENCY_KEY` を渡し、ファイルは一時ファイルに
   書いてから `mv` してください。ワーカーがリースより長く止まったときなどは同じステップが一時的に並走しうるので、並走させたくない
   シェルステップは `flock` で直列化します([例](shell-jobs.md#並走させたくないステップ))。
-- **サーバーの再起動。** `systemctl restart chibitempo`(数秒)は透過で、実行中のステップはそのまま続きます。リース期間の 2/3 ほど
-  (既定で 20 秒)を超えて止めると、実行中のステップは最初からやり直しになるので、数時間かかるジョブが動いている間は長く止めないでください。
+- **サーバーの再起動。** `systemctl restart chibitempo`(数秒)は透過で、実行中のステップはそのまま続きます。起動時には実行中の run の
+  リースを 1 リース期間延ばしてから回収するので、長く止めても、ワーカーがその間に再接続すればステップはやり直しになりません
+  ([サーバーの再起動とリース](#サーバーの再起動とリース))。
 - **ディスクと時計。** `--synchronous` は既定の `full` のままにし(成功を返した操作は電源断でも残ります)、DB を NFS などの
   ネットワークファイルシステムに置かないでください。リース・sleep・スケジュール・タイムアウトは壁時計を使います。RTC のないマシン
   (Raspberry Pi など)では `sudo systemctl enable systemd-time-wait-sync` で、時計が合ってからサーバーが起動するようにしてください
@@ -228,19 +236,30 @@ gh attestation verify oci://ghcr.io/upamune/chibitempo:202609261014-164feea --ow
 
 同じマシンのジョブ同士や、ほかのプロセスとの資源の取り合いを抑える方法です。
 
-- **一括投入・backfill・長いジョブを分ける。** あるワークフローの run を大量に投入すると、同じキュー・同じ Worker の他のワークフローが
-  その後ろで待たされます。`defineWorkflow({ concurrency })`(`chibitempo-shell` ではジョブの `concurrency`)で同時実行数を抑えるか、
-  別のキュー・別の Worker に分けてください。
+- **一括投入・backfill・長いジョブを分ける。** サーバーは既定で、実行中の run が少ないワークフローから配ります(`--dispatch-order fair`)。
+  あるワークフローの run を大量に投入しても、他のワークフローの run がその後ろに並ぶことはありませんが、Worker の実行枠(`concurrency`)を
+  長い run が埋めると、他のワークフローは枠が空くまで待ちます。`defineWorkflow({ concurrency })`(`chibitempo-shell` ではジョブの `concurrency`)で
+  同時実行数を抑えるか、別のキュー・別の Worker に分けてください。SDK は、複数のワークフローを持つ Worker でどれにも `concurrency` が無いと
+  起動時に警告します。`chibitempo-shell` は、同じキューに複数のジョブがあると、`concurrency` の無いジョブを `--concurrency` − 1 までにします。
 - **すべてのワークフローとシェルジョブにタイムアウトを。** 止まったまま進まない run や終わらないコマンドは、heartbeat がリースを延長し続けるので
-  回収されず、ワーカーのスロットを占有し続けます。run の `timeout` とステップの `timeout` を付けてください。
+  回収されず、ワーカーのスロットを占有し続けます。run の `timeout` とステップの `timeout` を付けてください。`defineWorkflow({ timeout })` は、
+  CLI や Web UI から `timeout` なしで起動した run にも効きます(Worker がポーリングで送り、サーバーが run を渡すときに付けます)。
+  `chibitempo-shell` はタイムアウトの無いジョブを起動時に警告し、SDK はステップの外で `ctx` 以外の Promise を 60 秒以上待っているワークフローを警告します。
 - **重い同期処理はイベントループの外で。** 数秒以上 CPU を使う同期処理(zlib の `*Sync`、巨大な JSON、画像処理)は `worker_threads` か
-  子プロセスで動かし、重いワークフローは専用の `chibitempo-worker@` インスタンスに分けてください。heartbeat はワークフローと同じ
-  イベントループで送られるので、それを約 2/3·`leaseMs` 止めると、同じ Worker のすべての run がリースを失います。
-- **リトライの間隔。** `maxAttempts: Infinity` と 0 秒の間隔を組み合わせないでください。失敗し続ける run が毎秒何百回もリトライして
-  サーバーの CPU とディスクを使い続け、終わらないので保持期間でも消えません。
+  子プロセスで動かし、重いワークフローは専用の `chibitempo-worker@` インスタンスに分けてください。heartbeat は既定で専用のスレッドから
+  送るので、イベントループを止めてもリースは失いませんが(`maxEventLoopBlockMs`、既定 5 分まで)、止めている間は同じ Worker の
+  すべての run が止まります。止まった時間が `leaseMs` の 1/3 を超えると、Worker がワークフロー名を付けて警告をログに出します。
+- **リトライの間隔。** `maxAttempts: Infinity` と短い間隔を組み合わせないでください。失敗し続ける run がリトライし続けてサーバーの CPU と
+  ディスクを使い、終わらないので保持期間でも消えません。サーバーはリトライの間隔を最短 1 秒にし(`--min-retry-delay`)、SDK はこの組み合わせを
+  `CHIBITEMPO_RETRY_STORM` の警告で知らせます。
+- **大量に出力するコマンド。** `chibitempo-shell` がワーカーのログに流すコマンドの出力は、ステップごとに毎秒 100 行、ワーカー全体で毎秒 250 行までに
+  抑えます(超えた分は数だけを出します)。ログが要らないジョブは `"logOutput": false`(または `"stderr"`)にしてください。
+- **メモリ。** コマンドは `oom_score_adj` 500 で動くので、メモリが足りなくなるとワーカーやサーバーより先に止められます。サーバーは大きな
+  リクエストボディを合わせて `--max-inflight-body-bytes`(既定 32 MiB)までしか同時に受け付けず、残りは待たせます。
 - **ディスク。** DB はバックアップ先とは別のファイルシステムに置いてください。SD カードや HDD、バックアップと共有するディスクで、
   隣の IO のために commit が遅くなるときは `--synchronous normal` も選べます(fsync の待ちが減る代わりに、電源断で直近のコミットが
-  巻き戻ることがあります。プロセスのクラッシュでは失われません)。
+  巻き戻ることがあります。プロセスのクラッシュでは失われません)。隣のプロセスがディスクを埋めかけると、サーバーは新しい仕事を断り、
+  実行中の run を終わらせるための空きを残します([ディスクの空き容量](#ディスクの空き容量))。
 
 同梱の systemd ユニットは次の資源設定をしています。
 

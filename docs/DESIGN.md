@@ -752,10 +752,14 @@ job, so a call that fails leaves the count alone.
 Leases fence writes, not execution: a run has at most one valid lease, so
 only one attempt's results are recorded, but the server cannot stop code
 that is already running. When a worker's lease expires while it cannot react
-(it was frozen, or its event loop blocked, for about 2/3 of the lease or
-longer, or it was cut off from the server), or when it is killed while
+(it was frozen, or its event loop blocked — past `maxEventLoopBlockMs`
+with the SDK's heartbeat thread, for about 2/3 of the lease without it —
+or it was cut off from the server), or when it is killed while
 processes that a step started keep running (outside a service manager that
-kills them with it), that step body can still be running while the run's
+kills them with it: processes that left the process group of a
+`runShellCommand` command, whose guard stops the group, a command that
+ignores SIGTERM until its `killGracePeriod`, or a child process a step
+started directly), that step body can still be running while the run's
 next lease runs the same step. A live worker learns of the loss from its
 next heartbeat or lease-authenticated call and aborts the step (§3). Step
 bodies are therefore at-least-once and may briefly overlap; the user
@@ -1071,7 +1075,7 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
 | InvalidState     | 409  | `invalid_state`   |
 | StepConflict     | 409  | `step_conflict`   |
 | IdempotencyConflict, SignalIdempotencyConflict | 409 | `idempotency_conflict` |
-| (request body stalled, 30 s) | 408 | `request_timeout` |
+| (request body stalled 30 s, or incomplete after `--body-deadline`) | 408 | `request_timeout` |
 | PayloadTooLarge / (body too large) | 413 | `payload_too_large` |
 | Internal         | 500  | `internal`        |
 | Unavailable / (request body budget full, 10 s) | 503 | `unavailable` |
@@ -1539,9 +1543,9 @@ operations that can answer it.
       `--shutdown-grace`, `--lease`, `--worker-id`, `--log-level`,
       `--log-format` map onto the worker options; `--url`, `--token`,
       `--token-file` default to `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`,
-      `CHIBITEMPO_AUTH_TOKEN_FILE`. SIGINT / SIGTERM shut down like the
-      Worker (no new steps; runs are handed back once their commands have
-      exited), and so does SIGHUP; a third signal, or any signal after the
+      `CHIBITEMPO_AUTH_TOKEN_FILE`. SIGINT / SIGTERM / SIGHUP shut down
+      as in the Worker, which handles them (no new steps; runs are handed
+      back once their commands have exited); a third signal, or any signal after the
       workers have stopped, kills the commands still running (`SIGKILL`),
       so that none is left behind without a process to record its result.
       After the workers have stopped, the command waits for any command
