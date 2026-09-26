@@ -68,15 +68,26 @@ Dependabot が Action を更新してツールのバージョンが変わった�
 | `lint-docker` | [hadolint](https://github.com/hadolint/hadolint) | Dockerfile |
 | `lint-text` | [typos](https://github.com/crate-ci/typos)、[editorconfig-checker](https://github.com/editorconfig-checker/editorconfig-checker) | スペルミス(意図した綴りは `.typos.toml`)、`.editorconfig` の規則、`sdk/typescript/LICENSE` がルートの `LICENSE` と同じこと |
 | `lint-versions` | POSIX sh | Makefile、ワークフロー、Dockerfile、`rust-toolchain.toml` に書いたツールと Rust のバージョンが一致すること(`scripts/check-tool-versions.sh`) |
-| `licenses` | [cargo-about](https://github.com/EmbarkStudios/cargo-about) | リリースのバイナリに含まれる crate のライセンス表示を `target/THIRD_PARTY_LICENSES` に生成(下記) |
+| `licenses` | [cargo-about](https://github.com/EmbarkStudios/cargo-about) | リリースのバイナリのライセンス表示を `target/licenses/` に生成(下記。Debian か Ubuntu で実行する) |
 | `msrv` | rustup | `Cargo.toml` の `rust-version` のツールチェーンを入れて `cargo check` が通ること(古いコンパイラは警告の出方が違うので、CI と同じく警告はエラーにしない) |
 
 ## サードパーティのライセンス表示
 
-バイナリには多数の crate(MIT、Apache-2.0、ISC、BSD-3-Clause などのライセンス)が静的リンクされています。それらのライセンス表示は
+バイナリには多数の crate(MIT、Apache-2.0、ISC、BSD-3-Clause などのライセンス)と Rust の標準ライブラリが含まれ、リリースのバイナリと
+Docker イメージのバイナリには GNU C Library(glibc、LGPL-2.1-or-later)が静的リンクされています。それらのライセンス表示は
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) でビルド時に生成し(設定は `about.toml`、テンプレートは `about.hbs`、スクリプトは `scripts/third-party-licenses.sh`)、
 リリースのアーカイブには `THIRD_PARTY_LICENSES` として、Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として同梱しています。
-手元では `make licenses` で `target/THIRD_PARTY_LICENSES`(`--features tls` のリリース構成)に生成できます。依存の更新で古くなるため、生成物はリポジトリに含めません。
+最後の 2 つの節(Rust の標準ライブラリと glibc)には、ビルドした環境の Rust と glibc のバージョンを書き込みます。glibc の節には、ソースの入手先と、
+変更した glibc で再リンクする方法もあります。
+その隣に LGPL-2.1 の全文(`LGPL-2.1`)と glibc の著作権ファイル(`glibc-copyright`)をビルド環境(Debian / Ubuntu)からコピーします。
+手元では `make licenses` で `target/licenses/`(`--features tls` のリリース構成)に生成できます。依存の更新で古くなるため、生成物はリポジトリに含めません。
+
+スクリプトは、ライセンス表示が不完全になる次の場合に失敗します。
+
+- `about.toml` の clarification が crate のファイルと合わなくなった(crate の更新でライセンスファイルが変わった)
+- crate 自身の著作権表示が見つからず、ライセンスのテンプレート(`Copyright (c) <year> <copyright holders>`)になった。crate のライセンスファイルを読んで `about.toml` に clarification を足してください
+- ring のバージョンが変わった。ring のソースの ISC ヘッダーにある著作権者の一覧(`about.hbs`)を確かめ直して、一覧とバージョンを更新してください
+- glibc、LGPL-2.1 の全文、glibc の著作権ファイルが見つからない(Debian / Ubuntu 以外では `LGPL_2_1_FILE` と `GLIBC_COPYRIGHT_FILE` で指定できます)
 
 SDK の `src/gen/client/` と `src/gen/core/` は @hey-api/openapi-ts からコピーされるコード(© Hey API、MIT License)で、
 ライセンス全文は [sdk/typescript/THIRD_PARTY_NOTICES.md](../sdk/typescript/THIRD_PARTY_NOTICES.md) にあります。

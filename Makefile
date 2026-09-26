@@ -135,10 +135,10 @@ msrv: ## cargo check (all targets and features) with the oldest supported Rust (
 	rustup toolchain install $(MSRV) --profile minimal --no-self-update
 	RUSTUP_TOOLCHAIN=$(MSRV) $(CARGO) check --locked --all-targets --all-features
 
-licenses: ## License notices of the crates in the release binary (cargo-about) -> target/THIRD_PARTY_LICENSES
+licenses: ## License notices of the release binary (cargo-about; glibc's files from Debian/Ubuntu) -> target/licenses/
 	$(call tool,cargo-about,$(CARGO_ABOUT_VERSION),Install it with: cargo install --locked cargo-about@$(CARGO_ABOUT_VERSION) --features cli)
-	@mkdir -p target
-	scripts/third-party-licenses.sh target/THIRD_PARTY_LICENSES --features tls
+	@mkdir -p target/licenses
+	sh scripts/third-party-licenses.sh target/licenses/THIRD_PARTY_LICENSES --features tls
 
 # ---- OpenAPI document and TypeScript SDK ----
 

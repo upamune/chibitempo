@@ -137,7 +137,8 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](../deploy/docker/com
 読み取り専用のルートファイルシステム、全 capability の削除、`no-new-privileges`、メモリと PID の上限を設定済みです。
 エージェントに渡して立てる手順は [エージェント向けセットアップ (コピペ用)](agent-setup.md) にあります。
 
-イメージの中身は静的リンクされたバイナリ 1 つと、`/usr/share/doc/chibitempo/` のライセンス文書(`LICENSE` と、バイナリに含まれる crate のライセンス表示 `THIRD_PARTY_LICENSES`)だけです。
+イメージの中身は静的リンクされたバイナリ 1 つと、`/usr/share/doc/chibitempo/` のライセンス文書だけです: `LICENSE`、バイナリに含まれる crate・Rust の標準ライブラリ・
+静的リンクした GNU C Library(glibc)のライセンス表示 `THIRD_PARTY_LICENSES`、glibc のライセンス `LGPL-2.1` と著作権ファイル `glibc-copyright`。
 
 | | |
 |---|---|

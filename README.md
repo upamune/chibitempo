@@ -196,6 +196,8 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
 [@hey-api/openapi-ts](https://github.com/hey-api/openapi-ts) からコピーする HTTP クライアントのランタイムで、
 © Hey API(MIT License)です。ライセンス全文は [sdk/typescript/THIRD_PARTY_NOTICES.md](sdk/typescript/THIRD_PARTY_NOTICES.md) にあり、npm パッケージにも含まれます。
 
-バイナリに静的リンクされている crate(MIT、Apache-2.0、ISC、BSD-3-Clause など)のライセンス表示は
+バイナリに静的リンクされている crate(MIT、Apache-2.0、ISC、BSD-3-Clause など)と Rust の標準ライブラリのライセンス表示は
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) でビルド時に生成し、リリースのアーカイブには `THIRD_PARTY_LICENSES` として、
-Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として同梱しています(詳しくは [開発](docs/development.md#サードパーティのライセンス表示))。
+Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として同梱しています。リリースのバイナリと Docker イメージは
+GNU C Library(glibc、LGPL-2.1-or-later)を静的リンクしています。その表示(バージョン、ソースの入手先、再リンクの方法)も `THIRD_PARTY_LICENSES` にあり、
+LGPL の全文と glibc の著作権ファイルを `LGPL-2.1` と `glibc-copyright` として隣に同梱しています(詳しくは [開発](docs/development.md#サードパーティのライセンス表示))。
