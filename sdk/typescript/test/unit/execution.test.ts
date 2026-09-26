@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  type AnyWorkflow,
   ChildRunFailedError,
   defineWorkflow,
   NonRetryableError,
@@ -7,8 +8,10 @@ import {
   SignalTimeoutError,
   type StepContext,
   StepFailedError,
+  silentLogger,
 } from '../../src/index.js';
-import { createHarness, delay, type Harness } from '../support/harness.js';
+import { Execution } from '../../src/internal/execution.js';
+import { captureLogger, createHarness, delay, type Harness, type LogEntry } from '../support/harness.js';
 
 let h: Harness;
 
@@ -94,16 +97,50 @@ describe('basic execution', () => {
     const wf = defineWorkflow({
       name: 'step-context',
       async run(ctx) {
-        await ctx.step('a', ({ attempt, runId, stepKey, idempotencyKey, signal }) => {
+        await ctx.step('a', ({ attempt, runAttempt, runId, stepKey, idempotencyKey, signal }) => {
           expect(signal).toBeInstanceOf(AbortSignal);
-          seen.push({ attempt, runId, stepKey, idempotencyKey });
+          seen.push({ attempt, runAttempt, runId, stepKey, idempotencyKey });
         });
       },
     });
     h.startWorker([wf]);
     const handle = await h.client.start(wf);
     await handle.result();
-    expect(seen).toEqual([{ attempt: 1, runId: handle.id, stepKey: 'a', idempotencyKey: `${handle.id}:a` }]);
+    expect(seen).toEqual([
+      { attempt: 1, runAttempt: 1, runId: handle.id, stepKey: 'a', idempotencyKey: `${handle.id}:a` },
+    ]);
+  });
+
+  it('counts interrupted executions in runAttempt, but not in the step attempt', async () => {
+    const seen: Array<[number, number]> = [];
+    let first = true;
+    const wf = defineWorkflow({
+      name: 'interrupted',
+      async run(ctx) {
+        return ctx.step('a', async ({ attempt, runAttempt, signal }) => {
+          seen.push([attempt, runAttempt]);
+          if (first) {
+            first = false;
+            // This execution is cut short (like a crash): its lease is lost
+            // and nothing is reported for the attempt.
+            await new Promise((resolve) => signal.addEventListener('abort', resolve));
+            throw signal.reason;
+          }
+          return 'done';
+        });
+      },
+    });
+    h.startWorker([wf], { stepStopTimeoutMs: 1_000 });
+    const handle = await h.client.start(wf);
+    await h.server.until(() => seen.length === 1);
+    // The lease expires (as if the worker had frozen); the run is leased again.
+    const run = h.server.run(handle.id);
+    run.lease_id = 'expired-elsewhere';
+    await expect(handle.result()).resolves.toBe('done');
+    expect(seen).toEqual([
+      [1, 1],
+      [1, 2],
+    ]);
   });
 
   it('fails the run with the serialized error when the workflow throws', async () => {
@@ -932,5 +969,122 @@ describe('server interaction edge cases', () => {
     expect(h.server.callsOf('completeRun')).toHaveLength(0);
     expect(h.server.callsOf('failRun')).toHaveLength(0);
     expect(h.server.run(handle.id).status).toBe('running');
+  });
+});
+
+describe('retry storm warnings', () => {
+  it('warns at definition time about a workflow retry policy that retries forever without pause', () => {
+    const emitted = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+    try {
+      defineWorkflow({ name: 'storm', retry: { maxAttempts: Infinity, initialInterval: '200ms' }, run: () => 1 });
+      defineWorkflow({ name: 'patient', retry: { maxAttempts: Infinity, initialInterval: '1s' }, run: () => 1 });
+      defineWorkflow({ name: 'finite', retry: { maxAttempts: 5, initialInterval: 0 }, run: () => 1 });
+      expect(emitted).toHaveBeenCalledTimes(1);
+      expect(emitted).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /^workflow "storm": retry.maxAttempts is Infinity with an initialInterval of 200 ms: .*initialInterval of at least 1s/,
+        ),
+        { type: 'ChibitempoWarning', code: 'CHIBITEMPO_RETRY_STORM' },
+      );
+    } finally {
+      emitted.mockRestore();
+    }
+  });
+
+  it('warns once per step key about a step retry policy that retries forever without pause', async () => {
+    const wf = defineWorkflow({
+      name: 'step-storm',
+      async run(ctx) {
+        for (let i = 0; i < 3; i++) {
+          await ctx.step('poll', { retry: { maxAttempts: Infinity, initialInterval: '100ms' } }, () => i);
+        }
+        await ctx.step('calm', { retry: { maxAttempts: Infinity } }, () => 'calm');
+        return 'ok';
+      },
+    });
+    h.startWorker([wf]);
+    await expect((await h.client.start(wf)).result()).resolves.toBe('ok');
+    expect(h.logs.filter((l) => l.level === 'warn')).toEqual([
+      {
+        level: 'warn',
+        message: expect.stringMatching(
+          /^ctx.step\("poll"\): retry.maxAttempts is Infinity with an initialInterval of 100 ms/,
+        ),
+        fields: expect.objectContaining({ workflow: 'step-storm', step: 'poll' }),
+      },
+    ]);
+  });
+});
+
+describe('awaiting outside ctx', () => {
+  /** Leases a run of `workflow` from the fake and returns an execution of it (outside a worker). */
+  async function executionOf(workflow: AnyWorkflow, logs: LogEntry[], stallWarningMs: number): Promise<Execution> {
+    h.server.startRun(workflow.name);
+    const { tasks } = await h.client.transport.call((signal) =>
+      h.client.api.pollTasks({
+        body: { worker_id: 'direct', workflows: [{ name: workflow.name }], wait_ms: 0 },
+        signal,
+      }),
+    );
+    const task = tasks[0];
+    if (task === undefined) {
+      throw new Error('no task');
+    }
+    return new Execution({
+      transport: h.client.transport,
+      task,
+      workflow,
+      logger: captureLogger(logs),
+      userLogger: silentLogger,
+      stallWarningMs,
+    });
+  }
+
+  it('warns once when workflow code awaits something other than a ctx operation for a while', async () => {
+    let release = (): void => {};
+    const outside = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const wf = defineWorkflow({
+      name: 'awaits-outside',
+      async run(ctx) {
+        await ctx.step('a', () => 1);
+        // E.g. a fetch outside ctx.step: the run neither progresses nor suspends.
+        await outside;
+        return ctx.step('b', () => 'done');
+      },
+    });
+    const logs: LogEntry[] = [];
+    const execution = await executionOf(wf, logs, 200);
+    const done = execution.run();
+    await delay(600);
+    const warnings = (): LogEntry[] => logs.filter((l) => l.level === 'warn');
+    expect(warnings()).toEqual([
+      {
+        level: 'warn',
+        message: expect.stringMatching(
+          /^workflow code has been awaiting something other than a ctx operation for a while: the run keeps its lease and its worker slot/,
+        ),
+        fields: { waited_ms: 200 },
+      },
+    ]);
+    release();
+    await expect(done).resolves.toBe('completed');
+    expect(warnings()).toHaveLength(1);
+  });
+
+  it('does not warn while steps run or once the run is suspended', async () => {
+    const wf = defineWorkflow({
+      name: 'busy-but-fine',
+      async run(ctx) {
+        await ctx.step('slow', () => delay(500).then(() => 1));
+        await ctx.sleep('nap', '1h');
+      },
+    });
+    const logs: LogEntry[] = [];
+    const execution = await executionOf(wf, logs, 200);
+    await expect(execution.run()).resolves.toBe('suspended');
+    await delay(300);
+    expect(logs.filter((l) => l.level === 'warn')).toEqual([]);
   });
 });

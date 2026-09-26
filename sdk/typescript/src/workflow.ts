@@ -2,12 +2,29 @@ import { type Duration, toMillis } from './duration.js';
 import type { OverlapPolicy } from './gen/types.gen.js';
 import type { ChangesInJson, Jsonify } from './json.js';
 import type { Logger } from './logger.js';
-import { type RetryPolicy, resolveRetryPolicy } from './retry.js';
+import { type ResolvedRetryPolicy, type RetryPolicy, resolveRetryPolicy } from './retry.js';
 
 /** What a step function receives. */
 export interface StepContext {
-  /** 1-based attempt number of this execution of the step. */
+  /**
+   * 1-based attempt number of this execution of the step. Counts only the
+   * attempts whose outcome was reported to the server: an attempt cut short
+   * because the worker crashed or lost the run's lease is not recorded, so
+   * the step's next execution has the same `attempt` (and the retry policy's
+   * `maxAttempts` and back-off do not see it). See {@link runAttempt}.
+   */
   readonly attempt: number;
+  /**
+   * How many times the run has been leased to a worker (`ctx.attempt`; 1 on
+   * the first execution). It grows with every lease: after each suspension
+   * (sleep, signal wait, child run, retry back-off), and also after an
+   * execution cut short by a crash or a lost lease, which {@link attempt}
+   * does not count. Two executions of a step with the same `attempt` but
+   * different `runAttempt`s mean that the earlier one was interrupted (e.g.
+   * noticed in a record the step keeps under its `idempotencyKey`, to clean
+   * up after it or to give up after too many).
+   */
+  readonly runAttempt: number;
   /**
    * Aborted when the step times out, the run is cancelled, the lease is lost
    * or the worker shuts down. Pass it to `fetch`, child processes etc.
@@ -75,7 +92,12 @@ export interface WorkflowContext<In = unknown> {
   readonly runId: string;
   /** Workflow name. */
   readonly workflow: string;
-  /** How many times the run has been leased to a worker (1 on the first execution). */
+  /**
+   * How many times the run has been leased to a worker (1 on the first
+   * execution). Grows on every lease: after each suspension, and also after
+   * an execution cut short by a crash or a lost lease, which the steps' own
+   * `attempt` does not count (see {@link StepContext.runAttempt}).
+   */
   readonly attempt: number;
   /**
    * The run's input (JSON-decoded). Same as the `input` argument of `run`.
@@ -312,6 +334,7 @@ export function defineWorkflow<In = void, Out = unknown>(
     throw new TypeError(`${where}: run must be a function`);
   }
   check(where, () => resolveRetryPolicy(options.retry));
+  warnAboutRetryStorm(where, options.retry);
   checkDuration(where, 'timeout', options.timeout);
   const ids = new Set<string>();
   for (const schedule of options.schedules ?? []) {
@@ -340,6 +363,34 @@ export function defineWorkflow<In = void, Out = unknown>(
     schedules: Object.freeze([...(options.schedules ?? [])]),
     run: options.run as WorkflowDefinition<In, Awaited<Out>>['run'],
   });
+}
+
+/** Retry intervals below this are a retry storm when combined with endless attempts. */
+export const MIN_ENDLESS_RETRY_INTERVAL_MS = 1_000;
+
+/**
+ * The problem with a retry policy that retries forever almost without
+ * pausing (`maxAttempts: Infinity` with an `initialInterval` under 1 s), or
+ * `undefined` if there is none. Such a step that keeps failing retries
+ * several times a second for as long as the run exists, and a few of them
+ * keep the server's single writer and the disk busy for everyone.
+ */
+export function retryStormProblem(policy: ResolvedRetryPolicy): string | undefined {
+  if (policy.maxAttempts !== Number.POSITIVE_INFINITY || policy.initialIntervalMs >= MIN_ENDLESS_RETRY_INTERVAL_MS) {
+    return undefined;
+  }
+  return `retry.maxAttempts is Infinity with an initialInterval of ${policy.initialIntervalMs} ms: a step that keeps failing retries without pause for as long as the run exists, which loads the server for every other workflow; use an initialInterval of at least 1s (or a finite maxAttempts)`;
+}
+
+/** Emits a process warning for a workflow retry policy that {@link retryStormProblem} objects to. */
+function warnAboutRetryStorm(where: string, retry: RetryPolicy | undefined): void {
+  const problem = retryStormProblem(resolveRetryPolicy(retry));
+  if (problem !== undefined) {
+    globalThis.process?.emitWarning?.(`${where}: ${problem}`, {
+      type: 'ChibitempoWarning',
+      code: 'CHIBITEMPO_RETRY_STORM',
+    });
+  }
 }
 
 /** Runs `validate`, prefixing the message of an error it throws with `where`. */

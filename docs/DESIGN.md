@@ -327,6 +327,22 @@ run is released (`releaseRun`) instead of suspended, so the next worker
 starts that step at once. Sleeps, signal waits and child runs still suspend
 the run as usual.
 
+A step is not started on a lease that may have expired. Each execution
+keeps the lease expiry the server last confirmed (the task's
+`lease_expires_at`, then every heartbeat answer); once that has passed, or
+is less than `min(1 s, lease / 10)` away (room for the clock of a worker on
+another machine), the execution confirms the lease with a `heartbeat` for
+its run before the step starts. If the server no longer accepts it (the
+process was frozen, or its event loop blocked, past the lease, and the run
+may be executing elsewhere by now), the execution is aborted instead. The
+same holds for a task that arrives with such a lease (see §6, `Worker`).
+
+Workflow code that awaits something other than a `ctx` operation (no
+operation in flight, no branch blocked, no result waiting to be handed
+over) neither progresses nor suspends: the run keeps its lease and its slot
+until its timeout. The SDK warns once per execution when that has lasted
+60 s ("awaiting outside ctx"); it does not abort the run.
+
 A step whose output the server rejects with `413 payload_too_large` (the
 request exceeds `--max-body-bytes`, or the output would grow the run's history
 beyond `--max-history-bytes`, see `complete_step`) is failed at once, without
@@ -1171,7 +1187,7 @@ operations that can answer it.
     The built-in `fetch` (undici) costs several times the CPU
     and short-lived memory per request, which dominated a worker's cost.
     Other runtimes use `globalThis.fetch`.
-  * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
+  * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout?, retryUnavailableFor? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
     `client.getHandle(runId)`, `client.runs.{get,summary,list,iterate,cancel,retry,signal,wait,steps,events,delete}`
     (`summary`: the run without payloads; `steps(runId, { afterSeq?,
@@ -1224,7 +1240,13 @@ operations that can answer it.
     positive integer, `run` a function, the retry policy and durations, and
     each schedule's id (`[A-Za-z0-9._:-]{1,128}`, unique within the
     workflow), non-empty cron, `timeout` and `catchupWindow`
-    (`RangeError` / `TypeError`).
+    (`RangeError` / `TypeError`). A retry policy with `maxAttempts:
+    Infinity` and an `initialInterval` under 1 s (a step that keeps failing
+    then retries several times a second for as long as the run exists,
+    loading the server's single writer and the disk for everyone) emits a
+    process warning (`ChibitempoWarning`, code `CHIBITEMPO_RETRY_STORM`); a
+    step's own `retry` option doing so is logged once per workflow and step
+    key.
   * Results are typed as their JSON form: `ctx.step` returns
     `Promise<Jsonify<T>>` for a function returning `T`, and `ctx.invoke` /
     `RunHandle.result()` return `Jsonify<Out>` of the workflow's output
@@ -1240,7 +1262,7 @@ operations that can answer it.
     A run without input stores `null` (as does an explicit `null` input);
     the executor hands `undefined` to `run` and `ctx.input` for it, matching
     an optional input (`input?: T`).
-  * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, stepStopTimeoutMs?, workerId?, logger?, handleSignals?, pruneSchedules? })`
+  * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, stepStopTimeoutMs?, workerId?, logger?, handleSignals?, pruneSchedules?, heartbeatThread?, maxEventLoopBlockMs? })`
     with `run()` / `shutdown()`: one poll loop requesting `min(free slots)` tasks
     and per-workflow `max_tasks` for workflow-level concurrency. A poll in
     flight is never aborted to change its request (the server may already
@@ -1250,16 +1272,24 @@ operations that can answer it.
     loop every `leaseMs / 3` for all active leases (`leaseMs`, default 30 s,
     is always sent as `lease_ms`, so the server's `--lease-timeout` default
     does not apply to SDK workers); graceful shutdown on
-    SIGINT/SIGTERM (stop polling and starting new steps (§3), wait up to
+    SIGINT/SIGTERM/SIGHUP (closing the terminal or tmux session sends
+    SIGHUP; stop polling and starting new steps (§3), wait up to
     `shutdownGraceMs` for runs, then abort their `AbortSignal`s and
     `releaseRun` whatever is left once its step functions have returned
     (bounded by `stepStopTimeoutMs`, §3; the leases are heartbeated
     meanwhile); a second signal skips the rest of the grace period; finally,
     with the polls aborted, `deregisterWorker` with a 2 s timeout, best
     effort, logging released runs at info); upserts declared schedules on
-    start. A worker polling a queue other than `default` warns at start
+    start (while the server answers `507 insufficient_storage`, its disk
+    being nearly full, the worker warns, polls meanwhile and keeps upserting
+    them in the background; a schedule the server then rejects stops the
+    worker, and `run()` rejects with the error). A worker polling a queue
+    other than `default` warns at start
     about each of its workflows that declares no queue (`client.start` /
-    `ctx.invoke` would put their runs on `default`). `workerId` must be
+    `ctx.invoke` would put their runs on `default`), and a worker with two or
+    more workflows none of which sets `concurrency` warns once: runs are
+    claimed in the order they became ready across workflows, so a backlog of
+    one delays all others. `workerId` must be
     unique per `Worker` instance, also between
     two Workers of one process (the default `<hostname>:<pid>:<random>` is):
     deregistration releases every run leased to the id. `run()` rejects
@@ -1269,10 +1299,63 @@ operations that can answer it.
     queue but is not declared in code (so removed or renamed schedules stop
     firing; off by default, since it also deletes schedules created with
     `client.schedules.upsert()` for those workflows).
+    * Heartbeats: a heartbeat request gets at most the time left until the
+      leases expire (at least 1 s or one interval), and a failed one is
+      retried after a back-off (100 ms doubling to 10 s, at least the
+      server's `Retry-After`, capped at 60 s), at most one interval later.
+      By default (`heartbeatThread: true`) they are sent from a
+      `node:worker_threads` thread (`src/internal/heartbeat-thread.ts`;
+      `dist/internal/heartbeat-thread.js` when built, the `.ts` file through
+      Node's type stripping when the SDK runs from its sources) with a
+      `node:http(s)` connection of its own (the client's URL, token and
+      headers), so that a step blocking the event loop (synchronous CPU
+      work, a huge `JSON.parse`) does not cost the leases of every run of the
+      worker. The main thread posts `add` / `remove` (run id, lease id) as
+      executions start and stop holding their leases; the thread posts
+      `extended` (the new expiry per lease), `lost` (the run status; the main
+      thread aborts the execution once its event loop runs) and `log`. The
+      main thread writes `process.hrtime.bigint()` into a `SharedArrayBuffer`
+      every second; while that value is older than `maxEventLoopBlockMs`
+      (default 5 min), the thread sends no heartbeats and logs an error, so
+      that the runs of a stuck process go to other workers after all (it
+      logs a warning and resumes once the event loop runs again; leases that
+      expired meanwhile are lost). Up to that bound, a step blocking the
+      event loop keeps its lease, and so does every other run of the worker.
+      The thread is terminated when the worker stops; it costs about 15 MB
+      of RSS per `Worker` (a Node.js isolate of its own). Without it —
+      `heartbeatThread: false`, a client with its own `fetch`, other
+      runtimes than Node.js, or when the thread cannot be started or dies
+      (logged; the event loop then takes over at once) — the heartbeat loop
+      runs on the event loop, and a step must not block it for longer than
+      about two thirds of the lease. The worker watches the event loop's
+      delay (`perf_hooks.monitorEventLoopDelay`, checked every second) and
+      warns, at most once a minute (debug in between), when it was blocked
+      for longer than `leaseMs / 3`, naming the workflows whose runs were
+      executing.
+    * Late tasks: a task whose `lease_expires_at` has passed, or is less
+      than `min(1 s, leaseMs / 10)` away, when the poll response is
+      processed (it waited in the socket while the process was frozen or
+      its event loop blocked) is started only once one `heartbeat` for such
+      tasks (5 s timeout) confirms that the server still leases it to this
+      worker (lease ids fence off anyone else); the others are dropped with
+      a warning. Executions confirm their lease the same way before a step
+      (§3).
+    * Workflow timeouts: each workflow with a `timeout` carries it in the
+      poll as `default_timeout_ms`, so that the server gives runs started
+      without a timeout (CLI, dashboard, raw API) the definition's deadline
+      when it leases them. A server that predates the field rejects it (400
+      naming it): the poll is sent again without it, and the field is left
+      out from then on (logged at info).
   * `WorkflowContext`: `runId`, `workflow`, `attempt`, `input`, `signal`
     (AbortSignal fired on cancellation / lost lease / shutdown), `log`
     (silent while replaying), `isReplaying`,
-    `step(key, fn)` / `step(key, opts, fn)` (fn receives `{attempt, signal, runId, stepKey, idempotencyKey}`;
+    `step(key, fn)` / `step(key, opts, fn)` (fn receives `{attempt, runAttempt, signal, runId, stepKey, idempotencyKey}`;
+    `attempt` counts only the attempts whose outcome was reported to the
+    server, so an attempt cut short by a crash or a lost lease does not
+    count (nor does the retry policy see it); `runAttempt` is the run's
+    `attempt`, which grows with every lease: after each suspension and
+    also after such an interruption, so two executions of a step with the
+    same `attempt` and different `runAttempt`s reveal an interrupted one;
     `opts`: `{ retry?, timeout? }`),
     `sleep(key, duration)`, `sleepUntil(key, date)`,
     `waitForSignal<T>(name, { key?, timeout? })` (key defaults to
@@ -1404,7 +1487,9 @@ operations that can answer it.
     `retrying`, the run is suspended and resumed at `wake_at`).
   * Durations accept milliseconds or strings like `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`, `"1h30m"`.
   * Errors (all extend `ChibitempoError`, `name` = class name): `ApiError`
-    (status, code, problem; error statuses only), `ConnectionError` (no
+    (status, code, problem, `retryAfterMs` from `Retry-After`; error
+    statuses only; codes newer than the SDK, e.g. `insufficient_storage`
+    for 507, arrive as they are), `ConnectionError` (no
     complete response, including a success response whose body was cut off),
     `StepFailedError`, `ChildRunFailedError`, `StepTimeoutError` (an attempt
     exceeded the step's `timeout`; retried), `StepOutputTooLargeError` (§3;
@@ -1420,9 +1505,16 @@ operations that can answer it.
     and by the executor (every lease-authenticated call of a run: recording
     steps, sleeps, signal waits, child starts, suspend, complete / fail run;
     and its `list_steps` reads of steps resolved during the lease),
-    and by `RunHandle.result()`. All other `Client` methods (`start`,
+    and by `RunHandle.result()`; each wait lasts at least as long as the
+    server's `Retry-After` (capped at 60 s). All other `Client` methods (`start`,
     `runs.*`, `schedules.*`, `workers`, `stats`) make one request and throw
-    `ConnectionError` / `ApiError`; callers retry `start` only with an
+    `ConnectionError` / `ApiError`, except that those safe to repeat —
+    reads, `runs.cancel` / `delete`, the schedule operations other than
+    `trigger`, and `start` / `runs.signal` with an `idempotencyKey` — are
+    sent again while the server answers that it did not process them (503
+    `unavailable`, 507 `insufficient_storage`), after the back-off or its
+    `Retry-After`, whichever is longer, for up to `retryUnavailableFor`
+    (default 30 s, `0` disables it); callers retry `start` only with an
     `idempotencyKey`. Non-transient answers to the executor's calls: `409
     lease_lost` / 404 abort the execution silently; `409 step_conflict` fails
     the run with `NonDeterminismError`; `409 invalid_state` abandons the

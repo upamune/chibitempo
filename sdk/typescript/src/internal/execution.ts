@@ -13,7 +13,7 @@ import {
   serializeError,
   WorkerShutdownError,
 } from '../errors.js';
-import type { ErrorInfo, Step, StepKind, Task } from '../gen/types.gen.js';
+import type { ErrorInfo, LeaseStatus, Step, StepKind, Task } from '../gen/types.gen.js';
 import { toJsonValue } from '../json.js';
 import { type Logger, withFields } from '../logger.js';
 import { type ResolvedRetryPolicy, resolveRetryPolicy, retryDelayMs } from '../retry.js';
@@ -25,7 +25,7 @@ import type {
   WaitForSignalOptions,
   WorkflowContext,
 } from '../workflow.js';
-import { hasControlChars, validateName } from '../workflow.js';
+import { hasControlChars, retryStormProblem, validateName } from '../workflow.js';
 import { never, nextMacrotask, setLongTimeout } from './async.js';
 import { type CallData, type CallResult, retryTransient, type Transport } from './transport.js';
 
@@ -57,10 +57,36 @@ export interface ExecutionOptions {
    * {@link DEFAULT_STEP_STOP_TIMEOUT_MS}.
    */
   readonly stepStopTimeoutMs?: number;
+  /**
+   * The worker's id. With it, a step does not start while the lease may have
+   * expired (see {@link Execution.leaseExtended}): the lease is confirmed
+   * with a `heartbeat` first. Without it (tests), no such check is made.
+   */
+  readonly workerId?: string;
+  /** Called once when the execution stops holding the run's lease (see {@link Execution.holdsLease}). */
+  readonly onLeaseEnd?: () => void;
+  /**
+   * Warn once when workflow code has waited this long for something that is
+   * not a context operation. Default {@link DEFAULT_STALL_WARNING_MS}.
+   */
+  readonly stallWarningMs?: number;
 }
 
 /** Default of {@link ExecutionOptions.stepStopTimeoutMs}. */
 export const DEFAULT_STEP_STOP_TIMEOUT_MS = 15_000;
+/** Default of {@link ExecutionOptions.stallWarningMs}. */
+export const DEFAULT_STALL_WARNING_MS = 60_000;
+
+/**
+ * How long before a lease's (last known) expiry a worker no longer relies on
+ * it: a task is not started, and a step not begun, without confirming the
+ * lease first. Leaves room for clocks that are slightly apart (a worker on
+ * another machine); a clock further behind is caught by the server, whose
+ * lease checks refuse the step's result.
+ */
+export function leaseMarginMs(leaseMs: number): number {
+  return Number.isFinite(leaseMs) ? Math.max(0, Math.min(1_000, Math.floor(leaseMs / 10))) : 0;
+}
 
 /**
  * How long the step functions of a workflow may take to return once their
@@ -71,6 +97,11 @@ export const DEFAULT_STEP_STOP_TIMEOUT_MS = 15_000;
  * the run back.
  */
 const stepStopTimeouts = new WeakMap<AnyWorkflow, number>();
+
+/** Step keys per workflow whose retry policy was warned about (see `warnAboutRetryStorm`). */
+const retryStormWarnings = new WeakMap<AnyWorkflow, Set<string>>();
+/** At most this many step keys per workflow are warned about. */
+const MAX_RETRY_STORM_WARNINGS = 20;
 
 /** Declares how long the step functions of `workflow` take to stop (see {@link stepStopTimeouts}). */
 export function setStepStopTimeout(workflow: AnyWorkflow, ms: number): void {
@@ -220,6 +251,20 @@ export class Execution {
   private readonly random: () => number;
   private readonly serverTimeMs: number;
   private readonly stepStopTimeoutMs: number;
+  private readonly workerId: string | undefined;
+  private onLeaseEnd: (() => void) | undefined;
+  /** The lease's expiry as last confirmed by the server (its clock, epoch ms). */
+  private leaseExpiresAt: number;
+  /** See {@link leaseMarginMs}. */
+  private readonly leaseMarginMs: number;
+  /** A `heartbeat` confirming the lease before a step starts, while one is in flight. */
+  private leaseCheck: Promise<void> | undefined;
+  private readonly stallWarningMs: number;
+  /** Armed while workflow code awaits something other than a context operation. */
+  private stallTimer: ReturnType<typeof setTimeout> | undefined;
+  /** {@link progress} when {@link stallTimer} was armed. */
+  private stallProgress = 0;
+  private stallWarned = false;
 
   /** Recorded steps by key (updated with every server response). */
   private readonly steps = new Map<string, Step>();
@@ -315,6 +360,11 @@ export class Execution {
     this.random = options.random ?? Math.random;
     this.stepStopTimeoutMs = options.stepStopTimeoutMs ?? DEFAULT_STEP_STOP_TIMEOUT_MS;
     this.serverTimeMs = Date.parse(options.task.server_time);
+    this.workerId = options.workerId;
+    this.onLeaseEnd = options.onLeaseEnd;
+    this.leaseExpiresAt = Date.parse(options.task.lease_expires_at);
+    this.leaseMarginMs = leaseMarginMs(this.leaseExpiresAt - this.serverTimeMs);
+    this.stallWarningMs = options.stallWarningMs ?? DEFAULT_STALL_WARNING_MS;
     for (const step of options.task.steps) {
       this.steps.set(step.key, step);
       this.noteSeq(step);
@@ -353,6 +403,21 @@ export class Execution {
   }
 
   /**
+   * Records that the server extended the lease until `expiresAt` (its
+   * clock, epoch ms; from a `heartbeat` answer). Before a step starts, a
+   * lease whose last known expiry has passed (or nearly: see
+   * {@link leaseMarginMs}) is confirmed with a `heartbeat` of its own, so
+   * that an execution that was frozen, or whose event loop was blocked,
+   * past its lease does not start a step that another worker may be
+   * executing by now.
+   */
+  leaseExtended(expiresAt: number): void {
+    if (expiresAt > this.leaseExpiresAt || Number.isNaN(this.leaseExpiresAt)) {
+      this.leaseExpiresAt = expiresAt;
+    }
+  }
+
+  /**
    * Starts the workflow function. Resolves once the run has been completed,
    * failed or suspended, or the execution was aborted and its step functions
    * have returned (see {@link abort}). Never rejects.
@@ -373,6 +438,8 @@ export class Execution {
       (output) => this.onSettled({ ok: true, value: output }),
       (error: unknown) => this.onSettled({ ok: false, error }),
     );
+    // The workflow may already await something that is not a ctx operation.
+    this.updateStallTimer();
     return this.done;
   }
 
@@ -434,15 +501,27 @@ export class Execution {
     this.deliveries.clear();
     this.externalWaits.clear();
     this.flushActivityWaiters();
+    this.updateStallTimer();
+    if (!this.releasing) {
+      this.leaseEnded();
+    }
     void (async () => {
       try {
         await this.stepFunctionsReturned();
         await release?.();
       } finally {
         this.releasing = false;
+        this.leaseEnded();
         this.resolveDone('aborted');
       }
     })();
+  }
+
+  /** Calls `onLeaseEnd` (once) now that {@link holdsLease} is false. */
+  private leaseEnded(): void {
+    const onLeaseEnd = this.onLeaseEnd;
+    this.onLeaseEnd = undefined;
+    onLeaseEnd?.();
   }
 
   /**
@@ -530,6 +609,9 @@ export class Execution {
         throw new TypeError(`ctx.step("${key}"): expected a function`);
       }
       const policy = resolveRetryPolicy(this.workflow.retry, options.retry);
+      if (options.retry !== undefined) {
+        this.warnAboutRetryStorm(key, policy);
+      }
       const timeoutMs = options.timeout === undefined ? undefined : toMillis(options.timeout);
       const recorded = this.lookup(stepKey);
       let attempt = 1;
@@ -550,8 +632,90 @@ export class Execution {
         this.heldSteps++;
         return BLOCKED;
       }
+      if (this.leaseNeedsConfirmation()) {
+        await this.confirmLease();
+        if (this.state === 'done') {
+          throw new Stopped();
+        }
+        if (this.draining) {
+          this.heldSteps++;
+          return BLOCKED;
+        }
+      }
       return this.executeStep(stepKey, attempt, policy, timeoutMs, fn);
     });
+  }
+
+  /** `true` if the lease may have expired by now (see {@link leaseExtended}). */
+  private leaseNeedsConfirmation(): boolean {
+    return this.workerId !== undefined && Date.now() >= this.leaseExpiresAt - this.leaseMarginMs;
+  }
+
+  /**
+   * Confirms (and extends) the lease with a `heartbeat` for this run; steps
+   * starting meanwhile share it. If the server no longer accepts the lease,
+   * aborts the execution and throws {@link Stopped}.
+   */
+  private confirmLease(): Promise<void> {
+    this.leaseCheck ??= this.heartbeatLease().finally(() => {
+      this.leaseCheck = undefined;
+    });
+    return this.leaseCheck;
+  }
+
+  private async heartbeatLease(): Promise<void> {
+    const workerId = this.workerId as string;
+    const signal = this.lifeController.signal;
+    let lease: LeaseStatus | undefined;
+    try {
+      const response = await retryTransient(
+        () =>
+          this.transport.call(
+            (s) =>
+              this.transport.api.heartbeat({
+                body: { worker_id: workerId, leases: [{ run_id: this.runId, lease_id: this.leaseId }] },
+                signal: s,
+              }),
+            { signal },
+          ),
+        { signal, logger: this.log, what: 'confirming the lease' },
+      );
+      lease = response.leases.find((l) => l.run_id === this.runId);
+    } catch (err) {
+      if (signal.aborted) {
+        throw new Stopped();
+      }
+      throw err;
+    }
+    if (lease?.ok !== true) {
+      this.log.info('lease lost before a step could start; stopping execution', {
+        run_status: lease?.run_status ?? null,
+      });
+      this.abort(new LeaseLostError(this.runId, `the run is ${lease?.run_status ?? 'gone'}`, lease?.run_status));
+      throw new Stopped();
+    }
+    this.log.debug('lease confirmed before starting a step', { lease_expires_at: lease.lease_expires_at });
+    if (lease.lease_expires_at !== null) {
+      this.leaseExtended(Date.parse(lease.lease_expires_at));
+    }
+  }
+
+  /** Logs (once per workflow and step key) a step retry policy that {@link retryStormProblem} objects to. */
+  private warnAboutRetryStorm(key: string, policy: ResolvedRetryPolicy): void {
+    const problem = retryStormProblem(policy);
+    if (problem === undefined) {
+      return;
+    }
+    let keys = retryStormWarnings.get(this.workflow);
+    if (keys === undefined) {
+      keys = new Set();
+      retryStormWarnings.set(this.workflow, keys);
+    }
+    // (Bounded: step keys may be made up at run time, e.g. one per item.)
+    if (!keys.has(key) && keys.size < MAX_RETRY_STORM_WARNINGS) {
+      keys.add(key);
+      this.log.warn(`ctx.step("${key}"): ${problem}`, { step: key });
+    }
   }
 
   private sleep(key: string, target: { duration: Duration } | { until: Date | string | number }): Promise<void> {
@@ -829,6 +993,7 @@ export class Execution {
     }
     const stepContext: StepContext = {
       attempt,
+      runAttempt: this.task.run.attempt,
       signal: controller.signal,
       runId: this.runId,
       stepKey,
@@ -996,6 +1161,7 @@ export class Execution {
   private async track<T>(fn: () => Promise<T>): Promise<T> {
     this.activity++;
     this.progress++;
+    this.updateStallTimer();
     try {
       return await fn();
     } finally {
@@ -1280,6 +1446,8 @@ export class Execution {
   }
 
   private scheduleIdleCheck(): void {
+    // Called on every change of `activity`, `blocked` and the deliveries.
+    this.updateStallTimer();
     if (this.idleCheckScheduled || !this.isIdle()) {
       return;
     }
@@ -1445,7 +1613,54 @@ export class Execution {
     this.deliveries.clear();
     this.externalWaits.clear();
     this.flushActivityWaiters();
+    this.updateStallTimer();
+    this.leaseEnded();
     this.resolveDone(outcome);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Diagnostics
+  // ---------------------------------------------------------------------------
+
+  /**
+   * `true` while workflow code awaits something that is not a context
+   * operation: nothing is in flight, no branch is blocked, no result is
+   * waiting to be handed over, and the workflow has not returned. Such a run
+   * is neither suspended nor finished; it keeps its lease and its slot.
+   */
+  private isStalled(): boolean {
+    return this.state === 'running' && this.activity === 0 && this.blocked === 0 && this.deliveries.size === 0;
+  }
+
+  /**
+   * (Re-)arms or clears the timer that warns (once) about workflow code that
+   * has been awaiting something other than a context operation for
+   * `stallWarningMs`; any progress in between starts the wait over.
+   */
+  private updateStallTimer(): void {
+    const stalled = !this.stallWarned && this.isStalled();
+    if (stalled && this.stallTimer !== undefined && this.stallProgress === this.progress) {
+      return;
+    }
+    clearTimeout(this.stallTimer);
+    this.stallTimer = undefined;
+    if (!stalled) {
+      return;
+    }
+    this.stallProgress = this.progress;
+    this.stallTimer = setTimeout(() => {
+      this.stallTimer = undefined;
+      if (!this.isStalled() || this.stallProgress !== this.progress) {
+        this.updateStallTimer();
+        return;
+      }
+      this.stallWarned = true;
+      this.log.warn(
+        'workflow code has been awaiting something other than a ctx operation for a while: the run keeps its lease and its worker slot but makes no progress, and it is not suspended; do I/O inside ctx.step, wait with ctx.sleep / ctx.waitForSignal, and give the workflow a timeout',
+        { waited_ms: this.stallWarningMs },
+      );
+    }, this.stallWarningMs);
+    this.stallTimer.unref?.();
   }
 }
 

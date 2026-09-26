@@ -2,7 +2,7 @@ import { ApiError } from '../errors.js';
 import type { Run } from '../gen/types.gen.js';
 import { backoffMs, TRANSIENT_BACKOFF } from '../retry.js';
 import { hasControlChars } from '../workflow.js';
-import { isTransient, type Transport } from './transport.js';
+import { isTransient, type Transport, transientRetryDelayMs } from './transport.js';
 
 /** Most run ids the server accepts in one `waitRuns` request. */
 export const MAX_IDS_PER_REQUEST = 1_000;
@@ -338,7 +338,7 @@ export class RunWaiter {
     }
     if (isTransient(err)) {
       this.failures++;
-      this.backOff(backoffMs(TRANSIENT_BACKOFF, this.failures));
+      this.backOff(transientRetryDelayMs(err, this.failures));
       this.send();
       return;
     }

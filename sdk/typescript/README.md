@@ -8,7 +8,7 @@
 - ランタイム依存ゼロ(`fetch` と Node.js 標準ライブラリのみ)。ESM + 型定義付き。Node.js 22 以上
 - `defineWorkflow` から入力・出力の型が推論され、`client.start()` / `ctx.invoke()` まで型が通る
 - ステップの自動リトライ(指数バックオフ + ジッター、durable)、durable sleep、シグナル、子ワークフロー、cron スケジュール
-- ワーカーの同時実行数制限(全体 / ワークフロー単位)、リース heartbeat、SIGINT / SIGTERM での graceful shutdown
+- ワーカーの同時実行数制限(全体 / ワークフロー単位)、専用スレッドからのリース heartbeat、SIGINT / SIGTERM / SIGHUP での graceful shutdown
 - 低レベル HTTP クライアントは OpenAPI から自動生成(`src/gen/`)
 - **シェルジョブ**: `chibitempo-shell` コマンドで、シェルスクリプトのジョブを JSON の定義だけで durable に(TypeScript 不要)
 
@@ -82,7 +82,7 @@ import { Client, Worker } from 'chibitempo';
 import { sendReport } from './workflows.js';
 
 const worker = new Worker({ client: new Client(), workflows: [sendReport], concurrency: 4 });
-await worker.run(); // SIGINT / SIGTERM で graceful shutdown して resolve する
+await worker.run(); // SIGINT / SIGTERM / SIGHUP で graceful shutdown して resolve する
 ```
 
 ```ts
@@ -185,7 +185,7 @@ await Promise.all(ids.map(async (id) => {
 |---|---|
 | `ctx.runId` | run の ID |
 | `ctx.workflow` | ワークフロー名 |
-| `ctx.attempt` | この run がワーカーにリースされた回数(初回は 1) |
+| `ctx.attempt` | この run がワーカーにリースされた回数(初回は 1)。suspend からの再開のたびに増え、クラッシュやリース喪失で中断した実行も数える |
 | `ctx.input` | 入力(`run` の第 2 引数と同じ。入力なしで起動された run では `undefined`) |
 | `ctx.signal` | `AbortSignal`。キャンセル、リース喪失(タイムアウト等)、ワーカー停止で abort される |
 | `ctx.log` | run に紐づいたロガー。リプレイ中は出力されない(同じログが重複しない) |
@@ -199,7 +199,7 @@ await Promise.all(ids.map(async (id) => {
 ステップ関数は `StepContext` を受け取ります。
 
 ```ts
-await ctx.step('upload', { timeout: '2m' }, async ({ attempt, signal, runId, stepKey, idempotencyKey }) => {
+await ctx.step('upload', { timeout: '2m' }, async ({ attempt, runAttempt, signal, runId, stepKey, idempotencyKey }) => {
   // signal: ステップのタイムアウト、キャンセル、リース喪失、ワーカー停止で abort される
   await fetch(url, { method: 'PUT', body, signal, headers: { 'Idempotency-Key': idempotencyKey } });
 });
@@ -207,6 +207,29 @@ await ctx.step('upload', { timeout: '2m' }, async ({ attempt, signal, runId, ste
 
 `timeout` を超えたステップは `signal` が abort され、その試行は `StepTimeoutError` で失敗します(リトライ対象)。
 `signal` を無視する関数はバックグラウンドで走り続けるので、長い処理には必ず `signal` を渡してください。
+
+`attempt` は**結果をサーバーに報告できた試行だけ**を数えます。ワーカーのクラッシュやリースの喪失で中断した試行は
+記録されないので、次の実行でも同じ `attempt` になり、リトライポリシーの `maxAttempts` とバックオフにも数えられません。
+`runAttempt` は run がリースされた回数(`ctx.attempt` と同じ)で、リースのたびに増えます。sleep やシグナル待ち、
+リトライの待ちから再開したときにも、中断された実行の後にも増えます。同じステップの `attempt` が同じなのに `runAttempt` が
+違う実行が 2 回あったら、前の実行は中断されています。たとえばステップが `idempotencyKey` ごとに開始を記録しておけば、
+中断された実行の後片付けをしたり、中断が多すぎたら諦めたりできます。
+
+```ts
+await ctx.step('import', async ({ attempt, runAttempt, idempotencyKey }) => {
+  const earlier = await startedExecutions(idempotencyKey); // 例: 自前のテーブルに記録した開始
+  if (earlier.some((e) => e.attempt === attempt && e.runAttempt < runAttempt)) {
+    await cleanUpPartialImport(idempotencyKey); // 同じ試行が前に中断されている
+  }
+  await recordStart(idempotencyKey, { attempt, runAttempt });
+  // ...
+});
+```
+
+ワークフローのコードが `ctx` の操作以外(`ctx.step` の外の `fetch` や、解決しない Promise)を待っていると、
+run は進みも suspend もせず、リースとワーカーのスロットを持ったままになります(止まるのは run の `timeout` のときだけ)。
+その状態が 60 秒続くと、実行ごとに 1 回だけ警告をログに出します(run は中断しません)。I/O は `ctx.step` の中で行い、
+待つときは `ctx.sleep` / `ctx.waitForSignal` を使ってください。
 
 ## リトライ
 
@@ -231,6 +254,10 @@ await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['Valid
 });
 ```
 
+- `maxAttempts: Infinity` と 1 秒未満の `initialInterval` の組み合わせは避けてください。失敗し続けるステップが
+  run の続く限り毎秒何度もリトライし、サーバーの書き込みとディスクを他のワークフローと奪い合います。`defineWorkflow` の
+  `retry` がそうなっていれば定義時にプロセス警告(`ChibitempoWarning`、コード `CHIBITEMPO_RETRY_STORM`)を出し、
+  `ctx.step` の `retry` オプションなら、ワークフローとステップキーごとに 1 回だけ警告をログに出します。
 - `NonRetryableError` を投げるか、`error.name` が `nonRetryableErrors` に含まれる場合は即座に失敗します。
 - ステップの戻り値が大きすぎてサーバーに拒否された場合(`413 payload_too_large`: リクエストボディの上限 `--max-body-bytes`、
   または run のステップ履歴の上限 `--max-history-bytes` を超える)も、リトライしても同じ結果になるので即座に失敗します。
@@ -243,9 +270,12 @@ await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['Valid
 
 ワーカー内の API 呼び出し(ポーリング、heartbeat、スケジュールの登録と `pruneSchedules` による削除、
 run 実行中の呼び出し: ステップの記録、sleep / シグナル待ち / 子 run の開始、suspend、run の完了・失敗)と `handle.result()` は、
-一時的な失敗(応答なし・タイムアウト、408、429、5xx)を指数バックオフで自動的にリトライします。
+一時的な失敗(応答なし・タイムアウト、408、429、5xx)を指数バックオフで自動的にリトライします。サーバーが
+`Retry-After` を返したら(`503 unavailable`、ディスクの空きが少ないときの `507 insufficient_storage` など)、少なくともその時間
+(最大 60 秒)待ちます。
 `Client` のその他のメソッド(`client.start()`、`client.runs.*`、`client.schedules.*`、`client.workers()`、`client.stats()`)は
-リトライせず、`ConnectionError` / `ApiError` を投げます([Client API](#client-api) を参照)。
+基本的にリトライせず、`ConnectionError` / `ApiError` を投げます。ただし、送り直しても安全な呼び出しは、サーバーが
+「処理しなかった」と答えた場合(503 / 507)に限り、しばらくリトライします([Client API](#client-api) を参照)。
 
 ## シグナル
 
@@ -364,8 +394,10 @@ const worker = new Worker({
   stepStopTimeoutMs: 15_000, // 中断したステップ関数が戻るのを待つ上限(下記)
   workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>。Worker ごとに一意にすること(下記)
   logger,                    // 既定はコンソール
-  handleSignals: true,       // SIGINT / SIGTERM を処理する
+  handleSignals: true,       // SIGINT / SIGTERM / SIGHUP を処理する
   pruneSchedules: false,     // true: 宣言されていないスケジュールを起動時に削除する
+  heartbeatThread: true,     // heartbeat を専用スレッドから送る(false: 従来どおり event loop から)
+  maxEventLoopBlockMs: 300_000, // event loop がこれより長く止まったら、専用スレッドもリースの延長をやめる
 });
 await worker.run();
 ```
@@ -379,10 +411,40 @@ await worker.run();
   ワークフロー単位の同時実行数も制限されます(1 台のマシン上のワーカー 1 つあたり)。
   ロングポーリング中に制限の空いたワークフローがあれば、実行中のポーリングを中断せずに
   追加のポーリングを送ります(サーバーが既にリースした run を取りこぼさないため)。
+- 2 つ以上のワークフローを登録していて、どれにも `concurrency` がない場合は、起動時に 1 回だけ警告を出します。
+  run はワークフローをまたいで準備ができた順に取り出されるので、1 つのワークフローが大量に溜まる(一括起動や
+  バックフィル)と、他のワークフローの run はそれが捌けるまで待たされます。溜まりうるワークフローに
+  `concurrency` を付けるか、キューと Worker を分けてください。
+- ワークフローに `timeout` があると、ポーリングでその値(`default_timeout_ms`)をサーバーに伝えます。CLI やダッシュボード、
+  生の API から timeout なしで起動された run にも、リースされた時点で定義の timeout が適用され、ハングした run が
+  スロットを占有し続けることがありません。このフィールドを知らない古いサーバーが 400 を返した場合は、フィールドを外して
+  送り直し、以後は送りません(その場合、timeout が効くのは `client.start` / `ctx.invoke` / 宣言したスケジュールで
+  起動した run だけです)。
 - 実行中のすべての run のリースを 1 本の heartbeat でまとめて延長します。リースを失った run は abort されます。
   heartbeat のタイムアウトはリースの残り時間に収まるように決まり、失敗したらすぐにバックオフ付きで再送するので、
   1 回の応答の遅れでリースを失うことはありません。
-- **graceful shutdown**: `SIGINT` / `SIGTERM`(または `worker.shutdown()`)でポーリングを止め、
+- **heartbeat は専用スレッドから送ります**(`heartbeatThread`、既定 `true`)。`node:worker_threads` のスレッドが自分の
+  接続(`Client` の URL・トークン・ヘッダーを使う)で heartbeat を送るので、あるステップが同期処理で event loop を塞いでも
+  (重い計算、巨大な `JSON.parse` など)、同じ Worker の他の run のリースは切れません。以前は、塞いでいる間に無関係な run の
+  リースが切れて別のワーカーでステップが二重に実行され、塞ぐ時間がリースより長いと同じ run が何度も再実行され続けました。
+  ただし、塞いでいる間は同じ Worker のすべての run が止まるので、CPU を使う処理は `worker_threads` や子プロセスで行うか、
+  別の Worker プロセスに分けてください。event loop が `leaseMs / 3` を超えて止まると、そのとき実行中だったワークフロー名を
+  付けて警告をログに出します(1 分に 1 回まで)。スレッドは Worker ごとに 1 本で、メモリ(RSS)が約 15 MB 増えます。
+- 本当に固まったプロセスの run がいつまでも他のワーカーに渡らない、ということがないように、event loop が
+  `maxEventLoopBlockMs`(既定 5 分)を超えて止まっていると、スレッドはリースの延長をやめてエラーをログに出します。
+  リースが切れた run は別のワーカーが引き継ぎます(event loop が動き出すとスレッドは延長を再開しますが、その間に
+  切れたリースは失われています)。
+- `heartbeatThread: false` のとき、`Client` に独自の `fetch` を渡したとき、Node.js 以外のランタイム、スレッドを起動できない
+  ときは(スレッドが異常終了したときもその時点から)、従来どおり event loop から heartbeat を送ります。この場合、
+  ステップが event loop をリースの約 2/3 より長く塞がないようにしてください。
+- ステップを始める前に、最後にサーバーが確認したリースの期限が過ぎていないか(または 1 秒以内に迫っていないか)を
+  確かめます。過ぎていたら、その run だけの heartbeat でリースを確認してから始め、サーバーがもうリースを認めなければ
+  (プロセスの凍結や event loop の停止の間に run が別のワーカーに渡った)ステップを始めずに実行を破棄します。
+  ポーリングの応答を処理した時点でリースの期限が過ぎているタスク(凍結していた間にソケットに溜まっていた応答など)も
+  同じように確認し、サーバーがまだこのワーカーにリースしていれば実行し、そうでなければ警告を出して捨てます。
+- サーバーのディスクの空きが少なく、スケジュールの登録が `507 insufficient_storage` で拒否された場合は、警告を出して
+  ポーリング(run の実行)を先に始め、スケジュールはバックグラウンドで登録し直します。
+- **graceful shutdown**: `SIGINT` / `SIGTERM` / `SIGHUP`(端末や tmux のセッションを閉じると送られる。または `worker.shutdown()`)でポーリングを止め、
   実行中の run を最大 `shutdownGraceMs` 待ちます。この間、run は**新しいステップを開始しません**。実行中のステップは
   最後まで実行されて記録され、次のステップの手前で run はサーバーに返却されます(次のワーカーがそのステップから始めます)。
   猶予が過ぎても残った run は `AbortSignal`(理由 `WorkerShutdownError`)で中断され、サーバーに返却(release)されるので、
@@ -587,7 +649,7 @@ await new Worker({ client: new Client(), workflows: [backup] }).run();
 ## Client API
 
 ```ts
-const client = new Client({ baseUrl, token, fetch, headers, requestTimeout });
+const client = new Client({ baseUrl, token, fetch, headers, requestTimeout, retryUnavailableFor });
 // Node.js では fetch を渡さない限り node:http(keep-alive、1 Client あたり最大 128 接続)で通信します。
 // 組み込みの fetch より CPU とメモリの消費がずっと少なく、ワーカーの負荷の大半を占めていたためです。
 
@@ -634,6 +696,11 @@ client.api;                                  // 生成された低レベル SDK 
 - **リトライ:** `handle.result()` 以外のメソッドはリクエストを 1 回だけ送り、失敗すると `ConnectionError`(応答なし、または応答の途中で切断。
   サーバーの再起動中など)か `ApiError` を投げます。必要なら呼び出し側でリトライしてください。`client.start()` をリトライするときは
   `idempotencyKey` を付けてください(応答だけが失われた場合に run が二重に作られません)。
+  例外として、送り直しても安全な呼び出し(読み取り、`runs.cancel` / `runs.delete`、`trigger` 以外のスケジュール操作、
+  `idempotencyKey` 付きの `start` / `signal`)は、サーバーが処理せずに `503 unavailable`(停止中・混雑)や
+  `507 insufficient_storage`(ディスクの空きが少ない)を返した場合、バックオフとサーバーの `Retry-After` の長い方だけ待って
+  送り直します。合計で `retryUnavailableFor`(既定 `"30s"`、`0` でリトライしない)を過ぎたら `ApiError` を投げます。
+  `idempotencyKey` のない `start` / `signal` は二重に実行されるおそれがあるので、503 / 507 でもそのまま投げます。
 - **`idempotencyKey` のスコープ:** キーはワークフローをまたいでサーバー全体で一意です。同じキーで別のワークフローを
   `start()` すると `IdempotencyConflictError` になるので、`'send-report:u-123'` のようにワークフロー名を含めてください。
   同じワークフローなら既存の run が返り(`created === false`)、2 回目の `input` やオプションは無視されます。
@@ -655,7 +722,7 @@ const { data, error } = await api.getStats(); // HTTP エラーでも throw せ�
 
 | クラス | いつ | 主なフィールド |
 |---|---|---|
-| `ApiError` | サーバーがエラーステータスを返した | `status`, `code` (`not_found`, `invalid_state`, ...), `problem` |
+| `ApiError` | サーバーがエラーステータスを返した(`507` は `code` が `insufficient_storage`: サーバーのディスクの空きが少なく、新しい run・シグナル・スケジュールを受け付けない) | `status`, `code` (`not_found`, `invalid_state`, ...), `problem`, `retryAfterMs`(`Retry-After` があれば) |
 | `ConnectionError` | 完全なレスポンスが得られない(接続失敗、タイムアウト、成功レスポンスの本文を読んでいる途中で接続が切れた。最後の場合サーバーは処理済みのことがある) | `cause` |
 | `StepFailedError` | ステップが最終的に失敗した(ワークフロー内で投げられる) | `stepKey`, `attempts`, `info` (最後のエラー) |
 | `StepOutputTooLargeError` | ステップの戻り値がサーバーに大きすぎるとして拒否された(413)。リトライせずにステップを失敗させ、ワークフローには `info.name` がこの名前の `StepFailedError` として届く | `stepKey`, `data.detail` |

@@ -1,8 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Client, defineWorkflow, silentLogger, Worker } from '../../src/index.js';
-import { createHarness, delay, type Harness } from '../support/harness.js';
+import { type AnyWorkflow, Client, defineWorkflow, silentLogger, Worker } from '../../src/index.js';
+import { captureLogger, createHarness, delay, type Harness, type LogEntry } from '../support/harness.js';
 
 let h: Harness;
+
+/** Blocks the event loop for `ms`, like a synchronous computation. */
+function busy(ms: number): void {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // spin
+  }
+}
 
 beforeEach(() => {
   h = createHarness();
@@ -46,7 +54,8 @@ describe('Worker configuration', () => {
   });
 
   it('warns when runs of a workflow would be started on a queue it does not poll', async () => {
-    const emails = defineWorkflow({ name: 'send-email', queue: 'emails', run: () => 1 });
+    // (With a concurrency limit, so that the worker does not warn about the lack of one.)
+    const emails = defineWorkflow({ name: 'send-email', queue: 'emails', concurrency: 5, run: () => 1 });
     const undeclared = defineWorkflow({ name: 'no-queue', run: () => 2 });
     const worker = h.startWorker([undeclared], { queue: 'emails' });
     await h.server.until(() => h.server.callsOf('pollTasks').length > 0);
@@ -72,6 +81,31 @@ describe('Worker configuration', () => {
     const worker = h.startWorker([c]);
     expect(worker.workerId).toMatch(/^.+:\d+:[0-9a-f]{6}$/);
     await h.server.until(() => h.server.workers.has(worker.workerId));
+  });
+
+  it('warns when several workflows share it and none limits its concurrency', async () => {
+    const x = defineWorkflow({ name: 'x', run: () => 1 });
+    const y = defineWorkflow({ name: 'y', run: () => 2 });
+    h.startWorker([x, y]);
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 1);
+    expect(h.logs.filter((l) => l.level === 'warn')).toEqual([
+      {
+        level: 'warn',
+        message: expect.stringMatching(
+          /^none of the 2 workflows of this worker limits its concurrency, so a backlog of one of them .* set defineWorkflow\(\{ concurrency \}\)/,
+        ),
+        fields: { workflows: ['x', 'y'], concurrency: 10 },
+      },
+    ]);
+  });
+
+  it('does not warn about concurrency for a single workflow, or when one of them is limited', async () => {
+    const x = defineWorkflow({ name: 'x', run: () => 1 });
+    const limited = defineWorkflow({ name: 'limited', concurrency: 2, run: () => 2 });
+    h.startWorker([x]);
+    h.startWorker([x, limited], { workerId: 'second' });
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 3);
+    expect(h.logs.filter((l) => l.level === 'warn')).toEqual([]);
   });
 });
 
@@ -198,6 +232,24 @@ describe('graceful shutdown', () => {
     process.emit('SIGTERM', 'SIGTERM');
     await running;
     expect(process.listenerCount('SIGTERM')).toBe(before);
+  });
+
+  it('shuts down gracefully on SIGHUP (a closed terminal) too', async () => {
+    const wf = defineWorkflow({ name: 'hup', run: (ctx) => ctx.step('w', () => delay(300).then(() => 'ok')) });
+    const before = process.listenerCount('SIGHUP');
+    const worker = new Worker({ client: h.client, workflows: [wf], logger: captureLogger(h.logs), pollWaitMs: 100 });
+    const running = worker.run();
+    expect(process.listenerCount('SIGHUP')).toBe(before + 1);
+    const handle = await h.client.start(wf);
+    await h.server.until(() => worker.activeRuns === 1);
+    process.emit('SIGHUP', 'SIGHUP');
+    await running;
+    // Gracefully: the run in progress finished first.
+    expect(h.server.run(handle.id).status).toBe('completed');
+    expect(process.listenerCount('SIGHUP')).toBe(before);
+    expect(h.logs).toContainEqual(
+      expect.objectContaining({ level: 'info', message: expect.stringMatching(/^received SIGHUP, shutting down/) }),
+    );
   });
 
   it('supports grace periods longer than the maximum timer delay', async () => {
@@ -589,5 +641,266 @@ describe('schedules', () => {
     await h.server.until(() => !h.server.schedules.has('renamed-away'));
     expect([...h.server.schedules.keys()].sort()).toEqual(['backup-nightly', 'other-queue', 'other-workflow']);
     expect(h.logs.some((l) => l.message === 'schedule deleted: no longer declared')).toBe(true);
+  });
+});
+
+describe('requests the server did not process (503 / 507)', () => {
+  const nightly = defineWorkflow({
+    name: 'nightly',
+    schedules: [{ id: 'nightly', cron: '0 3 * * *' }],
+    run: () => 'ran',
+  });
+
+  it('executes runs while the server takes no schedules (507), and registers them later', async () => {
+    h.server.faultRetryAfter = '1';
+    h.server.inject('upsertSchedule', 507, 2);
+    h.startWorker([nightly]);
+    // The worker polls meanwhile.
+    const handle = await h.client.start(nightly);
+    await expect(handle.result()).resolves.toBe('ran');
+    expect(h.server.schedules.has('nightly')).toBe(false);
+    expect(h.logs).toContainEqual(
+      expect.objectContaining({
+        level: 'warn',
+        message: expect.stringMatching(/disk is nearly full, so it takes no new schedules for now/),
+      }),
+    );
+    // Retried after the server's Retry-After, until it takes the schedule.
+    await h.server.until(() => h.server.schedules.has('nightly'), 5_000);
+    expect(h.server.callsOf('upsertSchedule')).toHaveLength(3);
+  });
+
+  it('stops, rejecting run(), when the server rejects a schedule registered later', async () => {
+    let upserts = 0;
+    const client = new Client({
+      baseUrl: 'http://chibitempo.test',
+      fetch: async (input, init) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        if (new URL(request.url).pathname.startsWith('/v1/schedules/') && ++upserts <= 2) {
+          const [status, code] = upserts === 1 ? [507, 'insufficient_storage'] : [400, 'invalid_request'];
+          return new Response(JSON.stringify({ status, code, title: 'Error', detail: 'no', type: 'about:blank' }), {
+            status,
+            headers: { 'content-type': 'application/problem+json' },
+          });
+        }
+        return h.server.fetch(request);
+      },
+    });
+    const worker = new Worker({ client, workflows: [nightly], logger: silentLogger, handleSignals: false });
+    await expect(worker.run()).rejects.toMatchObject({ name: 'ApiError', status: 400 });
+    expect(upserts).toBe(2);
+  });
+
+  it("waits for the server's Retry-After before polling again", async () => {
+    const polls: number[] = [];
+    const client = new Client({
+      baseUrl: 'http://chibitempo.test',
+      fetch: (input, init) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        if (new URL(request.url).pathname === '/v1/worker/poll') {
+          polls.push(Date.now());
+        }
+        return h.server.fetch(request);
+      },
+    });
+    h.server.faultRetryAfter = '1';
+    h.server.inject('pollTasks', 503);
+    const wf = defineWorkflow({ name: 'patient', run: () => 1 });
+    const worker = new Worker({ client, workflows: [wf], logger: silentLogger, handleSignals: false, pollWaitMs: 200 });
+    void worker.run();
+    try {
+      await h.server.until(() => polls.length >= 2, 3_000);
+      // Without Retry-After the next poll would follow after ~0.1 s.
+      expect((polls[1] ?? 0) - (polls[0] ?? 0)).toBeGreaterThanOrEqual(950);
+    } finally {
+      await worker.shutdown();
+    }
+  });
+});
+
+describe('workflow timeouts in polls', () => {
+  it('sends the definition timeout of each workflow', async () => {
+    const timed = defineWorkflow({ name: 'timed', timeout: '90s', run: () => 1 });
+    const limited = defineWorkflow({ name: 'limited', timeout: 1_500, concurrency: 2, run: () => 2 });
+    const untimed = defineWorkflow({ name: 'untimed', run: () => 3 });
+    h.startWorker([timed, limited, untimed]);
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 0);
+    expect(h.server.callsOf('pollTasks')[0]?.body?.['workflows']).toEqual([
+      { name: 'timed', default_timeout_ms: 90_000 },
+      { name: 'limited', max_tasks: 2, default_timeout_ms: 1_500 },
+      { name: 'untimed' },
+    ]);
+  });
+
+  it('leaves default_timeout_ms out once a server rejects it (it predates it)', async () => {
+    const polls: Array<Record<string, unknown>> = [];
+    // What a server without the field answers (its JSON parser denies unknown fields).
+    const olderServer: typeof fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (new URL(request.url).pathname === '/v1/worker/poll') {
+        const body = (await request.clone().json()) as Record<string, unknown>;
+        polls.push(body);
+        if (JSON.stringify(body).includes('default_timeout_ms')) {
+          return new Response(
+            JSON.stringify({
+              type: 'https://chibitempo.dev/problems/invalid_request',
+              title: 'Bad Request',
+              status: 400,
+              detail:
+                'Failed to deserialize the JSON body into the target type: workflows[0].default_timeout_ms: unknown field `default_timeout_ms`, expected `name` or `max_tasks` at line 1 column 80',
+              code: 'invalid_request',
+            }),
+            { status: 400, headers: { 'content-type': 'application/problem+json' } },
+          );
+        }
+      }
+      return h.server.fetch(request);
+    };
+    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: olderServer });
+    const logs: LogEntry[] = [];
+    const wf = defineWorkflow({ name: 'timed', timeout: '1m', run: () => 'ok' });
+    const worker = new Worker({
+      client,
+      workflows: [wf],
+      logger: captureLogger(logs),
+      handleSignals: false,
+      pollWaitMs: 200,
+    });
+    void worker.run();
+    try {
+      await expect((await client.start(wf)).result()).resolves.toBe('ok');
+      expect(polls[0]?.['workflows']).toEqual([{ name: 'timed', default_timeout_ms: 60_000 }]);
+      expect(polls.slice(1).every((p) => !JSON.stringify(p).includes('default_timeout_ms'))).toBe(true);
+      expect(polls.length).toBeGreaterThan(2);
+      expect(logs.filter((l) => /does not know default_timeout_ms/.test(l.message))).toHaveLength(1);
+      expect(logs.filter((l) => l.level === 'warn' || l.level === 'error')).toEqual([]);
+    } finally {
+      await worker.shutdown();
+    }
+  });
+});
+
+describe('leases', () => {
+  /** A client whose first poll response with tasks arrives `ms` late (as if the process had been frozen). */
+  function lateFirstTasks(ms: number): Client {
+    let delayed = false;
+    return new Client({
+      baseUrl: 'http://chibitempo.test',
+      fetch: async (input, init) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        const response = await h.server.fetch(request);
+        if (!delayed && new URL(request.url).pathname === '/v1/worker/poll') {
+          const body = (await response.clone().json()) as { tasks: unknown[] };
+          if (body.tasks.length > 0) {
+            delayed = true;
+            await delay(ms);
+          }
+        }
+        return response;
+      },
+    });
+  }
+
+  /** Starts a worker (fast test settings) on `client`; returns it. */
+  function startOn(client: Client, workflows: AnyWorkflow[]): Worker {
+    const worker = new Worker({
+      client,
+      workflows,
+      logger: captureLogger(h.logs),
+      handleSignals: false,
+      pollWaitMs: 200,
+      leaseMs: 1_000,
+    });
+    void worker.run();
+    return worker;
+  }
+
+  it('drops a task whose lease expired before its poll response was processed', async () => {
+    const client = lateFirstTasks(1_300);
+    const attempts: number[] = [];
+    const wf = defineWorkflow({ name: 'late', run: (ctx) => ctx.step('s', () => attempts.push(ctx.attempt)) });
+    const worker = startOn(client, [wf]);
+    try {
+      const handle = await client.start(wf);
+      await expect(handle.result()).resolves.toBe(1);
+      // Not started with the expired lease: only the next lease executed the step.
+      expect(attempts).toEqual([2]);
+      expect(h.logs).toContainEqual({
+        level: 'warn',
+        message:
+          'dropping a task whose lease expired before it could be started (was the process frozen, or its event loop blocked?)',
+        fields: {
+          run_id: handle.id,
+          workflow: 'late',
+          lease_expired_ms_ago: expect.any(Number),
+          run_status: 'pending',
+        },
+      });
+    } finally {
+      await worker.shutdown();
+    }
+  });
+
+  it('starts a late task once a heartbeat confirms that the server still leases it to the worker', async () => {
+    // The server has not reclaimed the lease yet (its timer has not run).
+    h.server.reapLeases = false;
+    const client = lateFirstTasks(1_300);
+    const attempts: number[] = [];
+    const wf = defineWorkflow({ name: 'late', run: (ctx) => ctx.step('s', () => attempts.push(ctx.attempt)) });
+    const worker = startOn(client, [wf]);
+    try {
+      const handle = await client.start(wf);
+      await expect(handle.result()).resolves.toBe(1);
+      expect(attempts).toEqual([1]);
+      expect(h.logs.some((l) => l.message.startsWith('dropping a task'))).toBe(false);
+    } finally {
+      await worker.shutdown();
+    }
+  });
+
+  it('confirms the lease before starting a step once it may have expired', async () => {
+    h.server.reapLeases = false;
+    const ran: string[] = [];
+    const wf = defineWorkflow({
+      name: 'slow-code',
+      async run(ctx) {
+        await ctx.step('a', () => ran.push('a'));
+        // Workflow code blocks the event loop past the lease (1 s): no heartbeat meanwhile.
+        busy(1_300);
+        await ctx.step('b', () => ran.push('b'));
+        return 'done';
+      },
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await expect(handle.result()).resolves.toBe('done');
+    expect(ran).toEqual(['a', 'b']);
+    expect(h.server.run(handle.id).attempt).toBe(1);
+    expect(h.logs).toContainEqual(expect.objectContaining({ message: 'lease confirmed before starting a step' }));
+  });
+
+  it('does not start a step once the lease turns out to be lost', async () => {
+    const ran: Array<[string, number]> = [];
+    const wf = defineWorkflow({
+      name: 'too-slow',
+      async run(ctx) {
+        await ctx.step('a', () => ran.push(['a', ctx.attempt]));
+        if (ctx.attempt === 1) {
+          // Past the lease: the server has handed the run out again by now.
+          busy(1_300);
+        }
+        await ctx.step('b', () => ran.push(['b', ctx.attempt]));
+        return 'done';
+      },
+    });
+    h.startWorker([wf]);
+    const handle = await h.client.start(wf);
+    await expect(handle.result()).resolves.toBe('done');
+    // `b` never ran with the lost lease.
+    expect(ran).toEqual([
+      ['a', 1],
+      ['b', 2],
+    ]);
+    expect(h.logs.some((l) => /^lease lost/.test(l.message))).toBe(true);
   });
 });

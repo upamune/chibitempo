@@ -1,14 +1,29 @@
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { type Client, scheduleRequest } from './client.js';
+import { toMillis } from './duration.js';
 import { isApiError, LeaseLostError } from './errors.js';
-import type { PollRequest, PollWorkflow, Task } from './gen/types.gen.js';
+import type { LeaseStatus, PollRequest, PollResponse, PollWorkflow, RunStatus, Task } from './gen/types.gen.js';
 import { linkSignals, sleep } from './internal/async.js';
-import { DEFAULT_STEP_STOP_TIMEOUT_MS, Execution, stepStopTimeoutOf } from './internal/execution.js';
-import { isTransient, retryTransient, type Transport } from './internal/transport.js';
-import { createConsoleLogger, type Logger, withFields } from './logger.js';
+import { DEFAULT_STEP_STOP_TIMEOUT_MS, Execution, leaseMarginMs, stepStopTimeoutOf } from './internal/execution.js';
+import { EventLoopDelayMonitor, HeartbeatThread } from './internal/heartbeat.js';
+import {
+  isInsufficientStorage,
+  isTransient,
+  retryTransient,
+  type Transport,
+  transientRetryDelayMs,
+} from './internal/transport.js';
+import { createConsoleLogger, type LogFields, type Logger, withFields } from './logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
 import { type AnyWorkflow, validateName } from './workflow.js';
+
+/**
+ * A workflow of a poll request. `default_timeout_ms` (the definition's
+ * timeout, for runs started without one) is newer than some servers, which
+ * reject it (see `Worker.sendPoll`).
+ */
+type PollWorkflowWithTimeout = PollWorkflow & { default_timeout_ms?: number | null };
 
 /** Options of {@link Worker}. */
 export interface WorkerOptions {
@@ -67,8 +82,31 @@ export interface WorkerOptions {
   workerId?: string;
   /** Logger for worker messages and `ctx.log`. Default: console. */
   logger?: Logger;
-  /** Shut down gracefully on SIGINT / SIGTERM (a second signal skips the grace period). Default `true`. */
+  /**
+   * Shut down gracefully on SIGINT / SIGTERM / SIGHUP (closing the terminal
+   * or tmux session sends SIGHUP; a second signal skips the grace period).
+   * Default `true`.
+   */
   handleSignals?: boolean;
+  /**
+   * Extend the leases from a separate thread (`node:worker_threads`) with a
+   * connection of its own, so that a step blocking the event loop
+   * (synchronous CPU work, a huge `JSON.parse`) does not cost the leases of
+   * every run of this worker (which other workers would then execute a
+   * second time). Default `true`. The thread costs about 15 MB of memory.
+   * Not possible when the client was given its own `fetch`, or outside
+   * Node.js: then, as with `false`, the leases are extended from the event
+   * loop, and a step must not block it for more than about two thirds of
+   * `leaseMs`.
+   */
+  heartbeatThread?: boolean;
+  /**
+   * With the heartbeat thread: once the event loop has not run for this
+   * long, the thread stops extending the leases, so that the runs of a stuck
+   * process go to other workers after all (it logs why). Until then a run
+   * blocking the event loop keeps its lease. Default `300000` (5 minutes).
+   */
+  maxEventLoopBlockMs?: number;
   /**
    * After upserting the declared schedules on start, delete every other
    * schedule on the server that starts one of this worker's workflows on its
@@ -84,6 +122,13 @@ const DEFAULT_CONCURRENCY = 10;
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_POLL_WAIT_MS = 30_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 30_000;
+const DEFAULT_MAX_EVENT_LOOP_BLOCK_MS = 300_000;
+/** Warnings about a blocked event loop are logged at most this often (debug in between). */
+const EVENT_LOOP_WARNING_INTERVAL_MS = 60_000;
+/** Timeout of the heartbeat that confirms the leases of tasks that arrived late. */
+const CONFIRM_TIMEOUT_MS = 5_000;
+/** Signals that shut the worker down gracefully (with `handleSignals`). */
+const SHUTDOWN_SIGNALS: ReadonlyArray<NodeJS.Signals> = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 /** The server hands out at most this many tasks per poll. */
 const MAX_TASKS_PER_POLL = 100;
 /** Extra time granted to a poll request on top of its long-poll duration. */
@@ -117,7 +162,7 @@ interface InflightPoll {
  *
  * @example
  * const worker = new Worker({ client, workflows: [sendReport] });
- * await worker.run(); // until SIGINT / SIGTERM or worker.shutdown()
+ * await worker.run(); // until SIGINT / SIGTERM / SIGHUP or worker.shutdown()
  */
 export class Worker {
   /** Identifier reported to the server. */
@@ -136,8 +181,20 @@ export class Worker {
   private readonly logger: Logger;
   private readonly handleSignals: boolean;
   private readonly pruneSchedules: boolean;
+  private readonly useHeartbeatThread: boolean;
+  private readonly maxEventLoopBlockMs: number;
 
   private readonly executions = new Map<string, Execution>();
+  /** The heartbeat thread, while it extends the leases. */
+  private heartbeatThread: HeartbeatThread | undefined;
+  /** The heartbeat loop on the event loop, once started (no thread, or it failed). */
+  private heartbeatLoopDone: Promise<void> | undefined;
+  private eventLoopMonitor: EventLoopDelayMonitor | undefined;
+  private lastEventLoopWarningAt = Number.NEGATIVE_INFINITY;
+  /** Workflows with runs executing at some point since the event loop monitor's last check. */
+  private workflowsSinceCheck = new Set<string>();
+  /** Cleared when the server rejects `default_timeout_ms` in polls (it predates it). */
+  private sendDefaultTimeouts = true;
   private state: 'idle' | 'running' | 'stopped' = 'idle';
   /** Aborted to stop polling (first phase of shutdown). */
   private readonly stopController = new AbortController();
@@ -157,6 +214,12 @@ export class Worker {
   private pollBackoffUntil = 0;
   private stopped: Promise<void> | undefined;
   private removeSignalHandlers: (() => void) | undefined;
+  /** Ids of the declared schedules upserted so far. */
+  private readonly upsertedSchedules = new Set<string>();
+  /** Upserting the schedules, while it goes on in the background (see {@link upsertSchedules}). */
+  private schedulesLater: Promise<void> | undefined;
+  /** Set when upserting the schedules in the background failed: the worker stops and `run()` rejects with it. */
+  private scheduleFailure: { readonly error: unknown } | undefined;
 
   constructor(options: WorkerOptions) {
     this.client = options.client;
@@ -198,6 +261,13 @@ export class Worker {
     validateName('workerId', this.workerId);
     this.handleSignals = options.handleSignals ?? true;
     this.pruneSchedules = options.pruneSchedules ?? false;
+    this.useHeartbeatThread = options.heartbeatThread ?? true;
+    this.maxEventLoopBlockMs = positiveInteger(
+      'maxEventLoopBlockMs',
+      options.maxEventLoopBlockMs ?? DEFAULT_MAX_EVENT_LOOP_BLOCK_MS,
+      1_000,
+      Number.MAX_SAFE_INTEGER,
+    );
   }
 
   /** Number of runs currently executing. */
@@ -208,8 +278,10 @@ export class Worker {
   /**
    * Starts the worker: upserts the workflows' schedules (and, with
    * `pruneSchedules`, deletes undeclared ones), then polls and executes runs
-   * until {@link shutdown} is called (or SIGINT / SIGTERM is received).
-   * Resolves once the worker has fully stopped.
+   * until {@link shutdown} is called (or SIGINT / SIGTERM / SIGHUP is received).
+   * Resolves once the worker has fully stopped. While the server's disk is
+   * nearly full (it answers `507`), the schedules are registered in the
+   * background and the worker polls meanwhile.
    *
    * @throws if a schedule definition is rejected by the server.
    */
@@ -266,19 +338,42 @@ export class Worker {
       concurrency: this.concurrency,
     });
     this.warnAboutUndeclaredQueues();
-    const heartbeats = this.heartbeatLoop();
+    this.warnAboutUnlimitedWorkflows();
+    this.startHeartbeats();
+    this.startEventLoopMonitor();
     try {
-      await this.upsertSchedules();
+      await this.upsertSchedules(false);
       await this.pollLoop();
     } finally {
       await this.drain();
-      this.heartbeatController.abort();
-      await heartbeats;
+      await this.schedulesLater;
+      await this.stopHeartbeats();
+      this.eventLoopMonitor?.stop();
       await this.deregister();
       this.removeSignalHandlers?.();
       this.state = 'stopped';
       this.logger.info('worker stopped', { worker_id: this.workerId });
     }
+    if (this.scheduleFailure !== undefined) {
+      throw this.scheduleFailure.error;
+    }
+  }
+
+  /**
+   * Warns when two or more workflows share this worker and none of them
+   * limits its concurrency: runs are claimed in the order they became
+   * ready, across workflows, so a backlog of one (a bulk start, a backfill)
+   * delays the runs of all others until it is worked off.
+   */
+  private warnAboutUnlimitedWorkflows(): void {
+    const workflows = [...this.workflows.values()];
+    if (workflows.length < 2 || workflows.some((w) => w.concurrency !== undefined)) {
+      return;
+    }
+    this.logger.warn(
+      `none of the ${workflows.length} workflows of this worker limits its concurrency, so a backlog of one of them (a bulk start, a backfill) delays the runs of all others until it is worked off; set defineWorkflow({ concurrency }) on the workflows that can pile up, or give them a queue and Worker of their own`,
+      { workflows: workflows.map((w) => w.name), concurrency: this.concurrency },
+    );
   }
 
   /**
@@ -300,23 +395,44 @@ export class Worker {
     }
   }
 
-  private async upsertSchedules(): Promise<void> {
+  /**
+   * Upserts the declared schedules (then prunes undeclared ones, with
+   * `pruneSchedules`), retrying transient failures.
+   *
+   * A server whose disk is nearly full refuses new schedules (`507`) until
+   * space is freed, but still hands out and accepts work. Rather than
+   * waiting for that before polling, the first pass (`background = false`)
+   * leaves the rest to a second pass in the background and returns: the
+   * worker executes runs meanwhile. Should the server reject a schedule in
+   * the background, the worker shuts down and `run()` rejects, as it does
+   * when that happens on start.
+   */
+  private async upsertSchedules(background: boolean): Promise<void> {
     const signal = this.stopController.signal;
     for (const workflow of this.workflows.values()) {
       for (const schedule of workflow.schedules) {
         if (signal.aborted) {
           return;
         }
+        if (this.upsertedSchedules.has(schedule.id)) {
+          continue;
+        }
         const body = scheduleRequest({ ...schedule, workflow, queue: this.queue });
         try {
           await retryTransient(
-            () =>
-              this.transport.call(
-                (s) => this.client.api.upsertSchedule({ path: { schedule_id: schedule.id }, body, signal: s }),
-                { signal },
-              ),
+            async () => {
+              try {
+                return await this.transport.call(
+                  (s) => this.client.api.upsertSchedule({ path: { schedule_id: schedule.id }, body, signal: s }),
+                  { signal },
+                );
+              } catch (err) {
+                throw !background && isInsufficientStorage(err) ? new DiskFull(err) : err;
+              }
+            },
             { signal, logger: this.logger, what: `upserting schedule "${schedule.id}"` },
           );
+          this.upsertedSchedules.add(schedule.id);
           this.logger.info('schedule registered', {
             schedule_id: schedule.id,
             cron: schedule.cron,
@@ -324,6 +440,17 @@ export class Worker {
           });
         } catch (err) {
           if (signal.aborted) {
+            return;
+          }
+          if (err instanceof DiskFull) {
+            this.logger.warn(
+              "the server's disk is nearly full, so it takes no new schedules for now: executing runs meanwhile and registering the schedules once it takes them again",
+              { schedule_id: schedule.id, error: err.cause },
+            );
+            this.schedulesLater = this.upsertSchedules(true).catch((error: unknown) => {
+              this.scheduleFailure = { error };
+              this.stopController.abort();
+            });
             return;
           }
           this.logger.error('schedule rejected by the server', { schedule_id: schedule.id, error: err });
@@ -444,15 +571,22 @@ export class Worker {
     if (free <= 0) {
       return undefined;
     }
-    const workflows: PollWorkflow[] = [];
+    const workflows: PollWorkflowWithTimeout[] = [];
     for (const workflow of this.workflows.values()) {
+      // The definition's timeout, for runs started without one (e.g. from
+      // the CLI or the dashboard): the server sets their deadline when it
+      // leases them.
+      const timeout =
+        this.sendDefaultTimeouts && workflow.timeout !== undefined
+          ? { default_timeout_ms: Math.max(1, toMillis(workflow.timeout)) }
+          : {};
       if (workflow.concurrency === undefined) {
-        workflows.push({ name: workflow.name });
+        workflows.push({ name: workflow.name, ...timeout });
         continue;
       }
       const available = workflow.concurrency - this.activeRunsOf(workflow.name) - this.reservedSlotsOf(workflow.name);
       if (available > 0) {
-        workflows.push({ name: workflow.name, max_tasks: Math.min(available, MAX_TASKS_PER_POLL) });
+        workflows.push({ name: workflow.name, max_tasks: Math.min(available, MAX_TASKS_PER_POLL), ...timeout });
       }
     }
     if (workflows.length === 0) {
@@ -511,14 +645,23 @@ export class Worker {
   private async poll(request: PollRequest, signal: AbortSignal): Promise<void> {
     const startedAt = Date.now();
     try {
-      const response = await this.transport.call((s) => this.client.api.pollTasks({ body: request, signal: s }), {
-        signal,
-        timeoutMs: this.pollWaitMs + POLL_TIMEOUT_MARGIN_MS,
-      });
+      const response = await this.sendPoll(request, signal);
       this.pollFailures = 0;
       // Started even while shutting down: the drain releases them properly.
+      // A task whose lease has (nearly) expired by now, e.g. because the
+      // response waited in the socket while the process was frozen or its
+      // event loop blocked, is started only once the server has confirmed
+      // the lease: another worker may be executing the run by now.
+      const late: Task[] = [];
       for (const task of response.tasks) {
-        this.startExecution(task);
+        if (Date.now() < Date.parse(task.lease_expires_at) - leaseMarginMs(this.leaseMs)) {
+          this.startExecution(task);
+        } else {
+          late.push(task);
+        }
+      }
+      if (late.length > 0) {
+        await this.startLateTasks(late);
       }
       // A shutting-down server answers long-polls immediately with no
       // tasks; back off instead of spinning.
@@ -533,7 +676,7 @@ export class Worker {
         return;
       }
       this.pollFailures++;
-      const delay = backoffMs(TRANSIENT_BACKOFF, this.pollFailures);
+      const delay = transientRetryDelayMs(err, this.pollFailures);
       if (isTransient(err)) {
         const failures = this.pollFailures;
         const log = failures === 1 || failures % 10 === 0 ? this.logger.warn : this.logger.debug;
@@ -546,6 +689,81 @@ export class Worker {
         });
       }
       this.backOff(delay);
+    }
+  }
+
+  /**
+   * Sends a poll. A server that predates `default_timeout_ms` in polls
+   * rejects the field (400): then the poll is sent again without it, and
+   * the field is left out from now on.
+   */
+  private async sendPoll(request: PollRequest, signal: AbortSignal): Promise<PollResponse> {
+    const send = (body: PollRequest): Promise<PollResponse> =>
+      this.transport.call((s) => this.client.api.pollTasks({ body, signal: s }), {
+        signal,
+        timeoutMs: this.pollWaitMs + POLL_TIMEOUT_MARGIN_MS,
+      });
+    try {
+      return await send(request);
+    } catch (err) {
+      const withTimeouts = request.workflows.some((w) => 'default_timeout_ms' in w);
+      if (!withTimeouts || !isApiError(err) || err.status !== 400 || !/default_timeout_ms/.test(err.message)) {
+        throw err;
+      }
+      if (this.sendDefaultTimeouts) {
+        this.sendDefaultTimeouts = false;
+        this.logger.info(
+          'the server does not know default_timeout_ms in polls (it is older than this SDK): a workflow timeout applies only to runs started with client.start, ctx.invoke or a declared schedule',
+          { error: err },
+        );
+      }
+      return send({
+        ...request,
+        workflows: request.workflows.map(({ name, max_tasks }) =>
+          max_tasks === undefined ? { name } : { name, max_tasks },
+        ),
+      });
+    }
+  }
+
+  /**
+   * Confirms the leases of tasks that arrived (nearly) expired with one
+   * `heartbeat`, then starts those the server still leases to this worker.
+   * The others are dropped: the server hands them out again, possibly
+   * already has.
+   */
+  private async startLateTasks(tasks: ReadonlyArray<Task>): Promise<void> {
+    const statuses = new Map<string, LeaseStatus>();
+    try {
+      const response = await this.transport.call(
+        (signal) =>
+          this.client.api.heartbeat({
+            body: { worker_id: this.workerId, leases: tasks.map((t) => ({ run_id: t.run.id, lease_id: t.lease_id })) },
+            signal,
+          }),
+        { timeoutMs: CONFIRM_TIMEOUT_MS },
+      );
+      for (const lease of response.leases) {
+        statuses.set(lease.run_id, lease);
+      }
+    } catch (err) {
+      this.logger.debug('confirming the leases of late tasks failed', { error: err });
+    }
+    for (const task of tasks) {
+      const lease = statuses.get(task.run.id);
+      if (lease?.ok === true) {
+        this.startExecution(task)?.leaseExtended(Date.parse(lease.lease_expires_at ?? task.lease_expires_at));
+        continue;
+      }
+      this.logger.warn(
+        'dropping a task whose lease expired before it could be started (was the process frozen, or its event loop blocked?)',
+        {
+          run_id: task.run.id,
+          workflow: task.run.workflow,
+          lease_expired_ms_ago: Date.now() - Date.parse(task.lease_expires_at),
+          run_status: lease === undefined ? undefined : lease.run_status,
+        },
+      );
     }
   }
 
@@ -591,7 +809,8 @@ export class Worker {
   // Executions
   // ---------------------------------------------------------------------------
 
-  private startExecution(task: Task): void {
+  /** Starts executing a leased run; returns its execution (`undefined` for a run of an unknown workflow). */
+  private startExecution(task: Task): Execution | undefined {
     const runId = task.run.id;
     const workflow = this.workflows.get(task.run.workflow);
     const log = withFields(this.logger, { run_id: runId, workflow: task.run.workflow });
@@ -602,7 +821,7 @@ export class Worker {
           this.client.api.releaseRun({ path: { run_id: runId }, body: { lease_id: task.lease_id }, signal }),
         )
         .catch((err: unknown) => log.debug('releaseRun failed', { error: err }));
-      return;
+      return undefined;
     }
     // A run we still consider active was leased to us again (our lease expired
     // in the meantime): the old execution is stale. The new one starts once
@@ -617,8 +836,12 @@ export class Worker {
       logger: log,
       userLogger: this.logger,
       stepStopTimeoutMs: Math.max(this.stepStopTimeoutMs, stepStopTimeoutOf(workflow) ?? 0),
+      workerId: this.workerId,
+      onLeaseEnd: () => this.heartbeatThread?.remove(runId, task.lease_id),
     });
+    this.heartbeatThread?.add(runId, task.lease_id);
     this.executions.set(runId, execution);
+    this.workflowsSinceCheck.add(workflow.name);
     if (this.stopController.signal.aborted) {
       execution.drain();
     }
@@ -633,27 +856,142 @@ export class Worker {
         }
         this.wake();
       });
+    return execution;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Heartbeats
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Starts extending the leases: from the heartbeat thread if possible (see
+   * {@link WorkerOptions.heartbeatThread}), otherwise from the event loop.
+   */
+  private startHeartbeats(): void {
+    const connection = this.transport.connection;
+    if (this.useHeartbeatThread && connection !== undefined) {
+      try {
+        this.heartbeatThread = new HeartbeatThread({
+          connection,
+          workerId: this.workerId,
+          leaseMs: this.leaseMs,
+          maxEventLoopBlockMs: this.maxEventLoopBlockMs,
+          onExtended: (leases) => {
+            for (const lease of leases) {
+              const execution = this.executions.get(lease.runId);
+              if (execution?.leaseId === lease.leaseId && lease.expiresAt !== null) {
+                execution.leaseExtended(Date.parse(lease.expiresAt));
+              }
+            }
+          },
+          onLost: (runId, leaseId, runStatus) => {
+            const execution = this.executions.get(runId);
+            if (execution?.leaseId === leaseId) {
+              this.leaseLost(execution, runStatus as RunStatus | null);
+            }
+          },
+          onLog: (level, message, fields) => this.logger[level](message, withErrorField(fields)),
+          onFailure: (err) => {
+            this.heartbeatThread = undefined;
+            if (!this.heartbeatController.signal.aborted) {
+              this.logger.warn('the heartbeat thread failed; extending leases from the event loop from now on', {
+                error: err,
+              });
+              this.heartbeatLoopDone ??= this.heartbeatLoop(true);
+            }
+          },
+        });
+        this.logger.debug('extending leases from a heartbeat thread');
+        return;
+      } catch (err) {
+        this.logger.warn('could not start the heartbeat thread; extending leases from the event loop', {
+          error: err,
+        });
+      }
+    } else if (this.useHeartbeatThread) {
+      this.logger.debug('extending leases from the event loop: the client has its own fetch');
+    }
+    this.heartbeatLoopDone = this.heartbeatLoop(false);
+  }
+
+  /** Stops extending leases (once no run holds one any more). */
+  private async stopHeartbeats(): Promise<void> {
+    this.heartbeatController.abort();
+    const thread = this.heartbeatThread;
+    this.heartbeatThread = undefined;
+    await thread?.stop();
+    await this.heartbeatLoopDone;
+  }
+
+  /** Aborts an execution whose lease the server no longer accepts. */
+  private leaseLost(execution: Execution, runStatus: RunStatus | null | undefined): void {
+    if (execution.isDone) {
+      return;
+    }
+    this.logger.info('lease lost; stopping execution', {
+      run_id: execution.runId,
+      workflow: execution.workflowName,
+      run_status: runStatus,
+    });
+    execution.abort(new LeaseLostError(execution.runId, `the run is ${runStatus ?? 'gone'}`, runStatus));
   }
 
   /**
-   * Extends all leases every `leaseMs / 3`. The leases were last extended
+   * Warns when the event loop was blocked for more than a third of the
+   * lease (the heartbeat interval), naming the workflows that were running
+   * (the one that blocked it may have finished by the time it is noticed).
+   */
+  private startEventLoopMonitor(): void {
+    try {
+      this.eventLoopMonitor = new EventLoopDelayMonitor(Math.floor(this.leaseMs / 3), (blockedMs) => {
+        const running = [...this.executions.values()].map((e) => e.workflowName);
+        const workflows = [...new Set([...this.workflowsSinceCheck, ...running])];
+        this.workflowsSinceCheck = new Set(running);
+        if (blockedMs === undefined) {
+          return;
+        }
+        const now = Date.now();
+        const warn = now - this.lastEventLoopWarningAt >= EVENT_LOOP_WARNING_INTERVAL_MS;
+        if (warn) {
+          this.lastEventLoopWarningAt = now;
+        }
+        const consequence = this.heartbeatThread
+          ? 'the leases were kept alive from the heartbeat thread (up to maxEventLoopBlockMs), but every run of this worker stood still'
+          : 'no heartbeat could be sent meanwhile: runs of this worker may have lost their leases, and another worker may execute their steps again';
+        (warn ? this.logger.warn : this.logger.debug).call(
+          this.logger,
+          `the event loop was blocked for ${blockedMs} ms, more than a third of leaseMs: ${consequence}; run CPU-heavy work in worker_threads or a child process, or give its workflow a Worker process of its own`,
+          { blocked_ms: blockedMs, lease_ms: this.leaseMs, workflows },
+        );
+      });
+    } catch (err) {
+      this.logger.debug('cannot monitor the event loop delay', { error: err });
+    }
+  }
+
+  /**
+   * Extends all leases every `leaseMs / 3` from the event loop (without the
+   * heartbeat thread). The leases were last extended
    * when the last successful heartbeat was sent, so each request is given at
    * most the time left until they expire (and at most one interval), and a
    * failed heartbeat is retried after a short back-off rather than a full
    * interval: one hung request must not cost every lease on the worker.
+   *
+   * @param immediate Send the first heartbeat right away (taking over from a failed thread).
    */
-  private async heartbeatLoop(): Promise<void> {
+  private async heartbeatLoop(immediate: boolean): Promise<void> {
     const signal = this.heartbeatController.signal;
     const interval = Math.max(100, Math.floor(this.leaseMs / 3));
     const minTimeout = Math.min(interval, MIN_HEARTBEAT_TIMEOUT_MS);
     // When the last successful heartbeat was sent; leases acquired later expire later.
-    let extendedAt = Date.now();
+    let extendedAt = immediate ? Date.now() - interval : Date.now();
     let failures = 0;
+    let lastError: unknown;
     while (!signal.aborted) {
       const delay =
         failures === 0
           ? extendedAt + interval - Date.now()
-          : Math.min(backoffMs(TRANSIENT_BACKOFF, failures), interval);
+          : Math.min(transientRetryDelayMs(lastError, failures), interval);
       try {
         await sleep(Math.max(0, delay), signal);
       } catch {
@@ -676,15 +1014,13 @@ export class Worker {
         const byRun = new Map(sent.map((e) => [e.runId, e]));
         for (const lease of response.leases) {
           const execution = byRun.get(lease.run_id);
-          if (!lease.ok && execution && !execution.isDone) {
-            this.logger.info('lease lost; stopping execution', {
-              run_id: lease.run_id,
-              workflow: execution.workflowName,
-              run_status: lease.run_status,
-            });
-            execution.abort(
-              new LeaseLostError(lease.run_id, `the run is ${lease.run_status ?? 'gone'}`, lease.run_status),
-            );
+          if (execution === undefined) {
+            continue;
+          }
+          if (!lease.ok) {
+            this.leaseLost(execution, lease.run_status);
+          } else if (lease.lease_expires_at !== null) {
+            execution.leaseExtended(Date.parse(lease.lease_expires_at));
           }
         }
       } catch (err) {
@@ -692,6 +1028,7 @@ export class Worker {
           return;
         }
         failures++;
+        lastError = err;
         const log = failures === 1 || failures % 10 === 0 ? this.logger.warn : this.logger.debug;
         log.call(this.logger, 'heartbeat failed, retrying', {
           error: err,
@@ -771,12 +1108,38 @@ export class Worker {
         this.forceController.abort();
       }
     };
-    process.on('SIGINT', handler);
-    process.on('SIGTERM', handler);
+    for (const signal of SHUTDOWN_SIGNALS) {
+      process.on(signal, handler);
+    }
     this.removeSignalHandlers = () => {
-      process.off('SIGINT', handler);
-      process.off('SIGTERM', handler);
+      for (const signal of SHUTDOWN_SIGNALS) {
+        process.off(signal, handler);
+      }
     };
+  }
+}
+
+/**
+ * Log fields from the heartbeat thread: an `error` arrives as `{ name,
+ * message }` and is logged as an `Error` again (without a stack trace,
+ * which would point here).
+ */
+function withErrorField(fields: LogFields): LogFields {
+  const error = fields['error'];
+  if (typeof error !== 'object' || error === null || !('message' in error)) {
+    return fields;
+  }
+  const { name, message } = error as { name?: unknown; message?: unknown };
+  const err = new Error(String(message));
+  err.name = typeof name === 'string' ? name : 'Error';
+  err.stack = `${err.name}: ${err.message}`;
+  return { ...fields, error: err };
+}
+
+/** A `507` in the first pass of `Worker.upsertSchedules`, which leaves the schedules to a later pass. */
+class DiskFull extends Error {
+  constructor(cause: unknown) {
+    super("the server's disk is nearly full", { cause });
   }
 }
 

@@ -95,6 +95,8 @@ export type Fault =
   | 'truncated'
   /** HTTP 503 without processing. */
   | 503
+  /** HTTP 507 `insufficient_storage` without processing (the server's disk is nearly full). */
+  | 507
   /** HTTP 500 without processing. */
   | 500
   /** HTTP 405 without processing (a server that predates the operation). */
@@ -158,6 +160,14 @@ export class FakeServer {
    * the run's step history beyond this (like `--max-history-bytes`).
    */
   maxHistoryBytes = Number.POSITIVE_INFINITY;
+  /** `Retry-After` header of injected 503 / 507 faults (none if `undefined`). */
+  faultRetryAfter: string | undefined = undefined;
+  /**
+   * Expired leases are reclaimed on every request, like the server's timer
+   * would. Set to `false` to model the time between a lease's expiry and the
+   * timer's next pass, during which the server still accepts the lease.
+   */
+  reapLeases = true;
   private readonly faults: Array<{ op: string; fault: Fault; remaining: number }> = [];
   private readonly listeners = new Set<() => void>();
   private seq = 0;
@@ -321,8 +331,11 @@ export class FakeServer {
     if (fault === 'network') {
       throw new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED') });
     }
-    if (fault === 503 || fault === 500) {
-      return problem(fault, fault === 503 ? 'unavailable' : 'internal', 'injected fault');
+    if (fault === 503 || fault === 500 || fault === 507) {
+      const code = fault === 503 ? 'unavailable' : fault === 507 ? 'insufficient_storage' : 'internal';
+      const headers: Record<string, string> =
+        fault !== 500 && this.faultRetryAfter !== undefined ? { 'retry-after': this.faultRetryAfter } : {};
+      return problem(fault, code, 'injected fault', undefined, headers);
     }
     if (fault === 405) {
       return problem(405, 'method_not_allowed', `method ${request.method} is not allowed on this endpoint`);
@@ -1102,7 +1115,7 @@ export class FakeServer {
   private reap(): void {
     const now = Date.now();
     for (const run of this.runs.values()) {
-      if (run.status === 'running' && run.lease_expires_at !== null && run.lease_expires_at <= now) {
+      if (this.reapLeases && run.status === 'running' && run.lease_expires_at !== null && run.lease_expires_at <= now) {
         Object.assign(run, { status: 'pending', wake_at: now, lease_id: null, lease_ms: null, lease_expires_at: null });
         this.notify();
       }
@@ -1345,7 +1358,13 @@ function ok(body: unknown): { status: number; body: unknown } {
   return { status: 200, body };
 }
 
-function problem(status: number, code: string, detail: string, runId?: string): Response {
+function problem(
+  status: number,
+  code: string,
+  detail: string,
+  runId?: string,
+  headers: Record<string, string> = {},
+): Response {
   return new Response(
     JSON.stringify({
       type: `https://chibitempo.dev/problems/${code}`,
@@ -1357,7 +1376,7 @@ function problem(status: number, code: string, detail: string, runId?: string): 
     }),
     {
       status,
-      headers: { 'content-type': 'application/problem+json' },
+      headers: { 'content-type': 'application/problem+json', ...headers },
     },
   );
 }
