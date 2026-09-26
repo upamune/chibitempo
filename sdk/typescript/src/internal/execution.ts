@@ -25,7 +25,7 @@ import type {
   WaitForSignalOptions,
   WorkflowContext,
 } from '../workflow.js';
-import { hasControlChars, validateName } from '../workflow.js';
+import { hasControlChars, retryStormProblem, validateName } from '../workflow.js';
 import { never, nextMacrotask, setLongTimeout } from './async.js';
 import { type CallData, type CallResult, retryTransient, type Transport } from './transport.js';
 
@@ -97,6 +97,11 @@ export function leaseMarginMs(leaseMs: number): number {
  * the run back.
  */
 const stepStopTimeouts = new WeakMap<AnyWorkflow, number>();
+
+/** Step keys per workflow whose retry policy was warned about (see `warnAboutRetryStorm`). */
+const retryStormWarnings = new WeakMap<AnyWorkflow, Set<string>>();
+/** At most this many step keys per workflow are warned about. */
+const MAX_RETRY_STORM_WARNINGS = 20;
 
 /** Declares how long the step functions of `workflow` take to stop (see {@link stepStopTimeouts}). */
 export function setStepStopTimeout(workflow: AnyWorkflow, ms: number): void {
@@ -604,6 +609,9 @@ export class Execution {
         throw new TypeError(`ctx.step("${key}"): expected a function`);
       }
       const policy = resolveRetryPolicy(this.workflow.retry, options.retry);
+      if (options.retry !== undefined) {
+        this.warnAboutRetryStorm(key, policy);
+      }
       const timeoutMs = options.timeout === undefined ? undefined : toMillis(options.timeout);
       const recorded = this.lookup(stepKey);
       let attempt = 1;
@@ -689,6 +697,24 @@ export class Execution {
     this.log.debug('lease confirmed before starting a step', { lease_expires_at: lease.lease_expires_at });
     if (lease.lease_expires_at !== null) {
       this.leaseExtended(Date.parse(lease.lease_expires_at));
+    }
+  }
+
+  /** Logs (once per workflow and step key) a step retry policy that {@link retryStormProblem} objects to. */
+  private warnAboutRetryStorm(key: string, policy: ResolvedRetryPolicy): void {
+    const problem = retryStormProblem(policy);
+    if (problem === undefined) {
+      return;
+    }
+    let keys = retryStormWarnings.get(this.workflow);
+    if (keys === undefined) {
+      keys = new Set();
+      retryStormWarnings.set(this.workflow, keys);
+    }
+    // (Bounded: step keys may be made up at run time, e.g. one per item.)
+    if (!keys.has(key) && keys.size < MAX_RETRY_STORM_WARNINGS) {
+      keys.add(key);
+      this.log.warn(`ctx.step("${key}"): ${problem}`, { step: key });
     }
   }
 

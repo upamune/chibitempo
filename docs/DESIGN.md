@@ -1053,7 +1053,13 @@ handlers.
     positive integer, `run` a function, the retry policy and durations, and
     each schedule's id (`[A-Za-z0-9._:-]{1,128}`, unique within the
     workflow), non-empty cron, `timeout` and `catchupWindow`
-    (`RangeError` / `TypeError`).
+    (`RangeError` / `TypeError`). A retry policy with `maxAttempts:
+    Infinity` and an `initialInterval` under 1 s (a step that keeps failing
+    then retries several times a second for as long as the run exists,
+    loading the server's single writer and the disk for everyone) emits a
+    process warning (`ChibitempoWarning`, code `CHIBITEMPO_RETRY_STORM`); a
+    step's own `retry` option doing so is logged once per workflow and step
+    key.
   * Results are typed as their JSON form: `ctx.step` returns
     `Promise<Jsonify<T>>` for a function returning `T`, and `ctx.invoke` /
     `RunHandle.result()` return `Jsonify<Out>` of the workflow's output
@@ -1093,7 +1099,10 @@ handlers.
     worker, and `run()` rejects with the error). A worker polling a queue
     other than `default` warns at start
     about each of its workflows that declares no queue (`client.start` /
-    `ctx.invoke` would put their runs on `default`). `workerId` must be
+    `ctx.invoke` would put their runs on `default`), and a worker with two or
+    more workflows none of which sets `concurrency` warns once: runs are
+    claimed in the order they became ready across workflows, so a backlog of
+    one delays all others. `workerId` must be
     unique per `Worker` instance, also between
     two Workers of one process (the default `<hostname>:<pid>:<random>` is):
     deregistration releases every run leased to the id. `run()` rejects

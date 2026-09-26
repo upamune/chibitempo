@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type AnyWorkflow,
   ChildRunFailedError,
@@ -969,6 +969,50 @@ describe('server interaction edge cases', () => {
     expect(h.server.callsOf('completeRun')).toHaveLength(0);
     expect(h.server.callsOf('failRun')).toHaveLength(0);
     expect(h.server.run(handle.id).status).toBe('running');
+  });
+});
+
+describe('retry storm warnings', () => {
+  it('warns at definition time about a workflow retry policy that retries forever without pause', () => {
+    const emitted = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+    try {
+      defineWorkflow({ name: 'storm', retry: { maxAttempts: Infinity, initialInterval: '200ms' }, run: () => 1 });
+      defineWorkflow({ name: 'patient', retry: { maxAttempts: Infinity, initialInterval: '1s' }, run: () => 1 });
+      defineWorkflow({ name: 'finite', retry: { maxAttempts: 5, initialInterval: 0 }, run: () => 1 });
+      expect(emitted).toHaveBeenCalledTimes(1);
+      expect(emitted).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /^workflow "storm": retry.maxAttempts is Infinity with an initialInterval of 200 ms: .*initialInterval of at least 1s/,
+        ),
+        { type: 'ChibitempoWarning', code: 'CHIBITEMPO_RETRY_STORM' },
+      );
+    } finally {
+      emitted.mockRestore();
+    }
+  });
+
+  it('warns once per step key about a step retry policy that retries forever without pause', async () => {
+    const wf = defineWorkflow({
+      name: 'step-storm',
+      async run(ctx) {
+        for (let i = 0; i < 3; i++) {
+          await ctx.step('poll', { retry: { maxAttempts: Infinity, initialInterval: '100ms' } }, () => i);
+        }
+        await ctx.step('calm', { retry: { maxAttempts: Infinity } }, () => 'calm');
+        return 'ok';
+      },
+    });
+    h.startWorker([wf]);
+    await expect((await h.client.start(wf)).result()).resolves.toBe('ok');
+    expect(h.logs.filter((l) => l.level === 'warn')).toEqual([
+      {
+        level: 'warn',
+        message: expect.stringMatching(
+          /^ctx.step\("poll"\): retry.maxAttempts is Infinity with an initialInterval of 100 ms/,
+        ),
+        fields: expect.objectContaining({ workflow: 'step-storm', step: 'poll' }),
+      },
+    ]);
   });
 });
 

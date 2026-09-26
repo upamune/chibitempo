@@ -2,7 +2,7 @@ import { type Duration, toMillis } from './duration.js';
 import type { OverlapPolicy } from './gen/types.gen.js';
 import type { ChangesInJson, Jsonify } from './json.js';
 import type { Logger } from './logger.js';
-import { type RetryPolicy, resolveRetryPolicy } from './retry.js';
+import { type ResolvedRetryPolicy, type RetryPolicy, resolveRetryPolicy } from './retry.js';
 
 /** What a step function receives. */
 export interface StepContext {
@@ -334,6 +334,7 @@ export function defineWorkflow<In = void, Out = unknown>(
     throw new TypeError(`${where}: run must be a function`);
   }
   check(where, () => resolveRetryPolicy(options.retry));
+  warnAboutRetryStorm(where, options.retry);
   checkDuration(where, 'timeout', options.timeout);
   const ids = new Set<string>();
   for (const schedule of options.schedules ?? []) {
@@ -362,6 +363,34 @@ export function defineWorkflow<In = void, Out = unknown>(
     schedules: Object.freeze([...(options.schedules ?? [])]),
     run: options.run as WorkflowDefinition<In, Awaited<Out>>['run'],
   });
+}
+
+/** Retry intervals below this are a retry storm when combined with endless attempts. */
+export const MIN_ENDLESS_RETRY_INTERVAL_MS = 1_000;
+
+/**
+ * The problem with a retry policy that retries forever almost without
+ * pausing (`maxAttempts: Infinity` with an `initialInterval` under 1 s), or
+ * `undefined` if there is none. Such a step that keeps failing retries
+ * several times a second for as long as the run exists, and a few of them
+ * keep the server's single writer and the disk busy for everyone.
+ */
+export function retryStormProblem(policy: ResolvedRetryPolicy): string | undefined {
+  if (policy.maxAttempts !== Number.POSITIVE_INFINITY || policy.initialIntervalMs >= MIN_ENDLESS_RETRY_INTERVAL_MS) {
+    return undefined;
+  }
+  return `retry.maxAttempts is Infinity with an initialInterval of ${policy.initialIntervalMs} ms: a step that keeps failing retries without pause for as long as the run exists, which loads the server for every other workflow; use an initialInterval of at least 1s (or a finite maxAttempts)`;
+}
+
+/** Emits a process warning for a workflow retry policy that {@link retryStormProblem} objects to. */
+function warnAboutRetryStorm(where: string, retry: RetryPolicy | undefined): void {
+  const problem = retryStormProblem(resolveRetryPolicy(retry));
+  if (problem !== undefined) {
+    globalThis.process?.emitWarning?.(`${where}: ${problem}`, {
+      type: 'ChibitempoWarning',
+      code: 'CHIBITEMPO_RETRY_STORM',
+    });
+  }
 }
 
 /** Runs `validate`, prefixing the message of an error it throws with `where`. */

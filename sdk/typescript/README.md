@@ -254,6 +254,10 @@ await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['Valid
 });
 ```
 
+- `maxAttempts: Infinity` と 1 秒未満の `initialInterval` の組み合わせは避けてください。失敗し続けるステップが
+  run の続く限り毎秒何度もリトライし、サーバーの書き込みとディスクを他のワークフローと奪い合います。`defineWorkflow` の
+  `retry` がそうなっていれば定義時にプロセス警告(`ChibitempoWarning`、コード `CHIBITEMPO_RETRY_STORM`)を出し、
+  `ctx.step` の `retry` オプションなら、ワークフローとステップキーごとに 1 回だけ警告をログに出します。
 - `NonRetryableError` を投げるか、`error.name` が `nonRetryableErrors` に含まれる場合は即座に失敗します。
 - ステップの戻り値が大きすぎてサーバーに拒否された場合(`413 payload_too_large`: リクエストボディの上限 `--max-body-bytes`、
   または run のステップ履歴の上限 `--max-history-bytes` を超える)も、リトライしても同じ結果になるので即座に失敗します。
@@ -407,6 +411,10 @@ await worker.run();
   ワークフロー単位の同時実行数も制限されます(1 台のマシン上のワーカー 1 つあたり)。
   ロングポーリング中に制限の空いたワークフローがあれば、実行中のポーリングを中断せずに
   追加のポーリングを送ります(サーバーが既にリースした run を取りこぼさないため)。
+- 2 つ以上のワークフローを登録していて、どれにも `concurrency` がない場合は、起動時に 1 回だけ警告を出します。
+  run はワークフローをまたいで準備ができた順に取り出されるので、1 つのワークフローが大量に溜まる(一括起動や
+  バックフィル)と、他のワークフローの run はそれが捌けるまで待たされます。溜まりうるワークフローに
+  `concurrency` を付けるか、キューと Worker を分けてください。
 - ワークフローに `timeout` があると、ポーリングでその値(`default_timeout_ms`)をサーバーに伝えます。CLI やダッシュボード、
   生の API から timeout なしで起動された run にも、リースされた時点で定義の timeout が適用され、ハングした run が
   スロットを占有し続けることがありません。このフィールドを知らない古いサーバーが 400 を返した場合は、フィールドを外して

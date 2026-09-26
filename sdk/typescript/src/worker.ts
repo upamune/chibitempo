@@ -338,6 +338,7 @@ export class Worker {
       concurrency: this.concurrency,
     });
     this.warnAboutUndeclaredQueues();
+    this.warnAboutUnlimitedWorkflows();
     this.startHeartbeats();
     this.startEventLoopMonitor();
     try {
@@ -356,6 +357,23 @@ export class Worker {
     if (this.scheduleFailure !== undefined) {
       throw this.scheduleFailure.error;
     }
+  }
+
+  /**
+   * Warns when two or more workflows share this worker and none of them
+   * limits its concurrency: runs are claimed in the order they became
+   * ready, across workflows, so a backlog of one (a bulk start, a backfill)
+   * delays the runs of all others until it is worked off.
+   */
+  private warnAboutUnlimitedWorkflows(): void {
+    const workflows = [...this.workflows.values()];
+    if (workflows.length < 2 || workflows.some((w) => w.concurrency !== undefined)) {
+      return;
+    }
+    this.logger.warn(
+      `none of the ${workflows.length} workflows of this worker limits its concurrency, so a backlog of one of them (a bulk start, a backfill) delays the runs of all others until it is worked off; set defineWorkflow({ concurrency }) on the workflows that can pile up, or give them a queue and Worker of their own`,
+      { workflows: workflows.map((w) => w.name), concurrency: this.concurrency },
+    );
   }
 
   /**

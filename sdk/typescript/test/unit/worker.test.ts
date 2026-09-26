@@ -54,7 +54,8 @@ describe('Worker configuration', () => {
   });
 
   it('warns when runs of a workflow would be started on a queue it does not poll', async () => {
-    const emails = defineWorkflow({ name: 'send-email', queue: 'emails', run: () => 1 });
+    // (With a concurrency limit, so that the worker does not warn about the lack of one.)
+    const emails = defineWorkflow({ name: 'send-email', queue: 'emails', concurrency: 5, run: () => 1 });
     const undeclared = defineWorkflow({ name: 'no-queue', run: () => 2 });
     const worker = h.startWorker([undeclared], { queue: 'emails' });
     await h.server.until(() => h.server.callsOf('pollTasks').length > 0);
@@ -80,6 +81,31 @@ describe('Worker configuration', () => {
     const worker = h.startWorker([c]);
     expect(worker.workerId).toMatch(/^.+:\d+:[0-9a-f]{6}$/);
     await h.server.until(() => h.server.workers.has(worker.workerId));
+  });
+
+  it('warns when several workflows share it and none limits its concurrency', async () => {
+    const x = defineWorkflow({ name: 'x', run: () => 1 });
+    const y = defineWorkflow({ name: 'y', run: () => 2 });
+    h.startWorker([x, y]);
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 1);
+    expect(h.logs.filter((l) => l.level === 'warn')).toEqual([
+      {
+        level: 'warn',
+        message: expect.stringMatching(
+          /^none of the 2 workflows of this worker limits its concurrency, so a backlog of one of them .* set defineWorkflow\(\{ concurrency \}\)/,
+        ),
+        fields: { workflows: ['x', 'y'], concurrency: 10 },
+      },
+    ]);
+  });
+
+  it('does not warn about concurrency for a single workflow, or when one of them is limited', async () => {
+    const x = defineWorkflow({ name: 'x', run: () => 1 });
+    const limited = defineWorkflow({ name: 'limited', concurrency: 2, run: () => 2 });
+    h.startWorker([x]);
+    h.startWorker([x, limited], { workerId: 'second' });
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 3);
+    expect(h.logs.filter((l) => l.level === 'warn')).toEqual([]);
   });
 });
 
