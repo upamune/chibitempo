@@ -318,6 +318,16 @@ run is released (`releaseRun`) instead of suspended, so the next worker
 starts that step at once. Sleeps, signal waits and child runs still suspend
 the run as usual.
 
+A step is not started on a lease that may have expired. Each execution
+keeps the lease expiry the server last confirmed (the task's
+`lease_expires_at`, then every heartbeat answer); once that has passed, or
+is less than `min(1 s, lease / 10)` away (room for the clock of a worker on
+another machine), the execution confirms the lease with a `heartbeat` for
+its run before the step starts. If the server no longer accepts it (the
+process was frozen, or its event loop blocked, past the lease, and the run
+may be executing elsewhere by now), the execution is aborted instead. The
+same holds for a task that arrives with such a lease (see §6, `Worker`).
+
 A step whose output the server rejects with `413 payload_too_large` (the
 request exceeds `--max-body-bytes`, or the output would grow the run's history
 beyond `--max-history-bytes`, see `complete_step`) is failed at once, without
@@ -1090,6 +1100,14 @@ handlers.
       leases expire (at least 1 s or one interval), and a failed one is
       retried after a back-off (100 ms doubling to 10 s, at least the
       server's `Retry-After`, capped at 60 s), at most one interval later.
+    * Late tasks: a task whose `lease_expires_at` has passed, or is less
+      than `min(1 s, leaseMs / 10)` away, when the poll response is
+      processed (it waited in the socket while the process was frozen or
+      its event loop blocked) is started only once one `heartbeat` for such
+      tasks (5 s timeout) confirms that the server still leases it to this
+      worker (lease ids fence off anyone else); the others are dropped with
+      a warning. Executions confirm their lease the same way before a step
+      (§3).
   * `WorkflowContext`: `runId`, `workflow`, `attempt`, `input`, `signal`
     (AbortSignal fired on cancellation / lost lease / shutdown), `log`
     (silent while replaying), `isReplaying`,

@@ -13,7 +13,7 @@ import {
   serializeError,
   WorkerShutdownError,
 } from '../errors.js';
-import type { ErrorInfo, Step, StepKind, Task } from '../gen/types.gen.js';
+import type { ErrorInfo, LeaseStatus, Step, StepKind, Task } from '../gen/types.gen.js';
 import { toJsonValue } from '../json.js';
 import { type Logger, withFields } from '../logger.js';
 import { type ResolvedRetryPolicy, resolveRetryPolicy, retryDelayMs } from '../retry.js';
@@ -57,10 +57,27 @@ export interface ExecutionOptions {
    * {@link DEFAULT_STEP_STOP_TIMEOUT_MS}.
    */
   readonly stepStopTimeoutMs?: number;
+  /**
+   * The worker's id. With it, a step does not start while the lease may have
+   * expired (see {@link Execution.leaseExtended}): the lease is confirmed
+   * with a `heartbeat` first. Without it (tests), no such check is made.
+   */
+  readonly workerId?: string;
 }
 
 /** Default of {@link ExecutionOptions.stepStopTimeoutMs}. */
 export const DEFAULT_STEP_STOP_TIMEOUT_MS = 15_000;
+
+/**
+ * How long before a lease's (last known) expiry a worker no longer relies on
+ * it: a task is not started, and a step not begun, without confirming the
+ * lease first. Leaves room for clocks that are slightly apart (a worker on
+ * another machine); a clock further behind is caught by the server, whose
+ * lease checks refuse the step's result.
+ */
+export function leaseMarginMs(leaseMs: number): number {
+  return Number.isFinite(leaseMs) ? Math.max(0, Math.min(1_000, Math.floor(leaseMs / 10))) : 0;
+}
 
 /**
  * How long the step functions of a workflow may take to return once their
@@ -220,6 +237,13 @@ export class Execution {
   private readonly random: () => number;
   private readonly serverTimeMs: number;
   private readonly stepStopTimeoutMs: number;
+  private readonly workerId: string | undefined;
+  /** The lease's expiry as last confirmed by the server (its clock, epoch ms). */
+  private leaseExpiresAt: number;
+  /** See {@link leaseMarginMs}. */
+  private readonly leaseMarginMs: number;
+  /** A `heartbeat` confirming the lease before a step starts, while one is in flight. */
+  private leaseCheck: Promise<void> | undefined;
 
   /** Recorded steps by key (updated with every server response). */
   private readonly steps = new Map<string, Step>();
@@ -315,6 +339,9 @@ export class Execution {
     this.random = options.random ?? Math.random;
     this.stepStopTimeoutMs = options.stepStopTimeoutMs ?? DEFAULT_STEP_STOP_TIMEOUT_MS;
     this.serverTimeMs = Date.parse(options.task.server_time);
+    this.workerId = options.workerId;
+    this.leaseExpiresAt = Date.parse(options.task.lease_expires_at);
+    this.leaseMarginMs = leaseMarginMs(this.leaseExpiresAt - this.serverTimeMs);
     for (const step of options.task.steps) {
       this.steps.set(step.key, step);
       this.noteSeq(step);
@@ -350,6 +377,21 @@ export class Execution {
    */
   get holdsLease(): boolean {
     return this.state !== 'done' || this.releasing;
+  }
+
+  /**
+   * Records that the server extended the lease until `expiresAt` (its
+   * clock, epoch ms; from a `heartbeat` answer). Before a step starts, a
+   * lease whose last known expiry has passed (or nearly: see
+   * {@link leaseMarginMs}) is confirmed with a `heartbeat` of its own, so
+   * that an execution that was frozen, or whose event loop was blocked,
+   * past its lease does not start a step that another worker may be
+   * executing by now.
+   */
+  leaseExtended(expiresAt: number): void {
+    if (expiresAt > this.leaseExpiresAt || Number.isNaN(this.leaseExpiresAt)) {
+      this.leaseExpiresAt = expiresAt;
+    }
   }
 
   /**
@@ -550,8 +592,72 @@ export class Execution {
         this.heldSteps++;
         return BLOCKED;
       }
+      if (this.leaseNeedsConfirmation()) {
+        await this.confirmLease();
+        if (this.state === 'done') {
+          throw new Stopped();
+        }
+        if (this.draining) {
+          this.heldSteps++;
+          return BLOCKED;
+        }
+      }
       return this.executeStep(stepKey, attempt, policy, timeoutMs, fn);
     });
+  }
+
+  /** `true` if the lease may have expired by now (see {@link leaseExtended}). */
+  private leaseNeedsConfirmation(): boolean {
+    return this.workerId !== undefined && Date.now() >= this.leaseExpiresAt - this.leaseMarginMs;
+  }
+
+  /**
+   * Confirms (and extends) the lease with a `heartbeat` for this run; steps
+   * starting meanwhile share it. If the server no longer accepts the lease,
+   * aborts the execution and throws {@link Stopped}.
+   */
+  private confirmLease(): Promise<void> {
+    this.leaseCheck ??= this.heartbeatLease().finally(() => {
+      this.leaseCheck = undefined;
+    });
+    return this.leaseCheck;
+  }
+
+  private async heartbeatLease(): Promise<void> {
+    const workerId = this.workerId as string;
+    const signal = this.lifeController.signal;
+    let lease: LeaseStatus | undefined;
+    try {
+      const response = await retryTransient(
+        () =>
+          this.transport.call(
+            (s) =>
+              this.transport.api.heartbeat({
+                body: { worker_id: workerId, leases: [{ run_id: this.runId, lease_id: this.leaseId }] },
+                signal: s,
+              }),
+            { signal },
+          ),
+        { signal, logger: this.log, what: 'confirming the lease' },
+      );
+      lease = response.leases.find((l) => l.run_id === this.runId);
+    } catch (err) {
+      if (signal.aborted) {
+        throw new Stopped();
+      }
+      throw err;
+    }
+    if (lease?.ok !== true) {
+      this.log.info('lease lost before a step could start; stopping execution', {
+        run_status: lease?.run_status ?? null,
+      });
+      this.abort(new LeaseLostError(this.runId, `the run is ${lease?.run_status ?? 'gone'}`, lease?.run_status));
+      throw new Stopped();
+    }
+    this.log.debug('lease confirmed before starting a step', { lease_expires_at: lease.lease_expires_at });
+    if (lease.lease_expires_at !== null) {
+      this.leaseExtended(Date.parse(lease.lease_expires_at));
+    }
   }
 
   private sleep(key: string, target: { duration: Duration } | { until: Date | string | number }): Promise<void> {

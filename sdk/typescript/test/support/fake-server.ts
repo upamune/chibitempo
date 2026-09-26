@@ -162,6 +162,12 @@ export class FakeServer {
   maxHistoryBytes = Number.POSITIVE_INFINITY;
   /** `Retry-After` header of injected 503 / 507 faults (none if `undefined`). */
   faultRetryAfter: string | undefined = undefined;
+  /**
+   * Expired leases are reclaimed on every request, like the server's timer
+   * would. Set to `false` to model the time between a lease's expiry and the
+   * timer's next pass, during which the server still accepts the lease.
+   */
+  reapLeases = true;
   private readonly faults: Array<{ op: string; fault: Fault; remaining: number }> = [];
   private readonly listeners = new Set<() => void>();
   private seq = 0;
@@ -1109,7 +1115,7 @@ export class FakeServer {
   private reap(): void {
     const now = Date.now();
     for (const run of this.runs.values()) {
-      if (run.status === 'running' && run.lease_expires_at !== null && run.lease_expires_at <= now) {
+      if (this.reapLeases && run.status === 'running' && run.lease_expires_at !== null && run.lease_expires_at <= now) {
         Object.assign(run, { status: 'pending', wake_at: now, lease_id: null, lease_ms: null, lease_expires_at: null });
         this.notify();
       }

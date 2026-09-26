@@ -2,9 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { type Client, scheduleRequest } from './client.js';
 import { isApiError, LeaseLostError } from './errors.js';
-import type { PollRequest, PollWorkflow, Task } from './gen/types.gen.js';
+import type { LeaseStatus, PollRequest, PollWorkflow, RunStatus, Task } from './gen/types.gen.js';
 import { linkSignals, sleep } from './internal/async.js';
-import { DEFAULT_STEP_STOP_TIMEOUT_MS, Execution, stepStopTimeoutOf } from './internal/execution.js';
+import { DEFAULT_STEP_STOP_TIMEOUT_MS, Execution, leaseMarginMs, stepStopTimeoutOf } from './internal/execution.js';
 import {
   isInsufficientStorage,
   isTransient,
@@ -90,6 +90,8 @@ const DEFAULT_CONCURRENCY = 10;
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_POLL_WAIT_MS = 30_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 30_000;
+/** Timeout of the heartbeat that confirms the leases of tasks that arrived late. */
+const CONFIRM_TIMEOUT_MS = 5_000;
 /** The server hands out at most this many tasks per poll. */
 const MAX_TASKS_PER_POLL = 100;
 /** Extra time granted to a poll request on top of its long-poll duration. */
@@ -567,8 +569,20 @@ export class Worker {
       });
       this.pollFailures = 0;
       // Started even while shutting down: the drain releases them properly.
+      // A task whose lease has (nearly) expired by now, e.g. because the
+      // response waited in the socket while the process was frozen or its
+      // event loop blocked, is started only once the server has confirmed
+      // the lease: another worker may be executing the run by now.
+      const late: Task[] = [];
       for (const task of response.tasks) {
-        this.startExecution(task);
+        if (Date.now() < Date.parse(task.lease_expires_at) - leaseMarginMs(this.leaseMs)) {
+          this.startExecution(task);
+        } else {
+          late.push(task);
+        }
+      }
+      if (late.length > 0) {
+        await this.startLateTasks(late);
       }
       // A shutting-down server answers long-polls immediately with no
       // tasks; back off instead of spinning.
@@ -596,6 +610,47 @@ export class Worker {
         });
       }
       this.backOff(delay);
+    }
+  }
+
+  /**
+   * Confirms the leases of tasks that arrived (nearly) expired with one
+   * `heartbeat`, then starts those the server still leases to this worker.
+   * The others are dropped: the server hands them out again, possibly
+   * already has.
+   */
+  private async startLateTasks(tasks: ReadonlyArray<Task>): Promise<void> {
+    const statuses = new Map<string, LeaseStatus>();
+    try {
+      const response = await this.transport.call(
+        (signal) =>
+          this.client.api.heartbeat({
+            body: { worker_id: this.workerId, leases: tasks.map((t) => ({ run_id: t.run.id, lease_id: t.lease_id })) },
+            signal,
+          }),
+        { timeoutMs: CONFIRM_TIMEOUT_MS },
+      );
+      for (const lease of response.leases) {
+        statuses.set(lease.run_id, lease);
+      }
+    } catch (err) {
+      this.logger.debug('confirming the leases of late tasks failed', { error: err });
+    }
+    for (const task of tasks) {
+      const lease = statuses.get(task.run.id);
+      if (lease?.ok === true) {
+        this.startExecution(task)?.leaseExtended(Date.parse(lease.lease_expires_at ?? task.lease_expires_at));
+        continue;
+      }
+      this.logger.warn(
+        'dropping a task whose lease expired before it could be started (was the process frozen, or its event loop blocked?)',
+        {
+          run_id: task.run.id,
+          workflow: task.run.workflow,
+          lease_expired_ms_ago: Date.now() - Date.parse(task.lease_expires_at),
+          run_status: lease === undefined ? undefined : lease.run_status,
+        },
+      );
     }
   }
 
@@ -641,7 +696,8 @@ export class Worker {
   // Executions
   // ---------------------------------------------------------------------------
 
-  private startExecution(task: Task): void {
+  /** Starts executing a leased run; returns its execution (`undefined` for a run of an unknown workflow). */
+  private startExecution(task: Task): Execution | undefined {
     const runId = task.run.id;
     const workflow = this.workflows.get(task.run.workflow);
     const log = withFields(this.logger, { run_id: runId, workflow: task.run.workflow });
@@ -652,7 +708,7 @@ export class Worker {
           this.client.api.releaseRun({ path: { run_id: runId }, body: { lease_id: task.lease_id }, signal }),
         )
         .catch((err: unknown) => log.debug('releaseRun failed', { error: err }));
-      return;
+      return undefined;
     }
     // A run we still consider active was leased to us again (our lease expired
     // in the meantime): the old execution is stale. The new one starts once
@@ -667,6 +723,7 @@ export class Worker {
       logger: log,
       userLogger: this.logger,
       stepStopTimeoutMs: Math.max(this.stepStopTimeoutMs, stepStopTimeoutOf(workflow) ?? 0),
+      workerId: this.workerId,
     });
     this.executions.set(runId, execution);
     if (this.stopController.signal.aborted) {
@@ -683,6 +740,20 @@ export class Worker {
         }
         this.wake();
       });
+    return execution;
+  }
+
+  /** Aborts an execution whose lease the server no longer accepts. */
+  private leaseLost(execution: Execution, runStatus: RunStatus | null | undefined): void {
+    if (execution.isDone) {
+      return;
+    }
+    this.logger.info('lease lost; stopping execution', {
+      run_id: execution.runId,
+      workflow: execution.workflowName,
+      run_status: runStatus,
+    });
+    execution.abort(new LeaseLostError(execution.runId, `the run is ${runStatus ?? 'gone'}`, runStatus));
   }
 
   /**
@@ -727,15 +798,13 @@ export class Worker {
         const byRun = new Map(sent.map((e) => [e.runId, e]));
         for (const lease of response.leases) {
           const execution = byRun.get(lease.run_id);
-          if (!lease.ok && execution && !execution.isDone) {
-            this.logger.info('lease lost; stopping execution', {
-              run_id: lease.run_id,
-              workflow: execution.workflowName,
-              run_status: lease.run_status,
-            });
-            execution.abort(
-              new LeaseLostError(lease.run_id, `the run is ${lease.run_status ?? 'gone'}`, lease.run_status),
-            );
+          if (execution === undefined) {
+            continue;
+          }
+          if (!lease.ok) {
+            this.leaseLost(execution, lease.run_status);
+          } else if (lease.lease_expires_at !== null) {
+            execution.leaseExtended(Date.parse(lease.lease_expires_at));
           }
         }
       } catch (err) {
