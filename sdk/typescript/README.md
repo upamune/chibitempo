@@ -733,3 +733,7 @@ npm run format      # Biome で整形と安全な自動修正(設定はリポジ
 ## ライセンス
 
 [MIT License](LICENSE) です(chibitempo 本体と同じ)。
+
+ただし `src/gen/client/` と `src/gen/core/`(ビルド後は `dist/gen/client/` と `dist/gen/core/`)は、`npm run generate` が
+[@hey-api/openapi-ts](https://github.com/hey-api/openapi-ts) からコピーする HTTP クライアントのランタイムで、
+© Hey API(MIT License)です。ライセンス全文は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にあり、npm パッケージにも含まれます。

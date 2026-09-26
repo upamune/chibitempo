@@ -725,3 +725,7 @@ CI、リリース、Docker イメージの GitHub Actions ワークフローは 
 ## ライセンス
 
 [MIT License](LICENSE) です。TypeScript SDK(`sdk/typescript/`)も同じライセンスです。
+
+ただし SDK の `sdk/typescript/src/gen/client/` と `sdk/typescript/src/gen/core/` は、`npm run generate` が
+[@hey-api/openapi-ts](https://github.com/hey-api/openapi-ts) からコピーする HTTP クライアントのランタイムで、
+© Hey API(MIT License)です。ライセンス全文は [sdk/typescript/THIRD_PARTY_NOTICES.md](sdk/typescript/THIRD_PARTY_NOTICES.md) にあり、npm パッケージにも含まれます。
