@@ -21,6 +21,13 @@ export interface TransportOptions {
   readonly unprocessedRetryMs?: number | undefined;
 }
 
+/** What another thread needs to reach the server the way a {@link Transport} does. */
+export interface ConnectionInfo {
+  readonly baseUrl: string;
+  readonly token: string | undefined;
+  readonly headers: Readonly<Record<string, string>> | undefined;
+}
+
 /** Default of {@link TransportOptions.unprocessedRetryMs}. */
 export const DEFAULT_UNPROCESSED_RETRY_MS = 30_000;
 /** A `Retry-After` longer than this is not waited for in one go (the retry comes after this long). */
@@ -51,6 +58,13 @@ export class Transport {
   readonly api: ChibitempoApi;
   /** The server URL (without trailing slashes). */
   readonly baseUrl: string;
+  /**
+   * How another thread can reach the server with the same URL, token and
+   * headers, or `undefined` when it cannot: requests go through a `fetch`
+   * passed by the caller (which cannot be handed to another thread), or the
+   * runtime is not Node.js.
+   */
+  readonly connection: ConnectionInfo | undefined;
   private readonly requestTimeoutMs: number;
   private readonly unprocessedRetryMs: number;
 
@@ -62,6 +76,10 @@ export class Transport {
       (isNode()
         ? createNodeFetch({ maxSockets: DEFAULT_MAX_SOCKETS, idleSocketMs: DEFAULT_IDLE_SOCKET_MS })
         : undefined);
+    this.connection =
+      options.fetch === undefined && isNode()
+        ? { baseUrl: options.baseUrl, token: options.token, headers: options.headers }
+        : undefined;
     this.unprocessedRetryMs = options.unprocessedRetryMs ?? DEFAULT_UNPROCESSED_RETRY_MS;
     const client = createClient(
       createConfig({

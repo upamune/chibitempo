@@ -5,6 +5,7 @@ import { isApiError, LeaseLostError } from './errors.js';
 import type { LeaseStatus, PollRequest, PollWorkflow, RunStatus, Task } from './gen/types.gen.js';
 import { linkSignals, sleep } from './internal/async.js';
 import { DEFAULT_STEP_STOP_TIMEOUT_MS, Execution, leaseMarginMs, stepStopTimeoutOf } from './internal/execution.js';
+import { EventLoopDelayMonitor, HeartbeatThread } from './internal/heartbeat.js';
 import {
   isInsufficientStorage,
   isTransient,
@@ -12,7 +13,7 @@ import {
   type Transport,
   transientRetryDelayMs,
 } from './internal/transport.js';
-import { createConsoleLogger, type Logger, withFields } from './logger.js';
+import { createConsoleLogger, type LogFields, type Logger, withFields } from './logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
 import { type AnyWorkflow, validateName } from './workflow.js';
 
@@ -76,6 +77,25 @@ export interface WorkerOptions {
   /** Shut down gracefully on SIGINT / SIGTERM (a second signal skips the grace period). Default `true`. */
   handleSignals?: boolean;
   /**
+   * Extend the leases from a separate thread (`node:worker_threads`) with a
+   * connection of its own, so that a step blocking the event loop
+   * (synchronous CPU work, a huge `JSON.parse`) does not cost the leases of
+   * every run of this worker (which other workers would then execute a
+   * second time). Default `true`. The thread costs about 15 MB of memory.
+   * Not possible when the client was given its own `fetch`, or outside
+   * Node.js: then, as with `false`, the leases are extended from the event
+   * loop, and a step must not block it for more than about two thirds of
+   * `leaseMs`.
+   */
+  heartbeatThread?: boolean;
+  /**
+   * With the heartbeat thread: once the event loop has not run for this
+   * long, the thread stops extending the leases, so that the runs of a stuck
+   * process go to other workers after all (it logs why). Until then a run
+   * blocking the event loop keeps its lease. Default `300000` (5 minutes).
+   */
+  maxEventLoopBlockMs?: number;
+  /**
    * After upserting the declared schedules on start, delete every other
    * schedule on the server that starts one of this worker's workflows on its
    * queue, so that schedules removed from the code (or renamed) stop firing.
@@ -90,6 +110,9 @@ const DEFAULT_CONCURRENCY = 10;
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_POLL_WAIT_MS = 30_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 30_000;
+const DEFAULT_MAX_EVENT_LOOP_BLOCK_MS = 300_000;
+/** Warnings about a blocked event loop are logged at most this often (debug in between). */
+const EVENT_LOOP_WARNING_INTERVAL_MS = 60_000;
 /** Timeout of the heartbeat that confirms the leases of tasks that arrived late. */
 const CONFIRM_TIMEOUT_MS = 5_000;
 /** The server hands out at most this many tasks per poll. */
@@ -144,8 +167,18 @@ export class Worker {
   private readonly logger: Logger;
   private readonly handleSignals: boolean;
   private readonly pruneSchedules: boolean;
+  private readonly useHeartbeatThread: boolean;
+  private readonly maxEventLoopBlockMs: number;
 
   private readonly executions = new Map<string, Execution>();
+  /** The heartbeat thread, while it extends the leases. */
+  private heartbeatThread: HeartbeatThread | undefined;
+  /** The heartbeat loop on the event loop, once started (no thread, or it failed). */
+  private heartbeatLoopDone: Promise<void> | undefined;
+  private eventLoopMonitor: EventLoopDelayMonitor | undefined;
+  private lastEventLoopWarningAt = Number.NEGATIVE_INFINITY;
+  /** Workflows with runs executing at some point since the event loop monitor's last check. */
+  private workflowsSinceCheck = new Set<string>();
   private state: 'idle' | 'running' | 'stopped' = 'idle';
   /** Aborted to stop polling (first phase of shutdown). */
   private readonly stopController = new AbortController();
@@ -212,6 +245,13 @@ export class Worker {
     validateName('workerId', this.workerId);
     this.handleSignals = options.handleSignals ?? true;
     this.pruneSchedules = options.pruneSchedules ?? false;
+    this.useHeartbeatThread = options.heartbeatThread ?? true;
+    this.maxEventLoopBlockMs = positiveInteger(
+      'maxEventLoopBlockMs',
+      options.maxEventLoopBlockMs ?? DEFAULT_MAX_EVENT_LOOP_BLOCK_MS,
+      1_000,
+      Number.MAX_SAFE_INTEGER,
+    );
   }
 
   /** Number of runs currently executing. */
@@ -282,15 +322,16 @@ export class Worker {
       concurrency: this.concurrency,
     });
     this.warnAboutUndeclaredQueues();
-    const heartbeats = this.heartbeatLoop();
+    this.startHeartbeats();
+    this.startEventLoopMonitor();
     try {
       await this.upsertSchedules(false);
       await this.pollLoop();
     } finally {
       await this.drain();
       await this.schedulesLater;
-      this.heartbeatController.abort();
-      await heartbeats;
+      await this.stopHeartbeats();
+      this.eventLoopMonitor?.stop();
       await this.deregister();
       this.removeSignalHandlers?.();
       this.state = 'stopped';
@@ -724,8 +765,11 @@ export class Worker {
       userLogger: this.logger,
       stepStopTimeoutMs: Math.max(this.stepStopTimeoutMs, stepStopTimeoutOf(workflow) ?? 0),
       workerId: this.workerId,
+      onLeaseEnd: () => this.heartbeatThread?.remove(runId, task.lease_id),
     });
+    this.heartbeatThread?.add(runId, task.lease_id);
     this.executions.set(runId, execution);
+    this.workflowsSinceCheck.add(workflow.name);
     if (this.stopController.signal.aborted) {
       execution.drain();
     }
@@ -743,6 +787,70 @@ export class Worker {
     return execution;
   }
 
+  // ---------------------------------------------------------------------------
+  // Heartbeats
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Starts extending the leases: from the heartbeat thread if possible (see
+   * {@link WorkerOptions.heartbeatThread}), otherwise from the event loop.
+   */
+  private startHeartbeats(): void {
+    const connection = this.transport.connection;
+    if (this.useHeartbeatThread && connection !== undefined) {
+      try {
+        this.heartbeatThread = new HeartbeatThread({
+          connection,
+          workerId: this.workerId,
+          leaseMs: this.leaseMs,
+          maxEventLoopBlockMs: this.maxEventLoopBlockMs,
+          onExtended: (leases) => {
+            for (const lease of leases) {
+              const execution = this.executions.get(lease.runId);
+              if (execution?.leaseId === lease.leaseId && lease.expiresAt !== null) {
+                execution.leaseExtended(Date.parse(lease.expiresAt));
+              }
+            }
+          },
+          onLost: (runId, leaseId, runStatus) => {
+            const execution = this.executions.get(runId);
+            if (execution?.leaseId === leaseId) {
+              this.leaseLost(execution, runStatus as RunStatus | null);
+            }
+          },
+          onLog: (level, message, fields) => this.logger[level](message, withErrorField(fields)),
+          onFailure: (err) => {
+            this.heartbeatThread = undefined;
+            if (!this.heartbeatController.signal.aborted) {
+              this.logger.warn('the heartbeat thread failed; extending leases from the event loop from now on', {
+                error: err,
+              });
+              this.heartbeatLoopDone ??= this.heartbeatLoop(true);
+            }
+          },
+        });
+        this.logger.debug('extending leases from a heartbeat thread');
+        return;
+      } catch (err) {
+        this.logger.warn('could not start the heartbeat thread; extending leases from the event loop', {
+          error: err,
+        });
+      }
+    } else if (this.useHeartbeatThread) {
+      this.logger.debug('extending leases from the event loop: the client has its own fetch');
+    }
+    this.heartbeatLoopDone = this.heartbeatLoop(false);
+  }
+
+  /** Stops extending leases (once no run holds one any more). */
+  private async stopHeartbeats(): Promise<void> {
+    this.heartbeatController.abort();
+    const thread = this.heartbeatThread;
+    this.heartbeatThread = undefined;
+    await thread?.stop();
+    await this.heartbeatLoopDone;
+  }
+
   /** Aborts an execution whose lease the server no longer accepts. */
   private leaseLost(execution: Execution, runStatus: RunStatus | null | undefined): void {
     if (execution.isDone) {
@@ -757,18 +865,54 @@ export class Worker {
   }
 
   /**
-   * Extends all leases every `leaseMs / 3`. The leases were last extended
+   * Warns when the event loop was blocked for more than a third of the
+   * lease (the heartbeat interval), naming the workflows that were running
+   * (the one that blocked it may have finished by the time it is noticed).
+   */
+  private startEventLoopMonitor(): void {
+    try {
+      this.eventLoopMonitor = new EventLoopDelayMonitor(Math.floor(this.leaseMs / 3), (blockedMs) => {
+        const running = [...this.executions.values()].map((e) => e.workflowName);
+        const workflows = [...new Set([...this.workflowsSinceCheck, ...running])];
+        this.workflowsSinceCheck = new Set(running);
+        if (blockedMs === undefined) {
+          return;
+        }
+        const now = Date.now();
+        const warn = now - this.lastEventLoopWarningAt >= EVENT_LOOP_WARNING_INTERVAL_MS;
+        if (warn) {
+          this.lastEventLoopWarningAt = now;
+        }
+        const consequence = this.heartbeatThread
+          ? 'the leases were kept alive from the heartbeat thread (up to maxEventLoopBlockMs), but every run of this worker stood still'
+          : 'no heartbeat could be sent meanwhile: runs of this worker may have lost their leases, and another worker may execute their steps again';
+        (warn ? this.logger.warn : this.logger.debug).call(
+          this.logger,
+          `the event loop was blocked for ${blockedMs} ms, more than a third of leaseMs: ${consequence}; run CPU-heavy work in worker_threads or a child process, or give its workflow a Worker process of its own`,
+          { blocked_ms: blockedMs, lease_ms: this.leaseMs, workflows },
+        );
+      });
+    } catch (err) {
+      this.logger.debug('cannot monitor the event loop delay', { error: err });
+    }
+  }
+
+  /**
+   * Extends all leases every `leaseMs / 3` from the event loop (without the
+   * heartbeat thread). The leases were last extended
    * when the last successful heartbeat was sent, so each request is given at
    * most the time left until they expire (and at most one interval), and a
    * failed heartbeat is retried after a short back-off rather than a full
    * interval: one hung request must not cost every lease on the worker.
+   *
+   * @param immediate Send the first heartbeat right away (taking over from a failed thread).
    */
-  private async heartbeatLoop(): Promise<void> {
+  private async heartbeatLoop(immediate: boolean): Promise<void> {
     const signal = this.heartbeatController.signal;
     const interval = Math.max(100, Math.floor(this.leaseMs / 3));
     const minTimeout = Math.min(interval, MIN_HEARTBEAT_TIMEOUT_MS);
     // When the last successful heartbeat was sent; leases acquired later expire later.
-    let extendedAt = Date.now();
+    let extendedAt = immediate ? Date.now() - interval : Date.now();
     let failures = 0;
     let lastError: unknown;
     while (!signal.aborted) {
@@ -899,6 +1043,23 @@ export class Worker {
       process.off('SIGTERM', handler);
     };
   }
+}
+
+/**
+ * Log fields from the heartbeat thread: an `error` arrives as `{ name,
+ * message }` and is logged as an `Error` again (without a stack trace,
+ * which would point here).
+ */
+function withErrorField(fields: LogFields): LogFields {
+  const error = fields['error'];
+  if (typeof error !== 'object' || error === null || !('message' in error)) {
+    return fields;
+  }
+  const { name, message } = error as { name?: unknown; message?: unknown };
+  const err = new Error(String(message));
+  err.name = typeof name === 'string' ? name : 'Error';
+  err.stack = `${err.name}: ${err.message}`;
+  return { ...fields, error: err };
 }
 
 /** A `507` in the first pass of `Worker.upsertSchedules`, which leaves the schedules to a later pass. */

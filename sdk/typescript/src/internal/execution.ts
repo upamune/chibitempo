@@ -63,6 +63,8 @@ export interface ExecutionOptions {
    * with a `heartbeat` first. Without it (tests), no such check is made.
    */
   readonly workerId?: string;
+  /** Called once when the execution stops holding the run's lease (see {@link Execution.holdsLease}). */
+  readonly onLeaseEnd?: () => void;
 }
 
 /** Default of {@link ExecutionOptions.stepStopTimeoutMs}. */
@@ -238,6 +240,7 @@ export class Execution {
   private readonly serverTimeMs: number;
   private readonly stepStopTimeoutMs: number;
   private readonly workerId: string | undefined;
+  private onLeaseEnd: (() => void) | undefined;
   /** The lease's expiry as last confirmed by the server (its clock, epoch ms). */
   private leaseExpiresAt: number;
   /** See {@link leaseMarginMs}. */
@@ -340,6 +343,7 @@ export class Execution {
     this.stepStopTimeoutMs = options.stepStopTimeoutMs ?? DEFAULT_STEP_STOP_TIMEOUT_MS;
     this.serverTimeMs = Date.parse(options.task.server_time);
     this.workerId = options.workerId;
+    this.onLeaseEnd = options.onLeaseEnd;
     this.leaseExpiresAt = Date.parse(options.task.lease_expires_at);
     this.leaseMarginMs = leaseMarginMs(this.leaseExpiresAt - this.serverTimeMs);
     for (const step of options.task.steps) {
@@ -476,15 +480,26 @@ export class Execution {
     this.deliveries.clear();
     this.externalWaits.clear();
     this.flushActivityWaiters();
+    if (!this.releasing) {
+      this.leaseEnded();
+    }
     void (async () => {
       try {
         await this.stepFunctionsReturned();
         await release?.();
       } finally {
         this.releasing = false;
+        this.leaseEnded();
         this.resolveDone('aborted');
       }
     })();
+  }
+
+  /** Calls `onLeaseEnd` (once) now that {@link holdsLease} is false. */
+  private leaseEnded(): void {
+    const onLeaseEnd = this.onLeaseEnd;
+    this.onLeaseEnd = undefined;
+    onLeaseEnd?.();
   }
 
   /**
@@ -1551,6 +1566,7 @@ export class Execution {
     this.deliveries.clear();
     this.externalWaits.clear();
     this.flushActivityWaiters();
+    this.leaseEnded();
     this.resolveDone(outcome);
   }
 }

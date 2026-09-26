@@ -1063,7 +1063,7 @@ handlers.
     A run without input stores `null` (as does an explicit `null` input);
     the executor hands `undefined` to `run` and `ctx.input` for it, matching
     an optional input (`input?: T`).
-  * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, stepStopTimeoutMs?, workerId?, logger?, handleSignals?, pruneSchedules? })`
+  * `new Worker({ client, workflows, queue?, concurrency?, leaseMs?, pollWaitMs?, shutdownGraceMs?, stepStopTimeoutMs?, workerId?, logger?, handleSignals?, pruneSchedules?, heartbeatThread?, maxEventLoopBlockMs? })`
     with `run()` / `shutdown()`: one poll loop requesting `min(free slots)` tasks
     and per-workflow `max_tasks` for workflow-level concurrency. A poll in
     flight is never aborted to change its request (the server may already
@@ -1100,6 +1100,35 @@ handlers.
       leases expire (at least 1 s or one interval), and a failed one is
       retried after a back-off (100 ms doubling to 10 s, at least the
       server's `Retry-After`, capped at 60 s), at most one interval later.
+      By default (`heartbeatThread: true`) they are sent from a
+      `node:worker_threads` thread (`src/internal/heartbeat-thread.ts`;
+      `dist/internal/heartbeat-thread.js` when built, the `.ts` file through
+      Node's type stripping when the SDK runs from its sources) with a
+      `node:http(s)` connection of its own (the client's URL, token and
+      headers), so that a step blocking the event loop (synchronous CPU
+      work, a huge `JSON.parse`) does not cost the leases of every run of the
+      worker. The main thread posts `add` / `remove` (run id, lease id) as
+      executions start and stop holding their leases; the thread posts
+      `extended` (the new expiry per lease), `lost` (the run status; the main
+      thread aborts the execution once its event loop runs) and `log`. The
+      main thread writes `process.hrtime.bigint()` into a `SharedArrayBuffer`
+      every second; while that value is older than `maxEventLoopBlockMs`
+      (default 5 min), the thread sends no heartbeats and logs an error, so
+      that the runs of a stuck process go to other workers after all (it
+      logs a warning and resumes once the event loop runs again; leases that
+      expired meanwhile are lost). Up to that bound, a step blocking the
+      event loop keeps its lease, and so does every other run of the worker.
+      The thread is terminated when the worker stops; it costs about 15 MB
+      of RSS per `Worker` (a Node.js isolate of its own). Without it —
+      `heartbeatThread: false`, a client with its own `fetch`, other
+      runtimes than Node.js, or when the thread cannot be started or dies
+      (logged; the event loop then takes over at once) — the heartbeat loop
+      runs on the event loop, and a step must not block it for longer than
+      about two thirds of the lease. The worker watches the event loop's
+      delay (`perf_hooks.monitorEventLoopDelay`, checked every second) and
+      warns, at most once a minute (debug in between), when it was blocked
+      for longer than `leaseMs / 3`, naming the workflows whose runs were
+      executing.
     * Late tasks: a task whose `lease_expires_at` has passed, or is less
       than `min(1 s, leaseMs / 10)` away, when the poll response is
       processed (it waited in the socket while the process was frozen or

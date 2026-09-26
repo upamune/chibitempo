@@ -8,7 +8,7 @@
 - ランタイム依存ゼロ(`fetch` と Node.js 標準ライブラリのみ)。ESM + 型定義付き。Node.js 22 以上
 - `defineWorkflow` から入力・出力の型が推論され、`client.start()` / `ctx.invoke()` まで型が通る
 - ステップの自動リトライ(指数バックオフ + ジッター、durable)、durable sleep、シグナル、子ワークフロー、cron スケジュール
-- ワーカーの同時実行数制限(全体 / ワークフロー単位)、リース heartbeat、SIGINT / SIGTERM での graceful shutdown
+- ワーカーの同時実行数制限(全体 / ワークフロー単位)、専用スレッドからのリース heartbeat、SIGINT / SIGTERM での graceful shutdown
 - 低レベル HTTP クライアントは OpenAPI から自動生成(`src/gen/`)
 - **シェルジョブ**: `chibitempo-shell` コマンドで、シェルスクリプトのジョブを JSON の定義だけで durable に(TypeScript 不要)
 
@@ -369,6 +369,8 @@ const worker = new Worker({
   logger,                    // 既定はコンソール
   handleSignals: true,       // SIGINT / SIGTERM を処理する
   pruneSchedules: false,     // true: 宣言されていないスケジュールを起動時に削除する
+  heartbeatThread: true,     // heartbeat を専用スレッドから送る(false: 従来どおり event loop から)
+  maxEventLoopBlockMs: 300_000, // event loop がこれより長く止まったら、専用スレッドもリースの延長をやめる
 });
 await worker.run();
 ```
@@ -385,6 +387,20 @@ await worker.run();
 - 実行中のすべての run のリースを 1 本の heartbeat でまとめて延長します。リースを失った run は abort されます。
   heartbeat のタイムアウトはリースの残り時間に収まるように決まり、失敗したらすぐにバックオフ付きで再送するので、
   1 回の応答の遅れでリースを失うことはありません。
+- **heartbeat は専用スレッドから送ります**(`heartbeatThread`、既定 `true`)。`node:worker_threads` のスレッドが自分の
+  接続(`Client` の URL・トークン・ヘッダーを使う)で heartbeat を送るので、あるステップが同期処理で event loop を塞いでも
+  (重い計算、巨大な `JSON.parse` など)、同じ Worker の他の run のリースは切れません。以前は、塞いでいる間に無関係な run の
+  リースが切れて別のワーカーでステップが二重に実行され、塞ぐ時間がリースより長いと同じ run が何度も再実行され続けました。
+  ただし、塞いでいる間は同じ Worker のすべての run が止まるので、CPU を使う処理は `worker_threads` や子プロセスで行うか、
+  別の Worker プロセスに分けてください。event loop が `leaseMs / 3` を超えて止まると、そのとき実行中だったワークフロー名を
+  付けて警告をログに出します(1 分に 1 回まで)。スレッドは Worker ごとに 1 本で、メモリ(RSS)が約 15 MB 増えます。
+- 本当に固まったプロセスの run がいつまでも他のワーカーに渡らない、ということがないように、event loop が
+  `maxEventLoopBlockMs`(既定 5 分)を超えて止まっていると、スレッドはリースの延長をやめてエラーをログに出します。
+  リースが切れた run は別のワーカーが引き継ぎます(event loop が動き出すとスレッドは延長を再開しますが、その間に
+  切れたリースは失われています)。
+- `heartbeatThread: false` のとき、`Client` に独自の `fetch` を渡したとき、Node.js 以外のランタイム、スレッドを起動できない
+  ときは(スレッドが異常終了したときもその時点から)、従来どおり event loop から heartbeat を送ります。この場合、
+  ステップが event loop をリースの約 2/3 より長く塞がないようにしてください。
 - ステップを始める前に、最後にサーバーが確認したリースの期限が過ぎていないか(または 1 秒以内に迫っていないか)を
   確かめます。過ぎていたら、その run だけの heartbeat でリースを確認してから始め、サーバーがもうリースを認めなければ
   (プロセスの凍結や event loop の停止の間に run が別のワーカーに渡った)ステップを始めずに実行を破棄します。
