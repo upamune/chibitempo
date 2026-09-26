@@ -1,6 +1,7 @@
 /**
- * A nightly backup job that shells out to `tar`, with step retries, a step
- * timeout and a cron schedule.
+ * A nightly backup job that shells out to `tar` (with `runShellCommand` from
+ * `chibitempo/shell`), with step retries, a step timeout and a cron
+ * schedule.
  *
  *   BACKUP_SOURCE=$HOME/notes BACKUP_DIR=/tmp/backups node examples/backup.ts
  *   node examples/backup.ts --now        # also start one backup right away
@@ -9,13 +10,11 @@
  * backup gets up to 30 s to finish, then is handed back to the server).
  */
 
-import { execFile } from 'node:child_process';
-import { mkdir, readdir, rm, stat } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { Client, defineWorkflow, NonRetryableError, Worker } from 'chibitempo';
-
-const run = promisify(execFile);
+import { runShellCommand } from 'chibitempo/shell';
 
 interface BackupInput {
   source: string;
@@ -55,9 +54,23 @@ export const backup = defineWorkflow({
     const archive = await ctx.step('archive', { timeout: '30m' }, async ({ signal, attempt }) => {
       await mkdir(input.destination, { recursive: true });
       const file = join(input.destination, `backup-${ctx.runId}.tar.gz`);
+      // Each attempt writes a file of its own and renames it into place once
+      // complete: an attempt that was stopped half-way never leaves a
+      // truncated archive under the final name, and two attempts that
+      // overlap (a worker frozen past its lease, say) never write into the
+      // same file.
+      const partial = join(input.destination, `.backup-${ctx.runId}-${randomBytes(4).toString('hex')}.partial`);
       ctx.log.info('creating archive', { file, attempt });
-      // `signal` kills tar when the step times out, the run is cancelled or the worker stops.
-      await run('tar', ['-czf', file, '-C', input.source, '.'], { signal });
+      try {
+        // runShellCommand stops tar (its whole process group) when the step
+        // times out, the run is cancelled or the worker stops, and also when
+        // the worker process dies: a tar started with node:child_process
+        // would keep running then, next to the attempt that replaces it.
+        await runShellCommand({ run: ['tar', '-czf', partial, '-C', input.source, '.'], signal });
+        await rename(partial, file);
+      } finally {
+        await rm(partial, { force: true });
+      }
       const { size } = await stat(file);
       return { file, size };
     });

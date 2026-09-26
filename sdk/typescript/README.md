@@ -105,7 +105,7 @@ TypeScript をそのまま実行する場合は `'./workflows.ts'` を import �
 リポジトリの [`sdk/typescript/examples/`](https://github.com/upamune/chibitempo/tree/HEAD/sdk/typescript/examples) に動かせるサンプルがあります(`npm run build` 後、Node.js 22.18 以降なら `node examples/basic.ts` で直接実行できます)。
 
 - [`examples/basic.ts`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/basic.ts) — ステップ + durable sleep の基本形
-- [`examples/backup.ts`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/backup.ts) — `node:child_process` で `tar` を実行するバックアップ。リトライ、ステップタイムアウト、cron スケジュール
+- [`examples/backup.ts`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/backup.ts) — `chibitempo/shell` の `runShellCommand` で `tar` を実行し、一時ファイルから `rename` で置くバックアップ。リトライ、ステップタイムアウト、cron スケジュール
 - [`examples/approval.ts`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/approval.ts) — シグナルを使った承認フロー
 - [`examples/jobs.json`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/jobs.json) — `chibitempo-shell` 用のシェルジョブ定義(バックアップ、一時ファイルの掃除、ヘルスチェック)
 
