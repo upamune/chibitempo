@@ -724,7 +724,8 @@ Rust の手順を先に実行するので、npm が無くても rustfmt と clip
 - TypeScript SDK、Web UI、JSON: [Biome](https://biomejs.dev/)(設定はルートの `biome.jsonc`)。`ui/index.html` は埋め込みの `<script>` / `<style>` も lint しますが、整形はしません(`src/http/ui.rs` のテストがソースの文字列を照合するため)。生成物の `openapi.json` と `sdk/typescript/src/gen/` は対象外で、CI が再生成して差分がないことを確かめます。
 - 文字コード、改行、末尾の空白、インデントの種類は [.editorconfig](.editorconfig) に従います。
 
-次の検査は別途インストールするツールを使います。`make lint-all`(と `make check-all`)でまとめて実行でき、ツールが無ければインストール方法を表示します。
+次の検査は別途インストールするツールを使います(`lint-versions` は sh だけ)。`make check-all` でまとめて実行でき(`lint-` で始まるものは `make lint-all` でも)、
+ツールが無ければインストール方法を表示します。
 ツールのバージョンは Makefile の先頭の変数にあります。CI は Makefile を読まず、ワークフローに同じバージョンを書いています(Action の入力や、Action を固定したリリース。
 例えば `crate-ci/typos` の v1.50.2 は typos 1.50.2 を実行します)。両者が一致していることは `make lint-versions`(CI の lint ジョブでも実行)が確かめ、
 Dependabot が Action を更新してツールのバージョンが変わったときは、更新すべき Makefile の変数を表示します。
