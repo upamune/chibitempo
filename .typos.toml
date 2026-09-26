@@ -1,0 +1,26 @@
+# Spell check (https://github.com/crate-ci/typos): `make lint-text` and CI.
+[files]
+# Also check .github/ and the dot files.
+ignore-hidden = false
+extend-exclude = [
+  # The repository (a directory, or a file in a git worktree).
+  ".git",
+  # Generated from the Rust sources, which are checked themselves.
+  "openapi.json",
+  "sdk/typescript/src/gen/",
+  # Package names and hashes.
+  "Cargo.lock",
+  "sdk/typescript/package-lock.json",
+]
+
+# Accepted words, only in the file types that use them.
+[type.rust.extend-words]
+# A wrong signal name that tests/cli.rs expects to be refused.
+decison = "decison"
+# A step key in tests/api_worker.rs ("ba", "bb", "bc").
+ba = "ba"
+
+[type.ts.extend-words]
+# An unknown field that sdk/typescript/test/unit/shell.test.ts expects to be
+# refused.
+timout = "timout"
