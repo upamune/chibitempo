@@ -94,6 +94,10 @@ pub struct EngineConfig {
     /// that finds no room waits; a single task larger than the limit goes
     /// out alone.
     pub task_budget_bytes: u64,
+    /// A run whose lease expires this many times in a row without progress
+    /// in between (its workers crash while executing it) fails with
+    /// `LeaseExpiredRepeatedly`. `0`: never.
+    pub max_lease_expiries: u32,
 }
 
 /// Default of [`EngineConfig::max_history_bytes`] (32 MiB).
@@ -101,6 +105,9 @@ pub const DEFAULT_MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Default of [`EngineConfig::task_budget_bytes`] (32 MiB: two full polls).
 pub const DEFAULT_TASK_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Default of [`EngineConfig::max_lease_expiries`].
+pub const DEFAULT_MAX_LEASE_EXPIRIES: u32 = 5;
 
 impl EngineConfig {
     /// Defaults suitable for tests: given db path, everything else default.
@@ -115,6 +122,7 @@ impl EngineConfig {
             retention: Some(Duration::from_secs(30 * 24 * 3600)),
             max_history_bytes: DEFAULT_MAX_HISTORY_BYTES,
             task_budget_bytes: DEFAULT_TASK_BUDGET_BYTES,
+            max_lease_expiries: DEFAULT_MAX_LEASE_EXPIRIES,
         }
     }
 }
@@ -166,6 +174,8 @@ struct Inner {
     default_lease_ms: i64,
     retention_ms: Option<i64>,
     max_history_bytes: i64,
+    /// [`EngineConfig::max_lease_expiries`]; `0` means no limit.
+    max_lease_expiries: i64,
     /// Memory for tasks being handed out (claimed, not yet serialized).
     task_budget: Arc<ByteBudget>,
     /// Long-polls per queue.
@@ -681,6 +691,7 @@ impl Engine {
             default_lease_ms,
             retention_ms,
             max_history_bytes: i64::try_from(config.max_history_bytes).unwrap_or(i64::MAX),
+            max_lease_expiries: i64::from(config.max_lease_expiries),
             task_budget: ByteBudget::new(
                 i64::try_from(config.task_budget_bytes).unwrap_or(i64::MAX),
             ),

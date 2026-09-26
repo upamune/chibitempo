@@ -75,6 +75,7 @@ async fn start_run_creates_a_pending_run() {
         "deadline_at",
         "worker_id",
         "lease_expires_at",
+        "lease_expiries",
         "created_at",
         "updated_at",
         "started_at",

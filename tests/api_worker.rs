@@ -1848,6 +1848,9 @@ async fn expired_leases_are_requeued() {
     let events = app.events(&id).await;
     let e = event(&events, "run.lease_expired");
     assert_eq!(e["data"]["worker_id"], "crashy");
+    assert_eq!(e["data"]["consecutive"], 1);
+    assert_eq!(e["data"]["wake_at"], e["at"], "claimable at once");
+    assert_eq!(t2["run"]["lease_expiries"], 1);
     assert_eq!(app.metrics.leases_expired.get(), 1);
 
     // The stale lease is fenced off.
@@ -1857,6 +1860,11 @@ async fn expired_leases_are_requeued() {
     app.complete_run(&id, &lease_of(&t2), json!(1))
         .await
         .assert_status(StatusCode::OK);
+    assert_eq!(
+        app.run(&id).await["lease_expiries"],
+        0,
+        "progress resets it"
+    );
     assert_invariants(&app.db_path);
 }
 

@@ -139,7 +139,8 @@ impl Inner {
         let now = self.clock.now_ms();
         let due = self.read(reads::next_due).await?;
         if due.lease_expiry.is_some_and(|t| t <= now) {
-            self.batches(LEASE_BATCH, |tx| expire_leases(tx, LEASE_BATCH))
+            let max = self.max_lease_expiries;
+            self.batches(LEASE_BATCH, move |tx| expire_leases(tx, LEASE_BATCH, max))
                 .await?;
         }
         if due.deadline.is_some_and(|t| t <= now) {
@@ -304,14 +305,34 @@ fn vacuum_step(conn: &rusqlite::Connection) -> Result<Progress> {
     )
 }
 
-/// Re-queues a batch of runs whose lease expired (uses `runs_lease`).
-pub(crate) const EXPIRE_LEASES_SQL: &str = "UPDATE runs SET status = 'pending', wake_at = ?1, \
+/// Re-queues a batch of runs whose lease expired (uses `runs_lease`),
+/// counting the expiry in `lease_expiries`. The `n`-th expiry in a row makes
+/// the run claimable at once for `n = 1`, after `min(5 s · 2^(n-2), 5 min)`
+/// otherwise (the expressions read the count before the update:
+/// `lease_expiries` is `n - 1` there). Returns the new count.
+pub(crate) const EXPIRE_LEASES_SQL: &str = "UPDATE runs SET status = 'pending', \
+     wake_at = ?1 + CASE WHEN lease_expiries = 0 THEN 0 \
+       ELSE MIN(300000, 5000 << MIN(lease_expiries - 1, 6)) END, \
+     lease_expiries = lease_expiries + 1, \
      wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, \
      updated_at = ?1 \
      WHERE id IN (SELECT id FROM runs INDEXED BY runs_lease \
                   WHERE status = 'running' AND lease_expires_at <= ?1 \
                   ORDER BY lease_expires_at LIMIT ?2) \
-     RETURNING id, queue, worker_id";
+     RETURNING id, queue, worker_id, lease_expiries, wake_at";
+
+/// How long after its `n`-th lease expiry in a row (`n >= 1`) a run
+/// becomes claimable again: at once after the first (an ordinary crash
+/// recovery), then 5 s, 10 s, 20 s, … up to 5 minutes. What
+/// [`EXPIRE_LEASES_SQL`] computes (the tests hold it to that).
+#[cfg(test)]
+pub(crate) fn lease_expiry_delay_ms(n: i64) -> i64 {
+    if n <= 1 {
+        0
+    } else {
+        (5_000_i64 << (n - 2).min(6)).min(300_000)
+    }
+}
 
 /// A batch of runs past their deadline (uses `runs_deadline`).
 pub(crate) const DUE_DEADLINES_SQL: &str =
@@ -321,28 +342,88 @@ pub(crate) const DUE_DEADLINES_SQL: &str =
 pub(crate) const PURGE_SQL: &str = "DELETE FROM runs WHERE id IN \
      (SELECT id FROM runs WHERE completed_at < ?1 ORDER BY completed_at LIMIT ?2)";
 
-/// Re-queues running runs whose lease expired. Returns the number of runs.
-pub(crate) fn expire_leases(tx: &mut Tx<'_>, limit: usize) -> Result<usize> {
+/// Re-queues running runs whose lease expired. A run whose lease expired
+/// `max_expiries` times in a row (`0`: no limit) fails instead, with
+/// `LeaseExpiredRepeatedly`: its workers keep dying while they execute it
+/// (a poison run), which would otherwise go on forever and take the other
+/// runs of those workers down with it. Returns the number of runs.
+pub(crate) fn expire_leases(tx: &mut Tx<'_>, limit: usize, max_expiries: i64) -> Result<usize> {
+    struct Expired {
+        run_id: String,
+        queue: String,
+        worker_id: Option<String>,
+        consecutive: i64,
+        wake_at: i64,
+    }
     let expired = tx
         .conn
         .prepare_cached(EXPIRE_LEASES_SQL)?
         .query_map(params![tx.now, limit as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
+            Ok(Expired {
+                run_id: row.get(0)?,
+                queue: row.get(1)?,
+                worker_id: row.get(2)?,
+                consecutive: row.get(3)?,
+                wake_at: row.get(4)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (run_id, queue, worker_id) in &expired {
+    for run in &expired {
+        let poisoned = max_expiries > 0 && run.consecutive >= max_expiries;
         let data = JsonObject::new()
-            .opt_str("worker_id", worker_id.as_deref())
+            .opt_str("worker_id", run.worker_id.as_deref())
+            .int("consecutive", run.consecutive)
+            .time("wake_at", (!poisoned).then_some(run.wake_at))
             .finish();
-        tx.event(run_id, RunEventType::RunLeaseExpired, None, Some(&data))?;
-        tx.notify_queue(queue);
+        tx.event(
+            &run.run_id,
+            RunEventType::RunLeaseExpired,
+            None,
+            Some(&data),
+        )?;
+        if poisoned {
+            fail_poisoned(tx, &run.run_id, run.consecutive)?;
+        } else if run.wake_at > tx.now {
+            tracing::warn!(
+                run_id = %run.run_id,
+                consecutive = run.consecutive,
+                retry_in_ms = run.wake_at - tx.now,
+                "run lease expired again without progress; delaying its next claim"
+            );
+        }
+        tx.notify_queue(&run.queue);
     }
     tx.add(Stat::LeasesExpired, expired.len());
     Ok(expired.len())
+}
+
+/// Fails a run (just re-queued by [`expire_leases`]) whose lease expired
+/// `consecutive` times in a row, cancelling its descendants and resolving
+/// its parent's step like any other failure.
+fn fail_poisoned(tx: &mut Tx<'_>, run_id: &str, consecutive: i64) -> Result<()> {
+    let error = error_json(
+        "LeaseExpiredRepeatedly",
+        &format!(
+            "the run's lease expired {consecutive} times in a row without progress: the \
+             workers executing it stopped (crashed?) each time (--max-lease-expiries)"
+        ),
+    );
+    let data = JsonObject::new().raw("error", &error).finish();
+    let finish = Finish {
+        status: RunStatus::Failed,
+        output: None,
+        error: Some(&error),
+        event: RunEventType::RunFailed,
+        event_data: Some(&data),
+    };
+    if finish_run(tx, run_id, &finish, Some("parent run finished"))?.is_some() {
+        tracing::warn!(
+            run_id,
+            consecutive,
+            "run failed: its lease expired too many times in a row"
+        );
+    }
+    Ok(())
 }
 
 /// Fails non-terminal runs whose deadline passed (`RunTimedOut`), cancelling

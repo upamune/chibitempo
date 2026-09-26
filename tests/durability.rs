@@ -64,10 +64,9 @@ async fn verify_after_restart(app: &TestApp, s: &Seeded) {
     assert_eq!(step(steps, "charge")["output"], json!({"receipt": "r-1"}));
     let events = app.events(&s.leased).await;
     assert_eq!(count_events(&events, "run.lease_expired"), 1);
-    assert_eq!(
-        event(&events, "run.lease_expired")["data"]["worker_id"],
-        "doomed"
-    );
+    let expired = event(&events, "run.lease_expired");
+    assert_eq!(expired["data"]["worker_id"], "doomed");
+    assert_eq!(expired["data"]["consecutive"], 1);
     app.complete_run(&s.leased, &lease_of(&t), json!("recovered"))
         .await
         .assert_status(StatusCode::OK);

@@ -452,7 +452,7 @@ pub(crate) fn retry_run(tx: &mut Tx<'_>, run_id: &str) -> Result<Run> {
         .prepare_cached(concat!(
             "UPDATE runs SET status = 'pending', wake_at = ?2, wake_pending = 0, \
              error = NULL, completed_at = NULL, deadline_at = ?3, updated_at = ?2, \
-             history_bytes = (SELECT COALESCE(SUM(",
+             lease_expiries = 0, history_bytes = (SELECT COALESCE(SUM(",
             step_size_sql!(),
             "), 0) FROM steps WHERE run_id = ?1), \
              step_seq = (SELECT COUNT(seq) FROM steps WHERE run_id = ?1) \

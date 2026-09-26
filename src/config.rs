@@ -11,7 +11,9 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::cli;
-use crate::engine::{DEFAULT_MAX_HISTORY_BYTES, EngineConfig, SyncMode};
+use crate::engine::{
+    DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MAX_LEASE_EXPIRIES, EngineConfig, SyncMode,
+};
 use crate::http::HttpConfig;
 
 /// The command line definition as `main` parses it: `--help` shows `[env:
@@ -206,6 +208,14 @@ pub struct ServeArgs {
           value_parser = clap::value_parser!(u64).range(65_536..))]
     pub max_history_bytes: u64,
 
+    /// Fail a run (`LeaseExpiredRepeatedly`) whose lease expired this many
+    /// times in a row without progress in between: the workers executing
+    /// it keep dying (a run that crashes its worker). Every expiry after
+    /// the first delays the next claim (5 s, 10 s, 20 s, ... up to 5
+    /// minutes). `0`: never fail, only delay.
+    #[arg(long, env = "CHIBITEMPO_MAX_LEASE_EXPIRIES", default_value_t = DEFAULT_MAX_LEASE_EXPIRIES)]
+    pub max_lease_expiries: u32,
+
     /// Disable the embedded web UI.
     #[arg(long, env = "CHIBITEMPO_NO_UI")]
     pub no_ui: bool,
@@ -239,6 +249,7 @@ impl ServeArgs {
             retention: (!self.retention.is_zero()).then_some(self.retention),
             max_history_bytes: self.max_history_bytes,
             task_budget_bytes: crate::engine::DEFAULT_TASK_BUDGET_BYTES,
+            max_lease_expiries: self.max_lease_expiries,
         }
     }
 

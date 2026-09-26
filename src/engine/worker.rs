@@ -389,17 +389,25 @@ pub(crate) enum LeaseCheck {
 
 /// Checks `lease_id` against the run and, if it is valid, extends the lease to
 /// `max(lease_expires_at, now + lease_ms)`. An expired lease that has not been
-/// reaped yet is still valid.
-pub(crate) fn check_lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<LeaseCheck> {
+/// reaped yet is still valid. With `progress` (every lease-authenticated call
+/// but a heartbeat: the worker records a step, suspends, releases or
+/// finishes the run) the run's consecutive lease expiries start over; the
+/// write is rolled back with the job if the call fails.
+pub(crate) fn check_lease(
+    tx: &Tx<'_>,
+    run_id: &str,
+    lease_id: &str,
+    progress: bool,
+) -> Result<LeaseCheck> {
     let held = tx
         .conn
         .prepare_cached(
             "UPDATE runs SET lease_expires_at = MAX(lease_expires_at, ?3 + lease_ms), \
-             updated_at = ?3 \
+             updated_at = ?3, lease_expiries = CASE WHEN ?4 THEN 0 ELSE lease_expiries END \
              WHERE id = ?1 AND status = 'running' AND lease_id = ?2 \
              RETURNING queue, wake_pending, lease_expires_at, history_bytes",
         )?
-        .query_row(params![run_id, lease_id, tx.now], |row| {
+        .query_row(params![run_id, lease_id, tx.now, progress], |row| {
             Ok(Held {
                 queue: row.get(0)?,
                 wake_pending: row.get(1)?,
@@ -417,10 +425,10 @@ pub(crate) fn check_lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<L
     })
 }
 
-/// [`check_lease`] as an error: 404 for a missing run, 409 `lease_lost`
-/// otherwise.
+/// [`check_lease`] with progress, as an error: 404 for a missing run, 409
+/// `lease_lost` otherwise.
 pub(crate) fn lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<Held> {
-    match check_lease(tx, run_id, lease_id)? {
+    match check_lease(tx, run_id, lease_id, true)? {
         LeaseCheck::Held(held) => Ok(held),
         LeaseCheck::Lost(RunStatus::Running) => Err(EngineError::LeaseLost(format!(
             "run {run_id} is leased by another worker"
@@ -433,12 +441,14 @@ pub(crate) fn lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<Held> {
     }
 }
 
-/// `heartbeat`: checks and extends every lease in one job.
+/// `heartbeat`: checks and extends every lease in one job. A heartbeat is
+/// not progress: a run whose worker keeps it alive without recording
+/// anything is not a crash loop, and its lease does not expire.
 pub(crate) fn heartbeat(tx: &Tx<'_>, leases: &[LeaseRef]) -> Result<Vec<LeaseStatus>> {
     leases
         .iter()
         .map(|l| {
-            Ok(match check_lease(tx, &l.run_id, &l.lease_id)? {
+            Ok(match check_lease(tx, &l.run_id, &l.lease_id, false)? {
                 LeaseCheck::Held(held) => LeaseStatus {
                     run_id: l.run_id.clone(),
                     ok: true,

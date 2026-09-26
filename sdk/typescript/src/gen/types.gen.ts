@@ -450,6 +450,15 @@ export type RunSummary = {
      * Lease expiry while `running`.
      */
     lease_expires_at: string | null;
+    /**
+     * Consecutive lease expiries without progress in between: the workers
+     * holding the run stopped (crashed) without recording a step, suspending
+     * or finishing it. Every expiry after the first delays the next claim;
+     * at the server's `--max-lease-expiries` the run fails with
+     * `LeaseExpiredRepeatedly`. Reset by progress. Not sent by servers
+     * older than this field.
+     */
+    lease_expiries?: number;
     created_at: string;
     updated_at: string;
     /**

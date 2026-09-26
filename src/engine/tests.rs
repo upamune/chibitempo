@@ -1032,7 +1032,247 @@ async fn expired_leases_are_requeued() {
         code(h.complete_step(&task, "a", "1").await),
         ErrorCode::LeaseLost
     );
+    assert_eq!(run.summary.lease_expiries, 1);
+    let expired = last_event(&h, &id, RunEventType::RunLeaseExpired).await;
+    assert_eq!(
+        expired,
+        serde_json::json!({
+            "worker_id": "worker-1",
+            "consecutive": 1,
+            "wake_at": json::rfc3339(h.now()),
+        })
+    );
     assert_eq!(h.claim("wf").await.run.summary.attempt, 2);
+}
+
+/// The data of the last event of type `kind` of a run.
+async fn last_event(h: &Harness, run_id: &str, kind: RunEventType) -> serde_json::Value {
+    let events = h
+        .engine
+        .list_events(run_id, ListEventsParams::default())
+        .await
+        .expect("events")
+        .items;
+    let event = events
+        .iter()
+        .rev()
+        .find(|e| e.event_type == kind)
+        .expect("event");
+    serde_json::from_str(event.data.as_deref().map_or("null", RawValue::get)).expect("json")
+}
+
+/// Leases a run of `workflow` for 1 s and lets the lease expire.
+async fn claim_and_crash(h: &Harness, workflow: &str) -> Task {
+    let mut req = poll_req(&[workflow], 1, 0);
+    req.lease_ms = Some(1_000);
+    let task = h.engine.poll(req).await.expect("poll").tasks.remove(0);
+    h.advance(1_000);
+    h.tick().await;
+    task
+}
+
+/// A run whose workers keep dying while they execute it (a poison run):
+/// every lease expiry after the first delays the next claim, and at
+/// `--max-lease-expiries` the run fails like any other failure (children
+/// cancelled, parent step resolved).
+#[tokio::test]
+async fn repeated_lease_expiries_back_off_and_fail_the_run() {
+    let h = manual().await;
+    h.start("parent").await;
+    let parent = h.claim("parent").await;
+    let pid = parent.run.summary.id.clone();
+    let poison = h
+        .invoke(&parent, "c", "poison")
+        .await
+        .expect("invoke")
+        .child_run_id
+        .expect("child");
+    h.suspend(&parent).await.expect("suspend");
+
+    // The first claim still records a step (progress), then the worker dies.
+    let mut req = poll_req(&["poison"], 1, 0);
+    req.lease_ms = Some(1_000);
+    let task = h.engine.poll(req).await.expect("poll").tasks.remove(0);
+    let grandchild = h
+        .invoke(&task, "g", "grandchild")
+        .await
+        .expect("invoke")
+        .child_run_id
+        .expect("grandchild");
+    h.advance(1_000);
+    h.tick().await;
+    let run = h.run(&poison).await;
+    assert_eq!(run.summary.status, RunStatus::Pending);
+    assert_eq!(run.summary.lease_expiries, 1);
+    assert_eq!(ms(&run.summary.wake_at), Some(h.now()), "first: at once");
+
+    // Expiries 2-4: pending, claimable after 5 s, 10 s, 20 s.
+    for n in 2..=4 {
+        claim_and_crash(&h, "poison").await;
+        let run = h.run(&poison).await;
+        assert_eq!(run.summary.status, RunStatus::Pending, "expiry {n}");
+        assert_eq!(run.summary.lease_expiries, n);
+        let delay = timers::lease_expiry_delay_ms(n);
+        assert_eq!(delay, 5_000 << (n - 2));
+        assert_eq!(ms(&run.summary.wake_at), Some(h.now() + delay));
+        let data = last_event(&h, &poison, RunEventType::RunLeaseExpired).await;
+        assert_eq!(data["consecutive"], n);
+        assert!(h.poll(&["poison"], 1).await.is_empty(), "delayed");
+        h.advance(delay - 1);
+        assert!(h.poll(&["poison"], 1).await.is_empty(), "delayed");
+        h.advance(1);
+    }
+
+    // The fifth: failed.
+    claim_and_crash(&h, "poison").await;
+    let run = h.run(&poison).await;
+    assert_eq!(run.summary.status, RunStatus::Failed);
+    assert_eq!(run.summary.lease_expiries, 5);
+    assert_eq!(run.summary.wake_at, None);
+    let error = run.summary.error.expect("error");
+    assert_eq!(error.name, "LeaseExpiredRepeatedly");
+    assert!(error.message.contains("5 times"), "{}", error.message);
+    // The last one: its step waiting for the cancelled grandchild.
+    let events = h.events(&poison).await;
+    assert_eq!(
+        events[events.len() - 3..],
+        [
+            RunEventType::RunLeaseExpired,
+            RunEventType::RunFailed,
+            RunEventType::StepFailed
+        ]
+    );
+    let data = last_event(&h, &poison, RunEventType::RunLeaseExpired).await;
+    assert_eq!(data["consecutive"], 5);
+    assert_eq!(data["wake_at"], serde_json::Value::Null);
+    assert_eq!(h.metrics().leases_expired.get(), 5);
+    assert_eq!(h.metrics().runs_failed.get(), 1);
+    // Descendants cancelled, the parent's step failed and the parent woken.
+    assert_eq!(
+        h.run(&grandchild).await.summary.status,
+        RunStatus::Cancelled
+    );
+    let step = h.step(&pid, "c").await;
+    assert_eq!(step.status, StepStatus::Failed);
+    assert_eq!(step.error.expect("error").name, "ChildRunFailed");
+    assert_eq!(h.claim("parent").await.run.summary.id, pid);
+    assert_derived_counters(&h).await;
+}
+
+/// A run failed by its lease expiries starts counting afresh when retried.
+#[tokio::test]
+async fn a_retried_run_starts_its_lease_expiry_count_over() {
+    let h = manual_with(|c| c.max_lease_expiries = 2).await;
+    let id = h.start("wf").await.summary.id;
+    claim_and_crash(&h, "wf").await;
+    claim_and_crash(&h, "wf").await;
+    let run = h.run(&id).await;
+    assert_eq!(run.summary.status, RunStatus::Failed);
+    assert_eq!(run.summary.lease_expiries, 2);
+    let retried = h.engine.retry_run(&id).await.expect("retry");
+    assert_eq!(retried.summary.status, RunStatus::Pending);
+    assert_eq!(retried.summary.lease_expiries, 0);
+    claim_and_crash(&h, "wf").await;
+    let run = h.run(&id).await;
+    assert_eq!(run.summary.status, RunStatus::Pending);
+    assert_eq!(ms(&run.summary.wake_at), Some(h.now()));
+}
+
+/// Progress (anything a worker records but a heartbeat) starts the count
+/// over; heartbeats do not.
+#[tokio::test]
+async fn progress_resets_the_lease_expiry_count() {
+    let h = manual().await;
+    let id = h.start("wf").await.summary.id;
+    let task = h.claim("wf").await;
+    h.complete_step(&task, "a", "1").await.expect("step");
+    h.advance(30_000);
+    h.tick().await;
+    assert_eq!(h.run(&id).await.summary.lease_expiries, 1);
+    // A heartbeat is not progress.
+    let task = h.claim("wf").await;
+    let beat = h
+        .engine
+        .heartbeat(HeartbeatRequest {
+            worker_id: "worker-1".to_owned(),
+            leases: vec![LeaseRef {
+                run_id: id.clone(),
+                lease_id: task.lease_id.clone(),
+            }],
+        })
+        .await
+        .expect("heartbeat");
+    assert!(beat.leases[0].ok);
+    h.advance(30_000);
+    h.tick().await;
+    assert_eq!(h.run(&id).await.summary.lease_expiries, 2);
+    h.advance(timers::lease_expiry_delay_ms(2));
+
+    // Neither is a call that fails (its job is rolled back).
+    let task = h.claim("wf").await;
+    assert_eq!(
+        code(h.fail_step(&task, "a", 1, None).await),
+        ErrorCode::InvalidState
+    );
+    assert_eq!(h.run(&id).await.summary.lease_expiries, 2);
+    let release = |task: &Task| {
+        h.engine.release_run(
+            &id,
+            ReleaseRunRequest {
+                lease_id: task.lease_id.clone(),
+                delay_ms: None,
+            },
+        )
+    };
+    release(&task).await.expect("release");
+    assert_eq!(h.run(&id).await.summary.lease_expiries, 0);
+
+    // Every kind of progress starts the count over.
+    for what in [
+        "step", "fail", "sleep", "signal", "invoke", "suspend", "release", "complete",
+    ] {
+        claim_and_crash(&h, "wf").await;
+        let n = h.run(&id).await.summary.lease_expiries;
+        assert_eq!(n, 1, "{what}");
+        let task = h.claim("wf").await;
+        let ok = match what {
+            "step" => h.complete_step(&task, what, "1").await.is_ok(),
+            "fail" => h.fail_step(&task, what, 1, Some(10)).await.is_ok(),
+            "sleep" => h.sleep(&task, what, 10).await.is_ok(),
+            "signal" => h.wait_signal(&task, what, "go", None).await.is_ok(),
+            "invoke" => h.invoke(&task, what, "child").await.is_ok(),
+            // Its earliest timer (the retry) is due already.
+            "suspend" => h.suspend(&task).await.is_ok(),
+            "release" => release(&task).await.is_ok(),
+            _ => h.complete_run(&task, "1").await.is_ok(),
+        };
+        assert!(ok, "{what}");
+        assert_eq!(h.run(&id).await.summary.lease_expiries, 0, "{what}");
+        if !matches!(what, "suspend" | "release" | "complete") {
+            release(&task).await.expect("release");
+        }
+    }
+    assert_eq!(h.run(&id).await.summary.status, RunStatus::Completed);
+}
+
+/// `--max-lease-expiries 0`: never fails, the delay stops growing at 5
+/// minutes.
+#[tokio::test]
+async fn unlimited_lease_expiries_only_delay() {
+    let h = manual_with(|c| c.max_lease_expiries = 0).await;
+    let id = h.start("wf").await.summary.id;
+    for n in 1..=9 {
+        claim_and_crash(&h, "wf").await;
+        let run = h.run(&id).await;
+        assert_eq!(run.summary.status, RunStatus::Pending);
+        assert_eq!(run.summary.lease_expiries, n);
+        let delay = timers::lease_expiry_delay_ms(n);
+        assert_eq!(ms(&run.summary.wake_at), Some(h.now() + delay), "{n}");
+        h.advance(delay);
+    }
+    assert_eq!(timers::lease_expiry_delay_ms(8), 300_000);
+    assert_eq!(timers::lease_expiry_delay_ms(9), 300_000);
+    assert_eq!(timers::lease_expiry_delay_ms(60), 300_000);
 }
 
 // ----- steps ------------------------------------------------------------------

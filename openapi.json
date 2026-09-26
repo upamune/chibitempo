@@ -2896,6 +2896,13 @@
             "format": "date-time",
             "description": "Lease expiry while `running`."
           },
+          "lease_expiries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Consecutive lease expiries without progress in between: the workers\nholding the run stopped (crashed) without recording a step, suspending\nor finishing it. Every expiry after the first delays the next claim;\nat the server's `--max-lease-expiries` the run fails with\n`LeaseExpiredRepeatedly`. Reset by progress. Not sent by servers\nolder than this field.",
+            "example": 0,
+            "minimum": 0
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
