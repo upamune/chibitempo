@@ -64,8 +64,8 @@ impl ApiError {
         )
     }
 
-    /// Maps a rejection of a body extractor: a stalled body is `408`, a
-    /// body over the limit `413`, anything else `400`.
+    /// Maps a rejection of a body extractor: a stalled or late body is
+    /// `408`, a body over the limit `413`, anything else `400`.
     pub fn body_rejection<R>(
         rejection: R,
         status: StatusCode,
@@ -74,8 +74,8 @@ impl ApiError {
     where
         R: std::error::Error + 'static,
     {
-        if body_timed_out(&rejection) {
-            ApiError::request_timeout()
+        if let Some(timeout) = body_timeout(&rejection) {
+            timeout
         } else if status == StatusCode::PAYLOAD_TOO_LARGE {
             ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -146,16 +146,48 @@ impl From<EngineError> for ApiError {
 }
 
 /// Whether `err` (or its cause) is the timeout of `RequestBodyTimeoutLayer`.
-fn body_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
+/// The `408` for a body that did not arrive in time: past `--body-deadline`
+/// ([`BodyDeadlineExceeded`]) or stalled (`tower_http`'s `TimeoutError`).
+fn body_timeout(err: &(dyn std::error::Error + 'static)) -> Option<ApiError> {
     let mut next = Some(err);
     while let Some(e) = next {
+        if let Some(late) = e.downcast_ref::<BodyDeadlineExceeded>() {
+            return Some(ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                ErrorCode::RequestTimeout,
+                late.to_string(),
+            ));
+        }
         if e.is::<tower_http::timeout::TimeoutError>() {
-            return true;
+            return Some(ApiError::request_timeout());
         }
         next = e.source();
     }
-    false
+    None
 }
+
+/// The error of a request body once `--body-deadline` has passed (see
+/// `limit_body_time` in the parent module): its `408` names the limit
+/// that applied, which a stalled body's does not.
+#[derive(Debug, Clone, Copy)]
+pub struct BodyDeadlineExceeded(pub std::time::Duration);
+
+impl std::fmt::Display for BodyDeadlineExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let deadline = self.0;
+        write!(
+            f,
+            "the request body did not arrive completely within --body-deadline ("
+        )?;
+        if deadline.subsec_millis() == 0 {
+            write!(f, "{} s)", deadline.as_secs())
+        } else {
+            write!(f, "{} ms)", deadline.as_millis())
+        }
+    }
+}
+
+impl std::error::Error for BodyDeadlineExceeded {}
 
 impl From<JsonRejection> for ApiError {
     fn from(r: JsonRejection) -> Self {

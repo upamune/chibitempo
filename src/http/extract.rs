@@ -132,6 +132,11 @@ mod tests {
     fn assert_timeout(err: ApiError) {
         assert_eq!(err.status, StatusCode::REQUEST_TIMEOUT, "{}", err.detail);
         assert_eq!(err.code, ErrorCode::RequestTimeout);
+        // Not the message of --body-deadline.
+        assert_eq!(
+            err.detail,
+            "the request body stopped arriving before it was complete"
+        );
         let response = err.into_response();
         assert_eq!(response.headers()[header::CONNECTION], "close");
     }

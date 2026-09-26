@@ -23,7 +23,8 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use tower_http::catch_panic::CatchPanicLayer;
-use tower_http::timeout::{RequestBodyDeadlineLayer, RequestBodyTimeoutLayer};
+use tower_http::classify::ServerErrorsFailureClass;
+use tower_http::timeout::{DeadlineBody, RequestBodyTimeoutLayer, TimeoutError};
 use tower_http::trace::TraceLayer;
 use utoipa::openapi::path::{Operation, ParameterIn};
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
@@ -275,9 +276,9 @@ pub fn router(engine: Arc<Engine>, metrics: Arc<Metrics>, cfg: &HttpConfig) -> R
         // A body trickling in (a byte every few seconds) never stalls for
         // the timeout above, but would hold its connection slot and its
         // budget reservation forever.
-        app = app.layer(RequestBodyDeadlineLayer::new(deadline));
+        app = app.layer(middleware::from_fn_with_state(deadline, limit_body_time));
     }
-    app.layer(TraceLayer::new_for_http())
+    app.layer(TraceLayer::new_for_http().on_failure(log_failure))
         .layer(CatchPanicLayer::custom(|_| {
             let err = ApiError::new(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -354,5 +355,117 @@ async fn count_requests(State(s): State<AppState>, req: Request, next: Next) -> 
     res
 }
 
+/// `--body-deadline`: the request body must be complete within `deadline`
+/// of the request head. As `tower_http`'s `RequestBodyDeadlineLayer`, but
+/// the body's error then is [`error::BodyDeadlineExceeded`], so that the
+/// `408` says which limit applied (the stall timeout's error is the same
+/// `TimeoutError` otherwise).
+async fn limit_body_time(State(deadline): State<Duration>, req: Request, next: Next) -> Response {
+    next.run(req.map(|body| {
+        axum::body::Body::new(LateBody {
+            inner: Box::pin(DeadlineBody::new(deadline, body)),
+            deadline,
+        })
+    }))
+    .await
+}
+
+/// A request body under `--body-deadline` (see [`limit_body_time`]).
+struct LateBody {
+    inner: std::pin::Pin<Box<DeadlineBody<axum::body::Body>>>,
+    deadline: Duration,
+}
+
+impl hyper::body::Body for LateBody {
+    type Data = Bytes;
+    type Error = axum::BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        let deadline = self.deadline;
+        match self.inner.as_mut().poll_frame(cx) {
+            std::task::Poll::Ready(Some(Err(e))) if e.is::<TimeoutError>() => {
+                std::task::Poll::Ready(Some(Err(Box::new(error::BodyDeadlineExceeded(deadline)))))
+            }
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// How a `5xx` response is logged. `tower_http` logs every one at ERROR,
+/// but `503` (the server is busy or shutting down) and `507` (the free disk
+/// space is below `--min-free-disk`) are expected answers to conditions
+/// that are logged once when they begin: a client retrying them logged an
+/// ERROR line per attempt (measured: about 90 in 21 s with a nearly full
+/// disk, into a journal on that disk too). They are logged at DEBUG.
+fn failure_level(class: &ServerErrorsFailureClass) -> tracing::Level {
+    match class {
+        ServerErrorsFailureClass::StatusCode(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+            | axum::http::StatusCode::INSUFFICIENT_STORAGE,
+        ) => tracing::Level::DEBUG,
+        _ => tracing::Level::ERROR,
+    }
+}
+
+/// `TraceLayer`'s `on_failure` (as its default, at [`failure_level`]).
+fn log_failure(class: ServerErrorsFailureClass, latency: Duration, _span: &tracing::Span) {
+    let latency_ms = latency.as_millis();
+    if failure_level(&class) == tracing::Level::DEBUG {
+        tracing::debug!(classification = %class, latency_ms, "response failed");
+    } else {
+        tracing::error!(classification = %class, latency_ms, "response failed");
+    }
+}
+
 /// Long-poll handlers may hold a request for up to this long.
 pub const MAX_LONG_POLL: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn expected_5xx_answers_are_logged_at_debug() {
+        let status = |s| failure_level(&ServerErrorsFailureClass::StatusCode(s));
+        assert_eq!(
+            status(StatusCode::SERVICE_UNAVAILABLE),
+            tracing::Level::DEBUG
+        );
+        assert_eq!(
+            status(StatusCode::INSUFFICIENT_STORAGE),
+            tracing::Level::DEBUG
+        );
+        assert_eq!(
+            status(StatusCode::INTERNAL_SERVER_ERROR),
+            tracing::Level::ERROR
+        );
+        assert_eq!(status(StatusCode::BAD_GATEWAY), tracing::Level::ERROR);
+        let error = ServerErrorsFailureClass::Error("connection reset".to_owned());
+        assert_eq!(failure_level(&error), tracing::Level::ERROR);
+    }
+
+    #[test]
+    fn the_body_deadline_names_itself() {
+        assert_eq!(
+            error::BodyDeadlineExceeded(Duration::from_secs(60)).to_string(),
+            "the request body did not arrive completely within --body-deadline (60 s)"
+        );
+        assert_eq!(
+            error::BodyDeadlineExceeded(Duration::from_millis(400)).to_string(),
+            "the request body did not arrive completely within --body-deadline (400 ms)"
+        );
+    }
+}

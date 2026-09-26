@@ -1122,8 +1122,14 @@ carries `WWW-Authenticate: Bearer realm="chibitempo"` (the `Bearer` scheme is
 matched case-insensitively); a 405 carries `Allow`; a 408 carries
 `Connection: close` (the request was not processed; clients retry it, unlike
 a 400). A 503 from the request body budget carries `Retry-After: 1` and
-`Connection: close` (its body was not read); a 507 carries `Retry-After:
-10`. Neither request was processed. The OpenAPI document lists 401, 403,
+`Connection: close` (its body is read and discarded first, see below); a
+507 carries `Retry-After: 10`. Neither request was processed. The server's
+request log (`tower_http`'s trace layer) reports 5xx responses at ERROR,
+except 503 and 507, which are expected answers to conditions logged once
+when they begin (a WARN when the disk runs low, for example): at DEBUG,
+so that a client retrying them does not write an ERROR line per attempt
+(measured before: about 90 in 21 s on a nearly full disk, into the
+journal on that disk too). The OpenAPI document lists 401, 403,
 500 and 503 on every operation, plus 400 wherever parameters or a body are
 parsed and 408 and 413 wherever a body is; a post-processing pass adds them
 so they cannot drift from the handlers. 507 is listed on the three
@@ -1138,7 +1144,9 @@ operations that can answer it.
   count), a request body may not stall for more than 30 s between chunks
   and must be complete within `--body-deadline` (default 60 s, `0`: no
   limit) of the request head, however steadily it trickles in (`408
-  request_timeout`; otherwise a body sent a byte every few seconds holds
+  request_timeout`, whose detail names the limit that applied: "the request
+  body did not arrive completely within --body-deadline (60 s)" or "the
+  request body stopped arriving before it was complete"; otherwise a body sent a byte every few seconds holds
   its connection slot, and its body budget reservation, forever), a
   response may not make progress for 30 s
   because the client does not read it (the connection is closed: a client

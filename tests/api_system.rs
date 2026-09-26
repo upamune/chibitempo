@@ -916,7 +916,12 @@ async fn a_request_body_must_arrive_within_the_deadline() {
     });
     let started = Instant::now();
     let r = app.send(req).await;
-    r.assert_problem(StatusCode::REQUEST_TIMEOUT, "request_timeout");
+    let problem = r.assert_problem(StatusCode::REQUEST_TIMEOUT, "request_timeout");
+    // Which limit applied: not the stall timeout's "stopped arriving".
+    assert_eq!(
+        problem["detail"],
+        "the request body did not arrive completely within --body-deadline (400 ms)"
+    );
     assert_eq!(r.headers[header::CONNECTION], "close");
     assert!(started.elapsed() >= Duration::from_millis(400));
     assert!(started.elapsed() < Duration::from_secs(10));
