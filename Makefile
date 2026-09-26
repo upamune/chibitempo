@@ -27,8 +27,8 @@ CARGO_DENY_VERSION := 0.20.2
 ACTIONLINT_VERSION := 1.7.12
 ZIZMOR_VERSION := 1.30.1
 HADOLINT_VERSION := 2.15.1
-TYPOS_VERSION := 1.50.3
-EDITORCONFIG_CHECKER_VERSION := 4.0.2
+TYPOS_VERSION := 1.50.2
+EDITORCONFIG_CHECKER_VERSION := 4.0.1
 # Collects the license notices of the crates in the binary (`make licenses`).
 CARGO_ABOUT_VERSION := 0.9.2
 
@@ -115,7 +115,7 @@ lint-docker: ## Dockerfile (hadolint)
 	hadolint Dockerfile
 
 lint-text: ## Spelling (typos), .editorconfig rules, the SDK's copy of LICENSE
-	$(call tool,typos,$(TYPOS_VERSION),Install it with: cargo install --locked typos-cli@$(TYPOS_VERSION))
+	$(call tool,typos,$(TYPOS_VERSION),Install it with: cargo +stable install --locked typos-cli@$(TYPOS_VERSION) (it needs a newer Rust than rust-toolchain.toml pins) or brew install typos-cli)
 	$(call tool,editorconfig-checker,$(EDITORCONFIG_CHECKER_VERSION),Install it with: go install github.com/editorconfig-checker/editorconfig-checker/v4/cmd/editorconfig-checker@v$(EDITORCONFIG_CHECKER_VERSION) (or brew install editorconfig-checker))
 	typos
 	editorconfig-checker
