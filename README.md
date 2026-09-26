@@ -585,7 +585,7 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compos
 [.github/workflows/docker.yml](.github/workflows/docker.yml) は、イメージをビルドして次の順に処理します。
 
 1. 起動テスト: 読み取り専用・capability 無しで起動して API を叩き、graceful stop の終了コードと、トークン無しでは起動を拒否することを確認
-2. Trivy でスキャン: 結果を GitHub の Code scanning に送り、修正版のある HIGH / CRITICAL があれば失敗させる
+2. Trivy でスキャン: SARIF をワークフローの artifact (`trivy-sarif`) として残し、修正版のある HIGH / CRITICAL があれば失敗させる
 3. pull request 以外(`main`、`v*` タグ、手動実行)では GHCR(`ghcr.io/<owner>/<repo>`)に push する。毎回 `YYYYMMDDHHmm-<短い SHA>`(Asia/Tokyo。例: `202609261014-164feea`)を付ける。`v*` の安定版では従来どおり `1.2.3` と `1.2` に加え `latest` も付く。`:edge` と `sha-<完全な SHA>` は付けない。SBOM と SLSA provenance 付き
 4. cosign によるキーレス署名と、GitHub の artifact attestation
 
