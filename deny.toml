@@ -1,0 +1,52 @@
+# cargo-deny: dependency licenses, RustSec advisories, duplicate crates and
+# crate sources (https://embarkstudios.github.io/cargo-deny/).
+# Run with `make lint-deny`; CI runs it on every push and pull request. Both
+# hide the inclusion graphs: `cargo deny check` shows which crates pull a
+# reported crate in.
+
+[graph]
+# The platforms chibitempo is built for (the release binary and the Docker
+# image, amd64 and arm64) and developed on. Crates used only on other platforms
+# (Windows, WebAssembly) are not checked.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+# Includes the optional `tls` feature (rustls, ring, webpki-roots) of the
+# release binary.
+all-features = true
+
+[advisories]
+# Vulnerabilities and unsound code anywhere in the tree fail the check;
+# "unmaintained" notices only for direct dependencies (a transitive one cannot
+# be replaced here). Yanked versions only warn. Ignore an advisory only with a
+# reason: { id = "RUSTSEC-YYYY-NNNN", reason = "..." }.
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+# The licenses found in the dependency tree (for the targets and features
+# above), all permissive and compatible with chibitempo's MIT license. Read a
+# new license before adding it here.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",        # matchit; subtle (tls)
+    "CDLA-Permissive-2.0", # webpki-roots (tls): Mozilla's root certificates
+    "ISC",                 # ring, rustls-webpki, untrusted (tls)
+    "MIT",
+    "Unicode-3.0",         # unicode-ident
+    "Zlib",                # foldhash, zlib-rs
+]
+confidence-threshold = 0.93
+
+[bans]
+# Two versions of one crate cost build time and binary size but are often
+# unavoidable (syn 2 + 3, getrandom 0.2 via ring + 0.4): report, don't fail.
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+# crates.io only: no git dependencies, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
