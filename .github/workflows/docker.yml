@@ -47,6 +47,7 @@ jobs:
       id-token: write # keyless signing and attestations
       attestations: write # actions/attest-build-provenance
       security-events: write # upload the Trivy report
+      actions: read # private repo: upload-sarif reads the workflow run
     env:
       PUBLISH: ${{ github.event_name != 'pull_request' }}
       LOCAL_TAG: chibitempo:ci
