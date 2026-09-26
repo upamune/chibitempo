@@ -186,7 +186,11 @@ impl Inner {
         } else {
             Progress::Done
         };
-        if due.schedule.is_some_and(|t| t <= now) {
+        // Below the free disk space watermark, due schedules wait (like during
+        // an outage: once space is freed, the latest occurrence within the
+        // catch-up window fires).
+        let storage_low = self.disk.is_low();
+        if due.schedule.is_some_and(|t| t <= now) && !storage_low {
             self.fire_schedules().await?;
         }
         if now >= state.next_housekeeping_at {
@@ -204,7 +208,12 @@ impl Inner {
         }
         self.registry.prune(now);
 
-        let due = self.read(reads::next_due).await?;
+        let mut due = self.read(reads::next_due).await?;
+        if storage_low && due.schedule.is_some_and(|t| t <= now) {
+            // Deferred: look again once the free space was sampled again.
+            let interval = crate::disk::SAMPLE_INTERVAL.as_millis() as i64;
+            due.schedule = Some(now + interval);
+        }
         let mut next = now + MAX_SLEEP_MS;
         if let Some(t) = due.earliest() {
             // Work that was already due when the pass started should be gone;

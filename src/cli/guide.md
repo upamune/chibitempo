@@ -259,6 +259,7 @@ trigger`; it stays after that run is deleted (then `run describe` on it is exit 
 
 ```sh
 chibitempo worker list                        # workers seen in the last few minutes
+chibitempo worker deregister <worker-id>      # release the runs of a worker that died, at once
 chibitempo server status
 chibitempo server start-dev --port 0 --db ./dev.db
 chibitempo api GET '/v1/runs?status=failed&limit=5'     # any endpoint; body as returned
@@ -304,7 +305,8 @@ What each command prints with `-o json`:
 | `run trace` | `{run, children: [{run, children}]}` (plus `truncated: true` only if cut) |
 | `schedule create/update/upsert/describe/pause/unpause/toggle` | Schedule; `schedule list`: `{items}`; `schedule delete`: `{deleted: true, schedule_id}` |
 | `worker list` | `{items}` |
-| `server status` | `{url, reachable, ready, auth, token_sent, version, uptime_ms, runs, schedules, workers, dashboard_url}` |
+| `worker deregister` | `{released}` (ids of the runs that are pending again; `[]` if the worker held none) |
+| `server status` | `{url, reachable, ready, auth, token_sent, version, uptime_ms, runs, schedules, workers, dashboard_url, degraded}` (`degraded`: null, or why the server refuses new work) |
 | `api` | the response body as sent (numbers untouched); with `--include` `{status, content_type, body}` |
 
 Errors of waits: `wait_timeout` and `command_timeout` carry `run_ids` (the
@@ -331,7 +333,16 @@ unfinished runs) or, for `run execute`, `run show --follow` and `run trace
   Exit 0 only if all completed; `pending` lists the unfinished ones on exit 124.
 * **Investigate a failure**: `run describe <id>` (error), `run steps <id>` (which step
   failed, attempts, errors), `run show <id>` (history), `run trace <id>` (children).
-  Then fix the cause and `run retry <id>`: completed steps are not repeated.
+  Then fix the cause and `run retry <id>`: completed steps are not repeated. In text
+  mode `run describe` also shows `Lease expiries` when the run's leases expired
+  several times in a row without progress (whatever runs it keeps dying), if the
+  server reports it.
+* **A worker died** (killed, crashed, its machine gone): its runs stay `running`
+  until their leases expire (30 s by default). `chibitempo worker deregister
+  <worker-id>` (the id from `worker list` or the run's `worker_id`) makes them
+  pending at once, and another worker resumes them from their last completed step.
+  Only for a worker that is gone: a live one loses those runs, and a step it is
+  executing may overlap with the new attempt. An unknown id releases nothing (exit 0).
 * **Bulk operations**: run the batch command with `--dry-run` first, check the list,
   then repeat with `--yes`.
 * **What is in flight?** `run list --unfinished` (add `-w`, `-q` to narrow it);
@@ -367,7 +378,15 @@ unfinished runs) or, for `run execute`, `run show --follow` and `run trace
   update` keeps what you do not change.
 * Child runs are retried through their parent (`run retry <child>` is exit 4 while
   the parent exists).
-* Payloads are JSON up to the server's body limit (default 4 MiB).
+* Payloads are JSON up to the server's body limit (default 4 MiB). The server
+  handles only so many large bodies (64 KiB or more) at once; others wait, and after
+  10 s get exit 6 with code `unavailable` (HTTP 503; the request was not processed).
+* Exit 6 with code `insufficient_storage` (HTTP 507): the server's disk is nearly full
+  (below its `--min-free-disk`). Until space is freed it refuses `run start`, `run
+  signal` and `schedule trigger`, and fires no schedules; `run cancel`, `run
+  delete`, schedule changes, workers finishing their runs and the retention purge
+  go on.
+  `server status` shows the reason (`degraded`).
 
 ## MCP
 

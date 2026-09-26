@@ -18,6 +18,8 @@ pub struct ApiError {
     pub detail: String,
     /// Extension member `run_id` of the problem document, if any.
     pub run_id: Option<String>,
+    /// `Retry-After` header (seconds), if any.
+    pub retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -27,7 +29,14 @@ impl ApiError {
             code,
             detail: detail.into(),
             run_id: None,
+            retry_after: None,
         }
+    }
+
+    /// Asks the client to retry after `seconds` (`Retry-After`).
+    pub fn retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds);
+        self
     }
 
     pub fn invalid(detail: impl Into<String>) -> Self {
@@ -111,6 +120,7 @@ impl From<EngineError> for ApiError {
             ErrorCode::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::InsufficientStorage => StatusCode::INSUFFICIENT_STORAGE,
         };
         let detail = match &e {
             // Do not leak internals; they are logged instead.
@@ -120,12 +130,16 @@ impl From<EngineError> for ApiError {
             }
             other => other.to_string(),
         };
+        // The free space is sampled this often: asking earlier is pointless.
+        let retry_after = (code == ErrorCode::InsufficientStorage)
+            .then(|| crate::disk::SAMPLE_INTERVAL.as_secs());
         let run_id = match e {
             EngineError::IdempotencyConflict { run_id, .. } => Some(run_id),
             _ => None,
         };
         ApiError {
             run_id,
+            retry_after,
             ..ApiError::new(status, code, detail)
         }
     }
@@ -185,6 +199,9 @@ impl IntoResponse for ApiError {
             // next request.
             headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
+        if let Some(seconds) = self.retry_after {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
         res
     }
 }
@@ -239,14 +256,29 @@ pub struct PayloadTooLarge(Problem);
 #[allow(dead_code)]
 pub struct RequestTimeout(Problem);
 
-/// The server is shutting down (`unavailable`); retry later.
+/// The server is shutting down, or too busy receiving other large request
+/// bodies to take this one (`unavailable`); the request was not processed.
+/// Retry later, after `Retry-After` when given.
 #[derive(ToResponse)]
 #[response(
     description = "Service unavailable",
-    content_type = "application/problem+json"
+    content_type = "application/problem+json",
+    headers(("Retry-After" = u64, description = "Seconds to wait before retrying (not sent by a server that is shutting down)"))
 )]
 #[allow(dead_code)]
 pub struct ServiceUnavailable(Problem);
+
+/// The free space of the server's disk is below its `--min-free-disk`
+/// watermark (`insufficient_storage`): new runs, signals and schedule
+/// triggers are refused until space is freed. Retry after `Retry-After`.
+#[derive(ToResponse)]
+#[response(
+    description = "Insufficient storage",
+    content_type = "application/problem+json",
+    headers(("Retry-After" = u64, description = "Seconds to wait before retrying"))
+)]
+#[allow(dead_code)]
+pub struct InsufficientStorage(Problem);
 
 /// The resource does not exist.
 #[derive(ToResponse)]

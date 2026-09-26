@@ -1317,8 +1317,16 @@ pub enum ErrorCode {
     RequestTimeout,
     /// Unexpected server error (500).
     Internal,
-    /// Server is shutting down (503).
+    /// Server is shutting down, or too busy receiving other large request
+    /// bodies to take this one now; retry later, after `Retry-After` when
+    /// given (503).
     Unavailable,
+    /// The free space of the server's disk is below its `--min-free-disk`
+    /// watermark: starting runs, sending signals and triggering schedules is
+    /// refused until space is freed (and schedules do not fire); everything
+    /// that finishes or removes work still works. Retry later, after
+    /// `Retry-After` (507).
+    InsufficientStorage,
 }
 
 /// RFC 9457 problem details (`application/problem+json`).

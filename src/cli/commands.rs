@@ -383,6 +383,14 @@ fn run_describe(c: &Client, out: &Out, a: &DescribeArgs) -> CliResult<()> {
     if !run["lease_expires_at"].is_null() {
         rows.push(("Lease until", out.time(&run["lease_expires_at"])));
     }
+    // Servers that count them (optional field): leases that expired one
+    // after another without progress, i.e. its workers died or stalled.
+    if let Some(n) = run["lease_expiries"].as_u64().filter(|n| *n > 0) {
+        rows.push((
+            "Lease expiries",
+            out.yellow(&format!("{n} in a row without progress")),
+        ));
+    }
     if !run["idempotency_key"].is_null() {
         rows.push(("Idem. key", text(&run, "idempotency_key").into_owned()));
     }
@@ -1603,13 +1611,47 @@ pub(super) fn worker_list(c: &Client, out: &Out) -> CliResult<()> {
     Ok(())
 }
 
+/// `worker deregister`: `{released}` (the API's answer).
+pub(super) fn worker_deregister(c: &Client, out: &Out, worker_id: &str) -> CliResult<()> {
+    let v = ops::deregister_worker(c, worker_id)?;
+    if !out.is_text() {
+        out.doc(&v);
+        return Ok(());
+    }
+    let released: Vec<String> = v["released"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|id| sanitize(id.as_str().unwrap_or_default(), false).into_owned())
+        .collect();
+    let worker = sanitize(worker_id, false);
+    match released.len() {
+        0 => out.line(format!(
+            "Worker {worker} held no runs; nothing was released."
+        )),
+        n => {
+            out.line(format!(
+                "Released {n} run{} of worker {worker}; {} pending again:",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "it is" } else { "they are" },
+            ));
+            for id in &released {
+                out.line(format!("  {id}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn server_status(c: &Client, out: &Out) -> CliResult<()> {
     let (v, error) = ops::server_status(c);
     if !out.is_text() {
         out.doc(&v);
     } else {
         let reach = if v["reachable"] == true {
-            if v["ready"] == true {
+            if v["ready"] == true && v["degraded"].is_string() {
+                out.yellow("ok, degraded")
+            } else if v["ready"] == true {
                 out.status("ok")
             } else {
                 out.red("reachable, not ready")
@@ -1641,6 +1683,9 @@ pub(super) fn server_status(c: &Client, out: &Out) -> CliResult<()> {
             ("Server", format!("{}  {reach}", c.base_url())),
             ("Auth", auth),
         ];
+        if let Some(reason) = v["degraded"].as_str() {
+            rows.push(("Degraded", out.yellow(&sanitize(reason, false))));
+        }
         if !v["version"].is_null() {
             rows.push(("Version", text(&v, "version").into_owned()));
             rows.push((

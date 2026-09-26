@@ -714,7 +714,7 @@ const MCP_CALL_TIMEOUT_HELP: &str = "Bound each tool call to this long (e.g. 30s
      call fails with command_timeout, a wait ends just before it with the runs still unfinished. \
      Not a limit on the server, which runs until stdin closes";
 
-/// Inspect workers.
+/// Inspect workers, or hand a dead worker's runs over.
 #[derive(Debug, Args)]
 pub struct WorkerCommand {
     #[command(subcommand)]
@@ -730,6 +730,20 @@ pub enum WorkerSub {
     /// List workers seen in the last few minutes.
     #[command(visible_alias = "ls")]
     List,
+    /// Release every run a worker still holds, at once: for a worker that
+    /// died (killed, crashed, its machine gone) whose runs would otherwise
+    /// wait for their leases to expire. The runs become pending and another
+    /// worker resumes them from their last completed step. A worker that is
+    /// still alive loses those runs (its next call about them fails with
+    /// lease_lost), and a step it is executing may overlap with the new
+    /// attempt. An unknown worker id releases nothing (exit 0).
+    Deregister(DeregisterArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DeregisterArgs {
+    /// Worker id, as `worker list` shows it.
+    pub worker_id: String,
 }
 
 /// Check a server, or run one for development.
@@ -931,6 +945,7 @@ pub fn run(command: Command, matches: &ArgMatches) -> ExitCode {
             let out = cmd.out.out();
             let r = connected(&cmd.conn, leaf, &out).and_then(|c| match cmd.command {
                 WorkerSub::List => commands::worker_list(&c, &out),
+                WorkerSub::Deregister(a) => commands::worker_deregister(&c, &out, &a.worker_id),
             });
             (out, r)
         }

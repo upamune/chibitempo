@@ -54,6 +54,7 @@ chibitempo schedule create nightly --cron '30 3 * * *' --tz Asia/Tokyo -w nightl
 chibitempo schedule upsert nightly --cron '0 4 * * *' -w nightly-backup   # 定義全体を置き換える(一時停止の状態は --paused を付けない限りそのまま)
 chibitempo schedule pause nightly --reason 'ディスク移行'   # 理由は再開まで paused_reason に残る。再開は schedule unpause(resume でも可)
 chibitempo worker list
+chibitempo worker deregister <worker-id>                   # 死んだワーカーが持っていた run をすぐに解放する(リース切れを待たない)
 chibitempo api GET '/v1/runs?status=failed&limit=5'       # 任意のエンドポイントを叩く抜け道
 ```
 
@@ -74,7 +75,7 @@ run の絞り込み(`run list` とバッチの `run cancel` / `retry` / `delete`
 | 3 | 見つからない(404) |
 | 4 | 競合(409: `invalid_state` / `lease_lost` / `step_conflict` / `idempotency_conflict`、`schedule create` で既に存在する) |
 | 5 | 認証エラー(401 / 403) |
-| 6 | サーバー・通信のエラー(5xx、408、429、リダイレクト、接続拒否、タイムアウト)。コード `response_unreadable` は書き込み自体は成功しているので繰り返さないこと |
+| 6 | サーバー・通信のエラー(5xx、408、429、リダイレクト、接続拒否、タイムアウト)。コード `response_unreadable` は書き込み自体は成功しているので繰り返さないこと。コード `insufficient_storage`(507)はサーバーのディスクの空きが足りず、新しい run・シグナル・スケジュールの手動実行を断っている状態 |
 | 124 | 待機または `--command-timeout` が先に終わった(run は動き続けている) |
 
 コマンドごとの JSON 出力の形(`run start` の `{run, created, dashboard_url}`、バッチの `{action, matched, succeeded, failed, results}` など)は

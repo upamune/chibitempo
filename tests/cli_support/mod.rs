@@ -61,6 +61,8 @@ impl Server {
                         max_body_bytes: 4 * 1024 * 1024,
                         enable_ui: true,
                         allowed_hosts: Vec::new(),
+                        max_inflight_body_bytes: http::DEFAULT_MAX_INFLIGHT_BODY_BYTES,
+                        body_deadline: Some(http::DEFAULT_BODY_DEADLINE),
                     },
                 );
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

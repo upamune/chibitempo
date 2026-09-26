@@ -3,7 +3,8 @@
 //!
 //! Argument types come from the value names used in the definitions:
 //! `DURATION` (e.g. `30s`, `5m`), `JSON` (inline JSON, `@file` or `-`),
-//! `TIMESTAMP` (RFC 3339), `N` (integer), `PATH`, `URL`, `IP`; arguments with
+//! `TIMESTAMP` (RFC 3339), `N` (integer), `PATH`, `URL`, `IP`, `SIZE` (bytes,
+//! or with `K`, `M`, `G`, `T`: powers of 1024); arguments with
 //! a fixed set of values are `enum`, flags `boolean`, everything else
 //! `string`.
 
@@ -22,6 +23,7 @@ pub const VALUE_TYPES: &[(&str, &str)] = &[
     ("PATH", "path"),
     ("URL", "url"),
     ("IP", "ip"),
+    ("SIZE", "size"),
 ];
 
 /// Value names of plain string arguments.
@@ -35,6 +37,7 @@ pub const STRING_NAMES: &[&str] = &[
     "CURSOR",
     "RUN_ID",
     "SCHEDULE_ID",
+    "WORKER_ID",
     "METHOD",
     "FILTER",
 ];
@@ -328,6 +331,7 @@ mod tests {
             "chibitempo schedule unpause",
             "chibitempo schedule trigger",
             "chibitempo worker list",
+            "chibitempo worker deregister",
             "chibitempo server status",
             "chibitempo server start-dev",
             "chibitempo api",

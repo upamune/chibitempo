@@ -64,7 +64,7 @@ export type DeregisterWorkerResponse = {
 /**
  * Machine readable error code of a [`Problem`].
  */
-export type ErrorCode = 'invalid_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'method_not_allowed' | 'lease_lost' | 'invalid_state' | 'step_conflict' | 'idempotency_conflict' | 'payload_too_large' | 'request_timeout' | 'internal' | 'unavailable';
+export type ErrorCode = 'invalid_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'method_not_allowed' | 'lease_lost' | 'invalid_state' | 'step_conflict' | 'idempotency_conflict' | 'payload_too_large' | 'request_timeout' | 'internal' | 'unavailable' | 'insufficient_storage';
 
 /**
  * A serialized error, modelled after JavaScript `Error` objects.
@@ -976,6 +976,10 @@ export type StartRunErrors = {
      * Service unavailable
      */
     503: Problem;
+    /**
+     * Insufficient storage
+     */
+    507: Problem;
 };
 
 export type StartRunError = StartRunErrors[keyof StartRunErrors];
@@ -1440,6 +1444,10 @@ export type SendSignalErrors = {
      * Service unavailable
      */
     503: Problem;
+    /**
+     * Insufficient storage
+     */
+    507: Problem;
 };
 
 export type SendSignalError = SendSignalErrors[keyof SendSignalErrors];
@@ -1904,6 +1912,10 @@ export type TriggerScheduleErrors = {
      * Service unavailable
      */
     503: Problem;
+    /**
+     * Insufficient storage
+     */
+    507: Problem;
 };
 
 export type TriggerScheduleError = TriggerScheduleErrors[keyof TriggerScheduleErrors];

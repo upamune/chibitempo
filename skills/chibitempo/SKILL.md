@@ -36,14 +36,17 @@ the user asked.
   signal name, an existing run returned for the idempotency key). Branch on the
   exit code: 0 ok, 1 run failed/cancelled, 2 bad arguments, 3 not found,
   4 conflict, 5 auth, 6 server/connection (code `response_unreadable`: it
-  happened, do not repeat), 124 wait timed out (the run keeps going).
+  happened, do not repeat; code `insufficient_storage`: the server's disk is
+  nearly full and it refuses new runs and signals until space is freed, tell
+  the user), 124 wait timed out (the run keeps going).
 * Starting something that must not happen twice: always `--idempotency-key`.
 * Waiting: `run result --timeout`, `run wait ... --timeout` or `run execute`
   (with `--command-timeout`; `-o jsonl` to see events live), never a loop of
   `run describe`. Keep waits shorter than your tool-call timeout and wait again
   on exit 124.
-* Destructive: `run cancel`, `run delete`, `schedule delete`, and every batch
-  operation (filters + `--yes`). Run batches with `--dry-run` first and confirm with
+* Destructive: `run cancel`, `run delete`, `schedule delete`, `worker deregister`
+  (for a worker that died: its runs resume elsewhere at once; a live worker loses
+  them), and every batch operation (filters + `--yes`). Run batches with `--dry-run` first and confirm with
   the user before `--yes` unless they asked for exactly that. Signals cannot be
   taken back: check the name the run waits for (`run describe`) before sending.
 * JSON arguments: inline, `@file` or `-` (stdin). Durations: numbers with `ms`,

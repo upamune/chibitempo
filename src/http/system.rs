@@ -44,10 +44,17 @@ pub async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Readiness probe: 200 when the database is reachable.
+/// Readiness probe: 200 when the database is reachable. The body is `ok`, or
+/// `degraded: <reason>` while the free disk space is below `--min-free-disk`:
+/// the server still serves the requests that finish and remove work (and
+/// must keep receiving heartbeats), so a load balancer or health check must
+/// not take it out of service for that.
 pub async fn readyz(State(s): State<AppState>) -> Response {
     match s.engine.ready().await {
-        Ok(()) => (StatusCode::OK, "ok").into_response(),
+        Ok(()) => match s.engine.disk().degraded_reason() {
+            None => (StatusCode::OK, "ok".to_owned()).into_response(),
+            Some(reason) => (StatusCode::OK, format!("degraded: {reason}")).into_response(),
+        },
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     }
 }

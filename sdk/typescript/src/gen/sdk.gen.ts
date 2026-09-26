@@ -80,6 +80,9 @@ export class ChibitempoApi extends HeyApiClient {
      * existing run (`200`, `created: false`) instead of creating a duplicate; a
      * key already used by a run of another workflow is a `409 idempotency_conflict`
      * whose problem document names the existing run in `run_id`.
+     *
+     * Refused with `507 insufficient_storage` while the free space of the
+     * server's disk is below its `--min-free-disk` watermark.
      */
     public startRun<ThrowOnError extends boolean = false>(options: Options<StartRunData, ThrowOnError>): RequestResult<StartRunResponses, StartRunErrors, ThrowOnError> {
         return (options.client ?? this.client).post<StartRunResponses, StartRunErrors, ThrowOnError>({
@@ -214,6 +217,9 @@ export class ChibitempoApi extends HeyApiClient {
      * retry. The key identifies the signal: with the same `name` the first
      * delivery stands whatever the payload; a key already used for a signal of
      * another name is a `409 idempotency_conflict`.
+     *
+     * Refused with `507 insufficient_storage` while the free space of the
+     * server's disk is below its `--min-free-disk` watermark.
      */
     public sendSignal<ThrowOnError extends boolean = false>(options: Options<SendSignalData, ThrowOnError>): RequestResult<SendSignalResponses, SendSignalErrors, ThrowOnError> {
         return (options.client ?? this.client).post<SendSignalResponses, SendSignalErrors, ThrowOnError>({
@@ -359,6 +365,9 @@ export class ChibitempoApi extends HeyApiClient {
      *
      * Starts a run from the schedule's definition immediately, regardless of the
      * cron expression, paused state or overlap policy.
+     *
+     * Refused with `507 insufficient_storage` while the free space of the
+     * server's disk is below its `--min-free-disk` watermark.
      */
     public triggerSchedule<ThrowOnError extends boolean = false>(options: Options<TriggerScheduleData, ThrowOnError>): RequestResult<TriggerScheduleResponses, TriggerScheduleErrors, ThrowOnError> {
         return (options.client ?? this.client).post<TriggerScheduleResponses, TriggerScheduleErrors, ThrowOnError>({

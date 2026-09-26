@@ -48,6 +48,12 @@ pub struct AppOptions {
     pub allowed_hosts: Vec<String>,
     /// `EngineConfig::lease_grace` (`--no-lease-grace` when false).
     pub lease_grace: bool,
+    /// `--max-inflight-body-bytes` (`0`: no budget).
+    pub max_inflight_body_bytes: usize,
+    /// `--body-deadline`.
+    pub body_deadline: Option<Duration>,
+    /// `--min-free-disk` (`0`: never refuse; the tests' default).
+    pub min_free_disk_bytes: u64,
 }
 
 impl Default for AppOptions {
@@ -61,6 +67,9 @@ impl Default for AppOptions {
             synchronous: SyncMode::Full,
             allowed_hosts: Vec::new(),
             lease_grace: true,
+            max_inflight_body_bytes: http::DEFAULT_MAX_INFLIGHT_BODY_BYTES,
+            body_deadline: Some(http::DEFAULT_BODY_DEADLINE),
+            min_free_disk_bytes: 0,
         }
     }
 }
@@ -87,6 +96,7 @@ impl TestApp {
         cfg.retention = opts.retention;
         cfg.synchronous = opts.synchronous;
         cfg.lease_grace = opts.lease_grace;
+        cfg.min_free_disk_bytes = opts.min_free_disk_bytes;
         cfg.cache_size_kib = 1024;
         let metrics = Arc::new(Metrics::default());
         let engine = Engine::open(cfg, metrics.clone())
@@ -100,6 +110,8 @@ impl TestApp {
                 max_body_bytes: opts.max_body_bytes,
                 enable_ui: opts.enable_ui,
                 allowed_hosts: opts.allowed_hosts.clone(),
+                max_inflight_body_bytes: opts.max_inflight_body_bytes,
+                body_deadline: opts.body_deadline,
             },
         );
         TestApp {

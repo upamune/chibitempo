@@ -695,6 +695,7 @@ async fn metrics_exposition() {
     assert_eq!(value("chibitempo_workers"), 1.0);
     assert_eq!(value("chibitempo_poll_waiters"), 0.0);
     assert!(value("chibitempo_db_size_bytes") > 0.0);
+    assert!(value("chibitempo_disk_free_bytes") > 0.0);
     assert!(value("chibitempo_db_write_batches_total") >= 1.0);
     assert!(value("chibitempo_http_errors_total{class=\"4xx\"}") >= 1.0);
     assert!(value("chibitempo_http_requests_total") >= 6.0);
@@ -729,4 +730,197 @@ async fn poll_waiters_gauge_counts_long_polls() {
         text.lines().any(|l| l == "chibitempo_poll_waiters 0"),
         "{text}"
     );
+}
+
+// ----- free disk space (`--min-free-disk`) -----------------------------------
+
+#[tokio::test]
+async fn low_disk_space_refuses_new_work_with_507() {
+    // A watermark far above any disk: the free space is always below it.
+    let app = TestApp::build(AppOptions {
+        min_free_disk_bytes: 1 << 62,
+        ..AppOptions::default()
+    })
+    .await;
+    let r = app
+        .post("/v1/runs", json!({ "workflow": "w" }))
+        .await
+        .assert_problem(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage");
+    assert!(
+        r["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("--min-free-disk")),
+        "{r}"
+    );
+    let r = app.post("/v1/runs", json!({ "workflow": "w" })).await;
+    assert_eq!(r.headers[header::RETRY_AFTER], "10");
+    app.post_empty("/v1/schedules/nightly/trigger")
+        .await
+        .assert_problem(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage");
+    app.post("/v1/runs/nope/signals", json!({ "name": "go" }))
+        .await
+        .assert_problem(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage");
+
+    // Workers keep working, reads too.
+    let poll = app
+        .post(
+            "/v1/worker/poll",
+            json!({ "worker_id": "w1", "workflows": [{ "name": "w" }], "wait_ms": 0 }),
+        )
+        .await;
+    poll.assert_status(StatusCode::OK);
+    app.get("/v1/runs").await.assert_status(StatusCode::OK);
+    app.post("/v1/worker/deregister", json!({ "worker_id": "w1" }))
+        .await
+        .assert_status(StatusCode::OK);
+    // Workers declare their schedules before they poll: accepted (they do
+    // not fire meanwhile).
+    app.put(
+        "/v1/schedules/nightly",
+        json!({ "cron": "@daily", "workflow": "w" }),
+    )
+    .await
+    .assert_status(StatusCode::CREATED);
+
+    // Ready (heartbeats must keep reaching it), with the reason in the body.
+    let r = app.get("/readyz").await;
+    r.assert_status(StatusCode::OK);
+    let text = r.text();
+    assert!(
+        text.starts_with("degraded: not enough free disk space"),
+        "{text}"
+    );
+    let metrics = app.get("/metrics").await.text();
+    assert!(
+        metrics
+            .lines()
+            .any(|l| l.starts_with("chibitempo_disk_free_bytes ")),
+        "{metrics}"
+    );
+}
+
+// ----- request bodies: budget and deadline ------------------------------------
+
+/// A request body fed through a channel, one chunk per message, of unknown
+/// length (like `Transfer-Encoding: chunked`); it ends when the sender is
+/// dropped.
+struct ChannelBody(tokio::sync::mpsc::Receiver<axum::body::Bytes>);
+
+impl hyper::body::Body for ChannelBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|chunk| chunk.map(|data| Ok(hyper::body::Frame::data(data))))
+    }
+}
+
+fn streamed(
+    uri: &str,
+    token: Option<&str>,
+) -> (Request<Body>, tokio::sync::mpsc::Sender<axum::body::Bytes>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let mut b = Request::post(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::TRANSFER_ENCODING, "chunked");
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    (b.body(Body::new(ChannelBody(rx))).expect("request"), tx)
+}
+
+#[tokio::test]
+async fn large_request_bodies_share_a_budget_small_ones_never_wait() {
+    use axum::body::Bytes;
+    use std::time::{Duration, Instant};
+    use tower::ServiceExt as _;
+
+    let app = TestApp::build(AppOptions {
+        auth_token: Some("s3cret".to_owned()),
+        max_inflight_body_bytes: 128 * 1024,
+        ..AppOptions::default()
+    })
+    .await;
+    // An upload of unknown length reserves the body limit, here more than
+    // the whole budget: it holds all of it while it arrives.
+    let (req, tx) = streamed("/v1/runs", Some("s3cret"));
+    let router = app.router.clone();
+    let upload = tokio::spawn(async move { router.oneshot(req).await.expect("infallible") });
+    tx.send(Bytes::from_static(br#"{"workflow":"upload","#))
+        .await
+        .expect("send");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // A 100 KiB start_run waits for it...
+    let big = json!({ "workflow": "big", "input": "x".repeat(100 * 1024) });
+    let waiting = app.post("/v1/runs", big);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), waiting.as_mut())
+            .await
+            .is_err(),
+        "a large body did not wait for the budget"
+    );
+    // ... while small requests go through at once.
+    let started = Instant::now();
+    let id = app.start_simple("small").await;
+    let t = app.poll_one("small").await.expect("task");
+    app.post(
+        "/v1/worker/heartbeat",
+        json!({ "worker_id": "worker-1", "leases": [{ "run_id": id, "lease_id": lease_of(&t) }] }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Unauthenticated requests are answered before reserving anything.
+    let unauthenticated = Request::post("/v1/runs")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(vec![b' '; 100 * 1024]))
+        .expect("request");
+    app.send(unauthenticated)
+        .await
+        .assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+
+    // Once the upload is complete, the waiting request gets its turn.
+    tx.send(Bytes::from_static(br#""input":1}"#))
+        .await
+        .expect("send");
+    drop(tx);
+    let uploaded = upload.await.expect("join");
+    assert_eq!(uploaded.status(), StatusCode::CREATED);
+    waiting.await.assert_status(StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_request_body_must_arrive_within_the_deadline() {
+    use axum::body::Bytes;
+    use std::time::{Duration, Instant};
+
+    let app = TestApp::build(AppOptions {
+        body_deadline: Some(Duration::from_millis(400)),
+        ..AppOptions::default()
+    })
+    .await;
+    // A body that trickles in (never pausing long enough for the 30 s
+    // timeout between chunks).
+    let (req, tx) = streamed("/v1/runs", None);
+    let feeder = tokio::spawn(async move {
+        while tx.send(Bytes::from_static(b" ")).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let started = Instant::now();
+    let r = app.send(req).await;
+    r.assert_problem(StatusCode::REQUEST_TIMEOUT, "request_timeout");
+    assert_eq!(r.headers[header::CONNECTION], "close");
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    feeder.abort();
+    // Bodies that arrive in time are unaffected.
+    app.start_simple("w").await;
 }

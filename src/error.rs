@@ -61,6 +61,21 @@ pub enum EngineError {
     #[error("server is shutting down")]
     Unavailable,
 
+    /// The free space of the database's file system is below
+    /// `--min-free-disk`: new work (runs, signals, schedules) is refused
+    /// until space is freed ([`crate::disk`]). HTTP 507.
+    #[error(
+        "not enough free disk space: {} free on the database's file system, below \
+         --min-free-disk ({}); starting runs, sending signals and triggering schedules is \
+         refused until space is freed (finishing, cancelling and deleting runs still works)",
+        crate::disk::human_bytes(*free_bytes),
+        crate::disk::human_bytes(*min_free_bytes)
+    )]
+    InsufficientStorage {
+        free_bytes: u64,
+        min_free_bytes: u64,
+    },
+
     /// Anything unexpected (I/O, SQLite, bugs). HTTP 500.
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
@@ -89,6 +104,7 @@ impl EngineError {
             | EngineError::SignalIdempotencyConflict { .. } => ErrorCode::IdempotencyConflict,
             EngineError::PayloadTooLarge(_) => ErrorCode::PayloadTooLarge,
             EngineError::Unavailable => ErrorCode::Unavailable,
+            EngineError::InsufficientStorage { .. } => ErrorCode::InsufficientStorage,
             EngineError::Internal(_) => ErrorCode::Internal,
         }
     }

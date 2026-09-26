@@ -414,6 +414,8 @@ next `seq` in that transaction (§2).
 
 **start_run** (`POST /v1/runs`)
 1. Validate. `start_at` and `delay_ms` are mutually exclusive. `queue` defaults to `default`.
+   Then, while the free disk space is below the watermark (§4.6) →
+   `507 insufficient_storage`.
 2. If `idempotency_key` is set and a run with that key exists → return it with
    `created: false` (no writes). Must be race-free: do the lookup inside the
    write job (the unique index is the final guard). Keys are global: if the
@@ -521,6 +523,8 @@ the tab) and after events of steps that start to wait or to retry (`waiting` /
 steps, signals and events (FK cascade).
 
 **send_signal** (`POST /v1/runs/{id}/signals`)
+* `507 insufficient_storage` while the free disk space is below the
+  watermark (§4.6), before anything else is looked at.
 * 404 if the run does not exist.
 * If `idempotency_key` matches an existing signal of this run → return
   `{signal_id, delivered_to_step, duplicate: true}` (HTTP 200) without
@@ -865,7 +869,9 @@ processes, each in bounded batches (≤ 500 rows per write job):
    for milliseconds, not seconds. The row is durable: after a crash the
    next process continues. Waiters and queues are notified after each job
    commits, as for any finish.
-4. **Schedules**: see 4.5.
+4. **Schedules**: see 4.5. While the free disk space is below the
+   watermark (§4.6), due schedules are not fired: the pass looks at them
+   again after the next sample (10 s) instead of every second.
 5. **Housekeeping** (hourly):
    * Retention (if configured): delete terminal runs with
      `completed_at < now - retention` in batches of 100 (cascade), metric
@@ -907,7 +913,10 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   unpaused; otherwise the stored value is kept (re-declaring an unchanged
   schedule on every worker start must not skip or duplicate fires). Paused
   schedules have `next_fire_at = NULL`. Returns `(schedule, created)`. Notify
-  the timer loop.
+  the timer loop. Accepted while the free disk space is below the
+  watermark (§4.6): the schedule does not fire meanwhile, and workers
+  declare their schedules before they poll, so refusing would keep a
+  restarted worker from draining its runs.
 * **pause / resume**: pause sets `paused=1, next_fire_at=NULL`; resume sets
   `paused=0`, `paused_reason=NULL` and `next_fire_at` = next occurrence after
   now (missed fires while paused are not caught up). Both idempotent. Pause
@@ -935,6 +944,10 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   by a run of another workflow, or the run cannot be built from the stored
   definition (its deadline is out of range), the occurrence is skipped
   (logged, metric `schedule_skips`) rather than retried forever.
+  While the free disk space is below the watermark (§4.6) nothing is fired:
+  due schedules keep their `next_fire_at` and wait, as during an outage.
+  Once there is room again, each fires the latest occurrence within its
+  catch-up window (step 2), once; nothing is counted meanwhile.
 * **Time zones / DST**: occurrences are computed in the schedule's zone. A
   local time skipped by a spring-forward transition fires once, at the end of
   the gap (`30 2 * * *` fires at 03:00 that day); a local time repeated by a
@@ -942,7 +955,8 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   match every hour fire on every real hour, including both repeated ones.
 * **trigger_schedule**: start a run now from the definition (no idempotency
   key, ignores paused / overlap); updates `last_run_id` only. Returns
-  `StartRunResponse` (`created: true`).
+  `StartRunResponse` (`created: true`). `507 insufficient_storage` while the
+  free disk space is below the watermark (§4.6).
 * **delete_schedule**: 404 if missing; runs already started keep their `schedule_id`.
 
 ### 4.6 System
@@ -956,8 +970,28 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   never a scan of `runs`), schedule count, worker count, version
   (`CARGO_PKG_VERSION`), uptime.
 * **gauges**: run counts per status, workers, current number of waiting
-  long-polls, DB and WAL file sizes.
-* **ready**: `SELECT 1` on a reader.
+  long-polls, DB and WAL file sizes, free space on the database's file
+  system (`chibitempo_disk_free_bytes`, from the last sample; left out until
+  there is one).
+* **ready**: `SELECT 1` on a reader. `/readyz` answers `200 ok`, or `200
+  degraded: <reason>` while the free disk space is below the watermark: the
+  server must keep receiving heartbeats and the calls that free space, so a
+  health check or proxy must not take it out of service for that.
+* **Free disk space watermark** (`--min-free-disk`, default 256 MiB, `0`
+  disables; `src/disk.rs`). SQLite needs free space for every write,
+  including those that finish or remove work (heartbeats, completed steps,
+  cancellations, the retention purge); on a full file system all of them
+  fail. A task samples `statvfs` of the database's directory (blocks
+  available to unprivileged users) at startup and every 10 s on the
+  blocking pool. While the last sample is below the watermark, operations
+  that add work are refused with `507 insufficient_storage` and
+  `Retry-After: 10`: `start_run`, `send_signal`, `trigger_schedule`, and
+  the timer loop fires no schedules (§4.5). Child runs of `invoke_step` are
+  part of running work and are not refused. Everything else goes on: polls,
+  heartbeats, step and run completion, release, cancel, retry, delete,
+  deregistration, schedule upsert (§4.5) / pause / resume / delete,
+  retention. A failed sample is logged once and counts as unknown,
+  which refuses nothing. Changes of state are logged (warning / info).
 
 ### 4.7 Shutdown
 
@@ -1012,16 +1046,20 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
 | (request body stalled, 30 s) | 408 | `request_timeout` |
 | PayloadTooLarge / (body too large) | 413 | `payload_too_large` |
 | Internal         | 500  | `internal`        |
-| Unavailable      | 503  | `unavailable`     |
+| Unavailable / (request body budget full, 10 s) | 503 | `unavailable` |
+| InsufficientStorage (free disk space below `--min-free-disk`) | 507 | `insufficient_storage` |
 
 Bodies are RFC 9457 problems: `{type, title, status, detail, code}`. A 401
 carries `WWW-Authenticate: Bearer realm="chibitempo"` (the `Bearer` scheme is
 matched case-insensitively); a 405 carries `Allow`; a 408 carries
 `Connection: close` (the request was not processed; clients retry it, unlike
-a 400). The OpenAPI document lists 401, 403, 500 and 503 on every operation,
-plus 400 wherever parameters or a body are parsed and 408 and 413 wherever a
-body is; a post-processing pass adds them so they cannot drift from the
-handlers.
+a 400). A 503 from the request body budget carries `Retry-After: 1` and
+`Connection: close` (its body was not read); a 507 carries `Retry-After:
+10`. Neither request was processed. The OpenAPI document lists 401, 403,
+500 and 503 on every operation, plus 400 wherever parameters or a body are
+parsed and 408 and 413 wherever a body is; a post-processing pass adds them
+so they cannot drift from the handlers. 507 is listed on the three
+operations that can answer it.
 
 ### HTTP server
 
@@ -1030,7 +1068,11 @@ handlers.
   arrive within 15 s of the connection becoming ready for one (this also
   closes idle keep-alive connections; handler time, e.g. long-polls, does not
   count), a request body may not stall for more than 30 s between chunks
-  (`408 request_timeout`), a response may not make progress for 30 s
+  and must be complete within `--body-deadline` (default 60 s, `0`: no
+  limit) of the request head, however steadily it trickles in (`408
+  request_timeout`; otherwise a body sent a byte every few seconds holds
+  its connection slot, and its body budget reservation, forever), a
+  response may not make progress for 30 s
   because the client does not read it (the connection is closed: a client
   that pipelines requests, even unauthenticated ones, and never reads would
   otherwise hold its slot forever), a request head may take at most 32 KiB
@@ -1052,6 +1094,25 @@ handlers.
   those of a shutting-down server and back off briefly before polling again.
   Shutdown stops accepting, closes idle connections, drains in-flight
   requests for up to 10 s, then closes the engine.
+* **Request body budget** (`--max-inflight-body-bytes`, default 32 MiB,
+  `0` disables; `src/http/budget.rs`). Bodies are buffered whole (up to
+  `--max-body-bytes`) and a request keeps its body, the parsed copy, the
+  write job and the response until the handler returns: measured, a 4 MiB
+  `start_run` costs about four times its size in RSS, and 32 concurrent
+  ones got the server OOM-killed under a 256 MiB memory limit. A
+  middleware (a route layer inside authentication, so a request without a
+  valid token reserves nothing; before the handlers extract bodies)
+  reserves the body's size from one semaphore in KiB permits: the
+  `Content-Length` when it is at least 64 KiB, `--max-body-bytes` for a
+  body of unknown length (`Transfer-Encoding: chunked`; the body's own size
+  hint cannot be used, the body timeout layers do not pass it on), capped
+  at the whole budget so that a body larger than it proceeds alone.
+  Requests with smaller bodies (heartbeats, polls, most step results) never
+  wait. The reservation is held until the handler returns, which covers the
+  parsed copy and the wait for the writer. A request that finds no room
+  within 10 s is answered `503 unavailable` with `Retry-After: 1` and
+  `Connection: close`, without its body being read; clients retry it like
+  any 503. With the default 4 MiB bodies, about eight are handled at once.
 * **Connections and file descriptors** (operator notes). An open connection
   costs a task, hyper's buffers and a file descriptor — measured about
   11 KiB of server RSS per connection, idle or long-polling, and at most
@@ -1385,7 +1446,7 @@ key, and filter flags replace the query language.
   count | show (events) | result | wait | cancel (terminate) | retry | delete
   | signal | steps | trace`; `schedule create | update | upsert | describe
   (get) | list | delete | toggle | pause | unpause (resume) | trigger`;
-  `worker list`; `server status | start-dev`; `api <METHOD> <PATH>`; `env
+  `worker list | deregister`; `server status | start-dev`; `api <METHOD> <PATH>`; `env
   list | get | set | delete`; `mcp`; `guide`; `commands`. The nouns also
   answer to their plurals (`runs`, `schedules`, `workers`). Connection and
   output options are global within each noun (`run list -o json` and `run -o
@@ -1486,7 +1547,10 @@ key, and filter flags replace the query language.
   `{run, created, dashboard_url}` (start, trigger), `{runs, missing,
   pending}` (wait), `{deleted, run_id | schedule_id}`, the batch report
   `{action, dry_run, matched, succeeded, failed, truncated, results}`,
-  `{total, counts, workflow?, workflows?}` (count), the status probe; `run
+  `{total, counts, workflow?, workflows?}` (count), the status probe (with
+  `degraded`: null, or the reason `/readyz` gives while the server refuses
+  new work for lack of disk space); `worker deregister` prints the API's
+  `{released}`; `run
   result` prints the run's output value itself. Lists are `{items,
   next_cursor}`; `--limit` pages through 500-run pages, `--all` goes up to
   10000 runs. `jsonl` prints list items and stream events one per line, and
@@ -1500,8 +1564,10 @@ key, and filter flags replace the query language.
   sequence could retitle, clear or rewrite the operator's terminal (JSON
   output is escaped by serde_json; the text renderings of JSON escape DEL
   and C1 too). Text output also explains: what a suspended run waits for
-  (from its steps), that a pending run has no worker, and steps left open
-  by a finished run as `abandoned`. Results go to stdout, notes (`note:`,
+  (from its steps), that a pending run has no worker, steps left open
+  by a finished run as `abandoned`, and (`run describe`, when the server
+  reports the optional `lease_expiries` and it is above 0) how many leases
+  of the run expired in a row without progress. Results go to stdout, notes (`note:`,
   `warning:`) and errors to stderr: no worker serves a started, described or
   awaited pending run (`ops::no_worker_hint`, from `GET /v1/workers`); an
   existing run was returned for the idempotency key, with other input than

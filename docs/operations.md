@@ -10,6 +10,7 @@
 - [Docker](#docker)
 - [バックアップとリストア](#バックアップとリストア)
 - [メトリクスとヘルスチェック](#メトリクスとヘルスチェック)
+- [ディスクの空き容量](#ディスクの空き容量)
 - [データの保持とアップグレード](#データの保持とアップグレード)
 
 ## 設定
@@ -34,6 +35,9 @@
 | `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | ワーカーがリース期間を指定しない場合の既定値(TypeScript SDK は常に `leaseMs`(既定 30 秒)を指定する) |
 | `--retention` | `CHIBITEMPO_RETENTION` | `30d` | 終了した run を削除するまでの期間(`0` で無期限) |
 | `--max-body-bytes` | `CHIBITEMPO_MAX_BODY_BYTES` | `4194304` | リクエストボディの上限 |
+| `--max-inflight-body-bytes` | `CHIBITEMPO_MAX_INFLIGHT_BODY_BYTES` | `33554432` | 受信・処理中のリクエストボディ全体のバイト予算(64 KiB 以上のボディが対象。空きを最大 10 秒待ち、なければ `503` と `Retry-After: 1`。`0` で無効) |
+| `--body-deadline` | `CHIBITEMPO_BODY_DEADLINE` | `60s` | リクエストボディ全体を受け取り終えるまでの期限(超えると `408`。`0` で無効) |
+| `--min-free-disk` | `CHIBITEMPO_MIN_FREE_DISK` | `256MiB` | DB のファイルシステムの空きがこれを下回ると新しい仕事を `507` で断る([ディスクの空き容量](#ディスクの空き容量)。`0` で無効) |
 | `--max-history-bytes` | `CHIBITEMPO_MAX_HISTORY_BYTES` | `33554432` | 1 つの run のステップ履歴(結果・エラー)の合計サイズ上限 |
 | `--max-lease-expiries` | `CHIBITEMPO_MAX_LEASE_EXPIRIES` | `5` | 進捗のないままリースが続けてこの回数切れた run を `LeaseExpiredRepeatedly` で失敗させる(`0` で失敗させない)。2 回目以降の再実行は 5 秒、10 秒、20 秒…(最大 5 分)遅らせる([ワーカーを落とす run](#ワーカーを落とす-run)) |
 | `--no-lease-grace` | `CHIBITEMPO_NO_LEASE_GRACE` | | 起動時と、サーバーやマシンの停止・凍結から戻ったときのリースの猶予をやめる([サーバーの再起動とリース](#サーバーの再起動とリース)) |
@@ -45,6 +49,13 @@
 
 `--max-connections` の決め方(ワーカーの同時実行数との関係、ファイルディスクリプタの上限)は DESIGN.md の
 [HTTP server](DESIGN.md#http-server) の「Connections and file descriptors」を参照してください。
+
+大きなリクエストボディは、処理中にボディの約 4 倍のメモリを使います。`--max-inflight-body-bytes`(既定 32 MiB)は、
+64 KiB 以上のボディを同時に抱える量をサーバー全体で制限し、4 MiB の `start_run` が一斉に届いてもメモリ上限 256 MiB の
+環境で OOM kill されないようにします。heartbeat や poll のような小さなリクエストは待たされません。既定の 4 MiB のボディなら
+同時に約 8 本までで、それ以上は空きを待ち、10 秒待っても空かなければ `503 unavailable`(`Retry-After: 1`)を返します
+(リクエストは処理されていないので、再試行しても安全です。SDK のワーカーの呼び出しは自動で再試行されます)。
+`--max-body-bytes` を上げる場合は、メモリ上限と合わせてこの値も見直してください。
 
 ## セキュリティ
 
@@ -212,9 +223,29 @@ sudo systemctl start chibitempo
 - `GET /metrics`(Prometheus 形式): `chibitempo_runs{status}`, `chibitempo_runs_created_total`, `chibitempo_runs_finished_total{status}`,
   `chibitempo_steps_completed_total`, `chibitempo_steps_retried_total`, `chibitempo_leases_expired_total`,
   `chibitempo_schedule_fires_total`, `chibitempo_db_write_batches_total`, `chibitempo_db_write_jobs_total`,
-  `chibitempo_db_size_bytes`, `chibitempo_wal_size_bytes`, `process_resident_memory_bytes` など
+  `chibitempo_db_size_bytes`, `chibitempo_wal_size_bytes`, `chibitempo_disk_free_bytes`(DB のファイルシステムの空き。10 秒ごとに測定),
+  `process_resident_memory_bytes` など
 - `GET /healthz`(プロセスが生きている)、`GET /readyz`(DB に問い合わせられる)、`chibitempo healthcheck`(コンテナ用)、
   `chibitempo server status`(準備状態に加えて、トークンが通るか、バージョン、run の件数)
+- ディスクの空きが `--min-free-disk` を下回っている間も `/readyz` は `200` のままで、本文が `ok` ではなく
+  `degraded: <理由>` になります(heartbeat や空きを作る操作は受け付け続けるので、ヘルスチェックやリバースプロキシが
+  サーバーを外さないようにするためです)。`chibitempo server status` は `degraded` に理由を出します。
+
+## ディスクの空き容量
+
+SQLite は、heartbeat やステップの完了、キャンセル、保持期間による削除など、仕事を終わらせたり減らしたりする書き込みにも空き容量を使います。
+ディスクが満杯になるとそれらもすべて失敗するので、サーバーは DB のファイルシステムの空き(一般ユーザーが使える分)を 10 秒ごとに測り、
+`--min-free-disk`(既定 256 MiB)を下回っている間は新しい仕事だけを `507 insufficient_storage`(`Retry-After: 10`)で断ります。
+
+- 断る操作: run の開始、シグナルの送信、スケジュールの手動実行(`trigger`)。スケジュールの自動発火も止まり、
+  空きが戻ったら、キャッチアップ期間内の最新の 1 回だけが発火します(サーバー停止中と同じ扱い)。
+- 受け付け続ける操作: poll、heartbeat、ステップと run の完了・失敗、release、キャンセル、retry、削除、ワーカーの deregister、
+  スケジュールの作成・置き換え・一時停止・再開・削除、保持期間による削除。スケジュールの作成・置き換えを受け付けるのは、
+  ワーカーが起動時に poll より先にスケジュールを登録するためです(断ると、再起動したワーカーが run を片付けられなくなります)。
+- 状態が変わるとログ(警告 / 情報)に出ます。監視には `chibitempo_disk_free_bytes` を使えます。
+
+空きを作るには、不要な run を `chibitempo run delete --status completed --yes` などで消すか、`--retention` を短くするか、
+隣のプロセスが使っている領域を片付けます。空きが戻れば、次の測定(最大 10 秒後)から自動で受け付けを再開します。
 
 ## データの保持とアップグレード
 

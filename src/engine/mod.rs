@@ -45,6 +45,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::db::{self, ReadPool, Writer};
+use crate::disk::DiskWatermark;
 use crate::error::{EngineError, Result};
 use crate::metrics::{Gauges, Metrics};
 use crate::model::*;
@@ -109,6 +110,10 @@ pub struct EngineConfig {
     /// failure (`fail_step` raises a smaller `retry_delay_ms`). Zero
     /// disables the floor.
     pub min_retry_delay: Duration,
+    /// Free space on the database's file system below which new work is
+    /// refused (`insufficient_storage`, see [`crate::disk`]); `0` disables
+    /// the check (the free space is still sampled for `/metrics`).
+    pub min_free_disk_bytes: u64,
 }
 
 /// Default of [`EngineConfig::max_history_bytes`] (32 MiB).
@@ -153,6 +158,7 @@ impl EngineConfig {
             lease_grace: true,
             dispatch_order: DispatchOrder::Fair,
             min_retry_delay: DEFAULT_MIN_RETRY_DELAY,
+            min_free_disk_bytes: 0,
         }
     }
 }
@@ -235,6 +241,8 @@ struct Inner {
     timer_wake: Arc<Notify>,
     /// When the timer loop plans to wake up next (epoch ms).
     timer_next: AtomicI64,
+    /// Free disk space watermark: new work is refused while it is low.
+    disk: Arc<DiskWatermark>,
     started: Instant,
 }
 
@@ -714,6 +722,11 @@ impl Engine {
         timers: bool,
     ) -> Result<Arc<Engine>> {
         let cfg = config.clone();
+        let disk = Arc::new(DiskWatermark::new(
+            &config.db_path,
+            config.min_free_disk_bytes,
+        ));
+        let sampled = Arc::clone(&disk);
         let (db_lock, write_conn, read_conns) = tokio::task::spawn_blocking(move || {
             // Before anything touches the database (migrations included).
             let db_lock = db::lock_database(&cfg.db_path)?;
@@ -721,6 +734,11 @@ impl Engine {
             let read_conns = (0..cfg.read_connections.max(1))
                 .map(|_| db::open_read_connection(&cfg))
                 .collect::<anyhow::Result<Vec<_>>>()?;
+            // Before the first request, so that a server started on a full
+            // disk refuses new work from the start.
+            if timers {
+                sampled.sample();
+            }
             anyhow::Ok((db_lock, write_conn, read_conns))
         })
         .await
@@ -761,6 +779,7 @@ impl Engine {
             closed: AtomicBool::new(false),
             timer_wake: Arc::new(Notify::new()),
             timer_next: AtomicI64::new(i64::MAX),
+            disk,
             started: Instant::now(),
         });
         // Before the first timer pass: leases that ran out while the server
@@ -777,6 +796,10 @@ impl Engine {
             }
         }
         let (timer_stop, stop_rx) = watch::channel(false);
+        if timers {
+            // Stops with the timer loop; holds only the watermark.
+            inner.disk.spawn_monitor(stop_rx.clone());
+        }
         let timer = timers.then(|| timers::spawn(&inner, stop_rx));
         Ok(Arc::new(Engine {
             inner,
@@ -847,6 +870,7 @@ impl Engine {
         };
         let (workflow, input, key, metadata) =
             (req.workflow, req.input, req.idempotency_key, req.metadata);
+        self.inner.disk.check()?;
         self.inner
             .write(move |tx| {
                 runs::start_run(
@@ -991,6 +1015,7 @@ impl Engine {
             validate::idempotency_key(key)?;
         }
         let run_id = run_id.to_owned();
+        self.inner.disk.check()?;
         self.inner
             .write(move |tx| {
                 runs::send_signal(
@@ -1468,6 +1493,10 @@ impl Engine {
             paused: req.paused,
         };
         let id = id.to_owned();
+        // Accepted below the free disk space watermark: a schedule adds no
+        // work while firing waits, and workers declare their schedules
+        // before they poll, so refusing would keep a restarted worker from
+        // draining its runs.
         self.inner
             .write(move |tx| schedules::upsert(tx, &id, &def))
             .await
@@ -1510,6 +1539,7 @@ impl Engine {
     /// Starts a run from the schedule immediately (ignores the overlap policy).
     pub async fn trigger_schedule(&self, id: &str) -> Result<StartRunResponse> {
         let id = id.to_owned();
+        self.inner.disk.check()?;
         self.inner
             .write(move |tx| schedules::trigger(tx, &id))
             .await
@@ -1570,10 +1600,17 @@ impl Engine {
             poll_waiters: self.inner.poll_waiters.load(Ordering::Relaxed),
             db_size_bytes,
             wal_size_bytes,
+            disk_free_bytes: self.inner.disk.free_bytes(),
         })
     }
 
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.inner.metrics
+    }
+
+    /// The free disk space watermark (`--min-free-disk`): its last sample,
+    /// and whether new work is refused.
+    pub fn disk(&self) -> &Arc<DiskWatermark> {
+        &self.inner.disk
     }
 }
