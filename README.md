@@ -538,11 +538,11 @@ TypeScript のワーカーを systemd で動かすためのテンプレートは
 
 ### Docker
 
-公開イメージ(CI の workflow を有効にすると `main` への push とタグごとに GHCR へ公開されます):
+公開イメージ(CI の workflow を有効にすると、pull request 以外の `main` への push、`v*` タグ、手動実行で GHCR へ公開されます)。各公開には Asia/Tokyo の時刻と 7 文字の commit SHA を組み合わせたタグが付きます(例: `202609261014-164feea` は 2026-09-26 10:14 JST の `164feea`)。動く `:edge` と `sha-<完全な SHA>` は付きません。
 
 ```sh
-docker pull ghcr.io/upamune/chibitempo:edge     # main の最新
-docker pull ghcr.io/upamune/chibitempo:0.1.0    # リリース(タグ v0.1.0)
+docker pull ghcr.io/upamune/chibitempo:202609261014-164feea  # 公開時刻(JST)と短い SHA
+docker pull ghcr.io/upamune/chibitempo:0.1.0                 # リリース(タグ v0.1.0)
 ```
 
 手元でビルドする場合:
@@ -553,11 +553,11 @@ make docker   # または docker build -t chibitempo:dev .
 docker run -d --name chibitempo --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:7777:7777 -v chibitempo:/data \
-  -e CHIBITEMPO_AUTH_TOKEN=change-me ghcr.io/upamune/chibitempo:edge
+  -e CHIBITEMPO_AUTH_TOKEN=change-me ghcr.io/upamune/chibitempo:202609261014-164feea
 ```
 
-Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compose.yaml) にあります(トークンは secret ファイルで渡し、
-読み取り専用のルートファイルシステム、全 capability の削除、`no-new-privileges`、メモリと PID の上限を設定済み)。
+Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compose.yaml) にあります。イメージは `CHIBITEMPO_IMAGE` で公開タグ(時刻タグかリリース)を指定します。トークンは secret ファイルで渡し、
+読み取り専用のルートファイルシステム、全 capability の削除、`no-new-privileges`、メモリと PID の上限を設定済みです。
 
 イメージの中身は静的リンクされたバイナリ 1 つだけです。
 
@@ -576,7 +576,7 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compos
 - コンテナ内では `0.0.0.0` で待ち受けるため、トークン(`CHIBITEMPO_AUTH_TOKEN` または `CHIBITEMPO_AUTH_TOKEN_FILE`)の指定が必須です。
   指定しないと起動を拒否します(意図的に認証無しで動かす場合は `CHIBITEMPO_INSECURE_NO_AUTH=true`)。
 - バックアップ: `docker exec chibitempo chibitempo backup --db /data/chibitempo.db /data/backup.db`
-- リストア(コンテナを止めてから): `docker run --rm -v chibitempo:/data ghcr.io/upamune/chibitempo:edge restore --db /data/chibitempo.db /data/backup.db`
+- リストア(コンテナを止めてから): `docker run --rm -v chibitempo:/data ghcr.io/upamune/chibitempo:202609261014-164feea restore --db /data/chibitempo.db /data/backup.db`
   (ホストから持ち込むバックアップは、コンテナのユーザー(UID 65532)が読めるようにしてからボリュームに置いてください)
 - SQLite の WAL は共有メモリとファイルロックを使うので、`/data` はローカルのボリュームにしてください(NFS / SMB は不可)。
 
@@ -586,16 +586,16 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](deploy/docker/compos
 
 1. 起動テスト: 読み取り専用・capability 無しで起動して API を叩き、graceful stop の終了コードと、トークン無しでは起動を拒否することを確認
 2. Trivy でスキャン: 結果を GitHub の Code scanning に送り、修正版のある HIGH / CRITICAL があれば失敗させる
-3. `main` と `v*` タグでは GHCR(`ghcr.io/<owner>/<repo>`)に push: `edge` / `1.2.3` / `1.2` / `sha-<commit>` の各タグ、SBOM と SLSA provenance 付き
+3. pull request 以外(`main`、`v*` タグ、手動実行)では GHCR(`ghcr.io/<owner>/<repo>`)に push する。毎回 `YYYYMMDDHHmm-<短い SHA>`(Asia/Tokyo。例: `202609261014-164feea`)を付ける。`v*` の安定版では従来どおり `1.2.3` と `1.2` に加え `latest` も付く。`:edge` と `sha-<完全な SHA>` は付けない。SBOM と SLSA provenance 付き
 4. cosign によるキーレス署名と、GitHub の artifact attestation
 
 公開されたイメージは次のように検証できます。
 
 ```sh
-cosign verify ghcr.io/upamune/chibitempo:edge \
+cosign verify ghcr.io/upamune/chibitempo:202609261014-164feea \
   --certificate-identity-regexp 'https://github.com/upamune/chibitempo/' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://ghcr.io/upamune/chibitempo:edge --owner upamune
+gh attestation verify oci://ghcr.io/upamune/chibitempo:202609261014-164feea --owner upamune
 ```
 
 ベースイメージのダイジェスト、Actions のコミット SHA、crate、npm パッケージは [.github/dependabot.yml](.github/dependabot.yml) で自動更新されます。

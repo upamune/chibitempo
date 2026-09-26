@@ -3,6 +3,7 @@
 #   cd deploy/docker
 #   (umask 077; openssl rand -hex 32 > auth-token)   # the API token
 #   sudo chown 65532:65532 auth-token                 # readable by the container user only
+#   export CHIBITEMPO_IMAGE=ghcr.io/upamune/chibitempo:202609261014-164feea
 #   docker compose up -d
 #   curl -H "Authorization: Bearer $(sudo cat auth-token)" http://127.0.0.1:7777/v1/stats
 #
@@ -14,7 +15,10 @@ name: chibitempo
 
 services:
   chibitempo:
-    image: ${CHIBITEMPO_IMAGE:-ghcr.io/upamune/chibitempo:edge}
+    # Pin a published tag. Each publish is YYYYMMDDHHmm-<shortsha> in
+    # Asia/Tokyo (example: 202609261014-164feea). Releases also publish
+    # 1.2.3, 1.2, and latest. There is no moving :edge tag.
+    image: ${CHIBITEMPO_IMAGE:?set CHIBITEMPO_IMAGE to a published tag, for example ghcr.io/upamune/chibitempo:202609261014-164feea}
     # To build from this checkout instead of pulling:
     # build: ../..
     restart: unless-stopped
