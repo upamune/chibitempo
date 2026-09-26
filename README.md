@@ -77,7 +77,7 @@ export const nightlyBackup = defineWorkflow({
 ### 1. サーバーを起動する
 
 ```sh
-# ビルド(Rust 1.89 以降)
+# ビルド(Rust のバージョンは下記)
 cargo build --release
 # あるいは完全静的リンク版(どの x86_64 Linux でも動く単一バイナリ。追加のツールは不要)
 make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
@@ -85,6 +85,10 @@ make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
 ./target/release/chibitempo serve --db ./chibitempo.db
 # => listening on 127.0.0.1:7777
 ```
+
+Rust のバージョン: [rustup](https://rustup.rs/) を使っていれば、リポジトリの `rust-toolchain.toml` で固定したリリース
+(CI、リリース、Docker イメージのビルドと同じ)を初回のビルド時に自動で入れて使います。
+rustup を使わない場合は、Rust 1.89 以降(`Cargo.toml` の `rust-version`)ならどれでもビルドできます。
 
 ブラウザで <http://127.0.0.1:7777/> を開くと Web UI が表示されます。API リファレンスは <http://127.0.0.1:7777/docs> にあります。
 
