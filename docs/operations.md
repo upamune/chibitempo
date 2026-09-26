@@ -184,7 +184,9 @@ gh attestation verify oci://ghcr.io/upamune/chibitempo:edge --owner upamune
 
 ```sh
 # サーバーを止めずに一貫したスナップショットを取る(VACUUM INTO)
-chibitempo backup --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-$(date +%F).db
+# systemd のユニットの DB(DynamicUser の StateDirectory)は root しか読めないので sudo で実行する
+sudo install -d -m 0700 /backup
+sudo chibitempo backup --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-$(date +%F).db
 
 # リストア(サーバーを止めてから)
 sudo systemctl stop chibitempo
