@@ -98,7 +98,7 @@ make docker   # または docker build -t chibitempo:dev .
 docker run -d --name chibitempo --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:7777:7777 -v chibitempo:/data \
-  -e CHIBITEMPO_AUTH_TOKEN=change-me ghcr.io/upamune/chibitempo:edge
+  -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo:dev   # 公開イメージなら ghcr.io/upamune/chibitempo:edge
 ```
 
 Docker Compose 用の設定は [deploy/docker/compose.yaml](../deploy/docker/compose.yaml) にあります(トークンは secret ファイルで渡し、
@@ -109,7 +109,7 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](../deploy/docker/com
 | | |
 |---|---|
 | ベース | `scratch`(シェル、libc、パッケージマネージャー無し) |
-| サイズ | 圧縮 約 5.1 MB / 展開 約 18 MB |
+| サイズ | 圧縮 約 5.1 MB / 展開 約 12.5 MB |
 | メモリ | アイドル時 約 4 MiB |
 | ユーザー | 非 root(UID/GID 65532)。書き込めるのは `/data` だけなので `--read-only` で動く |
 | ヘルスチェック | `HEALTHCHECK`(`chibitempo healthcheck` が `/readyz` を確認) |
@@ -143,7 +143,9 @@ cosign verify ghcr.io/upamune/chibitempo:edge \
 gh attestation verify oci://ghcr.io/upamune/chibitempo:edge --owner upamune
 ```
 
-ベースイメージのダイジェスト、Actions のコミット SHA、crate、npm パッケージは [.github/dependabot.yml](../.github/dependabot.yml) で自動更新されます。
+ベースイメージのダイジェスト、Actions のコミット SHA、Rust のツールチェーン(`rust-toolchain.toml`)、crate、npm パッケージは
+[.github/dependabot.yml](../.github/dependabot.yml) で自動更新されます。新しいリリースは 7 日の待機期間の後に提案され、セキュリティ更新はすぐに作られます。
+ツールチェーンを上げるプルリクエストでは、Dockerfile のビルド用イメージ(`RUST_IMAGE`)も同じリリースに合わせてください。
 
 ## バックアップとリストア
 

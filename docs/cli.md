@@ -95,7 +95,8 @@ run の絞り込み(`run list` とバッチの `run cancel` / `retry` / `delete`
 
 環境変数は SDK や `chibitempo-shell` と共通です。トークンは出力にもエラーにも表示しません(`--token` はプロセス一覧から見えるので `--token-file` を推奨)。
 接続先を名前で切り替えるには `chibitempo env set prod --url http://10.0.0.5:7777 --token-file /etc/chibitempo/token` のように登録し、
-`--env prod`(または `CHIBITEMPO_ENV=prod`)で使います。設定は `~/.config/chibitempo/cli.json`(`CHIBITEMPO_CONFIG_FILE` で変更可、モード 0600)に保存され、
+`--env prod`(または `CHIBITEMPO_ENV=prod`)で使います。設定は `~/.config/chibitempo/cli.json`
+(`XDG_CONFIG_HOME` があれば `$XDG_CONFIG_HOME/chibitempo/cli.json`。`CHIBITEMPO_CONFIG_FILE` で変更可、モード 0600)に保存され、
 トークンそのものは `--token` を明示したときだけ保存します。優先順位はフラグ、`--env`、環境変数の順です。
 
 トークンはそれを設定したサーバーにだけ送ります。名前付き環境のトークンはその環境の URL に、`CHIBITEMPO_AUTH_TOKEN(_FILE)` は `CHIBITEMPO_URL`

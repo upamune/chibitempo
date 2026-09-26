@@ -19,7 +19,7 @@ curl -sS -X POST http://127.0.0.1:7777/v1/runs \
 | schedules | `GET /v1/schedules`, `PUT/GET/DELETE /v1/schedules/{id}`, `POST /v1/schedules/{id}/pause`(任意の `{"reason": "..."}` は再開まで `paused_reason` に残ります), `/resume`, `/trigger` |
 | worker | `POST /v1/worker/poll`, `POST /v1/worker/heartbeat`, `POST /v1/worker/deregister`, `POST /v1/runs/{id}/steps/{complete,fail,sleep,wait-signal,invoke}`, `POST /v1/runs/{id}/{suspend,complete,fail,release}` |
 | system | `GET /v1/workers`, `GET /v1/stats` |
-| 運用 | `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /openapi.json`, `GET /docs`, `GET /`(Web UI) |
+| 運用 | `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /openapi.json`, `GET /docs`, `GET /` と `GET /ui`(Web UI) |
 
 ## 約束事
 
@@ -30,7 +30,7 @@ curl -sS -X POST http://127.0.0.1:7777/v1/runs \
 - ロングポーリング(`poll`, `wait`)は、サーバーが接続を他のクライアントに回す必要があるときなどに早めに(空の結果で)返ることがあります。クライアントはそのまま再度呼び出してください(SDK は自動で行います)。
 - サーバーが同時に保持する大きなレスポンス(タスク、終了した run、ステップ一覧)の合計はタスク予算(既定 32 MiB)で制限されます。予算が埋まっている間、
   `/v1/runs/wait` は終了した run の返却を待ち(存在しない ID はすぐ返します)、`/v1/runs/{id}/steps` は空きが出るまで待ちます。
-- `--auth-token` を指定すると `/v1/*` と `/metrics` に `Authorization: Bearer <token>` が必要になります(`/healthz`, `/readyz`, `/openapi.json`, UI の HTML は認証不要)。
+- `--auth-token` を指定すると `/v1/*` と `/metrics` に `Authorization: Bearer <token>` が必要になります(`/healthz`, `/readyz`, `/openapi.json`, `/docs`, UI の HTML は認証不要)。
 
 各操作のセマンティクス(状態遷移、冪等性、競合の条件)は DESIGN.md の [§4 Operations](DESIGN.md#4-operations-engine-methods--http-endpoints) で定義しています。
 

@@ -37,6 +37,8 @@ export const nightlyBackup = defineWorkflow({
 
 ## クイックスタート
 
+必要なもの: サーバーのビルドに Rust、TypeScript SDK と `chibitempo-shell` に Node.js 22 以上。
+
 ### 1. サーバーを起動する
 
 ```sh
@@ -46,7 +48,7 @@ cargo build --release
 make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
 
 ./target/release/chibitempo serve --db ./chibitempo.db
-# => listening on 127.0.0.1:7777
+# => ... chibitempo listening listen=127.0.0.1:7777 ...
 ```
 
 ブラウザで <http://127.0.0.1:7777/> を開くと Web UI が表示されます。API リファレンスは <http://127.0.0.1:7777/docs> にあります。
@@ -57,8 +59,13 @@ make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
 
 ### 2. ワークフローとワーカーを書く
 
+SDK は npm に公開されるまで、このリポジトリから作ったパッケージを入れます(公開後は `npm install chibitempo`)。
+
 ```sh
-npm install chibitempo   # またはこのリポジトリの sdk/typescript
+(cd sdk/typescript && npm ci && npm pack)            # => sdk/typescript/chibitempo-0.1.0.tgz
+SDK="$PWD/sdk/typescript/chibitempo-0.1.0.tgz"
+mkdir ../my-jobs && cd ../my-jobs
+npm init -y && npm pkg set type=module && npm install "$SDK"
 ```
 
 ```ts
@@ -73,21 +80,30 @@ export const sendReport = defineWorkflow({
     return { rows: report.rows.length };
   },
 });
+
+// 仮の実装(実際の処理に置き換える)
+async function buildReport(userId: string) { return { rows: [userId] }; }
+async function sendMail(report: { rows: string[] }, options: { idempotencyKey: string }) { console.log('send', report, options); }
 ```
 
 ```ts
-// worker.ts(常駐プロセス。SIGTERM で graceful shutdown)
+// worker.ts(常駐プロセス。SIGINT / SIGTERM で graceful shutdown)
 import { Client, Worker } from 'chibitempo';
-import { sendReport } from './workflows.js';
+import { sendReport } from './workflows.ts';
 
 await new Worker({ client: new Client(), workflows: [sendReport], concurrency: 4 }).run();
+```
+
+```sh
+node worker.ts   # Node.js 22.18 以降は TypeScript をそのまま実行できる
 ```
 
 ### 3. ジョブを投入する
 
 ```ts
+// client.ts(node client.ts で実行)
 import { Client } from 'chibitempo';
-import { sendReport } from './workflows.js';
+import { sendReport } from './workflows.ts';
 
 const client = new Client(); // CHIBITEMPO_URL / CHIBITEMPO_AUTH_TOKEN を参照
 const handle = await client.start(sendReport, { userId: 'u-1' }, { idempotencyKey: 'report:u-1:2026-09' });
