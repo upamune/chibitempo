@@ -240,6 +240,7 @@ run は進みも suspend もせず、リースとワーカーのスロットを�
 ```
 
 `n` 回目の失敗後の待ち時間は `min(initialInterval * backoffCoefficient^(n-1), maxInterval)` に ±10% のジッターを加えたものです。
+ただしサーバーは 1 秒より短い待ち時間を 1 秒に引き上げます(サーバーの `--min-retry-delay`)。
 リトライは **durable** です。ステップはサーバー上で `retrying` になり、run は suspend され、待ち時間が過ぎると再開されます
 (何時間のバックオフでもワーカーのリソースを消費しません)。
 
