@@ -1,9 +1,37 @@
+# Rust build output.
 /target
-*.db
-*.db-wal
-*.db-shm
+
+# TypeScript SDK (sdk/typescript): dependencies, build and coverage output,
+# `npm pack` tarballs. The release workflow packages into /dist too.
 node_modules/
 dist/
 coverage/
+*.tgz
+
+# SQLite databases (`chibitempo serve` defaults to ./chibitempo.db) with their
+# WAL, shared-memory and journal files, and what `chibitempo restore` leaves
+# next to them: <db>.pre-restore[-wal|-shm] and, if interrupted, <db>.restore-tmp.
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.pre-restore
+*.pre-restore-wal
+*.pre-restore-shm
+*.restore-tmp
+
+# Local environment files (Docker Compose reads .env) and logs.
+.env
+.env.*
+!.env.example
+*.log
+
+# Editors and operating systems.
 .DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Claude Code's local settings.
 /.claude/

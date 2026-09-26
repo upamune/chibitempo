@@ -1,0 +1,20 @@
+# Text files are stored and checked out with LF line endings on every
+# platform (shell snippets, systemd units and the Dockerfile break with CRLF).
+* text=auto eol=lf
+
+# Function and section names in `git diff` hunk headers.
+*.rs diff=rust
+*.md diff=markdown
+
+# Generated (`make openapi`): collapsed in GitHub diffs, left out of the
+# language statistics. GitHub already treats Cargo.lock and package-lock.json
+# this way; their diffs stay visible to review dependency changes.
+openapi.json linguist-generated
+sdk/typescript/src/gen/** linguist-generated
+
+# Never converted or diffed as text.
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.webp binary
