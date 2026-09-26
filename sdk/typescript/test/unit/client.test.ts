@@ -14,6 +14,7 @@ import {
   RunFailedError,
   WaitTimeoutError,
 } from '../../src/index.js';
+import { parseRetryAfter, transientRetryDelayMs } from '../../src/internal/transport.js';
 import { createHarness, delay, type Harness } from '../support/harness.js';
 
 let h: Harness;
@@ -672,6 +673,7 @@ describe('transport', () => {
     // An error status stays an ApiError even if its problem body is cut off.
     const cutProblem = new Client({
       baseUrl: 'http://example.test',
+      retryUnavailableFor: 0,
       fetch: async () => new Response(body('{"code":'), { status: 503, headers: json }),
     });
     await expect(cutProblem.stats()).rejects.toMatchObject({ name: 'ApiError', status: 503 });
@@ -695,5 +697,81 @@ describe('transport', () => {
         }),
     });
     await expect(hanging.stats()).rejects.toThrow(/timed out after 30 ms/);
+  });
+});
+
+describe('requests the server did not process (503 / 507)', () => {
+  it("retries calls that are safe to repeat, after the server's Retry-After", async () => {
+    h.server.faultRetryAfter = '1';
+    h.server.inject('getStats', 507);
+    const started = Date.now();
+    await expect(h.client.stats()).resolves.toEqual({ version: 'fake' });
+    // The back-off alone would retry after ~0.1 s.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(950);
+    expect(h.server.callsOf('getStats')).toHaveLength(2);
+  });
+
+  it('retries 503 without Retry-After after a short back-off', async () => {
+    const run = h.server.startRun('x');
+    h.server.inject('getRun', 503, 3);
+    await expect(h.client.runs.get(run.id)).resolves.toMatchObject({ id: run.id });
+    h.server.inject('cancelRun', 503);
+    await expect(h.client.runs.cancel(run.id)).resolves.toMatchObject({ status: 'cancelled' });
+  });
+
+  it('repeats a start or a signal only with an idempotency key', async () => {
+    h.server.faultRetryAfter = '1';
+    h.server.inject('startRun', 507);
+    const err = await h.client.start('wf').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err).toMatchObject({ status: 507, code: 'insufficient_storage', retryAfterMs: 1_000 });
+    expect(h.server.callsOf('startRun')).toHaveLength(1);
+    h.server.faultRetryAfter = undefined;
+    h.server.inject('startRun', 507);
+    const handle = await h.client.start('wf', undefined, { idempotencyKey: 'once' });
+    expect(h.server.callsOf('startRun')).toHaveLength(3);
+    h.server.inject('sendSignal', 503);
+    await expect(h.client.runs.signal(handle.id, 'go', 1)).rejects.toMatchObject({ status: 503 });
+    h.server.inject('sendSignal', 503);
+    await expect(h.client.runs.signal(handle.id, 'go', 1, { idempotencyKey: 'go-1' })).resolves.toMatchObject({
+      duplicate: false,
+    });
+  });
+
+  it('gives up after retryUnavailableFor', async () => {
+    const client = new Client({
+      baseUrl: 'http://chibitempo.test',
+      fetch: h.server.fetch,
+      retryUnavailableFor: '300ms',
+    });
+    h.server.inject('getStats', 503, 1_000);
+    const started = Date.now();
+    await expect(client.stats()).rejects.toMatchObject({ name: 'ApiError', status: 503 });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    const impatient = new Client({ baseUrl: 'http://chibitempo.test', fetch: h.server.fetch, retryUnavailableFor: 0 });
+    const calls = h.server.callsOf('getStats').length;
+    await expect(impatient.stats()).rejects.toMatchObject({ status: 503 });
+    expect(h.server.callsOf('getStats').length).toBe(calls + 1);
+  });
+
+  it('reads Retry-After as delay-seconds or an HTTP date', () => {
+    expect(parseRetryAfter('3')).toBe(3_000);
+    expect(parseRetryAfter(' 0 ')).toBe(0);
+    expect(parseRetryAfter(new Date(10_000).toUTCString(), 4_000)).toBe(6_000);
+    expect(parseRetryAfter(new Date(1_000).toUTCString(), 4_000)).toBe(0);
+    expect(parseRetryAfter('soon')).toBeUndefined();
+    expect(parseRetryAfter('-1')).toBeUndefined();
+    expect(parseRetryAfter(null)).toBeUndefined();
+    const noJitter = (): number => 0.5;
+    const backoff = transientRetryDelayMs(new ApiError(503, undefined), 1, noJitter);
+    expect(backoff).toBeLessThan(200);
+    expect(transientRetryDelayMs(new ApiError(503, undefined, undefined, { retryAfterMs: 5_000 }), 1, noJitter)).toBe(
+      5_000,
+    );
+    // A Retry-After shorter than the back-off does not shorten it; a very long one is capped.
+    expect(transientRetryDelayMs(new ApiError(503, undefined, undefined, { retryAfterMs: 0 }), 1, noJitter)).toBe(
+      backoff,
+    );
+    expect(transientRetryDelayMs(new ApiError(507, undefined, undefined, { retryAfterMs: 3_600_000 }), 1)).toBe(60_000);
   });
 });

@@ -984,7 +984,7 @@ handlers.
     The built-in `fetch` (undici) costs several times the CPU
     and short-lived memory per request, which dominated a worker's cost.
     Other runtimes use `globalThis.fetch`.
-  * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
+  * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout?, retryUnavailableFor? })` —
     `client.start(workflowOrName, input, opts)` → `RunHandle<Out>`,
     `client.getHandle(runId)`, `client.runs.{get,summary,list,iterate,cancel,retry,signal,wait,steps,events,delete}`
     (`summary`: the run without payloads; `steps(runId, { afterSeq?,
@@ -1070,7 +1070,11 @@ handlers.
     meanwhile); a second signal skips the rest of the grace period; finally,
     with the polls aborted, `deregisterWorker` with a 2 s timeout, best
     effort, logging released runs at info); upserts declared schedules on
-    start. A worker polling a queue other than `default` warns at start
+    start (while the server answers `507 insufficient_storage`, its disk
+    being nearly full, the worker warns, polls meanwhile and keeps upserting
+    them in the background; a schedule the server then rejects stops the
+    worker, and `run()` rejects with the error). A worker polling a queue
+    other than `default` warns at start
     about each of its workflows that declares no queue (`client.start` /
     `ctx.invoke` would put their runs on `default`). `workerId` must be
     unique per `Worker` instance, also between
@@ -1082,6 +1086,10 @@ handlers.
     queue but is not declared in code (so removed or renamed schedules stop
     firing; off by default, since it also deletes schedules created with
     `client.schedules.upsert()` for those workflows).
+    * Heartbeats: a heartbeat request gets at most the time left until the
+      leases expire (at least 1 s or one interval), and a failed one is
+      retried after a back-off (100 ms doubling to 10 s, at least the
+      server's `Retry-After`, capped at 60 s), at most one interval later.
   * `WorkflowContext`: `runId`, `workflow`, `attempt`, `input`, `signal`
     (AbortSignal fired on cancellation / lost lease / shutdown), `log`
     (silent while replaying), `isReplaying`,
@@ -1217,7 +1225,9 @@ handlers.
     `retrying`, the run is suspended and resumed at `wake_at`).
   * Durations accept milliseconds or strings like `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`, `"1h30m"`.
   * Errors (all extend `ChibitempoError`, `name` = class name): `ApiError`
-    (status, code, problem; error statuses only), `ConnectionError` (no
+    (status, code, problem, `retryAfterMs` from `Retry-After`; error
+    statuses only; codes newer than the SDK, e.g. `insufficient_storage`
+    for 507, arrive as they are), `ConnectionError` (no
     complete response, including a success response whose body was cut off),
     `StepFailedError`, `ChildRunFailedError`, `StepTimeoutError` (an attempt
     exceeded the step's `timeout`; retried), `StepOutputTooLargeError` (§3;
@@ -1233,9 +1243,16 @@ handlers.
     and by the executor (every lease-authenticated call of a run: recording
     steps, sleeps, signal waits, child starts, suspend, complete / fail run;
     and its `list_steps` reads of steps resolved during the lease),
-    and by `RunHandle.result()`. All other `Client` methods (`start`,
+    and by `RunHandle.result()`; each wait lasts at least as long as the
+    server's `Retry-After` (capped at 60 s). All other `Client` methods (`start`,
     `runs.*`, `schedules.*`, `workers`, `stats`) make one request and throw
-    `ConnectionError` / `ApiError`; callers retry `start` only with an
+    `ConnectionError` / `ApiError`, except that those safe to repeat —
+    reads, `runs.cancel` / `delete`, the schedule operations other than
+    `trigger`, and `start` / `runs.signal` with an `idempotencyKey` — are
+    sent again while the server answers that it did not process them (503
+    `unavailable`, 507 `insufficient_storage`), after the back-off or its
+    `Retry-After`, whichever is longer, for up to `retryUnavailableFor`
+    (default 30 s, `0` disables it); callers retry `start` only with an
     `idempotencyKey`. Non-transient answers to the executor's calls: `409
     lease_lost` / 404 abort the execution silently; `409 step_conflict` fails
     the run with `NonDeterminismError`; `409 invalid_state` abandons the

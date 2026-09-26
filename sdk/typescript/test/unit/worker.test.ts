@@ -591,3 +591,77 @@ describe('schedules', () => {
     expect(h.logs.some((l) => l.message === 'schedule deleted: no longer declared')).toBe(true);
   });
 });
+
+describe('requests the server did not process (503 / 507)', () => {
+  const nightly = defineWorkflow({
+    name: 'nightly',
+    schedules: [{ id: 'nightly', cron: '0 3 * * *' }],
+    run: () => 'ran',
+  });
+
+  it('executes runs while the server takes no schedules (507), and registers them later', async () => {
+    h.server.faultRetryAfter = '1';
+    h.server.inject('upsertSchedule', 507, 2);
+    h.startWorker([nightly]);
+    // The worker polls meanwhile.
+    const handle = await h.client.start(nightly);
+    await expect(handle.result()).resolves.toBe('ran');
+    expect(h.server.schedules.has('nightly')).toBe(false);
+    expect(h.logs).toContainEqual(
+      expect.objectContaining({
+        level: 'warn',
+        message: expect.stringMatching(/disk is nearly full, so it takes no new schedules for now/),
+      }),
+    );
+    // Retried after the server's Retry-After, until it takes the schedule.
+    await h.server.until(() => h.server.schedules.has('nightly'), 5_000);
+    expect(h.server.callsOf('upsertSchedule')).toHaveLength(3);
+  });
+
+  it('stops, rejecting run(), when the server rejects a schedule registered later', async () => {
+    let upserts = 0;
+    const client = new Client({
+      baseUrl: 'http://chibitempo.test',
+      fetch: async (input, init) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        if (new URL(request.url).pathname.startsWith('/v1/schedules/') && ++upserts <= 2) {
+          const [status, code] = upserts === 1 ? [507, 'insufficient_storage'] : [400, 'invalid_request'];
+          return new Response(JSON.stringify({ status, code, title: 'Error', detail: 'no', type: 'about:blank' }), {
+            status,
+            headers: { 'content-type': 'application/problem+json' },
+          });
+        }
+        return h.server.fetch(request);
+      },
+    });
+    const worker = new Worker({ client, workflows: [nightly], logger: silentLogger, handleSignals: false });
+    await expect(worker.run()).rejects.toMatchObject({ name: 'ApiError', status: 400 });
+    expect(upserts).toBe(2);
+  });
+
+  it("waits for the server's Retry-After before polling again", async () => {
+    const polls: number[] = [];
+    const client = new Client({
+      baseUrl: 'http://chibitempo.test',
+      fetch: (input, init) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        if (new URL(request.url).pathname === '/v1/worker/poll') {
+          polls.push(Date.now());
+        }
+        return h.server.fetch(request);
+      },
+    });
+    h.server.faultRetryAfter = '1';
+    h.server.inject('pollTasks', 503);
+    const wf = defineWorkflow({ name: 'patient', run: () => 1 });
+    const worker = new Worker({ client, workflows: [wf], logger: silentLogger, handleSignals: false, pollWaitMs: 200 });
+    void worker.run();
+    try {
+      await h.server.until(() => polls.length >= 2, 3_000);
+      // Without Retry-After the next poll would follow after ~0.1 s.
+      expect((polls[1] ?? 0) - (polls[0] ?? 0)).toBeGreaterThanOrEqual(950);
+    } finally {
+      await worker.shutdown();
+    }
+  });
+});

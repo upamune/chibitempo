@@ -53,6 +53,17 @@ export interface ClientOptions {
   headers?: Record<string, string>;
   /** Timeout of ordinary requests (long-polls get their own). Default `"30s"`. */
   requestTimeout?: Duration;
+  /**
+   * How long a call that is safe to repeat keeps being retried while the
+   * server answers that it did not process it: `503` (it shuts down, or is
+   * too busy to take the request) or `507` (its disk is nearly full). Each
+   * retry waits for the back-off or the server's `Retry-After`, whichever is
+   * longer; after this long in all the `ApiError` is thrown. Safe to repeat:
+   * reads, `cancel`, `delete`, the schedule operations other than `trigger`,
+   * and `start` / `signal` with an `idempotencyKey`. Default `"30s"`; `0`
+   * throws at once.
+   */
+  retryUnavailableFor?: Duration;
 }
 
 /** Options of {@link Client.start}. */
@@ -207,7 +218,9 @@ const LONG_POLL_MARGIN_MS = 15_000;
  *
  * Each method makes one request and throws `ConnectionError` (no complete
  * response, e.g. while the server restarts) or `ApiError` (error status) on failure;
- * only `RunHandle.result()` retries by itself. Retry `start()` only with an
+ * only `RunHandle.result()` retries by itself, except that calls which are
+ * safe to repeat are retried for a while when the server answers 503 / 507
+ * (see {@link ClientOptions.retryUnavailableFor}). Retry `start()` only with an
  * `idempotencyKey`, so that a request whose response was lost does not start
  * a second run.
  *
@@ -242,6 +255,7 @@ export class Client {
       fetch: options.fetch,
       headers: options.headers,
       requestTimeoutMs: toMillis(options.requestTimeout ?? '30s'),
+      unprocessedRetryMs: toMillis(options.retryUnavailableFor ?? '30s'),
     });
     this.api = this.transport.api;
     this.runWaiter = new RunWaiter(this.transport, (runId, signal) => waitForRun(this.transport, runId, signal));
@@ -289,7 +303,10 @@ export class Client {
       });
     let response: StartRunResponse;
     try {
-      response = await this.transport.call(request);
+      // Only a start with an idempotency key is safe to send twice.
+      response = await (options.idempotencyKey === undefined
+        ? this.transport.call(request)
+        : this.transport.callIdempotent(request));
     } catch (err) {
       if (options.idempotencyKey !== undefined && isApiError(err) && err.code === 'idempotency_conflict') {
         throw await this.idempotencyConflict(options.idempotencyKey, name, err);
@@ -325,13 +342,13 @@ export class Client {
 
   /** Workers seen by the server within the last few minutes. */
   async workers(): Promise<WorkerInfo[]> {
-    const list = await this.transport.call((signal) => this.api.listWorkers({ signal }));
+    const list = await this.transport.callIdempotent((signal) => this.api.listWorkers({ signal }));
     return list.items;
   }
 
   /** Run counts and server information. */
   stats(): Promise<Stats> {
-    return this.transport.call((signal) => this.api.getStats({ signal }));
+    return this.transport.callIdempotent((signal) => this.api.getStats({ signal }));
   }
 }
 
@@ -357,7 +374,7 @@ export class RunHandle<Out = unknown> {
 
   /** Fetches the run's current state. */
   describe(): Promise<Run> {
-    return this.transport.call((signal) => this.transport.api.getRun({ path: { run_id: this.id }, signal }));
+    return this.transport.callIdempotent((signal) => this.transport.api.getRun({ path: { run_id: this.id }, signal }));
   }
 
   /**
@@ -424,12 +441,14 @@ export class RunsApi {
 
   /** Fetches a run including input and output. */
   get(runId: string): Promise<Run> {
-    return this.transport.call((signal) => this.transport.api.getRun({ path: { run_id: runId }, signal }));
+    return this.transport.callIdempotent((signal) => this.transport.api.getRun({ path: { run_id: runId }, signal }));
   }
 
   /** Fetches a run without its input and output, which can be large: cheap to poll for its state. */
   summary(runId: string): Promise<RunSummary> {
-    return this.transport.call((signal) => this.transport.api.getRunSummary({ path: { run_id: runId }, signal }));
+    return this.transport.callIdempotent((signal) =>
+      this.transport.api.getRunSummary({ path: { run_id: runId }, signal }),
+    );
   }
 
   /**
@@ -448,7 +467,7 @@ export class RunsApi {
       ...(options.limit === undefined ? {} : { limit: options.limit }),
       ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
     };
-    return this.transport.call((signal) => this.transport.api.listRuns({ query, signal }));
+    return this.transport.callIdempotent((signal) => this.transport.api.listRuns({ query, signal }));
   }
 
   /**
@@ -493,7 +512,7 @@ export class RunsApi {
    */
   wait(runId: string, options: { timeout?: Duration; signal?: AbortSignal } = {}): Promise<Run> {
     const waitMs = Math.min(toMillis(options.timeout ?? '30s'), MAX_WAIT_MS);
-    return this.transport.call(
+    return this.transport.callIdempotent(
       (signal) => this.transport.api.waitRun({ path: { run_id: runId }, query: { timeout_ms: waitMs }, signal }),
       { signal: options.signal, timeoutMs: waitMs + LONG_POLL_MARGIN_MS },
     );
@@ -514,7 +533,7 @@ export class RunsApi {
       ...(options.afterSeq === undefined ? {} : { after_seq: options.afterSeq }),
       ...(status === undefined ? {} : { status }),
     };
-    const list = await this.transport.call((signal) =>
+    const list = await this.transport.callIdempotent((signal) =>
       this.transport.api.listRunSteps({
         path: { run_id: runId },
         ...(Object.keys(query).length === 0 ? {} : { query }),
@@ -526,7 +545,7 @@ export class RunsApi {
 
   /** One page of a run's history, oldest first. */
   events(runId: string, options: { after?: number; limit?: number } = {}): Promise<EventList> {
-    return this.transport.call((signal) =>
+    return this.transport.callIdempotent((signal) =>
       this.transport.api.listRunEvents({
         path: { run_id: runId },
         query: {
@@ -540,7 +559,7 @@ export class RunsApi {
 
   /** Permanently deletes a terminal run with its steps and history. */
   async delete(runId: string): Promise<void> {
-    await this.transport.call((signal) => this.transport.api.deleteRun({ path: { run_id: runId }, signal }));
+    await this.transport.callIdempotent((signal) => this.transport.api.deleteRun({ path: { run_id: runId }, signal }));
   }
 }
 
@@ -561,30 +580,34 @@ export class SchedulesApi {
    */
   upsert<W extends AnyWorkflow | string>(id: string, options: ScheduleOptions<W>): Promise<Schedule> {
     const body = scheduleRequest(options);
-    return this.transport.call((signal) =>
+    return this.transport.callIdempotent((signal) =>
       this.transport.api.upsertSchedule({ path: { schedule_id: id }, body, signal }),
     );
   }
 
   /** Fetches a schedule, including its next fire time. */
   get(id: string): Promise<Schedule> {
-    return this.transport.call((signal) => this.transport.api.getSchedule({ path: { schedule_id: id }, signal }));
+    return this.transport.callIdempotent((signal) =>
+      this.transport.api.getSchedule({ path: { schedule_id: id }, signal }),
+    );
   }
 
   /** All schedules ordered by id. */
   async list(): Promise<Schedule[]> {
-    const list = await this.transport.call((signal) => this.transport.api.listSchedules({ signal }));
+    const list = await this.transport.callIdempotent((signal) => this.transport.api.listSchedules({ signal }));
     return list.items;
   }
 
   /** Deletes a schedule; runs it already started are not affected. */
   async delete(id: string): Promise<void> {
-    await this.transport.call((signal) => this.transport.api.deleteSchedule({ path: { schedule_id: id }, signal }));
+    await this.transport.callIdempotent((signal) =>
+      this.transport.api.deleteSchedule({ path: { schedule_id: id }, signal }),
+    );
   }
 
   /** Stops firing until resumed, optionally recording why (`Schedule.paused_reason`). Idempotent. */
   pause(id: string, options: PauseScheduleOptions = {}): Promise<Schedule> {
-    return this.transport.call((signal) =>
+    return this.transport.callIdempotent((signal) =>
       this.transport.api.pauseSchedule({
         path: { schedule_id: id },
         body: options.reason === undefined ? {} : { reason: options.reason },
@@ -595,7 +618,9 @@ export class SchedulesApi {
 
   /** Resumes a paused schedule (missed occurrences are not caught up). Idempotent. */
   resume(id: string): Promise<Schedule> {
-    return this.transport.call((signal) => this.transport.api.resumeSchedule({ path: { schedule_id: id }, signal }));
+    return this.transport.callIdempotent((signal) =>
+      this.transport.api.resumeSchedule({ path: { schedule_id: id }, signal }),
+    );
   }
 
   /** Starts a run from the schedule right now, ignoring cron, pause and overlap policy. */
@@ -699,7 +724,7 @@ function nonEmpty<T extends string>(status: T | readonly T[], what: string): T[]
 }
 
 function runsCancel(transport: Transport, runId: string, reason: string | undefined): Promise<Run> {
-  return transport.call((signal) =>
+  return transport.callIdempotent((signal) =>
     transport.api.cancelRun({
       path: { run_id: runId },
       body: reason === undefined ? {} : { reason },
@@ -720,15 +745,12 @@ function runsSignal(
   options: SignalOptions | undefined,
 ): Promise<SendSignalResponse> {
   validateName('signal name', name);
-  return transport.call((signal) =>
-    transport.api.sendSignal({
-      path: { run_id: runId },
-      body: {
-        name,
-        ...(payload === undefined ? {} : { payload: toJsonValue(payload, `payload of signal "${name}"`) }),
-        ...(options?.idempotencyKey === undefined ? {} : { idempotency_key: options.idempotencyKey }),
-      },
-      signal,
-    }),
-  );
+  const body = {
+    name,
+    ...(payload === undefined ? {} : { payload: toJsonValue(payload, `payload of signal "${name}"`) }),
+    ...(options?.idempotencyKey === undefined ? {} : { idempotency_key: options.idempotencyKey }),
+  };
+  const request = (signal: AbortSignal) => transport.api.sendSignal({ path: { run_id: runId }, body, signal });
+  // Only a signal with an idempotency key is safe to send twice.
+  return options?.idempotencyKey === undefined ? transport.call(request) : transport.callIdempotent(request);
 }

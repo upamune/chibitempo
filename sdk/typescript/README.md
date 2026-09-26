@@ -243,9 +243,12 @@ await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['Valid
 
 ワーカー内の API 呼び出し(ポーリング、heartbeat、スケジュールの登録と `pruneSchedules` による削除、
 run 実行中の呼び出し: ステップの記録、sleep / シグナル待ち / 子 run の開始、suspend、run の完了・失敗)と `handle.result()` は、
-一時的な失敗(応答なし・タイムアウト、408、429、5xx)を指数バックオフで自動的にリトライします。
+一時的な失敗(応答なし・タイムアウト、408、429、5xx)を指数バックオフで自動的にリトライします。サーバーが
+`Retry-After` を返したら(`503 unavailable`、ディスクの空きが少ないときの `507 insufficient_storage` など)、少なくともその時間
+(最大 60 秒)待ちます。
 `Client` のその他のメソッド(`client.start()`、`client.runs.*`、`client.schedules.*`、`client.workers()`、`client.stats()`)は
-リトライせず、`ConnectionError` / `ApiError` を投げます([Client API](#client-api) を参照)。
+基本的にリトライせず、`ConnectionError` / `ApiError` を投げます。ただし、送り直しても安全な呼び出しは、サーバーが
+「処理しなかった」と答えた場合(503 / 507)に限り、しばらくリトライします([Client API](#client-api) を参照)。
 
 ## シグナル
 
@@ -382,6 +385,8 @@ await worker.run();
 - 実行中のすべての run のリースを 1 本の heartbeat でまとめて延長します。リースを失った run は abort されます。
   heartbeat のタイムアウトはリースの残り時間に収まるように決まり、失敗したらすぐにバックオフ付きで再送するので、
   1 回の応答の遅れでリースを失うことはありません。
+- サーバーのディスクの空きが少なく、スケジュールの登録が `507 insufficient_storage` で拒否された場合は、警告を出して
+  ポーリング(run の実行)を先に始め、スケジュールはバックグラウンドで登録し直します。
 - **graceful shutdown**: `SIGINT` / `SIGTERM`(または `worker.shutdown()`)でポーリングを止め、
   実行中の run を最大 `shutdownGraceMs` 待ちます。この間、run は**新しいステップを開始しません**。実行中のステップは
   最後まで実行されて記録され、次のステップの手前で run はサーバーに返却されます(次のワーカーがそのステップから始めます)。
@@ -587,7 +592,7 @@ await new Worker({ client: new Client(), workflows: [backup] }).run();
 ## Client API
 
 ```ts
-const client = new Client({ baseUrl, token, fetch, headers, requestTimeout });
+const client = new Client({ baseUrl, token, fetch, headers, requestTimeout, retryUnavailableFor });
 // Node.js では fetch を渡さない限り node:http(keep-alive、1 Client あたり最大 128 接続)で通信します。
 // 組み込みの fetch より CPU とメモリの消費がずっと少なく、ワーカーの負荷の大半を占めていたためです。
 
@@ -634,6 +639,11 @@ client.api;                                  // 生成された低レベル SDK 
 - **リトライ:** `handle.result()` 以外のメソッドはリクエストを 1 回だけ送り、失敗すると `ConnectionError`(応答なし、または応答の途中で切断。
   サーバーの再起動中など)か `ApiError` を投げます。必要なら呼び出し側でリトライしてください。`client.start()` をリトライするときは
   `idempotencyKey` を付けてください(応答だけが失われた場合に run が二重に作られません)。
+  例外として、送り直しても安全な呼び出し(読み取り、`runs.cancel` / `runs.delete`、`trigger` 以外のスケジュール操作、
+  `idempotencyKey` 付きの `start` / `signal`)は、サーバーが処理せずに `503 unavailable`(停止中・混雑)や
+  `507 insufficient_storage`(ディスクの空きが少ない)を返した場合、バックオフとサーバーの `Retry-After` の長い方だけ待って
+  送り直します。合計で `retryUnavailableFor`(既定 `"30s"`、`0` でリトライしない)を過ぎたら `ApiError` を投げます。
+  `idempotencyKey` のない `start` / `signal` は二重に実行されるおそれがあるので、503 / 507 でもそのまま投げます。
 - **`idempotencyKey` のスコープ:** キーはワークフローをまたいでサーバー全体で一意です。同じキーで別のワークフローを
   `start()` すると `IdempotencyConflictError` になるので、`'send-report:u-123'` のようにワークフロー名を含めてください。
   同じワークフローなら既存の run が返り(`created === false`)、2 回目の `input` やオプションは無視されます。
@@ -655,7 +665,7 @@ const { data, error } = await api.getStats(); // HTTP エラーでも throw せ�
 
 | クラス | いつ | 主なフィールド |
 |---|---|---|
-| `ApiError` | サーバーがエラーステータスを返した | `status`, `code` (`not_found`, `invalid_state`, ...), `problem` |
+| `ApiError` | サーバーがエラーステータスを返した(`507` は `code` が `insufficient_storage`: サーバーのディスクの空きが少なく、新しい run・シグナル・スケジュールを受け付けない) | `status`, `code` (`not_found`, `invalid_state`, ...), `problem`, `retryAfterMs`(`Retry-After` があれば) |
 | `ConnectionError` | 完全なレスポンスが得られない(接続失敗、タイムアウト、成功レスポンスの本文を読んでいる途中で接続が切れた。最後の場合サーバーは処理済みのことがある) | `cause` |
 | `StepFailedError` | ステップが最終的に失敗した(ワークフロー内で投げられる) | `stepKey`, `attempts`, `info` (最後のエラー) |
 | `StepOutputTooLargeError` | ステップの戻り値がサーバーに大きすぎるとして拒否された(413)。リトライせずにステップを失敗させ、ワークフローには `info.name` がこの名前の `StepFailedError` として届く | `stepKey`, `data.detail` |

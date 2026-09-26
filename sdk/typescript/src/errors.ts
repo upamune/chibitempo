@@ -8,21 +8,35 @@ export class ChibitempoError extends Error {
   }
 }
 
-/** The server answered with an error status (4xx / 5xx). */
+/**
+ * The server answered with an error status (4xx / 5xx).
+ *
+ * `503 unavailable` (shutting down, or too busy to take the request) and
+ * `507 insufficient_storage` (the server's disk is nearly full) mean that the
+ * server did not process the request; both usually carry a `Retry-After`
+ * ({@link ApiError.retryAfterMs}).
+ */
 export class ApiError extends ChibitempoError {
   /** HTTP status code. */
   readonly status: number;
-  /** Machine readable error code from the problem document, if the body was one. */
+  /**
+   * Machine readable error code from the problem document, if the body was
+   * one. Codes newer than this SDK (e.g. `insufficient_storage` for 507)
+   * arrive as they are.
+   */
   readonly code: ErrorCode | undefined;
   /** The RFC 9457 problem document returned by the server, if any. */
   readonly problem: Problem | undefined;
+  /** How long the server asked the client to wait before retrying (`Retry-After`), in milliseconds, if it said. */
+  readonly retryAfterMs: number | undefined;
 
-  constructor(status: number, problem: Problem | undefined, body?: unknown) {
+  constructor(status: number, problem: Problem | undefined, body?: unknown, options?: { retryAfterMs?: number }) {
     const detail = problem?.detail ?? (typeof body === 'string' && body !== '' ? body : 'request failed');
     super(`${status}${problem ? ` ${problem.code}` : ''}: ${detail}`);
     this.status = status;
     this.code = problem?.code;
     this.problem = problem;
+    this.retryAfterMs = options?.retryAfterMs;
   }
 }
 

@@ -5,7 +5,13 @@ import { isApiError, LeaseLostError } from './errors.js';
 import type { PollRequest, PollWorkflow, Task } from './gen/types.gen.js';
 import { linkSignals, sleep } from './internal/async.js';
 import { DEFAULT_STEP_STOP_TIMEOUT_MS, Execution, stepStopTimeoutOf } from './internal/execution.js';
-import { isTransient, retryTransient, type Transport } from './internal/transport.js';
+import {
+  isInsufficientStorage,
+  isTransient,
+  retryTransient,
+  type Transport,
+  transientRetryDelayMs,
+} from './internal/transport.js';
 import { createConsoleLogger, type Logger, withFields } from './logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
 import { type AnyWorkflow, validateName } from './workflow.js';
@@ -157,6 +163,12 @@ export class Worker {
   private pollBackoffUntil = 0;
   private stopped: Promise<void> | undefined;
   private removeSignalHandlers: (() => void) | undefined;
+  /** Ids of the declared schedules upserted so far. */
+  private readonly upsertedSchedules = new Set<string>();
+  /** Upserting the schedules, while it goes on in the background (see {@link upsertSchedules}). */
+  private schedulesLater: Promise<void> | undefined;
+  /** Set when upserting the schedules in the background failed: the worker stops and `run()` rejects with it. */
+  private scheduleFailure: { readonly error: unknown } | undefined;
 
   constructor(options: WorkerOptions) {
     this.client = options.client;
@@ -209,7 +221,9 @@ export class Worker {
    * Starts the worker: upserts the workflows' schedules (and, with
    * `pruneSchedules`, deletes undeclared ones), then polls and executes runs
    * until {@link shutdown} is called (or SIGINT / SIGTERM is received).
-   * Resolves once the worker has fully stopped.
+   * Resolves once the worker has fully stopped. While the server's disk is
+   * nearly full (it answers `507`), the schedules are registered in the
+   * background and the worker polls meanwhile.
    *
    * @throws if a schedule definition is rejected by the server.
    */
@@ -268,16 +282,20 @@ export class Worker {
     this.warnAboutUndeclaredQueues();
     const heartbeats = this.heartbeatLoop();
     try {
-      await this.upsertSchedules();
+      await this.upsertSchedules(false);
       await this.pollLoop();
     } finally {
       await this.drain();
+      await this.schedulesLater;
       this.heartbeatController.abort();
       await heartbeats;
       await this.deregister();
       this.removeSignalHandlers?.();
       this.state = 'stopped';
       this.logger.info('worker stopped', { worker_id: this.workerId });
+    }
+    if (this.scheduleFailure !== undefined) {
+      throw this.scheduleFailure.error;
     }
   }
 
@@ -300,23 +318,44 @@ export class Worker {
     }
   }
 
-  private async upsertSchedules(): Promise<void> {
+  /**
+   * Upserts the declared schedules (then prunes undeclared ones, with
+   * `pruneSchedules`), retrying transient failures.
+   *
+   * A server whose disk is nearly full refuses new schedules (`507`) until
+   * space is freed, but still hands out and accepts work. Rather than
+   * waiting for that before polling, the first pass (`background = false`)
+   * leaves the rest to a second pass in the background and returns: the
+   * worker executes runs meanwhile. Should the server reject a schedule in
+   * the background, the worker shuts down and `run()` rejects, as it does
+   * when that happens on start.
+   */
+  private async upsertSchedules(background: boolean): Promise<void> {
     const signal = this.stopController.signal;
     for (const workflow of this.workflows.values()) {
       for (const schedule of workflow.schedules) {
         if (signal.aborted) {
           return;
         }
+        if (this.upsertedSchedules.has(schedule.id)) {
+          continue;
+        }
         const body = scheduleRequest({ ...schedule, workflow, queue: this.queue });
         try {
           await retryTransient(
-            () =>
-              this.transport.call(
-                (s) => this.client.api.upsertSchedule({ path: { schedule_id: schedule.id }, body, signal: s }),
-                { signal },
-              ),
+            async () => {
+              try {
+                return await this.transport.call(
+                  (s) => this.client.api.upsertSchedule({ path: { schedule_id: schedule.id }, body, signal: s }),
+                  { signal },
+                );
+              } catch (err) {
+                throw !background && isInsufficientStorage(err) ? new DiskFull(err) : err;
+              }
+            },
             { signal, logger: this.logger, what: `upserting schedule "${schedule.id}"` },
           );
+          this.upsertedSchedules.add(schedule.id);
           this.logger.info('schedule registered', {
             schedule_id: schedule.id,
             cron: schedule.cron,
@@ -324,6 +363,17 @@ export class Worker {
           });
         } catch (err) {
           if (signal.aborted) {
+            return;
+          }
+          if (err instanceof DiskFull) {
+            this.logger.warn(
+              "the server's disk is nearly full, so it takes no new schedules for now: executing runs meanwhile and registering the schedules once it takes them again",
+              { schedule_id: schedule.id, error: err.cause },
+            );
+            this.schedulesLater = this.upsertSchedules(true).catch((error: unknown) => {
+              this.scheduleFailure = { error };
+              this.stopController.abort();
+            });
             return;
           }
           this.logger.error('schedule rejected by the server', { schedule_id: schedule.id, error: err });
@@ -533,7 +583,7 @@ export class Worker {
         return;
       }
       this.pollFailures++;
-      const delay = backoffMs(TRANSIENT_BACKOFF, this.pollFailures);
+      const delay = transientRetryDelayMs(err, this.pollFailures);
       if (isTransient(err)) {
         const failures = this.pollFailures;
         const log = failures === 1 || failures % 10 === 0 ? this.logger.warn : this.logger.debug;
@@ -649,11 +699,12 @@ export class Worker {
     // When the last successful heartbeat was sent; leases acquired later expire later.
     let extendedAt = Date.now();
     let failures = 0;
+    let lastError: unknown;
     while (!signal.aborted) {
       const delay =
         failures === 0
           ? extendedAt + interval - Date.now()
-          : Math.min(backoffMs(TRANSIENT_BACKOFF, failures), interval);
+          : Math.min(transientRetryDelayMs(lastError, failures), interval);
       try {
         await sleep(Math.max(0, delay), signal);
       } catch {
@@ -692,6 +743,7 @@ export class Worker {
           return;
         }
         failures++;
+        lastError = err;
         const log = failures === 1 || failures % 10 === 0 ? this.logger.warn : this.logger.debug;
         log.call(this.logger, 'heartbeat failed, retrying', {
           error: err,
@@ -777,6 +829,13 @@ export class Worker {
       process.off('SIGINT', handler);
       process.off('SIGTERM', handler);
     };
+  }
+}
+
+/** A `507` in the first pass of `Worker.upsertSchedules`, which leaves the schedules to a later pass. */
+class DiskFull extends Error {
+  constructor(cause: unknown) {
+    super("the server's disk is nearly full", { cause });
   }
 }
 
