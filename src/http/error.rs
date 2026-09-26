@@ -256,11 +256,14 @@ pub struct PayloadTooLarge(Problem);
 #[allow(dead_code)]
 pub struct RequestTimeout(Problem);
 
-/// The server is shutting down (`unavailable`); retry later.
+/// The server is shutting down, or too busy receiving other large request
+/// bodies to take this one (`unavailable`); the request was not processed.
+/// Retry later, after `Retry-After` when given.
 #[derive(ToResponse)]
 #[response(
     description = "Service unavailable",
-    content_type = "application/problem+json"
+    content_type = "application/problem+json",
+    headers(("Retry-After" = u64, description = "Seconds to wait before retrying (not sent by a server that is shutting down)"))
 )]
 #[allow(dead_code)]
 pub struct ServiceUnavailable(Problem);

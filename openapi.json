@@ -3775,6 +3775,16 @@
       },
       "ServiceUnavailable": {
         "description": "Service unavailable",
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Seconds to wait before retrying (not sent by a server that is shutting down)"
+          }
+        },
         "content": {
           "application/problem+json": {
             "schema": {

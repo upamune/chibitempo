@@ -35,6 +35,7 @@
 | `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | ワーカーがリース期間を指定しない場合の既定値(TypeScript SDK は常に `leaseMs`(既定 30 秒)を指定する) |
 | `--retention` | `CHIBITEMPO_RETENTION` | `30d` | 終了した run を削除するまでの期間(`0` で無期限) |
 | `--max-body-bytes` | `CHIBITEMPO_MAX_BODY_BYTES` | `4194304` | リクエストボディの上限 |
+| `--max-inflight-body-bytes` | `CHIBITEMPO_MAX_INFLIGHT_BODY_BYTES` | `33554432` | 受信・処理中のリクエストボディ全体のバイト予算(64 KiB 以上のボディが対象。空きを最大 10 秒待ち、なければ `503` と `Retry-After: 1`。`0` で無効) |
 | `--min-free-disk` | `CHIBITEMPO_MIN_FREE_DISK` | `256MiB` | DB のファイルシステムの空きがこれを下回ると新しい仕事を `507` で断る([ディスクの空き容量](#ディスクの空き容量)。`0` で無効) |
 | `--max-history-bytes` | `CHIBITEMPO_MAX_HISTORY_BYTES` | `33554432` | 1 つの run のステップ履歴(結果・エラー)の合計サイズ上限 |
 | `--no-ui` | `CHIBITEMPO_NO_UI` | | Web UI を無効にする |
@@ -43,6 +44,13 @@
 
 `--max-connections` の決め方(ワーカーの同時実行数との関係、ファイルディスクリプタの上限)は DESIGN.md の
 [HTTP server](DESIGN.md#http-server) の「Connections and file descriptors」を参照してください。
+
+大きなリクエストボディは、処理中にボディの約 4 倍のメモリを使います。`--max-inflight-body-bytes`(既定 32 MiB)は、
+64 KiB 以上のボディを同時に抱える量をサーバー全体で制限し、4 MiB の `start_run` が一斉に届いてもメモリ上限 256 MiB の
+環境で OOM kill されないようにします。heartbeat や poll のような小さなリクエストは待たされません。既定の 4 MiB のボディなら
+同時に約 8 本までで、それ以上は空きを待ち、10 秒待っても空かなければ `503 unavailable`(`Retry-After: 1`)を返します
+(リクエストは処理されていないので、再試行しても安全です。SDK のワーカーの呼び出しは自動で再試行されます)。
+`--max-body-bytes` を上げる場合は、メモリ上限と合わせてこの値も見直してください。
 
 ## セキュリティ
 

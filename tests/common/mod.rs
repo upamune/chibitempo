@@ -46,6 +46,8 @@ pub struct AppOptions {
     pub retention: Option<Duration>,
     pub synchronous: SyncMode,
     pub allowed_hosts: Vec<String>,
+    /// `--max-inflight-body-bytes` (`0`: no budget).
+    pub max_inflight_body_bytes: usize,
     /// `--min-free-disk` (`0`: never refuse; the tests' default).
     pub min_free_disk_bytes: u64,
 }
@@ -60,6 +62,7 @@ impl Default for AppOptions {
             retention: None,
             synchronous: SyncMode::Full,
             allowed_hosts: Vec::new(),
+            max_inflight_body_bytes: http::DEFAULT_MAX_INFLIGHT_BODY_BYTES,
             min_free_disk_bytes: 0,
         }
     }
@@ -100,6 +103,7 @@ impl TestApp {
                 max_body_bytes: opts.max_body_bytes,
                 enable_ui: opts.enable_ui,
                 allowed_hosts: opts.allowed_hosts.clone(),
+                max_inflight_body_bytes: opts.max_inflight_body_bytes,
             },
         );
         TestApp {

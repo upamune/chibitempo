@@ -25,9 +25,11 @@ curl -sS -X POST http://127.0.0.1:7777/v1/runs \
 
 - 時刻は RFC 3339(UTC)、期間はミリ秒の整数で、フィールド名は `_ms` で終わります。ユーザーのペイロード(`input`, `output`, シグナルの `payload`,
   `metadata`)は任意の JSON で、サーバーは中身を解釈せずにそのまま保存します。
-- エラーは RFC 9457 の `application/problem+json`(`{type, title, status, detail, code}`)で返ります。`code`(`not_found`, `lease_lost`, `invalid_state`, `idempotency_conflict`, `request_timeout`, `payload_too_large`, `insufficient_storage` など)で分岐できます。
+- エラーは RFC 9457 の `application/problem+json`(`{type, title, status, detail, code}`)で返ります。`code`(`not_found`, `lease_lost`, `invalid_state`, `idempotency_conflict`, `request_timeout`, `payload_too_large`, `unavailable`, `insufficient_storage` など)で分岐できます。
   `code` と HTTP ステータスの対応表は DESIGN.md の [§5 Error mapping](DESIGN.md#5-error-mapping) にあります。
 - ロングポーリング(`poll`, `wait`)は、サーバーが接続を他のクライアントに回す必要があるときなどに早めに(空の結果で)返ることがあります。クライアントはそのまま再度呼び出してください(SDK は自動で行います)。
+- 64 KiB 以上のリクエストボディは、サーバー全体の予算(`--max-inflight-body-bytes`、既定 32 MiB)の空きを待ちます。10 秒待っても空かなければ
+  `503 unavailable` と `Retry-After: 1` を返し、ボディを読まずに接続を閉じます(リクエストは処理されていないので、そのまま再試行できます)。
 - ディスクの空きが `--min-free-disk` を下回っている間、`POST /v1/runs`、`POST /v1/runs/{id}/signals`、
   `POST /v1/schedules/{id}/trigger` は `507 insufficient_storage` と `Retry-After: 10` を返し、スケジュールは発火しません。それ以外(ワーカーの操作、キャンセル、削除など)は
   通常どおり動きます([ディスクの空き容量](operations.md#ディスクの空き容量))。

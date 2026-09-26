@@ -920,18 +920,20 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
 | (request body stalled, 30 s) | 408 | `request_timeout` |
 | PayloadTooLarge / (body too large) | 413 | `payload_too_large` |
 | Internal         | 500  | `internal`        |
-| Unavailable      | 503  | `unavailable`     |
+| Unavailable / (request body budget full, 10 s) | 503 | `unavailable` |
 | InsufficientStorage (free disk space below `--min-free-disk`) | 507 | `insufficient_storage` |
 
 Bodies are RFC 9457 problems: `{type, title, status, detail, code}`. A 401
 carries `WWW-Authenticate: Bearer realm="chibitempo"` (the `Bearer` scheme is
 matched case-insensitively); a 405 carries `Allow`; a 408 carries
 `Connection: close` (the request was not processed; clients retry it, unlike
-a 400). A 507 carries `Retry-After: 10` (the request was not processed).
-The OpenAPI document lists 401, 403, 500 and 503 on every operation, plus
-400 wherever parameters or a body are parsed and 408 and 413 wherever a
-body is; a post-processing pass adds them so they cannot drift from the
-handlers. 507 is listed on the three operations that can answer it.
+a 400). A 503 from the request body budget carries `Retry-After: 1` and
+`Connection: close` (its body was not read); a 507 carries `Retry-After:
+10`. Neither request was processed. The OpenAPI document lists 401, 403,
+500 and 503 on every operation, plus 400 wherever parameters or a body are
+parsed and 408 and 413 wherever a body is; a post-processing pass adds them
+so they cannot drift from the handlers. 507 is listed on the three
+operations that can answer it.
 
 ### HTTP server
 
@@ -962,6 +964,25 @@ handlers. 507 is listed on the three operations that can answer it.
   those of a shutting-down server and back off briefly before polling again.
   Shutdown stops accepting, closes idle connections, drains in-flight
   requests for up to 10 s, then closes the engine.
+* **Request body budget** (`--max-inflight-body-bytes`, default 32 MiB,
+  `0` disables; `src/http/budget.rs`). Bodies are buffered whole (up to
+  `--max-body-bytes`) and a request keeps its body, the parsed copy, the
+  write job and the response until the handler returns: measured, a 4 MiB
+  `start_run` costs about four times its size in RSS, and 32 concurrent
+  ones got the server OOM-killed under a 256 MiB memory limit. A
+  middleware (a route layer inside authentication, so a request without a
+  valid token reserves nothing; before the handlers extract bodies)
+  reserves the body's size from one semaphore in KiB permits: the
+  `Content-Length` when it is at least 64 KiB, `--max-body-bytes` for a
+  body of unknown length (`Transfer-Encoding: chunked`; the body's own size
+  hint cannot be used, the body timeout layers do not pass it on), capped
+  at the whole budget so that a body larger than it proceeds alone.
+  Requests with smaller bodies (heartbeats, polls, most step results) never
+  wait. The reservation is held until the handler returns, which covers the
+  parsed copy and the wait for the writer. A request that finds no room
+  within 10 s is answered `503 unavailable` with `Retry-After: 1` and
+  `Connection: close`, without its body being read; clients retry it like
+  any 503. With the default 4 MiB bodies, about eight are handled at once.
 * **Connections and file descriptors** (operator notes). An open connection
   costs a task, hyper's buffers and a file descriptor — measured about
   11 KiB of server RSS per connection, idle or long-polling, and at most

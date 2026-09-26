@@ -798,3 +798,100 @@ async fn low_disk_space_refuses_new_work_with_507() {
         "{metrics}"
     );
 }
+
+// ----- request body budget -----------------------------------------------------
+
+/// A request body fed through a channel, one chunk per message, of unknown
+/// length (like `Transfer-Encoding: chunked`); it ends when the sender is
+/// dropped.
+struct ChannelBody(tokio::sync::mpsc::Receiver<axum::body::Bytes>);
+
+impl hyper::body::Body for ChannelBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|chunk| chunk.map(|data| Ok(hyper::body::Frame::data(data))))
+    }
+}
+
+fn streamed(
+    uri: &str,
+    token: Option<&str>,
+) -> (Request<Body>, tokio::sync::mpsc::Sender<axum::body::Bytes>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let mut b = Request::post(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::TRANSFER_ENCODING, "chunked");
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    (b.body(Body::new(ChannelBody(rx))).expect("request"), tx)
+}
+
+#[tokio::test]
+async fn large_request_bodies_share_a_budget_small_ones_never_wait() {
+    use axum::body::Bytes;
+    use std::time::{Duration, Instant};
+    use tower::ServiceExt as _;
+
+    let app = TestApp::build(AppOptions {
+        auth_token: Some("s3cret".to_owned()),
+        max_inflight_body_bytes: 128 * 1024,
+        ..AppOptions::default()
+    })
+    .await;
+    // An upload of unknown length reserves the body limit, here more than
+    // the whole budget: it holds all of it while it arrives.
+    let (req, tx) = streamed("/v1/runs", Some("s3cret"));
+    let router = app.router.clone();
+    let upload = tokio::spawn(async move { router.oneshot(req).await.expect("infallible") });
+    tx.send(Bytes::from_static(br#"{"workflow":"upload","#))
+        .await
+        .expect("send");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // A 100 KiB start_run waits for it...
+    let big = json!({ "workflow": "big", "input": "x".repeat(100 * 1024) });
+    let waiting = app.post("/v1/runs", big);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), waiting.as_mut())
+            .await
+            .is_err(),
+        "a large body did not wait for the budget"
+    );
+    // ... while small requests go through at once.
+    let started = Instant::now();
+    let id = app.start_simple("small").await;
+    let t = app.poll_one("small").await.expect("task");
+    app.post(
+        "/v1/worker/heartbeat",
+        json!({ "worker_id": "worker-1", "leases": [{ "run_id": id, "lease_id": lease_of(&t) }] }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Unauthenticated requests are answered before reserving anything.
+    let unauthenticated = Request::post("/v1/runs")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(vec![b' '; 100 * 1024]))
+        .expect("request");
+    app.send(unauthenticated)
+        .await
+        .assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+
+    // Once the upload is complete, the waiting request gets its turn.
+    tx.send(Bytes::from_static(br#""input":1}"#))
+        .await
+        .expect("send");
+    drop(tx);
+    let uploaded = upload.await.expect("join");
+    assert_eq!(uploaded.status(), StatusCode::CREATED);
+    waiting.await.assert_status(StatusCode::CREATED);
+}

@@ -1,5 +1,6 @@
 //! HTTP API (axum) and OpenAPI document (utoipa).
 
+pub mod budget;
 pub mod error;
 pub mod extract;
 pub mod guard;
@@ -56,11 +57,18 @@ pub struct HttpConfig {
     /// Host names accepted without an auth token besides IP addresses and
     /// `localhost` (see [`guard`]).
     pub allowed_hosts: Vec<String>,
+    /// Server-wide budget for request bodies being received and processed
+    /// (see [`budget`]); `0` disables it.
+    pub max_inflight_body_bytes: usize,
 }
 
 /// A request body must keep arriving: a pause longer than this between two
 /// chunks ends the request (`408 request_timeout`, connection closed).
 const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default of `--max-inflight-body-bytes` (32 MiB: eight bodies of the
+/// default 4 MiB limit, which take about 4x their size in memory).
+pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -216,9 +224,17 @@ pub fn router(engine: Arc<Engine>, metrics: Arc<Metrics>, cfg: &HttpConfig) -> R
         openapi_json,
     };
 
-    let protected = api
-        .route("/metrics", get(system::metrics))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+    let mut protected = api.route("/metrics", get(system::metrics));
+    if cfg.max_inflight_body_bytes > 0 {
+        // Inside the authentication below: only authenticated requests
+        // reserve anything; and before the handlers extract their bodies.
+        protected = protected.route_layer(middleware::from_fn_with_state(
+            budget::BodyBudget::new(cfg.max_inflight_body_bytes, cfg.max_body_bytes),
+            budget::limit_bodies,
+        ));
+    }
+    let protected =
+        protected.route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let mut app = Router::new()
         .merge(protected)

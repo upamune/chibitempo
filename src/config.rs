@@ -196,6 +196,17 @@ pub struct ServeArgs {
     #[arg(long, env = "CHIBITEMPO_MAX_BODY_BYTES", default_value_t = 4 * 1024 * 1024)]
     pub max_body_bytes: usize,
 
+    /// Server-wide budget in bytes for request bodies being received and
+    /// processed. A request with a body of 64 KiB or more (or of unknown
+    /// length, counted as --max-body-bytes) waits for room, up to 10 s, and
+    /// is then answered 503 with Retry-After; smaller ones (heartbeats,
+    /// polls) never wait. A body takes about four times its size in memory
+    /// while it is handled, so the default keeps a burst of large payloads
+    /// well within a 256 MiB memory limit. 0 disables the budget.
+    #[arg(long, env = "CHIBITEMPO_MAX_INFLIGHT_BODY_BYTES",
+          default_value_t = crate::http::DEFAULT_MAX_INFLIGHT_BODY_BYTES)]
+    pub max_inflight_body_bytes: usize,
+
     /// Free space on the database's file system below which new work is
     /// refused with 507 insufficient_storage: starting runs, sending signals
     /// and triggering schedules; schedules do not fire. Finishing,
@@ -271,6 +282,7 @@ impl ServeArgs {
             max_body_bytes: self.max_body_bytes,
             enable_ui: !self.no_ui,
             allowed_hosts: self.allowed_hosts.clone(),
+            max_inflight_body_bytes: self.max_inflight_body_bytes,
         })
     }
 }
