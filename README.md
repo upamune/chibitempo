@@ -63,6 +63,7 @@ make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
 試すだけなら `chibitempo server start-dev` が便利です(ループバックで待ち受け、一時的な DB を使い、終了時に削除。`--db` で残せます)。
 
 常駐させる場合は [運用ガイド](docs/operations.md) の [systemd](docs/operations.md#systemd) / [Docker](docs/operations.md#docker) を参照してください。
+Docker Compose で立てる作業を AI エージェントに任せるなら、[エージェント向けセットアップ (コピペ用)](docs/agent-setup.md) の手順をそのまま貼ってください。
 
 ### 2. ワークフローとワーカーを書く
 
@@ -180,11 +181,12 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
 | [CLI と MCP](docs/cli.md) | AI エージェントやスクリプトからの操作、終了コード、接続先とトークン、Temporal CLI との対応、MCP サーバー、Claude Code(MCP とスキル) |
 | [HTTP API](docs/http-api.md) | エンドポイント、エラー形式、認証、他の言語の SDK |
 | [運用ガイド](docs/operations.md) | 設定、セキュリティ、systemd、Docker、バックアップとリストア、メトリクス |
+| [エージェント向けセットアップ](docs/agent-setup.md) | Docker Compose で立てる手順を AI エージェントに渡すためのコピペ用の文面 |
 | [パフォーマンス](docs/performance.md) | 計測結果と再現方法 |
 | [開発](docs/development.md) | make のタスク、リポジトリ構成、CI、フォーマッタとリンタ |
 | [設計仕様](docs/DESIGN.md)(英語) | データモデル、実行モデル、ワーカープロトコル、エラーの対応表などの規範となる仕様 |
 | エージェント向け CLI ガイド(英語) | `chibitempo guide` で表示([src/cli/guide.md](src/cli/guide.md))。全コマンドの例、JSON の形、落とし穴 |
-| [GitHub Actions](deploy/github-workflows/README.md) | CI、リリース、Docker イメージのワークフローと有効にする方法 |
+| [GitHub Actions](.github/workflows/) | CI(`ci.yml`)、リリース(`release.yml`)、Docker イメージ(`docker.yml`)のワークフロー |
 
 ## ライセンス
 

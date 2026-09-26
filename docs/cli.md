@@ -107,7 +107,7 @@ run の絞り込み(`run list` とバッチの `run cancel` / `retry` / `delete`
 
 HTTPS(TLS 終端のリバースプロキシの後ろのサーバー)に接続するには `cargo build --release --features tls` でビルドしてください。
 既定のビルドと Docker イメージは平文の HTTP だけです(TLS を入れるとバイナリが約 1.4 MB 増えるため。静的リンクのビルドでも使えます)。
-GitHub のリリースで配布する静的バイナリ(`release.yml`。[GitHub Actions のワークフロー](../deploy/github-workflows/README.md))は `--features tls` 付きでビルドしています。
+GitHub のリリースで配布する静的バイナリ([.github/workflows/release.yml](../.github/workflows/release.yml))は `--features tls` 付きでビルドしています。
 `localhost` は名前解決せずにループバックアドレスへ接続します。それ以外のホスト名は OS の名前解決を使うので、
 静的リンク版を NSS の無い環境(Docker イメージの中など)で使うときは IP アドレスか `localhost` を指定してください。
 

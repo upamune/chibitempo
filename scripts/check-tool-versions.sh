@@ -10,11 +10,7 @@
 # bumps such an action, this check says which Makefile variable to bump.
 set -eu
 
-# The workflows, before or after moving them to .github/workflows.
-workflows=deploy/github-workflows
-if [ -f .github/workflows/ci.yml ]; then
-  workflows=.github/workflows
-fi
+workflows=.github/workflows
 ci=$workflows/ci.yml
 release=$workflows/release.yml
 

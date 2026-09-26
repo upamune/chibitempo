@@ -37,13 +37,13 @@ SDK の npm の依存(Biome を含む)は、`package.json` か `package-lock.jso
 | `sdk/typescript/` | TypeScript SDK(生成クライアント + ワーカーランタイム) |
 | `ui/index.html` | Web UI(サーバーに埋め込まれる単一ファイル。`build.rs` がビルド時に gzip 圧縮) |
 | `build.rs` | Web UI をビルド時に gzip 圧縮し、内容のハッシュから ETag を作る |
-| `deploy/` | systemd ユニット、Docker Compose の設定、GitHub Actions のワークフロー |
+| `deploy/` | systemd ユニット、Docker Compose の設定 |
+| `.github/workflows/` | CI、リリース、Docker イメージの GitHub Actions ワークフロー |
 | `docs/DESIGN.md` | 設計とセマンティクスの仕様 |
 
 ## CI
 
-CI、リリース、Docker イメージの GitHub Actions ワークフローは `deploy/github-workflows/` にあります。有効にするには `.github/workflows/` に移動してください。
-手順は [deploy/github-workflows/README.md](../deploy/github-workflows/README.md) にあります。
+CI、リリース、Docker イメージの GitHub Actions ワークフローは [.github/workflows/](../.github/workflows/) にあります(`ci.yml`、`release.yml`、`docker.yml`)。
 
 ## フォーマッタとリンタ
 

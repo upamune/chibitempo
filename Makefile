@@ -18,8 +18,8 @@ IMAGE ?= chibitempo:dev
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 # The oldest Rust that must compile chibitempo (`make msrv`).
 MSRV := $(shell sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
-# GitHub Actions workflows (before and after moving them to .github/workflows).
-WORKFLOWS := $(wildcard .github/workflows/*.yml deploy/github-workflows/*.yml)
+# GitHub Actions workflows.
+WORKFLOWS := $(wildcard .github/workflows/*.yml)
 
 # Tools that cargo and npm do not install (`make lint-all`, `make licenses`).
 # CI cannot read these: its workflows name the same versions themselves (as
