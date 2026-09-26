@@ -13,8 +13,12 @@
 //! `--max-body-bytes`) first reserves that many bytes from one semaphore
 //! (in KiB permits) and keeps the reservation until its handler returns.
 //! One that finds no room within [`MAX_WAIT`] is answered `503 unavailable`
-//! with `Retry-After: 1`, without its body being read (the connection is
-//! closed). Small requests (heartbeats, polls, most step results) never
+//! with `Retry-After: 1` and the connection is closed. Its body is read and
+//! discarded first (up to `--max-body-bytes`, for at most [`DRAIN_TIME`]),
+//! never buffered: a client that writes its whole body before it reads the
+//! response (as simple HTTP clients do) would otherwise see the connection
+//! reset instead of the `503`, since closing a socket with unread data
+//! resets it. Small requests (heartbeats, polls, most step results) never
 //! wait, so lease traffic is never held up by large payloads. A body larger
 //! than the whole budget (possible only when `--max-body-bytes` exceeds it)
 //! reserves the whole budget, so it proceeds alone.
@@ -22,13 +26,16 @@
 //! The middleware runs after authentication: unauthenticated requests are
 //! answered `401` without reserving anything.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
+use hyper::body::Body as _;
 use tokio::sync::Semaphore;
 
 use super::error::ApiError;
@@ -43,6 +50,10 @@ pub const MAX_WAIT: Duration = Duration::from_secs(10);
 /// `Retry-After` of the `503` (seconds).
 const RETRY_AFTER_SECS: u64 = 1;
 
+/// How long the body of a request answered `503` is read (and discarded)
+/// at most before the answer, so that the client gets to read it.
+pub const DRAIN_TIME: Duration = Duration::from_secs(5);
+
 /// The budget shared by all requests (cheap to clone).
 #[derive(Debug, Clone)]
 pub struct BodyBudget {
@@ -51,6 +62,8 @@ pub struct BodyBudget {
     total_kib: u32,
     max_body_bytes: u64,
     wait: Duration,
+    /// [`DRAIN_TIME`].
+    drain_time: Duration,
 }
 
 impl BodyBudget {
@@ -67,7 +80,15 @@ impl BodyBudget {
             total_kib,
             max_body_bytes: max_body_bytes as u64,
             wait,
+            drain_time: DRAIN_TIME,
         }
+    }
+
+    /// Reads the body of a request answered `503` for at most `drain_time`.
+    #[cfg(test)]
+    fn draining_for(mut self, drain_time: Duration) -> Self {
+        self.drain_time = drain_time;
+        self
     }
 
     /// KiB to reserve for a body of `length` bytes (`None`: unknown); `None`
@@ -119,6 +140,7 @@ pub async fn limit_bodies(State(budget): State<BodyBudget>, req: Request, next: 
                 kib,
                 "no room in the request body budget; answered 503 unavailable"
             );
+            discard(req.into_body(), budget.max_body_bytes, budget.drain_time).await;
             return busy();
         }
     };
@@ -127,9 +149,26 @@ pub async fn limit_bodies(State(budget): State<BodyBudget>, req: Request, next: 
     response
 }
 
-/// `503 unavailable` with `Retry-After`; the body was not read, so the
-/// connection is closed (the rest of the body must not be taken for the
-/// next request).
+/// Reads and discards `body` (one frame at a time, nothing is kept) until
+/// it ends, more than `limit` bytes were read, or `time` has passed.
+async fn discard(mut body: Body, limit: u64, time: Duration) {
+    let drain = async {
+        let mut read = 0_u64;
+        while let Some(Ok(frame)) =
+            std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+        {
+            read += frame.data_ref().map_or(0, |data| data.len() as u64);
+            if read > limit {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(time, drain).await;
+}
+
+/// `503 unavailable` with `Retry-After`. The connection is closed: the
+/// body may not have been read to its end (the rest must not be taken for
+/// the next request).
 fn busy() -> Response {
     let mut response = ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -373,6 +412,90 @@ mod tests {
         let response = h.send(chunked("/", 10)).await.expect("join");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(text(response).await, "10");
+        assert_eq!(h.budget.available_bytes(), 128 * 1024);
+    }
+
+    /// A body of `left` bytes in 16 KiB frames that counts the bytes read;
+    /// with `stall`, it never ends after them.
+    struct Counted {
+        left: usize,
+        read: Arc<AtomicUsize>,
+        stall: bool,
+    }
+
+    impl hyper::body::Body for Counted {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            if self.left == 0 {
+                return if self.stall {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(None)
+                };
+            }
+            let n = self.left.min(16 * KIB);
+            self.left -= n;
+            self.read.fetch_add(n, Ordering::SeqCst);
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from(vec![b'x'; n])))))
+        }
+    }
+
+    fn counted(len: usize, stall: bool) -> (Request, Arc<AtomicUsize>) {
+        let read = Arc::new(AtomicUsize::new(0));
+        let body = Counted {
+            left: len,
+            read: Arc::clone(&read),
+            stall,
+        };
+        let req = Request::builder()
+            .method("POST")
+            .uri("/hold")
+            .header(header::CONTENT_LENGTH, len)
+            .body(Body::new(body))
+            .expect("request");
+        (req, read)
+    }
+
+    /// Closing a connection with unread data resets it: a client that
+    /// writes its whole body before it reads the answer (measured: 60 of 74
+    /// such requests) saw a reset instead of the `503`. So the body is read
+    /// and discarded first, up to `--max-body-bytes` and for a bounded time.
+    #[tokio::test]
+    async fn the_body_of_a_request_answered_503_is_read_first() {
+        let budget = BodyBudget::with_wait(128 * KIB, 1024 * KIB, Duration::from_millis(100))
+            .draining_for(Duration::from_millis(300));
+        let h = harness(budget);
+        let first = h.send(request("/hold", 100 * KIB));
+        h.entered(1).await;
+
+        // Read to its end.
+        let (req, read) = counted(1000 * KIB, false);
+        let response = h.send(req).await.expect("join");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::CONNECTION], "close");
+        assert_eq!(read.load(Ordering::SeqCst), 1000 * KIB);
+        // Not beyond --max-body-bytes (and a frame).
+        let (req, read) = counted(3000 * KIB, false);
+        let response = h.send(req).await.expect("join");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(read.load(Ordering::SeqCst), 1024 * KIB + 16 * KIB);
+        // A body that stops arriving is read for a bounded time only.
+        let started = Instant::now();
+        let (req, read) = counted(100 * KIB, true);
+        let response = h.send(req).await.expect("join");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(read.load(Ordering::SeqCst), 100 * KIB);
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(h.entered.load(Ordering::SeqCst), 1, "no handler ran");
+
+        h.gate.add_permits(1);
+        assert_eq!(first.await.expect("join").status(), StatusCode::OK);
         assert_eq!(h.budget.available_bytes(), 128 * 1024);
     }
 

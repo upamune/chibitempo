@@ -1179,8 +1179,14 @@ operations that can answer it.
   wait. The reservation is held until the handler returns, which covers the
   parsed copy and the wait for the writer. A request that finds no room
   within 10 s is answered `503 unavailable` with `Retry-After: 1` and
-  `Connection: close`, without its body being read; clients retry it like
-  any 503. With the default 4 MiB bodies, about eight are handled at once.
+  `Connection: close`; clients retry it like any 503. Its body is read and
+  discarded first, a frame at a time (never buffered), until it ends,
+  `--max-body-bytes` were read or 5 s have passed: closing a connection
+  with unread data resets it, and a client that writes its whole body
+  before it reads the response (as simple HTTP clients do) then saw a reset
+  instead of the 503 (measured before: 60 of 74 such requests). A reset is
+  still possible for a body beyond those bounds; the request was not
+  processed either way. With the default 4 MiB bodies, about eight are handled at once.
 * **Connections and file descriptors** (operator notes). An open connection
   costs a task, hyper's buffers and a file descriptor — measured about
   11 KiB of server RSS per connection, idle or long-polling, and at most
