@@ -64,6 +64,20 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo check --all-targets --all-features --locked
 
+  # The released binary is built with `tls`: run the tests whose behaviour
+  # depends on it (library and CLI) in that configuration too, next to the
+  # default build's tests in the rust job.
+  tls:
+    name: Rust tests with the tls feature (as released)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo test --locked --features tls --lib --test cli
+
   deny:
     name: Dependencies (cargo-deny)
     runs-on: ubuntu-latest

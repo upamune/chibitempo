@@ -26,7 +26,7 @@ EDITORCONFIG_CHECKER_VERSION := 4.0.2
 tool = @command -v $(1) >/dev/null 2>&1 || { echo "$(1) is not installed (CI uses $(2)). $(3)" >&2; exit 1; }; \
 	$(1) --version 2>&1 | grep -qF '$(2)' || echo "note: CI uses $(1) $(2), found: $$($(1) --version 2>&1 | head -n 1)" >&2
 
-.PHONY: help build release static docker docker-run test lint lint-biome fmt \
+.PHONY: help build release static docker docker-run test test-tls lint lint-biome fmt \
 	lint-deny lint-actions lint-docker lint-text lint-all msrv openapi sdk sdk-test e2e check run clean
 
 help: ## Show this help
@@ -58,6 +58,9 @@ docker-run: ## Run the image hardened on 127.0.0.1:7777 (needs CHIBITEMPO_AUTH_T
 
 test: ## Rust tests
 	$(CARGO) test
+
+test-tls: ## Rust tests of the library and CLI with the tls feature (as released)
+	$(CARGO) test --features tls --lib --test cli
 
 # ---- Formatters and linters. `lint` and `fmt` need only cargo and npm. ----
 
@@ -120,7 +123,7 @@ sdk-test: ## SDK unit tests
 e2e: build ## SDK end-to-end tests against the debug server binary
 	cd $(SDK_DIR) && CHIBITEMPO_BIN=$(CURDIR)/target/debug/chibitempo npm run test:e2e
 
-check: lint-all msrv test sdk sdk-test e2e ## Everything CI runs
+check: lint-all msrv test test-tls sdk sdk-test e2e ## Everything CI runs
 
 run: ## Run a development server on 127.0.0.1:7777
 	$(CARGO) run -- serve --db chibitempo.db
