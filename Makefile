@@ -21,15 +21,17 @@ MSRV := $(shell sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
 # GitHub Actions workflows (before and after moving them to .github/workflows).
 WORKFLOWS := $(wildcard .github/workflows/*.yml deploy/github-workflows/*.yml)
 
-# Linters that cargo and npm do not install (`make lint-all`), at the versions
-# CI uses (deploy/github-workflows/ci.yml): bump both together.
+# Tools that cargo and npm do not install (`make lint-all`, `make licenses`).
+# CI cannot read these: its workflows name the same versions themselves (as
+# action inputs, or as the release an action is pinned to), and so do the
+# Dockerfile and release.yml for cargo-about. `make lint-versions`, which CI
+# runs too, fails when they disagree and says what to bump.
 CARGO_DENY_VERSION := 0.20.2
 ACTIONLINT_VERSION := 1.7.12
 ZIZMOR_VERSION := 1.30.1
 HADOLINT_VERSION := 2.15.1
 TYPOS_VERSION := 1.50.2
 EDITORCONFIG_CHECKER_VERSION := 4.0.1
-# Collects the license notices of the crates in the binary (`make licenses`).
 CARGO_ABOUT_VERSION := 0.9.2
 
 # $(call tool,COMMAND,VERSION,HOW TO INSTALL): stops with the install hint when
@@ -38,7 +40,8 @@ tool = @command -v $(1) >/dev/null 2>&1 || { echo "$(1) is not installed (CI use
 	$(1) --version 2>&1 | grep -qF '$(2)' || echo "note: CI uses $(1) $(2), found: $$($(1) --version 2>&1 | head -n 1)" >&2
 
 .PHONY: help build release static docker docker-run test test-tls lint lint-rust lint-biome fmt fmt-rust \
-	fmt-biome lint-deny lint-actions lint-docker lint-text lint-all msrv licenses openapi openapi-check \
+	fmt-biome lint-deny lint-actions lint-docker lint-text lint-versions lint-all msrv licenses openapi \
+	openapi-check \
 	sdk sdk-build sdk-test e2e check check-all run clean
 
 help: ## Show this help
@@ -121,7 +124,10 @@ lint-text: ## Spelling (typos), .editorconfig rules, the SDK's copy of LICENSE
 	editorconfig-checker
 	@cmp -s LICENSE $(SDK_DIR)/LICENSE || { echo "$(SDK_DIR)/LICENSE differs from LICENSE: copy it over" >&2; exit 1; }
 
-lint-all: lint lint-deny lint-actions lint-docker lint-text ## lint, lint-deny, lint-actions, lint-docker, lint-text
+lint-versions: ## The tool versions in the Makefile, workflows, Dockerfile and rust-toolchain.toml agree
+	sh scripts/check-tool-versions.sh
+
+lint-all: lint lint-deny lint-actions lint-docker lint-text lint-versions ## lint, lint-deny, lint-actions, lint-docker, lint-text, lint-versions
 
 msrv: ## Check with the minimum supported Rust (rust-version in Cargo.toml; uses rustup)
 	rustup toolchain install $(MSRV) --profile minimal --no-self-update

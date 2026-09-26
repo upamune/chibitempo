@@ -88,8 +88,8 @@ jobs:
       # cargo-deny and cargo-about read the dependency graph with `cargo metadata`.
       - run: rustup toolchain install --no-self-update
       # Prebuilt binaries, checked against the SHA-256 in the action's
-      # manifest. The same versions as CARGO_DENY_VERSION and
-      # CARGO_ABOUT_VERSION in the Makefile.
+      # manifest. The versions are CARGO_DENY_VERSION and CARGO_ABOUT_VERSION
+      # in the Makefile (make lint-versions checks them).
       - uses: taiki-e/install-action@4076c08d76dba979c11a7285295b0716c1d67908 # v2.87.15
         with:
           tool: cargo-deny@0.20.2,cargo-about@0.9.2
@@ -116,15 +116,21 @@ jobs:
       # repository (biome.jsonc); on GitHub it annotates the diff.
       - run: make lint-biome
 
-  # `make lint-actions lint-docker lint-text`, with the tool versions pinned in
-  # the Makefile (bump both together).
+  # `make lint-actions lint-docker lint-text lint-versions`. The tool versions
+  # are those of the Makefile; the first step checks that they agree.
   lint:
-    name: Lint (workflows, Dockerfile, spelling, EditorConfig)
+    name: Lint (tool versions, workflows, Dockerfile, spelling, EditorConfig)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # The versions below (and those of cargo-deny, cargo-about, the Rust
+      # image) match the Makefile, Dockerfile and rust-toolchain.toml. After
+      # Dependabot bumped crate-ci/typos or hadolint-action, it says which
+      # Makefile variable to bump.
+      - name: Tool versions agree
+        run: sh scripts/check-tool-versions.sh
       # actionlint runs shellcheck (preinstalled on the runner) on every
       # `run:` script. It has no official action: the release archive is
       # checked against its published SHA-256.
@@ -149,6 +155,7 @@ jobs:
           # code scanning (which needs security-events: write).
           advanced-security: false
           annotations: true
+      # hadolint-action v3.5.0 runs hadolint 2.15.1 (FROM in its Dockerfile).
       - uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
         with:
           dockerfile: Dockerfile

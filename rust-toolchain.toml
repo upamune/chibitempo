@@ -1,6 +1,7 @@
 # The Rust release for development, CI and release builds; the same release as
-# the builder image in the Dockerfile (bump both together). The oldest release
-# that must still compile chibitempo is rust-version in Cargo.toml (make msrv).
+# the builder image in the Dockerfile (bump both together: make lint-versions
+# checks it). The oldest release that must still compile chibitempo is
+# rust-version in Cargo.toml (make msrv).
 [toolchain]
 channel = "1.94.1"
 components = ["clippy", "rustfmt"]
