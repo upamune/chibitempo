@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { type AnyWorkflow, Client, defineWorkflow, silentLogger, Worker } from '../../src/index.js';
-import { captureLogger, createHarness, delay, type Harness } from '../support/harness.js';
+import { captureLogger, createHarness, delay, type Harness, type LogEntry } from '../support/harness.js';
 
 let h: Harness;
 
@@ -686,6 +686,68 @@ describe('requests the server did not process (503 / 507)', () => {
       await h.server.until(() => polls.length >= 2, 3_000);
       // Without Retry-After the next poll would follow after ~0.1 s.
       expect((polls[1] ?? 0) - (polls[0] ?? 0)).toBeGreaterThanOrEqual(950);
+    } finally {
+      await worker.shutdown();
+    }
+  });
+});
+
+describe('workflow timeouts in polls', () => {
+  it('sends the definition timeout of each workflow', async () => {
+    const timed = defineWorkflow({ name: 'timed', timeout: '90s', run: () => 1 });
+    const limited = defineWorkflow({ name: 'limited', timeout: 1_500, concurrency: 2, run: () => 2 });
+    const untimed = defineWorkflow({ name: 'untimed', run: () => 3 });
+    h.startWorker([timed, limited, untimed]);
+    await h.server.until(() => h.server.callsOf('pollTasks').length > 0);
+    expect(h.server.callsOf('pollTasks')[0]?.body?.['workflows']).toEqual([
+      { name: 'timed', default_timeout_ms: 90_000 },
+      { name: 'limited', max_tasks: 2, default_timeout_ms: 1_500 },
+      { name: 'untimed' },
+    ]);
+  });
+
+  it('leaves default_timeout_ms out once a server rejects it (it predates it)', async () => {
+    const polls: Array<Record<string, unknown>> = [];
+    // What a server without the field answers (its JSON parser denies unknown fields).
+    const olderServer: typeof fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (new URL(request.url).pathname === '/v1/worker/poll') {
+        const body = (await request.clone().json()) as Record<string, unknown>;
+        polls.push(body);
+        if (JSON.stringify(body).includes('default_timeout_ms')) {
+          return new Response(
+            JSON.stringify({
+              type: 'https://chibitempo.dev/problems/invalid_request',
+              title: 'Bad Request',
+              status: 400,
+              detail:
+                'Failed to deserialize the JSON body into the target type: workflows[0].default_timeout_ms: unknown field `default_timeout_ms`, expected `name` or `max_tasks` at line 1 column 80',
+              code: 'invalid_request',
+            }),
+            { status: 400, headers: { 'content-type': 'application/problem+json' } },
+          );
+        }
+      }
+      return h.server.fetch(request);
+    };
+    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: olderServer });
+    const logs: LogEntry[] = [];
+    const wf = defineWorkflow({ name: 'timed', timeout: '1m', run: () => 'ok' });
+    const worker = new Worker({
+      client,
+      workflows: [wf],
+      logger: captureLogger(logs),
+      handleSignals: false,
+      pollWaitMs: 200,
+    });
+    void worker.run();
+    try {
+      await expect((await client.start(wf)).result()).resolves.toBe('ok');
+      expect(polls[0]?.['workflows']).toEqual([{ name: 'timed', default_timeout_ms: 60_000 }]);
+      expect(polls.slice(1).every((p) => !JSON.stringify(p).includes('default_timeout_ms'))).toBe(true);
+      expect(polls.length).toBeGreaterThan(2);
+      expect(logs.filter((l) => /does not know default_timeout_ms/.test(l.message))).toHaveLength(1);
+      expect(logs.filter((l) => l.level === 'warn' || l.level === 'error')).toEqual([]);
     } finally {
       await worker.shutdown();
     }

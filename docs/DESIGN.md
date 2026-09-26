@@ -328,6 +328,12 @@ process was frozen, or its event loop blocked, past the lease, and the run
 may be executing elsewhere by now), the execution is aborted instead. The
 same holds for a task that arrives with such a lease (see §6, `Worker`).
 
+Workflow code that awaits something other than a `ctx` operation (no
+operation in flight, no branch blocked, no result waiting to be handed
+over) neither progresses nor suspends: the run keeps its lease and its slot
+until its timeout. The SDK warns once per execution when that has lasted
+60 s ("awaiting outside ctx"); it does not abort the run.
+
 A step whose output the server rejects with `413 payload_too_large` (the
 request exceeds `--max-body-bytes`, or the output would grow the run's history
 beyond `--max-history-bytes`, see `complete_step`) is failed at once, without
@@ -1138,6 +1144,12 @@ handlers.
       worker (lease ids fence off anyone else); the others are dropped with
       a warning. Executions confirm their lease the same way before a step
       (§3).
+    * Workflow timeouts: each workflow with a `timeout` carries it in the
+      poll as `default_timeout_ms`, so that the server gives runs started
+      without a timeout (CLI, dashboard, raw API) the definition's deadline
+      when it leases them. A server that predates the field rejects it (400
+      naming it): the poll is sent again without it, and the field is left
+      out from then on (logged at info).
   * `WorkflowContext`: `runId`, `workflow`, `attempt`, `input`, `signal`
     (AbortSignal fired on cancellation / lost lease / shutdown), `log`
     (silent while replaying), `isReplaying`,

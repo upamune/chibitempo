@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  type AnyWorkflow,
   ChildRunFailedError,
   defineWorkflow,
   NonRetryableError,
@@ -7,8 +8,10 @@ import {
   SignalTimeoutError,
   type StepContext,
   StepFailedError,
+  silentLogger,
 } from '../../src/index.js';
-import { createHarness, delay, type Harness } from '../support/harness.js';
+import { Execution } from '../../src/internal/execution.js';
+import { captureLogger, createHarness, delay, type Harness, type LogEntry } from '../support/harness.js';
 
 let h: Harness;
 
@@ -966,5 +969,78 @@ describe('server interaction edge cases', () => {
     expect(h.server.callsOf('completeRun')).toHaveLength(0);
     expect(h.server.callsOf('failRun')).toHaveLength(0);
     expect(h.server.run(handle.id).status).toBe('running');
+  });
+});
+
+describe('awaiting outside ctx', () => {
+  /** Leases a run of `workflow` from the fake and returns an execution of it (outside a worker). */
+  async function executionOf(workflow: AnyWorkflow, logs: LogEntry[], stallWarningMs: number): Promise<Execution> {
+    h.server.startRun(workflow.name);
+    const { tasks } = await h.client.transport.call((signal) =>
+      h.client.api.pollTasks({
+        body: { worker_id: 'direct', workflows: [{ name: workflow.name }], wait_ms: 0 },
+        signal,
+      }),
+    );
+    const task = tasks[0];
+    if (task === undefined) {
+      throw new Error('no task');
+    }
+    return new Execution({
+      transport: h.client.transport,
+      task,
+      workflow,
+      logger: captureLogger(logs),
+      userLogger: silentLogger,
+      stallWarningMs,
+    });
+  }
+
+  it('warns once when workflow code awaits something other than a ctx operation for a while', async () => {
+    let release = (): void => {};
+    const outside = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const wf = defineWorkflow({
+      name: 'awaits-outside',
+      async run(ctx) {
+        await ctx.step('a', () => 1);
+        // E.g. a fetch outside ctx.step: the run neither progresses nor suspends.
+        await outside;
+        return ctx.step('b', () => 'done');
+      },
+    });
+    const logs: LogEntry[] = [];
+    const execution = await executionOf(wf, logs, 200);
+    const done = execution.run();
+    await delay(600);
+    const warnings = (): LogEntry[] => logs.filter((l) => l.level === 'warn');
+    expect(warnings()).toEqual([
+      {
+        level: 'warn',
+        message: expect.stringMatching(
+          /^workflow code has been awaiting something other than a ctx operation for a while: the run keeps its lease and its worker slot/,
+        ),
+        fields: { waited_ms: 200 },
+      },
+    ]);
+    release();
+    await expect(done).resolves.toBe('completed');
+    expect(warnings()).toHaveLength(1);
+  });
+
+  it('does not warn while steps run or once the run is suspended', async () => {
+    const wf = defineWorkflow({
+      name: 'busy-but-fine',
+      async run(ctx) {
+        await ctx.step('slow', () => delay(500).then(() => 1));
+        await ctx.sleep('nap', '1h');
+      },
+    });
+    const logs: LogEntry[] = [];
+    const execution = await executionOf(wf, logs, 200);
+    await expect(execution.run()).resolves.toBe('suspended');
+    await delay(300);
+    expect(logs.filter((l) => l.level === 'warn')).toEqual([]);
   });
 });

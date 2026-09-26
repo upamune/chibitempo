@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { type Client, scheduleRequest } from './client.js';
+import { toMillis } from './duration.js';
 import { isApiError, LeaseLostError } from './errors.js';
-import type { LeaseStatus, PollRequest, PollWorkflow, RunStatus, Task } from './gen/types.gen.js';
+import type { LeaseStatus, PollRequest, PollResponse, PollWorkflow, RunStatus, Task } from './gen/types.gen.js';
 import { linkSignals, sleep } from './internal/async.js';
 import { DEFAULT_STEP_STOP_TIMEOUT_MS, Execution, leaseMarginMs, stepStopTimeoutOf } from './internal/execution.js';
 import { EventLoopDelayMonitor, HeartbeatThread } from './internal/heartbeat.js';
@@ -16,6 +17,13 @@ import {
 import { createConsoleLogger, type LogFields, type Logger, withFields } from './logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
 import { type AnyWorkflow, validateName } from './workflow.js';
+
+/**
+ * A workflow of a poll request. `default_timeout_ms` (the definition's
+ * timeout, for runs started without one) is newer than some servers, which
+ * reject it (see `Worker.sendPoll`).
+ */
+type PollWorkflowWithTimeout = PollWorkflow & { default_timeout_ms?: number | null };
 
 /** Options of {@link Worker}. */
 export interface WorkerOptions {
@@ -185,6 +193,8 @@ export class Worker {
   private lastEventLoopWarningAt = Number.NEGATIVE_INFINITY;
   /** Workflows with runs executing at some point since the event loop monitor's last check. */
   private workflowsSinceCheck = new Set<string>();
+  /** Cleared when the server rejects `default_timeout_ms` in polls (it predates it). */
+  private sendDefaultTimeouts = true;
   private state: 'idle' | 'running' | 'stopped' = 'idle';
   /** Aborted to stop polling (first phase of shutdown). */
   private readonly stopController = new AbortController();
@@ -543,15 +553,22 @@ export class Worker {
     if (free <= 0) {
       return undefined;
     }
-    const workflows: PollWorkflow[] = [];
+    const workflows: PollWorkflowWithTimeout[] = [];
     for (const workflow of this.workflows.values()) {
+      // The definition's timeout, for runs started without one (e.g. from
+      // the CLI or the dashboard): the server sets their deadline when it
+      // leases them.
+      const timeout =
+        this.sendDefaultTimeouts && workflow.timeout !== undefined
+          ? { default_timeout_ms: Math.max(1, toMillis(workflow.timeout)) }
+          : {};
       if (workflow.concurrency === undefined) {
-        workflows.push({ name: workflow.name });
+        workflows.push({ name: workflow.name, ...timeout });
         continue;
       }
       const available = workflow.concurrency - this.activeRunsOf(workflow.name) - this.reservedSlotsOf(workflow.name);
       if (available > 0) {
-        workflows.push({ name: workflow.name, max_tasks: Math.min(available, MAX_TASKS_PER_POLL) });
+        workflows.push({ name: workflow.name, max_tasks: Math.min(available, MAX_TASKS_PER_POLL), ...timeout });
       }
     }
     if (workflows.length === 0) {
@@ -610,10 +627,7 @@ export class Worker {
   private async poll(request: PollRequest, signal: AbortSignal): Promise<void> {
     const startedAt = Date.now();
     try {
-      const response = await this.transport.call((s) => this.client.api.pollTasks({ body: request, signal: s }), {
-        signal,
-        timeoutMs: this.pollWaitMs + POLL_TIMEOUT_MARGIN_MS,
-      });
+      const response = await this.sendPoll(request, signal);
       this.pollFailures = 0;
       // Started even while shutting down: the drain releases them properly.
       // A task whose lease has (nearly) expired by now, e.g. because the
@@ -657,6 +671,40 @@ export class Worker {
         });
       }
       this.backOff(delay);
+    }
+  }
+
+  /**
+   * Sends a poll. A server that predates `default_timeout_ms` in polls
+   * rejects the field (400): then the poll is sent again without it, and
+   * the field is left out from now on.
+   */
+  private async sendPoll(request: PollRequest, signal: AbortSignal): Promise<PollResponse> {
+    const send = (body: PollRequest): Promise<PollResponse> =>
+      this.transport.call((s) => this.client.api.pollTasks({ body, signal: s }), {
+        signal,
+        timeoutMs: this.pollWaitMs + POLL_TIMEOUT_MARGIN_MS,
+      });
+    try {
+      return await send(request);
+    } catch (err) {
+      const withTimeouts = request.workflows.some((w) => 'default_timeout_ms' in w);
+      if (!withTimeouts || !isApiError(err) || err.status !== 400 || !/default_timeout_ms/.test(err.message)) {
+        throw err;
+      }
+      if (this.sendDefaultTimeouts) {
+        this.sendDefaultTimeouts = false;
+        this.logger.info(
+          'the server does not know default_timeout_ms in polls (it is older than this SDK): a workflow timeout applies only to runs started with client.start, ctx.invoke or a declared schedule',
+          { error: err },
+        );
+      }
+      return send({
+        ...request,
+        workflows: request.workflows.map(({ name, max_tasks }) =>
+          max_tasks === undefined ? { name } : { name, max_tasks },
+        ),
+      });
     }
   }
 

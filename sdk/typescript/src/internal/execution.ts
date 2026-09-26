@@ -65,10 +65,17 @@ export interface ExecutionOptions {
   readonly workerId?: string;
   /** Called once when the execution stops holding the run's lease (see {@link Execution.holdsLease}). */
   readonly onLeaseEnd?: () => void;
+  /**
+   * Warn once when workflow code has waited this long for something that is
+   * not a context operation. Default {@link DEFAULT_STALL_WARNING_MS}.
+   */
+  readonly stallWarningMs?: number;
 }
 
 /** Default of {@link ExecutionOptions.stepStopTimeoutMs}. */
 export const DEFAULT_STEP_STOP_TIMEOUT_MS = 15_000;
+/** Default of {@link ExecutionOptions.stallWarningMs}. */
+export const DEFAULT_STALL_WARNING_MS = 60_000;
 
 /**
  * How long before a lease's (last known) expiry a worker no longer relies on
@@ -247,6 +254,12 @@ export class Execution {
   private readonly leaseMarginMs: number;
   /** A `heartbeat` confirming the lease before a step starts, while one is in flight. */
   private leaseCheck: Promise<void> | undefined;
+  private readonly stallWarningMs: number;
+  /** Armed while workflow code awaits something other than a context operation. */
+  private stallTimer: ReturnType<typeof setTimeout> | undefined;
+  /** {@link progress} when {@link stallTimer} was armed. */
+  private stallProgress = 0;
+  private stallWarned = false;
 
   /** Recorded steps by key (updated with every server response). */
   private readonly steps = new Map<string, Step>();
@@ -346,6 +359,7 @@ export class Execution {
     this.onLeaseEnd = options.onLeaseEnd;
     this.leaseExpiresAt = Date.parse(options.task.lease_expires_at);
     this.leaseMarginMs = leaseMarginMs(this.leaseExpiresAt - this.serverTimeMs);
+    this.stallWarningMs = options.stallWarningMs ?? DEFAULT_STALL_WARNING_MS;
     for (const step of options.task.steps) {
       this.steps.set(step.key, step);
       this.noteSeq(step);
@@ -419,6 +433,8 @@ export class Execution {
       (output) => this.onSettled({ ok: true, value: output }),
       (error: unknown) => this.onSettled({ ok: false, error }),
     );
+    // The workflow may already await something that is not a ctx operation.
+    this.updateStallTimer();
     return this.done;
   }
 
@@ -480,6 +496,7 @@ export class Execution {
     this.deliveries.clear();
     this.externalWaits.clear();
     this.flushActivityWaiters();
+    this.updateStallTimer();
     if (!this.releasing) {
       this.leaseEnded();
     }
@@ -1118,6 +1135,7 @@ export class Execution {
   private async track<T>(fn: () => Promise<T>): Promise<T> {
     this.activity++;
     this.progress++;
+    this.updateStallTimer();
     try {
       return await fn();
     } finally {
@@ -1402,6 +1420,8 @@ export class Execution {
   }
 
   private scheduleIdleCheck(): void {
+    // Called on every change of `activity`, `blocked` and the deliveries.
+    this.updateStallTimer();
     if (this.idleCheckScheduled || !this.isIdle()) {
       return;
     }
@@ -1567,8 +1587,54 @@ export class Execution {
     this.deliveries.clear();
     this.externalWaits.clear();
     this.flushActivityWaiters();
+    this.updateStallTimer();
     this.leaseEnded();
     this.resolveDone(outcome);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Diagnostics
+  // ---------------------------------------------------------------------------
+
+  /**
+   * `true` while workflow code awaits something that is not a context
+   * operation: nothing is in flight, no branch is blocked, no result is
+   * waiting to be handed over, and the workflow has not returned. Such a run
+   * is neither suspended nor finished; it keeps its lease and its slot.
+   */
+  private isStalled(): boolean {
+    return this.state === 'running' && this.activity === 0 && this.blocked === 0 && this.deliveries.size === 0;
+  }
+
+  /**
+   * (Re-)arms or clears the timer that warns (once) about workflow code that
+   * has been awaiting something other than a context operation for
+   * `stallWarningMs`; any progress in between starts the wait over.
+   */
+  private updateStallTimer(): void {
+    const stalled = !this.stallWarned && this.isStalled();
+    if (stalled && this.stallTimer !== undefined && this.stallProgress === this.progress) {
+      return;
+    }
+    clearTimeout(this.stallTimer);
+    this.stallTimer = undefined;
+    if (!stalled) {
+      return;
+    }
+    this.stallProgress = this.progress;
+    this.stallTimer = setTimeout(() => {
+      this.stallTimer = undefined;
+      if (!this.isStalled() || this.stallProgress !== this.progress) {
+        this.updateStallTimer();
+        return;
+      }
+      this.stallWarned = true;
+      this.log.warn(
+        'workflow code has been awaiting something other than a ctx operation for a while: the run keeps its lease and its worker slot but makes no progress, and it is not suspended; do I/O inside ctx.step, wait with ctx.sleep / ctx.waitForSignal, and give the workflow a timeout',
+        { waited_ms: this.stallWarningMs },
+      );
+    }, this.stallWarningMs);
+    this.stallTimer.unref?.();
   }
 }
 

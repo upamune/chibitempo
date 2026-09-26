@@ -146,6 +146,41 @@ describe.skipIf(!serverAvailable)('heartbeats (real server)', () => {
     expect(executions.length).toBeGreaterThan(1);
   });
 
+  it('applies the definition timeout to runs started without one, where the server supports it', async () => {
+    // Servers that predate `default_timeout_ms` in polls reject it; the worker then leaves it out.
+    const probe = await fetch(`${server.url}/v1/worker/poll`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        worker_id: 'probe',
+        queue: 'probe-only',
+        workflows: [{ name: 'probe', default_timeout_ms: 1_000 }],
+        wait_ms: 0,
+      }),
+    });
+    const supported = probe.ok;
+    const timed = defineWorkflow({
+      name: 'e2e-timed',
+      timeout: '2s',
+      async run(ctx) {
+        await ctx.step('first', () => 1);
+        if (supported) {
+          // Hangs outside ctx: only the deadline ends the run.
+          await new Promise(() => {});
+        }
+        return 'ok';
+      },
+    });
+    startWorker([timed], { leaseMs: 1_000 });
+    // Started by name, without a timeout (like the CLI or the dashboard do).
+    const handle = await client.start<string>('e2e-timed');
+    if (supported) {
+      await expect(handle.result({ timeout: '30s' })).rejects.toMatchObject({ info: { name: 'RunTimedOut' } });
+    } else {
+      await expect(handle.result({ timeout: '30s' })).resolves.toBe('ok');
+    }
+  });
+
   it('shuts a worker process (built SDK) down gracefully on SIGHUP, stopping its heartbeat thread', async () => {
     const channel = join(side, 'sighup.log');
     const handle = await client.start<number>('e2e-crashy', { base: 1 });
