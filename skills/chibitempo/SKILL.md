@@ -21,7 +21,12 @@ Connection comes from `CHIBITEMPO_URL` (default `http://127.0.0.1:7777`) and
 `--token-file`, `--env <name>`. A token is sent only to its own server: with
 `--address` to another one, pass `--token-file` too (a 401 `hint` says so). Never
 print or echo the token. With no server running, `chibitempo server start-dev`
-starts a throwaway one (it blocks; run it in the background).
+starts a throwaway one (it blocks; run it in the background). A durable server
+on a Linux host is the README section 「エージェント向けセットアップ (コピペ用)」
+(Docker Compose under `deploy/docker/`, loopback only, a real published image
+tag, auth token). Do not invent an image tag (`:edge` does not exist). Do not
+set `CHIBITEMPO_INSECURE_NO_AUTH` or publish the port beyond loopback unless
+the user asked.
 
 ## Rules
 
