@@ -1,11 +1,21 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { type ChildProcess, spawn } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CONFIG_ENV, EXIT, jobWorkflow, loadConfig, main } from '../../src/internal/shell-cli.js';
 import { checkInputEnv, parseInputEnv, parseJobsConfig } from '../../src/internal/shell-config.js';
-import { LineSplitter, TailBuffer } from '../../src/internal/shell-process.js';
+import { guardArgs, LineSplitter, TailBuffer } from '../../src/internal/shell-process.js';
 import {
   defineShellWorkflow,
   runningShellCommands,
@@ -57,6 +67,42 @@ async function waitUntil(predicate: () => boolean, what: string, timeoutMs = 5_0
 
 function pidFrom(file: string): number {
   return Number(readFileSync(file, 'utf8').trim());
+}
+
+const linux = existsSync('/proc/self/stat');
+
+/** The processes of process group `pgid` that have not terminated. */
+function groupMembers(pgid: number): number[] {
+  const members: number[] = [];
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) {
+      continue;
+    }
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+      // After "(<comm>) ": state, ppid, pgrp, ...
+      const [state, , pgrp] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (Number(pgrp) === pgid && state !== 'Z') {
+        members.push(Number(entry));
+      }
+    } catch {
+      // gone
+    }
+  }
+  return members;
+}
+
+/**
+ * Starts `/bin/sh -c <command>` under the orphan guard from a separate
+ * Node.js process standing in for a worker, which holds the guard's pipe and
+ * can be killed.
+ */
+function startGuarded(command: string, killGraceMs: number): ChildProcess {
+  const script = `const { spawn } = require('node:child_process');
+spawn('/bin/sh', JSON.parse(process.argv[1]), { stdio: ['ignore', 'ignore', 'ignore', 'pipe'], detached: true });
+setInterval(() => {}, 60_000);`;
+  const args = guardArgs('/bin/sh', ['-c', command], killGraceMs, null);
+  return spawn(process.execPath, ['-e', script, JSON.stringify(args)], { stdio: 'ignore' });
 }
 
 describe('TailBuffer', () => {
@@ -286,6 +332,85 @@ describe('runShellCommand', () => {
       }
     }
     await waitUntil(() => markers.every((marker) => existsSync(marker)), 'the detached processes to finish', 15_000);
+  });
+
+  it.skipIf(!linux)(
+    'runs the command in place of its guard: its own pid and process group, no extra descriptors, a raised oom_score_adj',
+    async () => {
+      const own = Number(readFileSync('/proc/self/oom_score_adj', 'utf8'));
+      const show =
+        'read -r _ _ _ _ pgrp _ < /proc/$$/stat; echo "$$ $pgrp"; [ -e /proc/$$/fd/3 ] && echo fd3 || echo no-fd3; cat /proc/$$/oom_score_adj';
+      const result = await runShellCommand({ run: show });
+      const [ids, fd, oom] = result.stdoutTail.trim().split('\n');
+      const [pid, pgrp] = (ids ?? '').split(' ');
+      // The group leader of a new group, i.e. the process spawned.
+      expect(pgrp).toBe(pid);
+      expect(fd).toBe('no-fd3');
+      expect(Number(oom)).toBe(Math.max(own, 500));
+      expect((await runShellCommand({ run: 'cat /proc/$$/oom_score_adj', oomScoreAdj: null })).stdoutTail).toBe(
+        `${own}\n`,
+      );
+      expect((await runShellCommand({ run: 'cat /proc/$$/oom_score_adj', oomScoreAdj: 900 })).stdoutTail).toBe(
+        `${Math.max(own, 900)}\n`,
+      );
+      await expect(runShellCommand({ run: 'true', oomScoreAdj: 2000 })).rejects.toThrow(RangeError);
+      // Arguments reach the program unchanged, through the guard's shell.
+      expect((await runShellCommand({ run: ['printf', '[%s]', '', ' a ', '$1', '"'] })).stdoutTail).toBe(
+        '[][ a ][$1]["]',
+      );
+      // Nothing of it is left once the command has exited.
+      await waitUntil(() => groupMembers(Number(pid)).length === 0, 'the group to be empty');
+    },
+  );
+
+  it.skipIf(!linux)('stops the command when the process that started it dies (orphan guard)', async () => {
+    const pids = join(dir, 'pids');
+    const record = `echo "$$ $!" > "${pids}.tmp"; mv "${pids}.tmp" "${pids}"`;
+    // Stops on SIGTERM: at once, well within the kill grace period.
+    let runner = startGuarded(`sleep 30 & ${record}; wait`, 3_000);
+    try {
+      await waitUntil(() => existsSync(pids), 'the command to start');
+      const [command = 0, background = 0] = readFileSync(pids, 'utf8').trim().split(' ').map(Number);
+      expect(alive(command) && alive(background)).toBe(true);
+      const killedAt = Date.now();
+      runner.kill('SIGKILL');
+      await waitUntil(() => !alive(command) && !alive(background), 'the command to be stopped');
+      expect(Date.now() - killedAt).toBeLessThan(2_000);
+      rmSync(pids);
+      // Ignores SIGTERM: SIGKILL after the kill grace period, the guard included.
+      runner = startGuarded(`trap '' TERM; sleep 30 & ${record}; wait; wait`, 500);
+      await waitUntil(() => existsSync(pids), 'the second command to start');
+      const [stubborn = 0, child = 0] = readFileSync(pids, 'utf8').trim().split(' ').map(Number);
+      const secondKilledAt = Date.now();
+      runner.kill('SIGKILL');
+      await waitUntil(() => groupMembers(stubborn).length === 0, 'the whole group to be killed');
+      expect(Date.now() - secondKilledAt).toBeGreaterThanOrEqual(400);
+      expect(alive(child)).toBe(false);
+    } finally {
+      runner.kill('SIGKILL');
+    }
+  });
+
+  it('reports a program it cannot execute as spawn would, and looks programs up on the PATH it is given', async () => {
+    const notExecutable = join(dir, 'script.sh');
+    writeFileSync(notExecutable, '#!/bin/sh\necho script ran\n');
+    const failed = (await runShellCommand({ run: [notExecutable] }).catch((e: unknown) => e)) as ShellCommandFailed;
+    expect(failed).toBeInstanceOf(ShellCommandFailed);
+    expect(failed.data.code).toBe('EACCES');
+    expect(failed.message).toBe(`command could not be started: spawn ${notExecutable} EACCES`);
+    const directory = (await runShellCommand({ run: [dir] }).catch((e: unknown) => e)) as ShellCommandFailed;
+    expect(directory.data.code).toBe('EACCES');
+    const missing = (await runShellCommand({ run: ['no-such-program-anywhere'] }).catch(
+      (e: unknown) => e,
+    )) as ShellCommandFailed;
+    expect(missing.data.code).toBe('ENOENT');
+    chmodSync(notExecutable, 0o755);
+    expect((await runShellCommand({ run: ['./script.sh'], cwd: dir })).stdoutTail).toBe('script ran\n');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'my-tool'), '#!/bin/sh\necho "tool $1"\n', { mode: 0o755 });
+    const onPath = await runShellCommand({ run: ['my-tool', 'x'], env: { PATH: `${bin}:${process.env['PATH']}` } });
+    expect(onPath.stdoutTail).toBe('tool x\n');
   });
 
   it('lets callers wait for commands still running', async () => {

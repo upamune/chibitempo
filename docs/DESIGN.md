@@ -1121,7 +1121,11 @@ handlers.
       whose message names the field, e.g. `input.steps[0].run`).
     * Each step is one `ctx.step(name, { retry }, fn)`. `fn` spawns the
       command in a new session and process group (`setsid`), with stdin
-      `/dev/null` and stdout / stderr piped; their lines are logged at
+      `/dev/null` and stdout / stderr piped; on Linux its `oom_score_adj`
+      is raised to 500 (never lowered; `runShellCommand`'s `oomScoreAdj`,
+      `null` to leave it), so that under memory pressure the kernel kills a
+      command rather than the worker and the leases of all its runs.
+      Output lines are logged at
       `info` with `step` and `stream` fields (lines longer than 8192
       characters are split; the console logger's text format writes control
       characters other than tab as `\xNN`, so output cannot forge log lines
@@ -1146,6 +1150,36 @@ handlers.
       group can be killed before the child has called `setsid()`: 9 to 47 of 100
       detached processes were lost under CPU load). Better, such processes
       are started by the service manager.
+    * Orphan guard: a worker killed by SIGKILL or the OOM killer runs no
+      `exit` handler, and its commands, in sessions of their own, would keep
+      running next to the new attempt of their step once another worker
+      takes the run over. So the command is spawned as `/bin/sh -c GUARD
+      chibitempo-guard <kill grace s> <oom_score_adj> <file> <args...>` with
+      an extra pipe (a socket pair) as fd 3, whose other end only the worker
+      holds. The script raises its `oom_score_adj`, forks the guard from a
+      subshell that exits at once (so the guard is no child of the command,
+      which may wait for all its children), closes fd 3 and `exec`s the
+      command: pid, process group, exit status and signal handling are the
+      command's own (argument vectors keep their `argv[0]`; a program that
+      cannot be executed is reported as `spawn` would, `ENOENT` /
+      `EACCES`). The guard stays in the command's process group, moves to
+      `/`, redirects its standard streams to `/dev/null`, ignores SIGHUP,
+      SIGINT and SIGTERM, and blocks reading fd 3. When the command has
+      exited, the worker writes `ok` and closes its end; the guard exits
+      (and is killed with the group anyway). When the worker dies first, the
+      kernel closes its end: the guard reads end-of-file and sends SIGTERM to
+      its process group, then SIGKILL after `killGracePeriod`, itself
+      included (with lease-based take-over after 2/3 to 1 lease, a command
+      that exits on SIGTERM never overlaps the new attempt; one that ignores
+      it may, for `killGracePeriod` longer than the lease). Processes that
+      left the group, and the guard itself being killed, are not covered
+      (the systemd unit's cgroup is). Without `/bin/sh`, for programs whose
+      name starts with `-` (bash's `exec` would parse it as an option), and
+      when the worker is PID 1 of its PID namespace (the kernel kills the
+      namespace with it, and it would not reap the guards), commands run
+      unguarded, as before. `PR_SET_PDEATHSIG` would need a native addon or
+      `setpriv` and covers only the direct child, not the processes a shell
+      starts; a subreaper does not help when the worker itself dies.
     * The step `timeout` is enforced inside the step function, not by
       `ctx.step`: SIGTERM to the process group, SIGKILL after
       `killGracePeriod` (default 10 s), and the attempt fails
@@ -1159,7 +1193,8 @@ handlers.
       reuses the run's slot or releases the run, so a stopped command and a
       new attempt of its step never run at once. When the process exits,
       the process groups of commands still running are killed (`SIGKILL`,
-      from an `exit` handler; `killShellCommands()` does the same).
+      from an `exit` handler; `killShellCommands()` does the same); when it
+      dies without running it, the orphan guard stops them.
     * Environment: the worker's own without `CHIBITEMPO_AUTH_TOKEN`
       (`CHIBITEMPO_URL` and `CHIBITEMPO_AUTH_TOKEN_FILE` stay, so a step can
       start other jobs; `chibitempo-shell` sets them from its `--url` /

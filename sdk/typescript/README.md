@@ -483,6 +483,8 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 ### コマンドの実行のされ方
 
 - コマンドは独立したプロセスグループ(新しいセッション)で起動され、stdin は `/dev/null` です。
+  Linux では `oom_score_adj` を 500 に上げて起動するので、メモリが足りなくなるとカーネルはワーカーではなくコマンドを止めます
+  (ワーカーが止められると、同じワーカーの他の run もリースを失うため)。
 - stdout / stderr は 1 行ずつワーカーのログに出力されます(`step` と `stream` フィールド付き)。
 - ステップの結果として `{ exitCode, durationMs, stdoutTail, stderrTail }` が記録されます(各出力の末尾 4 KiB、UTF-8 の文字境界で切り詰め)。
   ダッシュボードや `client.runs.steps(runId)` で確認できます。
@@ -505,6 +507,14 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 - run のキャンセル、リースの喪失、ワーカーの停止ではプロセスグループ全体に SIGTERM を送り、`killGracePeriod` 後に SIGKILL します。
   この中断は失敗した試行としては数えられず、run は別のワーカー(再起動後のワーカー)で中断したステップから再開します。
   run が返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に実行されることはありません。
+- ワーカー自身が `kill -9` や OOM killer で突然死んだ場合も、コマンドは残りません。コマンドのプロセスグループには小さな見張り
+  (`ps` では `/bin/sh -c ... chibitempo-guard`)がいて、ワーカーとの間のパイプが閉じたことに気づくと、グループ全体に SIGTERM を、
+  `killGracePeriod` 後に SIGKILL を送ります(コマンドは見張りのシェルを置き換えて `exec` されるので、PID・終了コード・シグナルの扱いは
+  見張りが無い場合と同じです)。run はリースが切れた後(既定で 20〜30 秒後)に別のワーカーで再実行されるので、SIGTERM で終わる
+  コマンドは再実行と重なりません。SIGTERM を無視するコマンドが再実行と重ならないようにするには、`killGracePeriod` を `--lease` より
+  短くしてください。グループから出たプロセス(上の `setsid`)や、`ssh` の先・`docker run` のコンテナのようにワーカーの外で動く処理は
+  止まりません。`/bin/sh` が無い環境と、ワーカーがコンテナの PID 1 の場合(そのときはコンテナの終了でコマンドも止まります)は
+  見張りを使いません。
 - ワーカーの停止中(`--shutdown-grace` の間)は新しいステップを開始しません。実行中のコマンドは最後まで実行され、
   次のステップの手前で run が返却されます。
 
@@ -566,8 +576,8 @@ chibitempo-shell validate --config <file>          定義ファイルを検証�
   コマンドの中では必ず `"$KEEP"` のように引用符で囲んでください。`$((KEEP + 1))` のような算術展開には使わないでください
   (`/bin/sh` が bash の環境では値が式として評価され、`KEEP='a[$(コマンド)]'` でコマンドが実行されます)。`eval` や引用符なしの展開も同様です。
 - サーバーは `--auth-token` 付きで起動し、ワーカーにはトークンを `--token-file` / `CHIBITEMPO_AUTH_TOKEN_FILE`(systemd の `LoadCredential`)で渡してください。
-- ワーカーを `kill -9` した場合、実行中のコマンドは孤児プロセスとして残ります。systemd で動かせばユニットの停止・再起動時に
-  cgroup ごと止まります(同梱のユニットは `KillMode=mixed`)。
+- ワーカーを `kill -9` した場合、実行中のコマンドは見張りによって止められます(上記「コマンドの実行のされ方」)。グループの外に出たプロセスも
+  含めて確実に止めるには systemd で動かしてください。ユニットの停止・再起動時に cgroup ごと止まります(同梱のユニットは `KillMode=mixed`)。
 
 ### TypeScript から使う(`chibitempo/shell`)
 
@@ -591,7 +601,9 @@ await new Worker({ client: new Client(), workflows: [backup] }).run();
 `steps` を省略すると、run ごとに入力でステップを渡すワークフローになります(`client.start(wf, { steps: [...] })`)。
 この場合は run を開始できる人がワーカー上で任意のコマンドを実行できるので、信頼できるクライアントだけで使ってください。
 自前のワークフローの中でコマンドを実行したい場合は `runShellCommand({ run, cwd, env, timeoutMs, signal, onOutput })` を
-`ctx.step` の中で呼べます(プロセスグループの停止、出力の末尾の記録、`ShellCommandFailed` は同じです)。
+`ctx.step` の中で呼べます(プロセスグループの停止、見張り、`oom_score_adj`(`oomScoreAdj` で変更、`null` で継承のまま)、出力の末尾の記録、
+`ShellCommandFailed` は同じです)。ステップから子プロセスを起動するときは、`child_process` を直接使うよりこちらを使ってください。
+`spawn` の `signal` による中止は直接の子に SIGTERM を送るだけで、ワーカーが SIGKILL されると子は再実行と並んで動き続けます。
 `env` を省略した場合も、ワーカーの `CHIBITEMPO_AUTH_TOKEN` はコマンドに渡されません(必要なら `env` で明示的に渡してください)。
 
 ## Client API

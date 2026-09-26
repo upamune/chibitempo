@@ -184,7 +184,8 @@ export interface ShellWorkflowOptions {
  * signal and output tails in its `data`), which is retried by the retry
  * policy. Cancelling the run, losing its lease or stopping the worker sends
  * SIGTERM to the command's process group, then SIGKILL after
- * `killGracePeriod`.
+ * `killGracePeriod`; so does a guard in the group if the worker process
+ * dies (see {@link runShellCommand}).
  *
  * Commands get the worker's environment (without `CHIBITEMPO_AUTH_TOKEN`),
  * then `env` of the definition, of the step and of the run input (later

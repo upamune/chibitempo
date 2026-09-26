@@ -58,6 +58,10 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
   キャンセル・タイムアウト・ワーカーの停止ではグループ全体に SIGTERM(猶予後に SIGKILL)が送られます。停止による中断は失敗として数えられず、
   run は中断したステップから再開します。run がサーバーに返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に動くことはありません。
   ワーカーの停止中は新しいステップを始めず、次のステップの手前で run を返却します。
+- ワーカーが `kill -9` や OOM killer で突然死んだときも、コマンドのプロセスグループにいる小さな見張り(`chibitempo-guard`)が
+  ワーカーとのパイプが閉じたことに気づき、グループに SIGTERM(`killGracePeriod` 後に SIGKILL)を送ります。run はリースが切れてから
+  別のワーカーで再実行されるので、SIGTERM で終わるコマンドは再実行と並走しません(SIGTERM を無視するコマンドのために、`killGracePeriod` は
+  `--lease` より短くしてください)。コマンドは Linux では `oom_score_adj` 500 で動くので、メモリ不足のときはワーカーより先に止められます。
 - コマンドが終わると、グループに残ったプロセスも止められます。ステップより長く動かし続けるプロセスは、
   `setsid -f -w sh -c 'cmd </dev/null >/dev/null 2>&1 &' </dev/null >/dev/null 2>&1` のように切り離してください
   (`-w` が無いと、切り離す前にグループごと止められることがあります。詳しくは [コマンドの実行のされ方](../sdk/typescript/README.md#コマンドの実行のされ方))。
@@ -106,7 +110,8 @@ BindReadOnlyPaths=/srv/app/data
 - ユニットはサーバーと同じトークンファイル `/etc/chibitempo/auth-token` を読み込みます(無いと起動しません)。
   サーバーのユニットとトークンの作り方は [運用ガイドの systemd](operations.md#systemd) を参照してください。
 - `jobs.json` を変更したら `sudo systemctl restart chibitempo-shell` で読み込み直します。実行中のステップはサーバーに返却され、新しいプロセスが続きから再開します。
-- `chibitempo-shell` のワーカーを `SIGKILL` で止めると、実行中のコマンドは孤児プロセスとして残ります(systemd で動かせばユニットの停止時に cgroup ごと止まります)。
+- `chibitempo-shell` のワーカーを `SIGKILL` で止めると、実行中のコマンドは見張りによって `killGracePeriod` 以内に止められます。
+  ステップから `setsid` で切り離したプロセスのようにグループの外に出たものも含めて止まるのは、systemd で動かしたときです(ユニットの停止時に cgroup ごと止まります)。
 
 ## リファレンス
 
