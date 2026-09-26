@@ -725,6 +725,8 @@ describe('requests the server did not process (503 / 507)', () => {
     const err = await h.client.start('wf').catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect(err).toMatchObject({ status: 507, code: 'insufficient_storage', retryAfterMs: 1_000 });
+    // A code of the generated ErrorCode union (typechecked).
+    expect(isApiError(err, 'insufficient_storage')).toBe(true);
     expect(h.server.callsOf('startRun')).toHaveLength(1);
     h.server.faultRetryAfter = undefined;
     h.server.inject('startRun', 507);

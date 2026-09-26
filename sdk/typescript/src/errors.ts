@@ -21,8 +21,8 @@ export class ApiError extends ChibitempoError {
   readonly status: number;
   /**
    * Machine readable error code from the problem document, if the body was
-   * one. Codes newer than this SDK (e.g. `insufficient_storage` for 507)
-   * arrive as they are.
+   * one (`insufficient_storage` for 507). Codes newer than this SDK arrive
+   * as they are.
    */
   readonly code: ErrorCode | undefined;
   /** The RFC 9457 problem document returned by the server, if any. */
