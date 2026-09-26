@@ -385,7 +385,7 @@ export class RunHandle<Out = unknown> {
    * 1000 runs each), so awaiting thousands of runs needs only a handful of
    * connections.
    *
-   * @throws {RunFailedError} if the run failed (including `RunTimedOut`).
+   * @throws {RunFailedError} if the run failed (including `RunTimedOut` and `LeaseExpiredRepeatedly`).
    * @throws {RunCancelledError} if the run was cancelled.
    * @throws {WaitTimeoutError} if `timeout` elapsed first.
    */

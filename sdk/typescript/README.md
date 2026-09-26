@@ -764,7 +764,7 @@ const { data, error } = await api.getStats(); // HTTP エラーでも throw せ�
 | `StepFailedError` | ステップが最終的に失敗した(ワークフロー内で投げられる) | `stepKey`, `attempts`, `info` (最後のエラー) |
 | `StepOutputTooLargeError` | ステップの戻り値がサーバーに大きすぎるとして拒否された(413)。リトライせずにステップを失敗させ、ワークフローには `info.name` がこの名前の `StepFailedError` として届く | `stepKey`, `data.detail` |
 | `ChildRunFailedError` | 子 run が失敗 / キャンセルされた(`StepFailedError` のサブクラス) | `childRunId`, `childError`, `cancelled` |
-| `RunFailedError` | `handle.result()`: run が失敗した(`RunTimedOut` を含む) | `runId`, `info` |
+| `RunFailedError` | `handle.result()`: run が失敗した(サーバーが失敗させた `RunTimedOut` と、ワーカーが続けて落ちた `LeaseExpiredRepeatedly` を含む) | `runId`, `info` |
 | `RunCancelledError` | `handle.result()`: run がキャンセルされた | `runId`, `info` |
 | `WaitTimeoutError` | `handle.result({ timeout })` が時間切れ | `runId`, `timeoutMs` |
 | `NonRetryableError` | ステップ内で投げるとリトライせず即失敗 | `data` |

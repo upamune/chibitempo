@@ -18,13 +18,6 @@ import { createConsoleLogger, type LogFields, type Logger, withFields } from './
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
 import { type AnyWorkflow, validateName } from './workflow.js';
 
-/**
- * A workflow of a poll request. `default_timeout_ms` (the definition's
- * timeout, for runs started without one) is newer than some servers, which
- * reject it (see `Worker.sendPoll`).
- */
-type PollWorkflowWithTimeout = PollWorkflow & { default_timeout_ms?: number | null };
-
 /** Options of {@link Worker}. */
 export interface WorkerOptions {
   /** Client used to talk to the server. */
@@ -571,11 +564,12 @@ export class Worker {
     if (free <= 0) {
       return undefined;
     }
-    const workflows: PollWorkflowWithTimeout[] = [];
+    const workflows: PollWorkflow[] = [];
     for (const workflow of this.workflows.values()) {
       // The definition's timeout, for runs started without one (e.g. from
       // the CLI or the dashboard): the server sets their deadline when it
-      // leases them.
+      // leases them. Servers older than the field reject it (see
+      // `sendPoll`).
       const timeout =
         this.sendDefaultTimeouts && workflow.timeout !== undefined
           ? { default_timeout_ms: Math.max(1, toMillis(workflow.timeout)) }

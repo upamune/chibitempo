@@ -410,23 +410,16 @@ async function runWorkers(config: ShellJobsConfig, values: Values, io: CliIo): P
   } catch (err) {
     throw new UsageError(err instanceof Error ? err.message : String(err));
   }
-  // The workers handle SIGINT / SIGTERM (graceful, then without grace).
-  // Here: SIGHUP (the terminal went away) shuts down gracefully too, a third
-  // signal kills the commands still running, and so does any signal once
-  // the workers have stopped. Without a handler, a signal would end the
-  // process at once, leaving its commands (in sessions of their own)
-  // running with nobody to record their results.
+  // The workers handle SIGINT / SIGTERM / SIGHUP (graceful, then without
+  // grace). Here: a third signal kills the commands still running, and so
+  // does any signal once the workers have stopped. Without a handler, a
+  // signal would end the process at once, leaving its commands (in sessions
+  // of their own) running with nobody to record their results.
   let signals = 0;
   let workersStopped = false;
   const onSignal = (signal: NodeJS.Signals): void => {
     signals++;
     if (!workersStopped && signals < 3) {
-      if (signal === 'SIGHUP') {
-        log.info('received SIGHUP, shutting down gracefully');
-        for (const worker of workers) {
-          void worker.shutdown();
-        }
-      }
       return;
     }
     const killed = killShellCommands();

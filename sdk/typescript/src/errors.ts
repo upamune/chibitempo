@@ -102,7 +102,7 @@ export class ChildRunFailedError extends StepFailedError {
   }
 }
 
-/** Thrown by `RunHandle.result()` when the run failed (including `RunTimedOut`). */
+/** Thrown by `RunHandle.result()` when the run failed (including the server-set `RunTimedOut` and `LeaseExpiredRepeatedly`). */
 export class RunFailedError extends ChibitempoError {
   /** Id of the failed run. */
   readonly runId: string;
