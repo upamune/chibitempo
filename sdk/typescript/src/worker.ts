@@ -74,7 +74,11 @@ export interface WorkerOptions {
   workerId?: string;
   /** Logger for worker messages and `ctx.log`. Default: console. */
   logger?: Logger;
-  /** Shut down gracefully on SIGINT / SIGTERM (a second signal skips the grace period). Default `true`. */
+  /**
+   * Shut down gracefully on SIGINT / SIGTERM / SIGHUP (closing the terminal
+   * or tmux session sends SIGHUP; a second signal skips the grace period).
+   * Default `true`.
+   */
   handleSignals?: boolean;
   /**
    * Extend the leases from a separate thread (`node:worker_threads`) with a
@@ -115,6 +119,8 @@ const DEFAULT_MAX_EVENT_LOOP_BLOCK_MS = 300_000;
 const EVENT_LOOP_WARNING_INTERVAL_MS = 60_000;
 /** Timeout of the heartbeat that confirms the leases of tasks that arrived late. */
 const CONFIRM_TIMEOUT_MS = 5_000;
+/** Signals that shut the worker down gracefully (with `handleSignals`). */
+const SHUTDOWN_SIGNALS: ReadonlyArray<NodeJS.Signals> = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 /** The server hands out at most this many tasks per poll. */
 const MAX_TASKS_PER_POLL = 100;
 /** Extra time granted to a poll request on top of its long-poll duration. */
@@ -148,7 +154,7 @@ interface InflightPoll {
  *
  * @example
  * const worker = new Worker({ client, workflows: [sendReport] });
- * await worker.run(); // until SIGINT / SIGTERM or worker.shutdown()
+ * await worker.run(); // until SIGINT / SIGTERM / SIGHUP or worker.shutdown()
  */
 export class Worker {
   /** Identifier reported to the server. */
@@ -262,7 +268,7 @@ export class Worker {
   /**
    * Starts the worker: upserts the workflows' schedules (and, with
    * `pruneSchedules`, deletes undeclared ones), then polls and executes runs
-   * until {@link shutdown} is called (or SIGINT / SIGTERM is received).
+   * until {@link shutdown} is called (or SIGINT / SIGTERM / SIGHUP is received).
    * Resolves once the worker has fully stopped. While the server's disk is
    * nearly full (it answers `507`), the schedules are registered in the
    * background and the worker polls meanwhile.
@@ -1036,11 +1042,13 @@ export class Worker {
         this.forceController.abort();
       }
     };
-    process.on('SIGINT', handler);
-    process.on('SIGTERM', handler);
+    for (const signal of SHUTDOWN_SIGNALS) {
+      process.on(signal, handler);
+    }
     this.removeSignalHandlers = () => {
-      process.off('SIGINT', handler);
-      process.off('SIGTERM', handler);
+      for (const signal of SHUTDOWN_SIGNALS) {
+        process.off(signal, handler);
+      }
     };
   }
 }

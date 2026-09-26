@@ -1073,7 +1073,8 @@ handlers.
     loop every `leaseMs / 3` for all active leases (`leaseMs`, default 30 s,
     is always sent as `lease_ms`, so the server's `--lease-timeout` default
     does not apply to SDK workers); graceful shutdown on
-    SIGINT/SIGTERM (stop polling and starting new steps (§3), wait up to
+    SIGINT/SIGTERM/SIGHUP (closing the terminal or tmux session sends
+    SIGHUP; stop polling and starting new steps (§3), wait up to
     `shutdownGraceMs` for runs, then abort their `AbortSignal`s and
     `releaseRun` whatever is left once its step functions have returned
     (bounded by `stepStopTimeoutMs`, §3; the leases are heartbeated

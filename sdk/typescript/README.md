@@ -8,7 +8,7 @@
 - ランタイム依存ゼロ(`fetch` と Node.js 標準ライブラリのみ)。ESM + 型定義付き。Node.js 22 以上
 - `defineWorkflow` から入力・出力の型が推論され、`client.start()` / `ctx.invoke()` まで型が通る
 - ステップの自動リトライ(指数バックオフ + ジッター、durable)、durable sleep、シグナル、子ワークフロー、cron スケジュール
-- ワーカーの同時実行数制限(全体 / ワークフロー単位)、専用スレッドからのリース heartbeat、SIGINT / SIGTERM での graceful shutdown
+- ワーカーの同時実行数制限(全体 / ワークフロー単位)、専用スレッドからのリース heartbeat、SIGINT / SIGTERM / SIGHUP での graceful shutdown
 - 低レベル HTTP クライアントは OpenAPI から自動生成(`src/gen/`)
 - **シェルジョブ**: `chibitempo-shell` コマンドで、シェルスクリプトのジョブを JSON の定義だけで durable に(TypeScript 不要)
 
@@ -82,7 +82,7 @@ import { Client, Worker } from 'chibitempo';
 import { sendReport } from './workflows.js';
 
 const worker = new Worker({ client: new Client(), workflows: [sendReport], concurrency: 4 });
-await worker.run(); // SIGINT / SIGTERM で graceful shutdown して resolve する
+await worker.run(); // SIGINT / SIGTERM / SIGHUP で graceful shutdown して resolve する
 ```
 
 ```ts
@@ -367,7 +367,7 @@ const worker = new Worker({
   stepStopTimeoutMs: 15_000, // 中断したステップ関数が戻るのを待つ上限(下記)
   workerId: 'host-a:1',      // 既定は <hostname>:<pid>:<random>。Worker ごとに一意にすること(下記)
   logger,                    // 既定はコンソール
-  handleSignals: true,       // SIGINT / SIGTERM を処理する
+  handleSignals: true,       // SIGINT / SIGTERM / SIGHUP を処理する
   pruneSchedules: false,     // true: 宣言されていないスケジュールを起動時に削除する
   heartbeatThread: true,     // heartbeat を専用スレッドから送る(false: 従来どおり event loop から)
   maxEventLoopBlockMs: 300_000, // event loop がこれより長く止まったら、専用スレッドもリースの延長をやめる
@@ -408,7 +408,7 @@ await worker.run();
   同じように確認し、サーバーがまだこのワーカーにリースしていれば実行し、そうでなければ警告を出して捨てます。
 - サーバーのディスクの空きが少なく、スケジュールの登録が `507 insufficient_storage` で拒否された場合は、警告を出して
   ポーリング(run の実行)を先に始め、スケジュールはバックグラウンドで登録し直します。
-- **graceful shutdown**: `SIGINT` / `SIGTERM`(または `worker.shutdown()`)でポーリングを止め、
+- **graceful shutdown**: `SIGINT` / `SIGTERM` / `SIGHUP`(端末や tmux のセッションを閉じると送られる。または `worker.shutdown()`)でポーリングを止め、
   実行中の run を最大 `shutdownGraceMs` 待ちます。この間、run は**新しいステップを開始しません**。実行中のステップは
   最後まで実行されて記録され、次のステップの手前で run はサーバーに返却されます(次のワーカーがそのステップから始めます)。
   猶予が過ぎても残った run は `AbortSignal`(理由 `WorkerShutdownError`)で中断され、サーバーに返却(release)されるので、

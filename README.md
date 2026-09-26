@@ -96,7 +96,7 @@ async function sendMail(report: { rows: string[] }, options: { idempotencyKey: s
 ```
 
 ```ts
-// worker.ts(常駐プロセス。SIGINT / SIGTERM で graceful shutdown)
+// worker.ts(常駐プロセス。SIGINT / SIGTERM / SIGHUP で graceful shutdown)
 import { Client, Worker } from 'chibitempo';
 import { sendReport } from './workflows.ts';
 

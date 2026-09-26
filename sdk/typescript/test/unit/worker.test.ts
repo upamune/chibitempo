@@ -208,6 +208,24 @@ describe('graceful shutdown', () => {
     expect(process.listenerCount('SIGTERM')).toBe(before);
   });
 
+  it('shuts down gracefully on SIGHUP (a closed terminal) too', async () => {
+    const wf = defineWorkflow({ name: 'hup', run: (ctx) => ctx.step('w', () => delay(300).then(() => 'ok')) });
+    const before = process.listenerCount('SIGHUP');
+    const worker = new Worker({ client: h.client, workflows: [wf], logger: captureLogger(h.logs), pollWaitMs: 100 });
+    const running = worker.run();
+    expect(process.listenerCount('SIGHUP')).toBe(before + 1);
+    const handle = await h.client.start(wf);
+    await h.server.until(() => worker.activeRuns === 1);
+    process.emit('SIGHUP', 'SIGHUP');
+    await running;
+    // Gracefully: the run in progress finished first.
+    expect(h.server.run(handle.id).status).toBe('completed');
+    expect(process.listenerCount('SIGHUP')).toBe(before);
+    expect(h.logs).toContainEqual(
+      expect.objectContaining({ level: 'info', message: expect.stringMatching(/^received SIGHUP, shutting down/) }),
+    );
+  });
+
   it('supports grace periods longer than the maximum timer delay', async () => {
     const wf = defineWorkflow({
       name: 'long-grace',

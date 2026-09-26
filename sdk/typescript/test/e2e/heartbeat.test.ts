@@ -1,4 +1,6 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type AnyWorkflow,
   type Client,
@@ -7,7 +9,7 @@ import {
   Worker,
   type WorkerOptions,
 } from '../../src/index.js';
-import { serverAvailable, TestServer, waitFor } from './harness.js';
+import { readLines, serverAvailable, TestServer, tempDir, WorkerProcess, waitFor } from './harness.js';
 
 /** Blocks the event loop for `ms`, like a synchronous computation in a step. */
 function busy(ms: number): void {
@@ -31,6 +33,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 describe.skipIf(!serverAvailable)('heartbeats (real server)', () => {
   let server: TestServer;
   let client: Client;
+  let side: string;
   const workers: Worker[] = [];
 
   function startWorker(workflows: AnyWorkflow[], options: Partial<WorkerOptions> = {}): Worker {
@@ -53,8 +56,13 @@ describe.skipIf(!serverAvailable)('heartbeats (real server)', () => {
     client = server.client();
   });
 
+  beforeEach(() => {
+    side = tempDir();
+  });
+
   afterEach(async () => {
     await Promise.all(workers.splice(0).map((w) => w.shutdown()));
+    rmSync(side, { recursive: true, force: true });
   });
 
   afterAll(async () => {
@@ -136,5 +144,15 @@ describe.skipIf(!serverAvailable)('heartbeats (real server)', () => {
     expect(events.items.filter((e) => e.type === 'run.lease_expired').length).toBeGreaterThan(0);
     expect(executions[0]).toBe(1);
     expect(executions.length).toBeGreaterThan(1);
+  });
+
+  it('shuts a worker process (built SDK) down gracefully on SIGHUP, stopping its heartbeat thread', async () => {
+    const channel = join(side, 'sighup.log');
+    const handle = await client.start<number>('e2e-crashy', { base: 1 });
+    const worker = new WorkerProcess(server.url, { SIDE_CHANNEL: channel, HANG_STEP: '0' });
+    await expect(handle.result({ timeout: '30s' })).resolves.toBe(4);
+    // Exits by itself (code 0): nothing, such as the heartbeat thread, keeps the process alive.
+    expect(await worker.kill('SIGHUP')).toBe(0);
+    expect(readLines(channel)).toEqual(['one', 'two-start', 'two-done', 'three']);
   });
 });
