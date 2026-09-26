@@ -147,15 +147,20 @@ GitHub のリリースで配布する静的バイナリ([deploy/github-workflows
 ```sh
 claude mcp add chibitempo -- chibitempo mcp                     # Claude Code
 claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 \
-  -e CHIBITEMPO_AUTH_TOKEN_FILE=/etc/chibitempo/token -- chibitempo mcp --read-only
+  -e CHIBITEMPO_AUTH_TOKEN_FILE="$HOME/.config/chibitempo/token" -- chibitempo mcp --read-only
 ```
+
+`chibitempo` が PATH に無ければ、`--` の後にバイナリの絶対パスを書きます。
+トークンファイルは Claude Code を動かすユーザーが読める必要があります。systemd で動かしているサーバーのトークン(`/etc/chibitempo/auth-token`)は
+root しか読めないので、自分用にコピーしてください([運用ガイドの systemd](operations.md#systemd))。
 
 他の MCP クライアントでは、stdio のサーバーとして `{"command": "chibitempo", "args": ["mcp"], "env": {"CHIBITEMPO_URL": "http://127.0.0.1:7777"}}` を登録してください。
 
 - ツール呼び出しはそれぞれ別スレッドで動き、同時に 16 個までです。超えた分は順番待ちのキューに入り(最大 256 個。
   それも超えるとリトライ可能なエラー `busy`)、その間も `ping` やキャンセルにはすぐ応答します。
   `--command-timeout` / `CHIBITEMPO_COMMAND_TIMEOUT` はサーバーの寿命ではなく、呼び出しごとの制限時間として働きます。
-- `notifications/cancelled` を受けると、キューで待っている呼び出しは実行されず、実行中の呼び出しはすぐに枠を空けます。
+- `notifications/cancelled` を受けると、キューで待っている呼び出しは実行されず、実行中の呼び出しはすぐに枠を空けます
+  (送信済みの HTTP リクエストは中断できないため、その応答かタイムアウトまでバックグラウンドで続き、結果は捨てられます)。応答は送りません。
 - 結果はコンテキストを節約するため、一覧・サマリー・`wait_runs`・`start_run` では run の入力と `error` 内のスタックトレースを省きます(`get_run` には含まれます)。
   ワーカーのいない pending の run には `hint` が付きます。`start_run` の待機が失敗しても結果には `run.id`・`created`・`wait_error` が入るので、
   同じ run を二重に起動せずに済みます。

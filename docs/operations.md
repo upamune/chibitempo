@@ -74,6 +74,15 @@ curl -H "Authorization: Bearer $(sudo cat /etc/chibitempo/auth-token)" http://12
 `chibitempo-shell` のジョブのコマンドも実行できてしまうためです。単一ユーザーのマシンでトークン無しで動かす場合は、ユニットの `LoadCredential=` と
 `Environment=CHIBITEMPO_AUTH_TOKEN_FILE=` の 2 行を削除してください。ワーカー用ユニット(`chibitempo-worker@.service`, `chibitempo-shell.service`)も同じファイルを読み込みます。
 
+トークンファイルは root しか読めないので、同じマシンの CLI や MCP サーバー(Claude Code など)から使うときは自分用にコピーし、
+`--token-file` / `CHIBITEMPO_AUTH_TOKEN_FILE` で指定します([接続先とトークン](cli.md#接続先とトークン))。
+
+```sh
+mkdir -p ~/.config/chibitempo
+sudo install -o "$USER" -m 0600 /etc/chibitempo/auth-token ~/.config/chibitempo/token
+CHIBITEMPO_AUTH_TOKEN_FILE=~/.config/chibitempo/token chibitempo server status
+```
+
 TypeScript のワーカーを systemd で動かすためのテンプレートは
 [deploy/systemd/chibitempo-worker@.service](../deploy/systemd/chibitempo-worker@.service) です。
 
