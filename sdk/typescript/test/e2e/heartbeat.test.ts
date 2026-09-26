@@ -226,6 +226,31 @@ describe.skipIf(!serverAvailable)('heartbeats (real server)', () => {
     }
   });
 
+  it('exits a worker process stopped by SIGTERM whose step ignores its signal, instead of letting the step run on', async () => {
+    const channel = join(side, 'stubborn.log');
+    const worker = new WorkerProcess(server.url, {
+      SIDE_CHANNEL: channel,
+      SHUTDOWN_GRACE_MS: '500',
+      STEP_STOP_TIMEOUT_MS: '500',
+    });
+    const handle = await client.start<number>('e2e-stubborn', { ms: 30_000 });
+    try {
+      await waitFor(() => readLines(channel).includes('stubborn-start'), 20_000, 'the step');
+      const stopping = Date.now();
+      // Before, the process stayed alive, the step running, until it returned.
+      expect(await worker.kill('SIGTERM')).toBe(1);
+      expect(Date.now() - stopping).toBeLessThan(10_000);
+      expect(worker.log).toMatch(
+        /1 step function\(s\) ignored their abort signal for longer than stepStopTimeoutMs and still run in this process, .* exiting the process in 1000 ms \(it received SIGTERM\)/,
+      );
+      expect(readLines(channel)).not.toContain('stubborn-done');
+      // Handed back to the server before the exit.
+      expect((await handle.describe()).status).toBe('pending');
+    } finally {
+      await handle.cancel().catch(() => {});
+    }
+  });
+
   it('shuts a worker process (built SDK) down gracefully on SIGHUP, stopping its heartbeat thread', async () => {
     const channel = join(side, 'sighup.log');
     const handle = await client.start<number>('e2e-crashy', { base: 1 });

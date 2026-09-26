@@ -459,6 +459,15 @@ export class Execution {
   }
 
   /**
+   * The keys of the step functions still running (their result may no
+   * longer be awaited: after the execution was stopped, it finishes once they
+   * have returned or after `stepStopTimeoutMs`).
+   */
+  runningStepFunctions(): string[] {
+    return [...this.stepFunctions.values()];
+  }
+
+  /**
    * Aborts the execution because the worker shuts down and hands the run back
    * to the server (`releaseRun`) so another worker can resume it right away:
    * once its step functions have returned (see {@link abort}), keeping the

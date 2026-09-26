@@ -5,6 +5,8 @@
 //   SIDE_CHANNEL          file that step functions append progress lines to
 //   HANG_STEP             if "1", the step `two` never finishes (so the test can kill -9 the process)
 //   MAX_BLOCK_MS          the Worker's maxEventLoopBlockMs
+//   SHUTDOWN_GRACE_MS     the Worker's shutdownGraceMs
+//   STEP_STOP_TIMEOUT_MS  the Worker's stepStopTimeoutMs
 
 import { appendFileSync } from 'node:fs';
 import { Client, defineWorkflow, Worker } from '../../../dist/index.js';
@@ -75,13 +77,33 @@ const wait = defineWorkflow({
     ),
 });
 
+/** Runs `input.ms`, ignoring its signal. */
+const stubborn = defineWorkflow({
+  name: 'e2e-stubborn',
+  concurrency: 1,
+  run: (ctx, input) =>
+    ctx.step(
+      'ignore',
+      () =>
+        new Promise((resolve) => {
+          note('stubborn-start');
+          setTimeout(() => {
+            note('stubborn-done');
+            resolve(input.ms);
+          }, input.ms);
+        }),
+    ),
+});
+
 const number = (name) => (process.env[name] === undefined ? undefined : Number(process.env[name]));
 const client = new Client();
 const worker = new Worker({
   client,
-  workflows: [crashy, busy, wait],
+  workflows: [crashy, busy, wait, stubborn],
   leaseMs: 1_000,
   pollWaitMs: 1_000,
   maxEventLoopBlockMs: number('MAX_BLOCK_MS'),
+  shutdownGraceMs: number('SHUTDOWN_GRACE_MS'),
+  stepStopTimeoutMs: number('STEP_STOP_TIMEOUT_MS'),
 });
 await worker.run();

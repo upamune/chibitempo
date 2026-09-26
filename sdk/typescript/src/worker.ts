@@ -78,7 +78,10 @@ export interface WorkerOptions {
   /**
    * Shut down gracefully on SIGINT / SIGTERM / SIGHUP (closing the terminal
    * or tmux session sends SIGHUP; a second signal skips the grace period).
-   * Default `true`.
+   * If step functions that ignore their `signal` are still running once the
+   * worker has stopped (after `stepStopTimeoutMs`), it logs an error and
+   * exits the process 1 s after `run()` resolved, since they would keep
+   * running next to the next attempt of their steps. Default `true`.
    */
   handleSignals?: boolean;
   /**
@@ -126,6 +129,12 @@ const EVENT_LOOP_WARNING_INTERVAL_MS = 60_000;
 const BLOCK_REPORT_DELAY_MS = 250;
 /** Timeout of the heartbeat that confirms the leases of tasks that arrived late. */
 const CONFIRM_TIMEOUT_MS = 5_000;
+/**
+ * After a shutdown that a signal asked for, with step functions that ignored
+ * their abort signal still running, the process exits this long after
+ * `run()` resolved.
+ */
+const ABANDONED_STEPS_EXIT_DELAY_MS = 1_000;
 /** Signals that shut the worker down gracefully (with `handleSignals`). */
 const SHUTDOWN_SIGNALS: ReadonlyArray<NodeJS.Signals> = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 /** The server hands out at most this many tasks per poll. */
@@ -213,6 +222,10 @@ export class Worker {
   private pollBackoffUntil = 0;
   private stopped: Promise<void> | undefined;
   private removeSignalHandlers: (() => void) | undefined;
+  /** The signal that asked this worker to shut down (with `handleSignals`). */
+  private stopSignal: NodeJS.Signals | undefined;
+  /** Stopped executions that finished while step functions of theirs were still running. */
+  private readonly abandoned = new Set<Execution>();
   /** Ids of the declared schedules upserted so far. */
   private readonly upsertedSchedules = new Set<string>();
   /** Upserting the schedules, while it goes on in the background (see {@link upsertSchedules}). */
@@ -352,6 +365,7 @@ export class Worker {
       this.removeSignalHandlers?.();
       this.state = 'stopped';
       this.logger.info('worker stopped', { worker_id: this.workerId });
+      this.reportAbandonedSteps();
     }
     if (this.scheduleFailure !== undefined) {
       throw this.scheduleFailure.error;
@@ -855,6 +869,14 @@ export class Worker {
       .then(() => execution.run())
       .then((outcome) => {
         log.debug('execution finished', { outcome });
+        for (const earlier of this.abandoned) {
+          if (earlier.runningStepFunctions().length === 0) {
+            this.abandoned.delete(earlier);
+          }
+        }
+        if (execution.runningStepFunctions().length > 0) {
+          this.abandoned.add(execution);
+        }
         if (this.executions.get(runId) === execution) {
           this.executions.delete(runId);
         }
@@ -1066,6 +1088,36 @@ export class Worker {
     }
   }
 
+  /**
+   * After the worker stopped: step functions that ignored their abort signal
+   * for longer than `stepStopTimeoutMs` keep running in this process,
+   * although their runs were handed back and another worker may be running
+   * the same steps. Logs them as an error, and when a signal asked for the
+   * shutdown (`handleSignals`), exits the process shortly after `run()`
+   * resolved: the signal would have ended it without a handler, and
+   * nothing else stops them (measured: a step ignoring its signal ran next
+   * to the next attempt for 42 s after `run()` resolved).
+   */
+  private reportAbandonedSteps(): void {
+    const steps = [...this.abandoned].flatMap((e) => e.runningStepFunctions().map((step) => `${e.runId}/${step}`));
+    this.abandoned.clear();
+    if (steps.length === 0) {
+      return;
+    }
+    const exiting = this.stopSignal !== undefined;
+    this.logger.error(
+      `${steps.length} step function(s) ignored their abort signal for longer than stepStopTimeoutMs and still run in this process, while their runs are back with the server: another worker may run the same steps at the same time; ${
+        exiting
+          ? `exiting the process in ${ABANDONED_STEPS_EXIT_DELAY_MS} ms (it received ${this.stopSignal})`
+          : 'exit the process now (process.exit()), and make the step functions honour their signal'
+      }`,
+      { steps },
+    );
+    if (exiting) {
+      setTimeout(() => process.exit(process.exitCode ?? 1), ABANDONED_STEPS_EXIT_DELAY_MS).unref();
+    }
+  }
+
   /** Waits for executing runs (up to the grace period), then aborts and releases the rest. */
   private async drain(): Promise<void> {
     if (this.executions.size > 0) {
@@ -1096,6 +1148,11 @@ export class Worker {
         runs: remaining.map((e) => e.runId),
       });
       await Promise.all(remaining.map((e) => e.shutdown()));
+      for (const execution of remaining) {
+        if (execution.runningStepFunctions().length > 0) {
+          this.abandoned.add(execution);
+        }
+      }
       this.executions.clear();
     }
   }
@@ -1129,6 +1186,7 @@ export class Worker {
     const handler = (signal: NodeJS.Signals): void => {
       if (!this.stopController.signal.aborted) {
         this.logger.info(`received ${signal}, shutting down gracefully (send again to stop immediately)`);
+        this.stopSignal = signal;
         this.stopController.abort();
       } else {
         this.logger.warn(`received ${signal} again, releasing runs now`);

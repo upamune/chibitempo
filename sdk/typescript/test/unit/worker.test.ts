@@ -377,6 +377,47 @@ describe('graceful shutdown', () => {
         fields: expect.objectContaining({ steps: ['w'], waited_ms: 200 }),
       }),
     );
+    // Once stopped, the worker says that the step still runs in this process
+    // (without handleSignals, it does not exit the process itself).
+    expect(h.logs.filter((l) => l.level === 'error')).toEqual([
+      {
+        level: 'error',
+        message: expect.stringMatching(
+          /^1 step function\(s\) ignored their abort signal for longer than stepStopTimeoutMs and still run in this process, .* exit the process now/,
+        ),
+        fields: { steps: [`${handle.id}/w`] },
+      },
+    ]);
+  });
+
+  it('reports the functions of timed-out steps that still run when the worker stops, and only those', async () => {
+    for (const returns of [true, false]) {
+      let finish: () => void = () => {};
+      // The step times out and the run fails, while its function keeps running.
+      const wf = defineWorkflow({
+        name: `timed-out-step-${returns}`,
+        run: (ctx) =>
+          ctx.step(
+            'w',
+            { timeout: '100ms', retry: { maxAttempts: 1 } },
+            () => new Promise<void>((resolve) => (finish = resolve)),
+          ),
+      });
+      const worker = h.startWorker([wf]);
+      const handle = await h.client.start(wf);
+      await expect(handle.result()).rejects.toThrow();
+      await h.server.until(() => worker.activeRuns === 0);
+      if (returns) {
+        finish();
+        await delay(50);
+      }
+      const errors = h.logs.length;
+      await worker.shutdown();
+      expect(h.logs.slice(errors).filter((l) => l.level === 'error')).toEqual(
+        returns ? [] : [expect.objectContaining({ fields: { steps: [`${handle.id}/w`] } })],
+      );
+      finish();
+    }
   });
 
   it("keeps a stopped run's concurrency slot until its step has returned", async () => {

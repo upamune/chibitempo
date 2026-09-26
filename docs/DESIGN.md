@@ -317,7 +317,10 @@ meanwhile: so that the same step is not started again, by this or another
 worker, while the attempt it replaces is still running. (A step function
 that outlives the bound, or a `ctx.step` `timeout` whose function ignores
 its signal, can still overlap a retry; step functions must honour their
-signal.)
+signal. When the worker stops with such step functions still running, it
+logs them as an error, and, if a signal it handles asked for the stop,
+exits the process 1 s after `run()` resolved: they would keep running
+next to the next attempt otherwise, measured 42 s after a SIGTERM.)
 
 Once a worker shuts down, its executions start no new steps: a step that
 would start (a new one, or the due retry of one) is not started and its
@@ -1343,7 +1346,10 @@ operations that can answer it.
     `shutdownGraceMs` for runs, then abort their `AbortSignal`s and
     `releaseRun` whatever is left once its step functions have returned
     (bounded by `stepStopTimeoutMs`, §3; the leases are heartbeated
-    meanwhile); a second signal skips the rest of the grace period; finally,
+    meanwhile; step functions still running past it are logged as an error
+    once the worker stopped, and a signal-initiated stop then exits the
+    process 1 s after `run()` resolved); a second signal skips the rest of
+    the grace period; finally,
     with the polls aborted, `deregisterWorker` with a 2 s timeout, best
     effort, logging released runs at info); upserts declared schedules on
     start (while the server answers `507 insufficient_storage`, its disk
