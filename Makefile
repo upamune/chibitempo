@@ -5,8 +5,10 @@ SDK_DIR := sdk/typescript
 STATIC_TARGET := x86_64-unknown-linux-gnu
 IMAGE ?= chibitempo:dev
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+# The oldest Rust that must compile chibitempo (`make msrv`).
+MSRV := $(shell sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
 
-.PHONY: help build release static docker docker-run test lint fmt openapi sdk sdk-test e2e check run clean
+.PHONY: help build release static docker docker-run test lint msrv fmt openapi sdk sdk-test e2e check run clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-10s %s\n", $$1, $$2}'
@@ -43,6 +45,10 @@ lint: ## rustfmt check, clippy and rustdoc (all features)
 	$(CARGO) clippy --all-targets --all-features -- -D warnings
 	RUSTDOCFLAGS='-D warnings' $(CARGO) doc --no-deps --all-features --document-private-items
 
+msrv: ## Check with the minimum supported Rust (rust-version in Cargo.toml; uses rustup)
+	rustup toolchain install $(MSRV) --profile minimal --no-self-update
+	RUSTUP_TOOLCHAIN=$(MSRV) $(CARGO) check --all-targets --all-features
+
 fmt: ## Format Rust code
 	$(CARGO) fmt --all
 
@@ -59,7 +65,7 @@ sdk-test: ## SDK unit tests
 e2e: build ## SDK end-to-end tests against the debug server binary
 	cd $(SDK_DIR) && CHIBITEMPO_BIN=$(CURDIR)/target/debug/chibitempo npm run test:e2e
 
-check: lint test sdk sdk-test e2e ## Everything CI runs
+check: lint msrv test sdk sdk-test e2e ## Everything CI runs
 
 run: ## Run a development server on 127.0.0.1:7777
 	$(CARGO) run -- serve --db chibitempo.db

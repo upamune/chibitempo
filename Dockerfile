@@ -26,7 +26,8 @@
 #   docker run --rm -v chibitempo:/data chibitempo \
 #     restore --db /data/chibitempo.db /data/backup.db
 
-# Builder: Debian + Rust, pinned by digest so that a re-pushed tag cannot
+# Builder: Debian + Rust (the release in rust-toolchain.toml, which CI and the
+# release workflow build with), pinned by digest so that a re-pushed tag cannot
 # change what gets built (bump tag and digest together; Renovate/Dependabot
 # can do it). Override with --build-arg RUST_IMAGE=... (e.g. a registry mirror).
 ARG RUST_IMAGE=docker.io/library/rust:1.94-slim-trixie@sha256:cf09adf8c3ebaba10779e5c23ff7fe4df4cccdab8a91f199b0c142c53fef3e1a

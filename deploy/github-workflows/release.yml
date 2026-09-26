@@ -18,9 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
-        with:
-          toolchain: stable
+      # The toolchain pinned in rust-toolchain.toml (as in CI).
+      - run: rustup toolchain install --no-self-update
       # Embeds the dependency list so scanners can audit the released binary.
       - run: cargo install --locked cargo-auditable --version 0.7.6
       # With `tls`: the released CLI reaches servers behind an HTTPS reverse
