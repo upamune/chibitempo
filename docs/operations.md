@@ -160,7 +160,7 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](../deploy/docker/com
 
 ### CI でのビルドと公開
 
-[deploy/github-workflows/docker.yml](../deploy/github-workflows/docker.yml) は、イメージをビルドして次の順に処理します。
+Docker イメージのワークフロー `docker.yml`([deploy/github-workflows/](../deploy/github-workflows/README.md))は、イメージをビルドして次の順に処理します。
 
 1. 起動テスト: 読み取り専用・capability 無しで起動して API を叩き、graceful stop の終了コードと、トークン無しでは起動を拒否することを確認
 2. Trivy でスキャン: 結果を GitHub の Code scanning に送り、修正版のある HIGH / CRITICAL があれば失敗させる
