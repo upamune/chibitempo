@@ -1137,11 +1137,15 @@ handlers.
       their own by then are not in it); the output pipes are then read to
       the end (or closed after 2 s if a process outside the group holds
       them, which then dies of SIGPIPE on its next write). A process meant to
-      outlive its step must therefore be detached in the foreground with all
-      standard streams redirected (`setsid -f cmd </dev/null >/dev/null
-      2>&1`: with `setsid cmd &` the shell may exit, and the group be killed,
-      before `setsid` has left it), or better be started by the service
-      manager.
+      outlive its step must therefore be detached with all standard streams
+      redirected, such that the step's command returns only once it has left
+      the group: `setsid -f -w sh -c 'cmd </dev/null >/dev/null 2>&1 &'
+      </dev/null >/dev/null 2>&1` (`-w` waits for the new session's shell,
+      which has started `cmd` in the background by then; plain `setsid -f
+      cmd` returns right after forking and `setsid cmd &` at once, so the
+      group can be killed before the child has called `setsid()`: 9 to 47 of 100
+      detached processes were lost under CPU load). Better, such processes
+      are started by the service manager.
     * The step `timeout` is enforced inside the step function, not by
       `ctx.step`: SIGTERM to the process group, SIGKILL after
       `killGracePeriod` (default 10 s), and the attempt fails

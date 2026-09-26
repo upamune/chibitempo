@@ -257,17 +257,35 @@ describe('runShellCommand', () => {
     await waitUntil(() => !alive(pidFrom(pidFile)), 'the background process to be killed');
   });
 
-  it('leaves a process detached as documented (setsid -f, streams redirected) running', async () => {
-    const marker = join(dir, 'detached');
-    const result = await runShellCommand({
-      run: `command -v setsid >/dev/null || exit 0; setsid -f sh -c 'sleep 0.3; touch "${marker}"' </dev/null >/dev/null 2>&1 || exit 0; echo detached`,
+  it('leaves a process detached as documented (setsid -f -w, streams redirected) running, every time', {
+    timeout: 60_000,
+  }, async () => {
+    const probe = await runShellCommand({
+      run: 'command -v setsid >/dev/null && setsid -f -w true </dev/null >/dev/null 2>&1 && echo ok || true',
     });
-    if (result.stdoutTail !== 'detached\n') {
-      return; // no setsid with -f here
+    if (probe.stdoutTail !== 'ok\n') {
+      return; // no setsid with -f and -w here
     }
-    // The step did not wait for it, and it was not killed with the group.
-    expect(result.durationMs).toBeLessThan(250);
-    await waitUntil(() => existsSync(marker), 'the detached process to finish');
+    // `setsid -f` alone returns before the child has left the group, which
+    // is killed when the command exits: under load, a good part of these
+    // would be lost (9 to 47 of 100 with 8 busy loops on 4 CPUs). Ten at a time
+    // for the load.
+    const markers = Array.from({ length: 100 }, (_, i) => join(dir, `detached-${i}`));
+    for (let batch = 0; batch < markers.length; batch += 10) {
+      const results = await Promise.all(
+        markers.slice(batch, batch + 10).map((marker) =>
+          runShellCommand({
+            run: `setsid -f -w sh -c '(sleep 2; touch "${marker}") </dev/null >/dev/null 2>&1 &' </dev/null >/dev/null 2>&1; echo detached`,
+          }),
+        ),
+      );
+      // The steps did not wait for the detached processes.
+      for (const result of results) {
+        expect(result.stdoutTail).toBe('detached\n');
+        expect(result.durationMs).toBeLessThan(2_000);
+      }
+    }
+    await waitUntil(() => markers.every((marker) => existsSync(marker)), 'the detached processes to finish', 15_000);
   });
 
   it('lets callers wait for commands still running', async () => {

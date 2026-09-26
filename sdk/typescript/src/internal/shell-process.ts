@@ -114,12 +114,16 @@ export interface ShellCommandOptions {
  * left behind in its process group are killed, so a finished command leaves
  * nothing running. A process that has moved to a session of its own by
  * then is not affected, but the output pipes are closed 2 s after the
- * command exited, so it must not hold them: detach it in the foreground
- * with all three standard streams redirected (`setsid -f daemon </dev/null
- * >/dev/null 2>&1`; with `setsid daemon &` the shell can exit, and the group
- * be killed, before `setsid` left it). Stopping it (`signal`, `timeoutMs`) sends SIGTERM to the
- * whole group and SIGKILL after `killGraceMs`; the promise settles only once
- * the command has exited.
+ * command exited, so it must not hold them. Detach it with all three
+ * standard streams redirected, and so that the command returns only once
+ * it has left the group: `setsid -f -w sh -c 'daemon </dev/null >/dev/null
+ * 2>&1 &' </dev/null >/dev/null 2>&1` (`setsid -w` waits for the new
+ * session's shell, which has started the daemon in the background; plain
+ * `setsid -f` returns right after forking, and `setsid daemon &` at once,
+ * so the command can exit, and the group be killed, before the daemon has
+ * left it). Stopping it (`signal`, `timeoutMs`) sends SIGTERM to the whole
+ * group and SIGKILL after `killGraceMs`; the promise settles only once the
+ * command has exited.
  *
  * @throws {ShellCommandFailed} if the command exits with a non-zero code, is
  *   killed by a signal, times out or cannot be started.
