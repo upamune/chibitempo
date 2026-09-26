@@ -598,11 +598,13 @@ async fn poll_claims_in_order_and_honours_limits() {
     other_queue.queue = Some("other".to_owned());
     h.engine.start_run(other_queue).await.expect("start");
 
+    // Fair dispatch: once a1 is picked, `b` has fewer runs (running or
+    // picked) than `a`.
     let tasks = h.poll(&["a", "b"], 10).await;
     let ids: Vec<_> = tasks.iter().map(|t| t.run.summary.id.clone()).collect();
     assert_eq!(
         ids,
-        vec![a1.summary.id.clone(), a2.summary.id, b1.summary.id]
+        vec![a1.summary.id.clone(), b1.summary.id, a2.summary.id]
     );
     let task = &tasks[0];
     assert_eq!(task.run.summary.status, RunStatus::Running);
@@ -628,7 +630,8 @@ async fn poll_claims_in_order_and_honours_limits() {
     req.workflows[0].max_tasks = Some(1);
     let tasks = h.engine.poll(req).await.expect("poll").tasks;
     let ids: Vec<_> = tasks.iter().map(|t| t.run.summary.id.clone()).collect();
-    assert_eq!(ids, vec![a3.summary.id, b2.summary.id]);
+    // `b` goes first: one running run against two of `a`.
+    assert_eq!(ids, vec![b2.summary.id, a3.summary.id]);
 
     // Earlier wake_at wins over creation order.
     let mut later = start_req("d");
@@ -644,6 +647,65 @@ async fn poll_claims_in_order_and_honours_limits() {
     let mut req = poll_req(&["a"], 10, 0);
     req.queue = Some("other".to_owned());
     assert_eq!(h.engine.poll(req).await.expect("poll").tasks.len(), 1);
+}
+
+fn ids_of_tasks(tasks: &[Task]) -> Vec<&str> {
+    tasks.iter().map(|t| t.run.summary.id.as_str()).collect()
+}
+
+/// A backlog of one workflow does not hold up another one on the same
+/// queue: the workflow with the fewest running (and already picked) runs
+/// goes first, oldest first within a workflow; `--dispatch-order fifo`
+/// restores the global `(wake_at, id)` order.
+#[tokio::test]
+async fn fair_dispatch_prefers_the_least_busy_workflow() {
+    for order in [DispatchOrder::Fair, DispatchOrder::Fifo] {
+        let h = manual_with(|c| c.dispatch_order = order).await;
+        let mut backlog = Vec::new();
+        for _ in 0..6 {
+            backlog.push(h.start("bulk").await.summary.id);
+            h.advance(1);
+        }
+        let late = [h.start("urgent").await.summary.id, {
+            h.advance(1);
+            h.start("urgent").await.summary.id
+        }];
+        // Three of the backlog are already running.
+        let running = h.poll(&["bulk"], 3).await;
+        assert_eq!(ids_of_tasks(&running), backlog[..3]);
+
+        let tasks = h.poll(&["bulk", "urgent"], 3).await;
+        let expected = match order {
+            // urgent: 0 running, then 1 picked; bulk: 3 running.
+            DispatchOrder::Fair => [&late[0], &late[1], &backlog[3]],
+            DispatchOrder::Fifo => [&backlog[3], &backlog[4], &backlog[5]],
+        };
+        assert_eq!(ids_of_tasks(&tasks), expected, "{order:?}");
+
+        // A workflow that is ready alone gets every slot, oldest first.
+        let rest = h.poll(&["bulk", "urgent"], 10).await;
+        let expected = match order {
+            DispatchOrder::Fair => [&backlog[4], &backlog[5]],
+            DispatchOrder::Fifo => [&late[0], &late[1]],
+        };
+        assert_eq!(ids_of_tasks(&rest), expected, "{order:?}");
+    }
+
+    // Equal loads: the older run first, and the loads grow as runs are
+    // picked (a, b, a, b, …).
+    let h = manual().await;
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for _ in 0..3 {
+        a.push(h.start("a").await.summary.id);
+        h.advance(1);
+    }
+    for _ in 0..3 {
+        b.push(h.start("b").await.summary.id);
+        h.advance(1);
+    }
+    let tasks = h.poll(&["b", "a"], 5).await;
+    assert_eq!(ids_of_tasks(&tasks), [&a[0], &b[0], &a[1], &b[1], &a[2]]);
 }
 
 #[tokio::test]
@@ -4843,8 +4905,12 @@ async fn list_runs_queries_use_their_indexes() {
 #[tokio::test]
 async fn hot_queries_use_their_indexes() {
     let h = manual().await;
-    let cases: [(&str, &[&str]); 16] = [
+    let cases: [(&str, &[&str]); 17] = [
         (worker::READY_SQL, &["COVERING INDEX runs_ready"]),
+        (
+            worker::RUNNING_COUNT_SQL,
+            &["SEARCH run_counts USING PRIMARY KEY (workflow=? AND status=?)"],
+        ),
         (timers::EXTEND_LEASES_SQL, &["runs_lease"]),
         (
             reads::STEPS_AFTER_SEQ_SQL,

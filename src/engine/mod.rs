@@ -103,6 +103,8 @@ pub struct EngineConfig {
     /// planned (the server or the machine was stopped or frozen), before
     /// expiring any: live workers get a lease period to reconnect.
     pub lease_grace: bool,
+    /// Order in which a poll hands out the ready runs of several workflows.
+    pub dispatch_order: DispatchOrder,
     /// Retries of a failed step are scheduled at least this long after the
     /// failure (`fail_step` raises a smaller `retry_delay_ms`). Zero
     /// disables the floor.
@@ -121,6 +123,19 @@ pub const DEFAULT_MAX_LEASE_EXPIRIES: u32 = 5;
 /// Default of [`EngineConfig::min_retry_delay`] (1 s).
 pub const DEFAULT_MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+/// How a poll orders the ready runs of the workflows it lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum DispatchOrder {
+    /// The workflow with the fewest running runs (counting those this poll
+    /// already picked) goes first; oldest first within a workflow. A
+    /// backlog of one workflow does not hold up the others on the same
+    /// queue (default).
+    #[default]
+    Fair,
+    /// Oldest first (`wake_at`, then id) across all workflows.
+    Fifo,
+}
+
 impl EngineConfig {
     /// Defaults suitable for tests: given db path, everything else default.
     pub fn with_db_path(db_path: impl Into<PathBuf>) -> Self {
@@ -136,6 +151,7 @@ impl EngineConfig {
             task_budget_bytes: DEFAULT_TASK_BUDGET_BYTES,
             max_lease_expiries: DEFAULT_MAX_LEASE_EXPIRIES,
             lease_grace: true,
+            dispatch_order: DispatchOrder::Fair,
             min_retry_delay: DEFAULT_MIN_RETRY_DELAY,
         }
     }
@@ -192,6 +208,7 @@ struct Inner {
     max_lease_expiries: i64,
     /// [`EngineConfig::lease_grace`].
     lease_grace: bool,
+    dispatch_order: DispatchOrder,
     /// [`EngineConfig::min_retry_delay`] in ms.
     min_retry_delay_ms: i64,
     /// Memory for tasks being handed out (claimed, not yet serialized).
@@ -347,7 +364,10 @@ impl Inner {
                 }
                 Some(n) => n.min(max_tasks),
             };
-            workflows.push((wf.name, limit));
+            workflows.push(worker::PolledWorkflow {
+                name: wf.name,
+                limit,
+            });
         }
         let spec = PollSpec {
             worker_id: req.worker_id,
@@ -357,6 +377,7 @@ impl Inner {
             lease_ms,
             max_history_bytes: self.max_history_bytes,
             budget: Arc::clone(&self.task_budget),
+            dispatch_order: self.dispatch_order,
         };
         Ok((spec, Duration::from_millis(wait_ms)))
     }
@@ -374,7 +395,7 @@ impl Inner {
         self.registry.record_poll(
             &spec.worker_id,
             &spec.queue,
-            spec.workflows.iter().map(|(name, _)| name.as_str()),
+            spec.workflows.iter().map(|wf| wf.name.as_str()),
             self.clock.now_ms(),
         );
         let spec = Arc::new(spec);
@@ -711,6 +732,7 @@ impl Engine {
             max_history_bytes: i64::try_from(config.max_history_bytes).unwrap_or(i64::MAX),
             max_lease_expiries: i64::from(config.max_lease_expiries),
             lease_grace: config.lease_grace,
+            dispatch_order: config.dispatch_order,
             min_retry_delay_ms: i64::try_from(config.min_retry_delay.as_millis())
                 .unwrap_or(i64::MAX)
                 .min(validate::MAX_TIMESTAMP_MS),

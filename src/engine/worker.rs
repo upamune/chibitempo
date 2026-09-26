@@ -4,8 +4,11 @@
 use rusqlite::{Connection, OptionalExtension as _, params};
 use uuid::Uuid;
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+use super::DispatchOrder;
 use super::budget::{ByteBudget, Reservation};
 use super::json::JsonObject;
 use super::reads::{load_input, run_status, run_steps};
@@ -16,19 +19,28 @@ use super::validate::add_ms;
 use crate::error::{EngineError, Result};
 use crate::model::*;
 
+/// A workflow of a validated poll request.
+#[derive(Debug)]
+pub(crate) struct PolledWorkflow {
+    pub(crate) name: String,
+    /// The maximum number of runs of this workflow to hand out.
+    pub(crate) limit: u32,
+}
+
 /// A validated poll request.
 #[derive(Debug)]
 pub(crate) struct PollSpec {
     pub(crate) worker_id: String,
     pub(crate) queue: String,
-    /// Workflow names with the maximum number of runs to hand out for each.
-    pub(crate) workflows: Vec<(String, u32)>,
+    pub(crate) workflows: Vec<PolledWorkflow>,
     pub(crate) max_tasks: u32,
     pub(crate) lease_ms: i64,
     /// Server limit on a run's step history (`history_bytes`).
     pub(crate) max_history_bytes: i64,
     /// Server-wide memory for tasks being handed out.
     pub(crate) budget: Arc<ByteBudget>,
+    /// How the ready runs of several workflows are ordered.
+    pub(crate) dispatch_order: DispatchOrder,
 }
 
 /// A poll stops leasing further runs once the tasks gathered so far carry
@@ -79,9 +91,9 @@ pub(crate) enum Probe {
 pub(crate) fn probe(conn: &Connection, spec: &PollSpec, now: i64) -> Result<Probe> {
     let mut next_wake_at: Option<i64> = None;
     let mut stmt = conn.prepare_cached(READY_SQL)?;
-    for (workflow, _) in &spec.workflows {
+    for workflow in &spec.workflows {
         let first: Option<i64> = stmt
-            .query_row(params![spec.queue, workflow, 1], |row| row.get(0))
+            .query_row(params![spec.queue, workflow.name, 1], |row| row.get(0))
             .optional()?;
         match first {
             Some(wake_at) if wake_at <= now => return Ok(Probe::Ready),
@@ -92,27 +104,32 @@ pub(crate) fn probe(conn: &Connection, spec: &PollSpec, now: i64) -> Result<Prob
     Ok(Probe::Idle { next_wake_at })
 }
 
-/// Claims up to `max_tasks` claimable runs in `(wake_at, id)` order while
-/// honouring per-workflow limits.
+/// A claimable run: `(wake_at, id, index of its workflow in the poll)`.
+type Ready = (i64, String, usize);
+
+/// Claims up to `max_tasks` claimable runs while honouring per-workflow
+/// limits, in the poll's [`DispatchOrder`]: oldest first within each
+/// workflow, and across workflows either the least busy one first
+/// ([`fair_order`]) or oldest first.
 ///
 /// One range scan of the covering `runs_ready` index per workflow returns the
 /// oldest ready runs of that workflow (and, past `now`, the next wake-up), so
 /// the cost does not depend on how many runs are queued.
 pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
     let now = tx.now;
-    let mut ready: Vec<(i64, String)> = Vec::new();
+    let mut ready: Vec<Ready> = Vec::new();
     let mut next_wake_at: Option<i64> = None;
     {
         let mut stmt = tx.conn.prepare_cached(READY_SQL)?;
-        for (workflow, limit) in &spec.workflows {
-            let mut rows = stmt.query(params![spec.queue, workflow, limit])?;
+        for (index, workflow) in spec.workflows.iter().enumerate() {
+            let mut rows = stmt.query(params![spec.queue, workflow.name, workflow.limit])?;
             while let Some(row) = rows.next()? {
                 let wake_at: i64 = row.get(0)?;
                 if wake_at > now {
                     next_wake_at = Some(next_wake_at.map_or(wake_at, |t| t.min(wake_at)));
                     break;
                 }
-                ready.push((wake_at, row.get(1)?));
+                ready.push((wake_at, row.get(1)?, index));
             }
         }
     }
@@ -122,13 +139,20 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
             budget_exhausted: false,
         });
     }
-    ready.sort_unstable();
-    ready.truncate(spec.max_tasks as usize);
+    let max_tasks = spec.max_tasks as usize;
+    let ready = match spec.dispatch_order {
+        DispatchOrder::Fair => fair_order(tx, spec, ready, max_tasks)?,
+        DispatchOrder::Fifo => {
+            ready.sort_unstable();
+            ready.truncate(max_tasks);
+            ready
+        }
+    };
     // First fail every oversized run, then lease: failing a run cancels its
     // descendants, which may be further down the same list (they must not be
     // leased, before or after).
     let mut sizes = Vec::with_capacity(ready.len());
-    for (_, run_id) in &ready {
+    for (_, run_id, _) in &ready {
         let (history_bytes, input_bytes, queue): (i64, i64, String) = tx
             .conn
             .prepare_cached(
@@ -180,6 +204,57 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
     } else {
         Claim::Tasks(tasks, reservation)
     })
+}
+
+/// Running runs of a workflow (on any queue), from the trigger-maintained
+/// `run_counts` (a primary key lookup).
+pub(crate) const RUNNING_COUNT_SQL: &str =
+    "SELECT n FROM run_counts WHERE workflow = ?1 AND status = 'running'";
+
+/// Picks up to `max_tasks` of the `ready` runs (each workflow's runs
+/// together, oldest first) so that the least busy workflow goes first:
+/// again and again the oldest run of the workflow with the fewest running
+/// runs plus runs already picked by this poll, ties broken by `(wake_at,
+/// id)`. So a backlog of one workflow does not hold up another one that
+/// shares the queue (and the worker), each workflow keeps its oldest-first
+/// order, and a workflow that is ready alone gets every slot.
+fn fair_order(
+    tx: &Tx<'_>,
+    spec: &PollSpec,
+    ready: Vec<Ready>,
+    max_tasks: usize,
+) -> Result<Vec<Ready>> {
+    let mut groups: Vec<std::vec::IntoIter<Ready>> = Vec::new();
+    let mut group: Vec<Ready> = Vec::new();
+    for run in ready {
+        if group.last().is_some_and(|last| last.2 != run.2) {
+            groups.push(std::mem::take(&mut group).into_iter());
+        }
+        group.push(run);
+    }
+    groups.push(group.into_iter());
+    // Heads of the groups by (load, wake_at, id); ids are unique.
+    let mut heads = BinaryHeap::with_capacity(groups.len());
+    let mut running = tx.conn.prepare_cached(RUNNING_COUNT_SQL)?;
+    for (g, runs) in groups.iter_mut().enumerate() {
+        if let Some((wake_at, id, index)) = runs.next() {
+            let load: i64 = running
+                .query_row([&spec.workflows[index].name], |row| row.get(0))
+                .optional()?
+                .unwrap_or(0);
+            heads.push(Reverse((load, wake_at, id, index, g)));
+        }
+    }
+    let mut picked = Vec::with_capacity(max_tasks.min(heads.len() * 4));
+    while picked.len() < max_tasks
+        && let Some(Reverse((load, wake_at, id, index, g))) = heads.pop()
+    {
+        picked.push((wake_at, id, index));
+        if let Some((wake_at, id, index)) = groups[g].next() {
+            heads.push(Reverse((load + 1, wake_at, id, index, g)));
+        }
+    }
+    Ok(picked)
 }
 
 /// Fails a run whose step history grew beyond the limit instead of handing

@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::cli;
 use crate::engine::{
-    DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MAX_LEASE_EXPIRIES, EngineConfig, SyncMode,
+    DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MAX_LEASE_EXPIRIES, DispatchOrder, EngineConfig, SyncMode,
 };
 use crate::http::HttpConfig;
 
@@ -224,6 +224,13 @@ pub struct ServeArgs {
     #[arg(long, env = "CHIBITEMPO_NO_LEASE_GRACE")]
     pub no_lease_grace: bool,
 
+    /// How a poll picks among the ready runs of several workflows: `fair`
+    /// hands out the workflow with the fewest running runs first (oldest
+    /// first within a workflow), so a backlog of one workflow does not hold
+    /// up the others; `fifo` takes the oldest runs across all workflows.
+    #[arg(long, env = "CHIBITEMPO_DISPATCH_ORDER", value_enum, default_value_t = DispatchOrder::Fair)]
+    pub dispatch_order: DispatchOrder,
+
     /// Schedule a failed step's retry at least this long after the failure
     /// (e.g. `1s`, `500ms`), whatever delay the worker asks for; `0`
     /// disables the floor.
@@ -265,6 +272,7 @@ impl ServeArgs {
             task_budget_bytes: crate::engine::DEFAULT_TASK_BUDGET_BYTES,
             max_lease_expiries: self.max_lease_expiries,
             lease_grace: !self.no_lease_grace,
+            dispatch_order: self.dispatch_order,
             min_retry_delay: self.min_retry_delay,
         }
     }
