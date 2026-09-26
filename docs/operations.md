@@ -225,7 +225,7 @@ sudo systemctl start chibitempo
   `chibitempo server status`(準備状態に加えて、トークンが通るか、バージョン、run の件数)
 - ディスクの空きが `--min-free-disk` を下回っている間も `/readyz` は `200` のままで、本文が `ok` ではなく
   `degraded: <理由>` になります(heartbeat や空きを作る操作は受け付け続けるので、ヘルスチェックやリバースプロキシが
-  サーバーを外さないようにするためです)。
+  サーバーを外さないようにするためです)。`chibitempo server status` は `degraded` に理由を出します。
 
 ## ディスクの空き容量
 

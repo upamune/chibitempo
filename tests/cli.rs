@@ -2831,3 +2831,130 @@ fn mcp_help_describes_the_per_call_timeout() {
     );
     assert!(out.ok().stdout.contains("exit 124"), "{}", out.stdout);
 }
+
+// ---------------------------------------------------------------------------
+// worker deregister, lease expiries, a degraded server
+// ---------------------------------------------------------------------------
+
+/// `worker deregister` hands the runs of a worker that died over at once.
+#[test]
+fn worker_deregister_releases_the_runs_of_a_dead_worker() {
+    let s = Server::start();
+    let id = s.start_run("job");
+    let lease = s.lease("job");
+    assert_eq!(lease.run_id, id);
+    assert_eq!(
+        s.cli(&["run", "describe", &id]).ok().json()["status"],
+        "running"
+    );
+    let out = s.cli(&["worker", "deregister", "test-worker"]);
+    assert_eq!(out.ok().json(), json!({ "released": [id] }));
+    assert_eq!(
+        s.cli(&["run", "describe", &id]).ok().json()["status"],
+        "pending"
+    );
+    // Again (or an unknown worker): nothing to release, still exit 0.
+    let out = s.cli(&["workers", "deregister", "test-worker", "-o", "text"]);
+    assert!(
+        out.ok().stdout.contains("Worker test-worker held no runs"),
+        "{}",
+        out.stdout
+    );
+    let out = s.cli(&["worker", "deregister", "nobody"]);
+    assert_eq!(out.ok().json(), json!({ "released": [] }));
+    // Text output names the released runs.
+    s.lease("job");
+    let out = s.cli(&["worker", "deregister", "test-worker", "-o", "text"]);
+    assert!(
+        out.ok()
+            .stdout
+            .contains("Released 1 run of worker test-worker; it is pending again:"),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains(&format!("  {id}")), "{}", out.stdout);
+    // An invalid worker id is rejected by the server: exit 2.
+    let out = s.cli(&["worker", "deregister", &"x".repeat(300)]);
+    assert_eq!(out.code(2).error()["code"], "invalid_request");
+    // Missing argument: usage.
+    s.cli(&["worker", "deregister"]).code(2);
+}
+
+/// `run describe` shows consecutive lease expiries when the server reports
+/// them (the field is optional: older servers do not send it).
+#[test]
+fn run_describe_shows_consecutive_lease_expiries() {
+    for expiries in [None, Some(0), Some(3)] {
+        let (url, _) = threaded_fake_server(move |line| {
+            if line.starts_with("GET /v1/runs/r1") {
+                let mut run: Value = serde_json::from_str(&pending_run("r1", "running")).unwrap();
+                if let Some(n) = expiries {
+                    run["lease_expiries"] = json!(n);
+                }
+                return Some(http_answer("200 OK", "", &run.to_string()));
+            }
+            Some(http_answer("200 OK", "", r#"{"items":[]}"#))
+        });
+        let config = std::env::temp_dir().join("chibitempo-cli-test-expiries.json");
+        let out = run_cli(
+            &["run", "describe", "r1", "-o", "text"],
+            None,
+            &[("CHIBITEMPO_URL", url.as_str())],
+            &config,
+        );
+        let shown = out.ok().stdout.contains("Lease expiries");
+        assert_eq!(shown, expiries == Some(3), "{}", out.stdout);
+        if shown {
+            assert!(
+                out.stdout.contains("3 in a row without progress"),
+                "{}",
+                out.stdout
+            );
+        }
+    }
+}
+
+/// A server whose free disk space is low is ready but refuses new work:
+/// `server status` says why (exit 0), and refused writes are exit 6.
+#[test]
+fn server_status_reports_a_degraded_server() {
+    let reason = "not enough free disk space: 10.0 MiB free on the database's file system, \
+                  below --min-free-disk (256.0 MiB)";
+    let (url, _) = threaded_fake_server(move |line| {
+        if line.starts_with("GET /readyz") {
+            return Some(http_answer("200 OK", "", &format!("degraded: {reason}")));
+        }
+        if line.starts_with("GET /v1/stats") {
+            let stats = json!({
+                "version": "0.1.0", "server_time": "2026-09-25T12:00:00.000Z",
+                "uptime_ms": 1000, "workflows": [], "schedules": 0, "workers": 0,
+                "runs": { "pending": 0, "running": 0, "suspended": 0, "completed": 0,
+                          "failed": 0, "cancelled": 0 },
+            });
+            return Some(http_answer("200 OK", "", &stats.to_string()));
+        }
+        let problem = json!({
+            "type": "https://chibitempo.dev/problems/insufficient_storage",
+            "title": "Insufficient Storage", "status": 507, "detail": reason,
+            "code": "insufficient_storage",
+        });
+        Some(http_answer(
+            "507 Insufficient Storage",
+            "retry-after: 10\r\n",
+            &problem.to_string(),
+        ))
+    });
+    let config = std::env::temp_dir().join("chibitempo-cli-test-degraded.json");
+    let env = [("CHIBITEMPO_URL", url.as_str())];
+    let status = run_cli(&["server", "status"], None, &env, &config);
+    let v = status.ok().json();
+    assert_eq!(v["ready"], true);
+    assert_eq!(v["degraded"], reason);
+    let text = run_cli(&["server", "status", "-o", "text"], None, &env, &config);
+    assert!(text.ok().stdout.contains("degraded"), "{}", text.stdout);
+    assert!(text.stdout.contains("--min-free-disk"), "{}", text.stdout);
+    let out = run_cli(&["run", "start", "-w", "job"], None, &env, &config);
+    let error = out.code(6).error();
+    assert_eq!(error["code"], "insufficient_storage");
+    assert_eq!(error["status"], 507);
+}

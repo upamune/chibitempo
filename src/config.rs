@@ -53,7 +53,7 @@ pub enum Command {
     /// Manage cron schedules that start runs.
     #[command(visible_alias = "schedules")]
     Schedule(cli::ScheduleCommand),
-    /// Inspect workers.
+    /// Inspect workers, or release the runs of a worker that died.
     #[command(visible_alias = "workers")]
     Worker(cli::WorkerCommand),
     /// Check a server (`status`), or run one for development (`start-dev`).

@@ -967,6 +967,13 @@ pub fn list_workers(c: &Client) -> CliResult<Value> {
     c.get("/v1/workers")
 }
 
+/// `POST /v1/worker/deregister`: `{released: [run ids]}`. Repeating it is
+/// harmless (the second call releases nothing), so it is retried.
+pub fn deregister_worker(c: &Client, worker_id: &str) -> CliResult<Value> {
+    let body = json!({ "worker_id": worker_id }).to_string();
+    c.call(&Request::post("/v1/worker/deregister", Some(body)).retry(Retry::Safe))
+}
+
 /// `GET /v1/stats`.
 pub fn get_stats(c: &Client) -> CliResult<Value> {
     c.get("/v1/stats")
@@ -1017,8 +1024,10 @@ pub fn count_runs(stats: &Value, workflow: Option<&str>, by_workflow: bool) -> V
 }
 
 /// Probes the server: `{url, reachable, ready, auth, token_sent, version,
-/// uptime_ms, runs, schedules, workers, dashboard_url}` and the error that
-/// describes a problem, if any (unreachable: exit 6, token refused: exit 5).
+/// uptime_ms, runs, schedules, workers, dashboard_url, degraded}` and the
+/// error that describes a problem, if any (unreachable: exit 6, token
+/// refused: exit 5). `degraded` is null, or why a ready server refuses new
+/// work (its free disk space is low).
 pub fn server_status(c: &Client) -> (Value, Option<CliError>) {
     let mut status = json!({
         "url": c.base_url(),
@@ -1032,12 +1041,21 @@ pub fn server_status(c: &Client) -> (Value, Option<CliError>) {
         "schedules": Value::Null,
         "workers": Value::Null,
         "dashboard_url": c.dashboard_url(),
+        "degraded": Value::Null,
     });
     let readyz = Request::get("/readyz").retry(Retry::Never);
     match c.send(&readyz) {
         Ok(resp) => {
             status["reachable"] = Value::Bool(true);
             status["ready"] = Value::Bool(resp.status == 200);
+            // Ready, but refusing new work (low disk space): `degraded: why`.
+            if resp.status == 200
+                && let Some(reason) = String::from_utf8_lossy(&resp.body)
+                    .trim()
+                    .strip_prefix("degraded: ")
+            {
+                status["degraded"] = Value::from(reason);
+            }
             if (300..400).contains(&resp.status) {
                 return (status, c.status_error(&readyz, &resp));
             }

@@ -1320,7 +1320,7 @@ key, and filter flags replace the query language.
   count | show (events) | result | wait | cancel (terminate) | retry | delete
   | signal | steps | trace`; `schedule create | update | upsert | describe
   (get) | list | delete | toggle | pause | unpause (resume) | trigger`;
-  `worker list`; `server status | start-dev`; `api <METHOD> <PATH>`; `env
+  `worker list | deregister`; `server status | start-dev`; `api <METHOD> <PATH>`; `env
   list | get | set | delete`; `mcp`; `guide`; `commands`. The nouns also
   answer to their plurals (`runs`, `schedules`, `workers`). Connection and
   output options are global within each noun (`run list -o json` and `run -o
@@ -1421,7 +1421,10 @@ key, and filter flags replace the query language.
   `{run, created, dashboard_url}` (start, trigger), `{runs, missing,
   pending}` (wait), `{deleted, run_id | schedule_id}`, the batch report
   `{action, dry_run, matched, succeeded, failed, truncated, results}`,
-  `{total, counts, workflow?, workflows?}` (count), the status probe; `run
+  `{total, counts, workflow?, workflows?}` (count), the status probe (with
+  `degraded`: null, or the reason `/readyz` gives while the server refuses
+  new work for lack of disk space); `worker deregister` prints the API's
+  `{released}`; `run
   result` prints the run's output value itself. Lists are `{items,
   next_cursor}`; `--limit` pages through 500-run pages, `--all` goes up to
   10000 runs. `jsonl` prints list items and stream events one per line, and
@@ -1435,8 +1438,10 @@ key, and filter flags replace the query language.
   sequence could retitle, clear or rewrite the operator's terminal (JSON
   output is escaped by serde_json; the text renderings of JSON escape DEL
   and C1 too). Text output also explains: what a suspended run waits for
-  (from its steps), that a pending run has no worker, and steps left open
-  by a finished run as `abandoned`. Results go to stdout, notes (`note:`,
+  (from its steps), that a pending run has no worker, steps left open
+  by a finished run as `abandoned`, and (`run describe`, when the server
+  reports the optional `lease_expiries` and it is above 0) how many leases
+  of the run expired in a row without progress. Results go to stdout, notes (`note:`,
   `warning:`) and errors to stderr: no worker serves a started, described or
   awaited pending run (`ops::no_worker_hint`, from `GET /v1/workers`); an
   existing run was returned for the idempotency key, with other input than
