@@ -515,13 +515,16 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `CHIBITEMPO_RUN_ID` | run の ID |
 | `CHIBITEMPO_WORKFLOW` | ジョブ(ワークフロー)名 |
 | `CHIBITEMPO_STEP_KEY` | ステップキー(ステップ名) |
-| `CHIBITEMPO_ATTEMPT` | このステップの試行回数(1 から) |
+| `CHIBITEMPO_ATTEMPT` | このステップの試行回数(1 から)。数えるのは結果(失敗)が記録された試行だけで、ワーカーのクラッシュやリースの喪失で中断した試行は数えません |
+| `CHIBITEMPO_RUN_ATTEMPT` | この run がワーカーに渡された回数(1 から、`ctx.attempt`)。クラッシュ後の引き継ぎのたびに増えるので、同じステップの再実行に気づけます |
 | `CHIBITEMPO_IDEMPOTENCY_KEY` | `<run ID>:<ステップキー>`。リトライや再開をまたいで同じ値 |
 | `CHIBITEMPO_SHELL_CONFIG` | ワーカーの定義ファイルの絶対パス(`chibitempo-shell` のワーカーのみ。`start` の `--config` の既定値) |
 
 ステップは **at-least-once** です(コマンドが終わってから結果が記録されるまでの間にワーカーが落ちると、もう一度実行されます)。
 `CHIBITEMPO_RUN_ID` / `CHIBITEMPO_IDEMPOTENCY_KEY` を出力ファイル名や外部 API の冪等キーに使い、
 2 回実行されても問題ないスクリプトにしてください(例: `[ -s "$out" ] && exit 0` で完成済みの成果物を再利用する)。
+ワーカーを落とすコマンドの再実行を打ち切るには、`CHIBITEMPO_ATTEMPT` ではなく `CHIBITEMPO_RUN_ATTEMPT` を見てください
+(例: `[ "$CHIBITEMPO_RUN_ATTEMPT" -le 5 ] || { echo "taken over too often" >&2; exit 1; }`)。
 ワーカー自身の `CHIBITEMPO_AUTH_TOKEN` はコマンドには渡されません。代わりに `chibitempo-shell` のワーカーは、接続先とトークンファイル
 (`--url` / `--token-file` で指定した場合も)を `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN_FILE` として、定義ファイルの絶対パスを
 `CHIBITEMPO_SHELL_CONFIG` としてコマンドに渡します。そのため、ステップから `chibitempo-shell start other-job` を呼ぶと、同じサーバーに、

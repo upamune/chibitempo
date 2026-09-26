@@ -63,8 +63,9 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
   (`-w` が無いと、切り離す前にグループごと止められることがあります。詳しくは [コマンドの実行のされ方](../sdk/typescript/README.md#コマンドの実行のされ方))。
 - 出力は 1 行ずつワーカーのログに流れ、各ステップの結果として終了コード・所要時間・stdout / stderr の末尾 4 KiB が記録されます
   (ダッシュボードの Run 詳細で見られます)。失敗は `ShellCommandFailed` エラー(終了コード・シグナル・出力の末尾付き)としてリトライされます。
-- コマンドには `CHIBITEMPO_RUN_ID`、`CHIBITEMPO_STEP_KEY`、`CHIBITEMPO_ATTEMPT`、`CHIBITEMPO_IDEMPOTENCY_KEY` が渡されるので、
-  2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。
+- コマンドには `CHIBITEMPO_RUN_ID`、`CHIBITEMPO_STEP_KEY`、`CHIBITEMPO_ATTEMPT`、`CHIBITEMPO_RUN_ATTEMPT`、`CHIBITEMPO_IDEMPOTENCY_KEY` が渡されるので、
+  2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。`CHIBITEMPO_ATTEMPT` は結果が記録された試行だけを数え、
+  ワーカーのクラッシュで中断した試行は数えません。クラッシュ後の引き継ぎも数えるのは `CHIBITEMPO_RUN_ATTEMPT`(run がワーカーに渡された回数)です。
 - run の入力(`start -e KEY=VALUE` など)で上書きできる環境変数は、ジョブの `inputEnv` に列挙したものだけです
   (`PATH` や `LD_PRELOAD` で固定のコマンドに任意の処理を実行させられないようにするため)。`inputEnv` を `{ "KEEP": "[1-9][0-9]{0,2}" }`
   のようなオブジェクトにすると値も正規表現で制限できます。入力の値はそのままコマンドに渡るので、必ず引用符で囲み、`$((...))` や `eval` には使わないでください。

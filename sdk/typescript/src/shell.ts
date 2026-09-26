@@ -189,10 +189,14 @@ export interface ShellWorkflowOptions {
  * Commands get the worker's environment (without `CHIBITEMPO_AUTH_TOKEN`),
  * then `env` of the definition, of the step and of the run input (later
  * ones win), and `CHIBITEMPO_RUN_ID`, `CHIBITEMPO_WORKFLOW`,
- * `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` and
- * `CHIBITEMPO_IDEMPOTENCY_KEY` (`<run id>:<step key>`, stable across
- * attempts) so that scripts can make their effects idempotent: a step runs
- * at least once, and again if the worker dies before its result is recorded.
+ * `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` (the attempt of the step,
+ * counting only attempts whose failure was recorded: an attempt cut short
+ * by a crash of the worker is not counted), `CHIBITEMPO_RUN_ATTEMPT` (how
+ * many times the run has been leased to a worker, `ctx.attempt`: it grows
+ * with every take-over after a crash) and `CHIBITEMPO_IDEMPOTENCY_KEY`
+ * (`<run id>:<step key>`, stable across attempts) so that scripts can make
+ * their effects idempotent: a step runs at least once, and again if the
+ * worker dies before its result is recorded.
  *
  * @throws {ShellConfigError} (a `TypeError`) / {RangeError} for invalid options.
  */
@@ -257,6 +261,7 @@ export function defineShellWorkflow(
                   CHIBITEMPO_WORKFLOW: ctx.workflow,
                   CHIBITEMPO_STEP_KEY: stepKey,
                   CHIBITEMPO_ATTEMPT: String(attempt),
+                  CHIBITEMPO_RUN_ATTEMPT: String(ctx.attempt),
                   CHIBITEMPO_IDEMPOTENCY_KEY: idempotencyKey,
                 }),
                 timeoutMs: step.timeout === undefined ? undefined : toMillis(step.timeout),

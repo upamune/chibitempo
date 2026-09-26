@@ -1166,10 +1166,15 @@ handlers.
       `--token-file` options too, and `CHIBITEMPO_SHELL_CONFIG` to the
       absolute path of its job file), then `env` of the definition, of the step and of
       the run input (later ones win), then `CHIBITEMPO_RUN_ID`,
-      `CHIBITEMPO_WORKFLOW`, `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` and
+      `CHIBITEMPO_WORKFLOW`, `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT`
+      (the step context's `attempt`: it counts only attempts whose outcome
+      was recorded, not one cut short by a crash or a lost lease),
+      `CHIBITEMPO_RUN_ATTEMPT` (`ctx.attempt`, how many times the run has
+      been leased to a worker: it grows with every take-over) and
       `CHIBITEMPO_IDEMPOTENCY_KEY` (`<run id>:<step key>`), which cannot be
       configured. Steps are at-least-once: scripts use these to make their
-      effects idempotent.
+      effects idempotent, and `CHIBITEMPO_RUN_ATTEMPT` to give up on a
+      command that keeps killing its worker.
     * A step that failed for good ends the run with `StepFailedError`,
       unless it has `continueOnError`, then the next step runs. The run
       output is `{ steps: [{ name, ok, exitCode, durationMs, error? }] }`.

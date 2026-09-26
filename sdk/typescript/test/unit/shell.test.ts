@@ -629,7 +629,7 @@ describe('defineShellWorkflow', () => {
         {
           name: 'show',
           env: { LAYER: 'step' },
-          run: 'echo "$CHIBITEMPO_RUN_ID|$CHIBITEMPO_WORKFLOW|$CHIBITEMPO_STEP_KEY|$CHIBITEMPO_ATTEMPT|$CHIBITEMPO_IDEMPOTENCY_KEY"; echo "$LAYER $FROM_DEF token=$CHIBITEMPO_AUTH_TOKEN"',
+          run: 'echo "$CHIBITEMPO_RUN_ID|$CHIBITEMPO_WORKFLOW|$CHIBITEMPO_STEP_KEY|$CHIBITEMPO_ATTEMPT|$CHIBITEMPO_RUN_ATTEMPT|$CHIBITEMPO_IDEMPOTENCY_KEY"; echo "$LAYER $FROM_DEF token=$CHIBITEMPO_AUTH_TOKEN"',
         },
         { name: 'second', run: ['echo', 'two'] },
       ],
@@ -645,7 +645,7 @@ describe('defineShellWorkflow', () => {
     expect(steps.map((s) => s.key)).toEqual(['show', 'second']);
     const recorded = steps[0]?.output as { stdoutTail: string; exitCode: number };
     expect(recorded.exitCode).toBe(0);
-    expect(recorded.stdoutTail).toBe(`${handle.id}|shell-env|show|1|${handle.id}:show\ninput d token=\n`);
+    expect(recorded.stdoutTail).toBe(`${handle.id}|shell-env|show|1|1|${handle.id}:show\ninput d token=\n`);
     // Output lines are logged with the step name.
     expect(h.logs.some((l) => l.message === 'two' && l.fields?.['step'] === 'second')).toBe(true);
   });
@@ -803,6 +803,29 @@ describe('defineShellWorkflow', () => {
     await waitUntil(() => !alive(pidFrom(pidFile)), 'the command to be stopped');
     expect(h.server.run(handle.id).status).toBe('cancelled');
     // The interrupted attempt is not recorded as a failure.
+    expect(h.server.callsOf('failStep')).toHaveLength(0);
+  });
+
+  it('passes the run attempt: CHIBITEMPO_ATTEMPT does not count an attempt cut short, CHIBITEMPO_RUN_ATTEMPT does', async () => {
+    const seen = join(dir, 'seen');
+    const wf = defineShellWorkflow({
+      name: 'shell-run-attempt',
+      killGracePeriod: '1s',
+      steps: [
+        {
+          name: 'long',
+          run: `echo "$CHIBITEMPO_ATTEMPT $CHIBITEMPO_RUN_ATTEMPT" >> "${seen}"; [ "$CHIBITEMPO_RUN_ATTEMPT" -gt 1 ] || sleep 30`,
+        },
+      ],
+    });
+    const first = h.startWorker([wf], { shutdownGraceMs: 50 });
+    const handle = await h.client.start(wf);
+    await waitUntil(() => existsSync(seen), 'the command to start');
+    // The worker stops the command and hands the run back, as after a lost lease.
+    await first.shutdown();
+    h.startWorker([wf]);
+    await handle.result();
+    expect(readFileSync(seen, 'utf8')).toBe('1 1\n1 2\n');
     expect(h.server.callsOf('failStep')).toHaveLength(0);
   });
 
