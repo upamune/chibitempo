@@ -40,12 +40,16 @@ SDK を入れたディレクトリでは `npx chibitempo-shell` で実行でき�
 }
 ```
 
+この例は `/srv/app/data`、`/var/backups/app` と rclone のリモート `offsite` があることを前提にしています。
+
 ## 動かす
 
+SDK を入れたディレクトリで `npx chibitempo-shell` として実行します(systemd 用に入れた場合は `/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell`)。
+
 ```sh
-chibitempo-shell validate --config jobs.json                        # 定義ファイルを検証するだけ
-chibitempo-shell --config jobs.json                                 # ワーカーとして常駐(スケジュールも登録される)
-chibitempo-shell start nightly-backup --config jobs.json --wait     # 今すぐ実行して完了を待つ(終了コードが結果を表す)
+npx chibitempo-shell validate --config jobs.json                      # 定義ファイルを検証するだけ
+npx chibitempo-shell --config jobs.json                               # ワーカーとして常駐(スケジュールも登録される)
+npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の端末で: 今すぐ実行して完了を待つ(終了コードが結果を表す)
 ```
 
 ## 動きの要点

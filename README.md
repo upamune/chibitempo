@@ -25,7 +25,7 @@ export const nightlyBackup = defineWorkflow({
 - **cron スケジュール**(タイムゾーン、重複実行ポリシー、停止中に逃した発火のキャッチアップ)
 - **TypeScript SDK。** 入力・出力の型が通るワークフロー定義、ランタイム依存ゼロ([SDK](sdk/typescript/README.md))
 - **シェルジョブ。** シェルスクリプトのジョブを JSON で定義するだけで durable に(`chibitempo-shell`、TypeScript 不要。[シェルジョブ](docs/shell-jobs.md))
-- **CLI と MCP サーバー。** Temporal CLI 風のクライアントと MCP サーバーを同じバイナリで。JSON 出力、安定した終了コード、非対話([CLI と MCP](docs/cli.md))
+- **CLI と MCP サーバー。** Temporal CLI 風のクライアントと MCP サーバーを同じバイナリで。JSON 出力、安定した終了コード、非対話。Claude Code 用のスキル付き([CLI と MCP](docs/cli.md))
 - **HTTP API + OpenAPI 3.1。** SDK の低レベルの HTTP クライアントはそこから自動生成([HTTP API](docs/http-api.md))
 - **Web UI 組み込み。** run の一覧・詳細・履歴、キャンセル / リトライ / シグナル送信、スケジュール管理、マスコット「Chibi」([Web UI](docs/web-ui.md))
 - **運用しやすい。** Prometheus メトリクス、ヘルスチェック、オンラインバックアップ、保持期間での自動削除、systemd ユニット、Docker イメージ([運用ガイド](docs/operations.md))
@@ -37,7 +37,7 @@ export const nightlyBackup = defineWorkflow({
 
 ## クイックスタート
 
-必要なもの: サーバーのビルドに Rust、TypeScript SDK と `chibitempo-shell` に Node.js 22 以上。
+必要なもの: サーバーのビルドに Rust、TypeScript SDK と `chibitempo-shell` に Node.js 22 以上(このクイックスタートの `.ts` をそのまま `node` で実行するには 22.18 以上)。
 
 ### 1. サーバーを起動する
 
@@ -53,6 +53,9 @@ make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
 
 ブラウザで <http://127.0.0.1:7777/> を開くと Web UI が表示されます。API リファレンスは <http://127.0.0.1:7777/docs> にあります。
 
+以降の手順は別の端末で `chibitempo` コマンドを使うので、PATH の通った場所に置いておきます
+(例: `sudo install -m 0755 target/release/chibitempo /usr/local/bin/`)。
+
 試すだけなら `chibitempo server start-dev` が便利です(ループバックで待ち受け、一時的な DB を使い、終了時に削除。`--db` で残せます)。
 
 常駐させる場合は [運用ガイド](docs/operations.md) の [systemd](docs/operations.md#systemd) / [Docker](docs/operations.md#docker) を参照してください。
@@ -62,10 +65,11 @@ make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
 SDK は npm に公開されるまで、このリポジトリから作ったパッケージを入れます(公開後は `npm install chibitempo`)。
 
 ```sh
-(cd sdk/typescript && npm ci && npm pack)            # => sdk/typescript/chibitempo-0.1.0.tgz
-SDK="$PWD/sdk/typescript/chibitempo-0.1.0.tgz"
-mkdir ../my-jobs && cd ../my-jobs
-npm init -y && npm pkg set type=module && npm install "$SDK"
+mkdir ../my-jobs
+(cd sdk/typescript && npm ci)
+npm pack ./sdk/typescript --pack-destination ../my-jobs   # => ../my-jobs/chibitempo-<バージョン>.tgz
+cd ../my-jobs
+npm init -y && npm pkg set type=module && npm install ./chibitempo-*.tgz
 ```
 
 ```ts
@@ -133,17 +137,19 @@ TypeScript を書かなくても、SDK に同梱の `chibitempo-shell` コマン
 既存のシェルスクリプトを durable なジョブにできます。各コマンドが 1 つのステップになり、失敗したコマンドはリトライされ、
 ワーカーが落ちても中断したステップから再開します。
 
+次の `jobs.json` は、カレントディレクトリの `jobs.json` を `/tmp/chibitempo-backups` にアーカイブして中身を確かめるだけの例です(手順 2 のディレクトリで試せます)。
+
 ```json
 {
   "jobs": [
     {
       "name": "nightly-backup",
-      "retry": { "maxAttempts": 4, "initialInterval": "1m" },
-      "env": { "SOURCE": "/srv/app/data", "BACKUP_DIR": "/var/backups/app" },
+      "retry": { "maxAttempts": 4, "initialInterval": "10s" },
+      "env": { "BACKUP_DIR": "/tmp/chibitempo-backups" },
       "schedules": [{ "cron": "30 3 * * *", "timezone": "Asia/Tokyo" }],
       "steps": [
-        { "name": "archive", "run": "tar -czf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
-        { "name": "upload", "run": "rclone copy \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" offsite:backups" }
+        { "name": "archive", "run": "mkdir -p \"$BACKUP_DIR\" && tar -czf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" jobs.json" },
+        { "name": "verify", "run": "tar -tzf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\"" }
       ]
     }
   ]
@@ -151,12 +157,13 @@ TypeScript を書かなくても、SDK に同梱の `chibitempo-shell` コマン
 ```
 
 ```sh
-chibitempo-shell validate --config jobs.json                        # 定義ファイルを検証するだけ
-chibitempo-shell --config jobs.json                                 # ワーカーとして常駐(スケジュールも登録される)
-chibitempo-shell start nightly-backup --config jobs.json --wait     # 今すぐ実行して完了を待つ(終了コードが結果を表す)
+npx chibitempo-shell validate --config jobs.json                      # 定義ファイルを検証するだけ
+npx chibitempo-shell --config jobs.json                               # ワーカーとして常駐(スケジュールも登録される)
+npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の端末で: 今すぐ実行して完了を待つ(終了コードが結果を表す)
 ```
 
-コマンドの動き、systemd での常駐、定義ファイルのリファレンスは [シェルジョブ](docs/shell-jobs.md) を参照してください。
+実際のバックアップ(`rclone` でのアップロード、古いアーカイブの削除)の定義例、コマンドの動き、systemd での常駐、
+定義ファイルのリファレンスは [シェルジョブ](docs/shell-jobs.md) を参照してください。
 
 ## ドキュメント
 
@@ -166,7 +173,7 @@ chibitempo-shell start nightly-backup --config jobs.json --wait     # 今すぐ�
 | [TypeScript SDK](sdk/typescript/README.md) | ワークフローの書き方、リトライ、シグナル、スケジュール、子ワークフロー、Client API、エラー型 |
 | [シェルジョブ](docs/shell-jobs.md) | `chibitempo-shell` のジョブ定義、動きの要点、systemd での常駐 |
 | [Web UI](docs/web-ui.md) | ダッシュボードの画面と認証トークン |
-| [CLI と MCP](docs/cli.md) | AI エージェントやスクリプトからの操作、終了コード、接続先とトークン、Temporal CLI との対応、MCP サーバー |
+| [CLI と MCP](docs/cli.md) | AI エージェントやスクリプトからの操作、終了コード、接続先とトークン、Temporal CLI との対応、MCP サーバー、Claude Code(MCP とスキル) |
 | [HTTP API](docs/http-api.md) | エンドポイント、エラー形式、認証、他の言語の SDK |
 | [運用ガイド](docs/operations.md) | 設定、セキュリティ、systemd、Docker、バックアップとリストア、メトリクス |
 | [パフォーマンス](docs/performance.md) | 計測結果と再現方法 |
