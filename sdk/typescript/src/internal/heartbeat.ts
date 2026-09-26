@@ -20,6 +20,12 @@ import type { ConnectionInfo } from './transport.js';
 const TICK_MS = 1_000;
 
 /**
+ * Time the heartbeat thread gets, after the event loop ran again, to record
+ * that it could not run itself either (see {@link HeartbeatThread.activityDuring}).
+ */
+export const BLOCK_SETTLE_MS = 250;
+
+/**
  * The heartbeat thread's script next to this module: the compiled file in
  * `dist`, or, when the SDK runs from its sources (the tests), the TypeScript
  * file, which Node.js runs with type stripping. `undefined` if neither is
@@ -149,14 +155,21 @@ export class HeartbeatThread {
   }
 
   /**
-   * What the thread did while the event loop was blocked for `blockedMs`,
-   * as {@link EventLoopDelayMonitor} reported `reportedAgoMs` ago (the block
-   * ended up to one check interval before that). Call it a little after
-   * the event loop runs again: the thread records that it could not run
-   * itself only once it runs.
+   * What the thread did while the event loop was blocked for `blockedMs`
+   * (see {@link blockActivity}). The thread records that it could not run
+   * itself only once it runs again, so a `silent` answer right after the
+   * event loop ran again is not final: ask again {@link BLOCK_SETTLE_MS}
+   * later, with `settled`.
+   *
+   * @param settled Asked {@link BLOCK_SETTLE_MS} after
+   *   {@link EventLoopDelayMonitor} reported the block: the block may have
+   *   begun up to one check interval, plus that, earlier than `blockedMs`
+   *   ago. Without it, only what happened within the last `blockedMs` counts
+   *   (nothing from before the block).
    */
-  activityDuring(blockedMs: number, reportedAgoMs = 0): BlockActivity {
-    return blockActivity(this.clock, process.hrtime.bigint(), blockedMs, TICK_MS + reportedAgoMs);
+  activityDuring(blockedMs: number, settled = false): BlockActivity {
+    const slackMs = settled ? TICK_MS + BLOCK_SETTLE_MS : 0;
+    return blockActivity(this.clock, process.hrtime.bigint(), blockedMs, slackMs);
   }
 
   /** Records that the event loop runs (see `HeartbeatThreadConfig.clock`). */

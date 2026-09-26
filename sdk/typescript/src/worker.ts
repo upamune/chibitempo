@@ -6,7 +6,7 @@ import { isApiError, LeaseLostError } from './errors.js';
 import type { LeaseStatus, PollRequest, PollResponse, PollWorkflow, RunStatus, Task } from './gen/types.gen.js';
 import { linkSignals, sleep } from './internal/async.js';
 import { DEFAULT_STEP_STOP_TIMEOUT_MS, Execution, leaseMarginMs, stepStopTimeoutOf } from './internal/execution.js';
-import { type BlockActivity, EventLoopDelayMonitor, HeartbeatThread } from './internal/heartbeat.js';
+import { BLOCK_SETTLE_MS, type BlockActivity, EventLoopDelayMonitor, HeartbeatThread } from './internal/heartbeat.js';
 import {
   isInsufficientStorage,
   isTransient,
@@ -121,12 +121,6 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 30_000;
 const DEFAULT_MAX_EVENT_LOOP_BLOCK_MS = 300_000;
 /** Warnings about a blocked event loop are logged at most this often (debug in between). */
 const EVENT_LOOP_WARNING_INTERVAL_MS = 60_000;
-/**
- * A blocked event loop is reported this long after it was noticed: by then
- * the heartbeat thread, if the whole process was stopped, has run again
- * and recorded that it could not run either.
- */
-const BLOCK_REPORT_DELAY_MS = 250;
 /** Timeout of the heartbeat that confirms the leases of tasks that arrived late. */
 const CONFIRM_TIMEOUT_MS = 5_000;
 /**
@@ -1008,10 +1002,15 @@ export class Worker {
           report(undefined);
           return;
         }
-        setTimeout(
-          () => report(thread.activityDuring(blockedMs, BLOCK_REPORT_DELAY_MS)),
-          BLOCK_REPORT_DELAY_MS,
-        ).unref();
+        // Right away if that is settled (the event loop may be blocked again
+        // soon); otherwise once the thread, if the whole process was
+        // stopped, has run again and recorded that it could not run either.
+        const activity = thread.activityDuring(blockedMs);
+        if (activity !== 'silent') {
+          report(activity);
+          return;
+        }
+        setTimeout(() => report(thread.activityDuring(blockedMs, true)), BLOCK_SETTLE_MS).unref();
       });
     } catch (err) {
       this.logger.debug('cannot monitor the event loop delay', { error: err });

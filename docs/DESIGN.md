@@ -1415,11 +1415,14 @@ operations that can answer it.
       delay (`perf_hooks.monitorEventLoopDelay`, checked every second) and
       warns, at most once a minute (debug in between), when it was blocked
       for longer than `leaseMs / 3`, naming the workflows whose runs were
-      executing and, 250 ms later (when the thread has run again), what the
-      block cost: the leases were kept alive by the thread, which extended
-      them meanwhile; or the thread was stopped as well (the whole process
-      was), so leases may have been lost; or it ran but got no lease
-      extended (the server did not answer). Before, it said that the leases
+      executing and what the block cost: the leases were kept alive by the
+      thread, which extended them meanwhile; or the thread was stopped as
+      well (the whole process was), so leases may have been lost; or it ran
+      but got no lease extended (the server did not answer). The warning is
+      logged at once when the thread's records since the block began settle
+      it; otherwise 250 ms later, when the thread, if it was stopped too, has
+      run again and recorded that (the event loop may block again meanwhile,
+      which would delay it). Before, it said that the leases
       were kept alive whenever the thread existed, also right before the
       `lease lost` of a whole-process SIGSTOP.
     * Late tasks: a task whose `lease_expires_at` has passed, or is less
