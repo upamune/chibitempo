@@ -38,9 +38,10 @@ docker-run: ## Run the image hardened on 127.0.0.1:7777 (needs CHIBITEMPO_AUTH_T
 test: ## Rust tests
 	$(CARGO) test
 
-lint: ## rustfmt check + clippy
+lint: ## rustfmt check, clippy and rustdoc (all features)
 	$(CARGO) fmt --all --check
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --all-targets --all-features -- -D warnings
+	RUSTDOCFLAGS='-D warnings' $(CARGO) doc --no-deps --all-features --document-private-items
 
 fmt: ## Format Rust code
 	$(CARGO) fmt --all

@@ -58,6 +58,21 @@ tokio = { version = "1", features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
+# Checked by rustc and `cargo clippy` for every target, build script included.
+# CI and `make lint` turn warnings into errors; locally they stay warnings.
+[lints.rust]
+# The few audited `unsafe` blocks opt in one by one with
+# `#[expect(unsafe_code, reason = "...")]` and a `// SAFETY:` comment.
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+# Debugging leftovers.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
 [profile.release]
 opt-level = 3
 lto = "fat"

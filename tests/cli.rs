@@ -1690,6 +1690,7 @@ fn tokens_are_sent_and_never_printed() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[expect(unsafe_code, reason = "sends SIGTERM with libc::kill")]
 fn start_dev_serves_on_a_temporary_database() {
     use std::io::BufRead as _;
     let mut child = std::process::Command::new(BIN)

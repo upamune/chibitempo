@@ -10,7 +10,7 @@
 //!
 //! Layout:
 //! * `runs`, `worker`, `schedules`, `timers` — the bodies of write jobs. Each
-//!   is a plain function of a [`tx::Tx`] (connection, `now`, effects), which
+//!   is a plain function of a `tx::Tx` (connection, `now`, effects), which
 //!   makes every transition testable with an explicit clock.
 //! * `reads` — queries served by the read pool.
 //! * `notify`, `registry` — in-memory long-poll wake-ups and worker registry.

@@ -2,7 +2,7 @@
 //!
 //! * [`open_write_connection`] / [`open_read_connection`] apply the pragmas
 //!   from `docs/DESIGN.md` §1; the write connection also runs the schema
-//!   [migrations](migrations).
+//!   [migrations](migrate).
 //! * [`Writer`] owns the only read-write connection on a dedicated OS thread
 //!   and executes write jobs with group commit.
 //! * [`ReadPool`] serves read-only queries from a small pool of connections on

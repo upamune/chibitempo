@@ -143,7 +143,7 @@ fn instructions(read_only: bool) -> String {
     s
 }
 
-type Handler = fn(&Ctx, &ToolArgs) -> CliResult<Value>;
+type Handler = fn(&Ctx<'_>, &ToolArgs<'_>) -> CliResult<Value>;
 
 /// A tool: its description, input schema, hints and handler.
 struct Tool {
@@ -771,7 +771,7 @@ fn strip_run(run: &mut Value) {
 
 /// The no-worker hint for a run that is pending, if any (an advisory lookup:
 /// at most 1.5 s, within the call's deadline, skipped when it fails).
-fn run_hint(x: &Ctx, run: &Value) -> Option<String> {
+fn run_hint(x: &Ctx<'_>, run: &Value) -> Option<String> {
     let field = |key: &str| run.get(key).and_then(Value::as_str);
     if field("status") != Some("pending") || x.server.closing() {
         return None;
@@ -782,7 +782,7 @@ fn run_hint(x: &Ctx, run: &Value) -> Option<String> {
 /// The no-worker hints for unfinished runs that are pending (looking at the
 /// first [`HINT_LOOKUPS`] of them), joined. The lookups are advisory: at
 /// most 1.5 s in all, within the call's deadline, skipped when they fail.
-fn pending_hint(x: &Ctx, ids: &[String]) -> Option<String> {
+fn pending_hint(x: &Ctx<'_>, ids: &[String]) -> Option<String> {
     if x.server.closing() || ids.is_empty() {
         return None;
     }
@@ -835,7 +835,7 @@ fn cancelled() -> CliError {
 /// stdin closing and the call's deadline, and sends progress notifications.
 /// A server that does not answer is retried as usual (until the wait ends);
 /// when it stays unreachable, the wait fails with the reason.
-fn wait(x: &Ctx, ids: &[String], timeout: Duration) -> CliResult<(WaitOutcome, WaitEnd)> {
+fn wait(x: &Ctx<'_>, ids: &[String], timeout: Duration) -> CliResult<(WaitOutcome, WaitEnd)> {
     if ids.is_empty() || ids.len() > 1000 {
         return Err(CliError::usage("wait for 1 to 1000 runs at a time"));
     }
@@ -917,7 +917,7 @@ fn wait(x: &Ctx, ids: &[String], timeout: Duration) -> CliResult<(WaitOutcome, W
 /// `start_run` with `wait`: `v` gets the run as the wait left it, a note when
 /// it has not finished, or `wait_error` when waiting failed (the run exists
 /// all the same, and the result says so).
-fn wait_for_started(x: &Ctx, v: &mut Value, timeout: Duration) {
+fn wait_for_started(x: &Ctx<'_>, v: &mut Value, timeout: Duration) {
     let id = v["run"]["id"].as_str().unwrap_or_default().to_owned();
     match wait(x, std::slice::from_ref(&id), timeout) {
         Ok((w, end)) => {
@@ -974,7 +974,7 @@ impl Progress {
     /// [`PROGRESS_EVERY`] has passed.
     fn report(
         &mut self,
-        x: &Ctx,
+        x: &Ctx<'_>,
         finished: usize,
         total: usize,
         waited: Duration,
@@ -1646,7 +1646,7 @@ impl Server {
         let text = msg.get();
         let envelope = match text
             .starts_with('{')
-            .then(|| serde_json::from_str::<Envelope>(text))
+            .then(|| serde_json::from_str::<Envelope<'_>>(text))
         {
             Some(Ok(envelope)) => envelope,
             _ => {
@@ -1744,7 +1744,7 @@ impl Server {
         }
         let Some(Ok(cancelled)) = params
             .filter(|p| p.get().starts_with('{'))
-            .map(|p| serde_json::from_str::<Cancelled>(p.get()))
+            .map(|p| serde_json::from_str::<Cancelled<'_>>(p.get()))
         else {
             return;
         };
@@ -1822,7 +1822,7 @@ impl Server {
         params: Option<&RawValue>,
         reply: &Reply,
     ) -> Option<String> {
-        let params = match params.map(|p| serde_json::from_str::<CallParams>(p.get())) {
+        let params = match params.map(|p| serde_json::from_str::<CallParams<'_>>(p.get())) {
             None => CallParams::default(),
             Some(Ok(params)) => params,
             Some(Err(e)) => {
@@ -1869,7 +1869,7 @@ impl Server {
         let progress_token = params
             .meta
             .filter(|m| m.get().starts_with('{'))
-            .and_then(|m| serde_json::from_str::<Meta>(m.get()).ok())
+            .and_then(|m| serde_json::from_str::<Meta<'_>>(m.get()).ok())
             .and_then(|m| m.progress_token)
             .filter(|t| valid_id(t))
             .map(ToOwned::to_owned);

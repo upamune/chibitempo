@@ -251,6 +251,7 @@ const RESERVED_FDS: u64 = 64;
 /// that the connection limit, not the often small default soft limit, bounds
 /// the sockets. Returns the effective soft limit, `None` if it is unknown.
 #[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "getrlimit/setrlimit have no safe std wrapper")]
 fn raise_fd_limit() -> Option<u64> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -668,6 +669,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[expect(unsafe_code, reason = "reads the limit back with getrlimit")]
     fn raises_the_soft_open_file_limit_to_the_hard_limit() {
         let soft = raise_fd_limit().expect("limit");
         let mut limit = libc::rlimit {
@@ -675,10 +677,8 @@ mod tests {
             rlim_max: 0,
         };
         // SAFETY: as in `raise_fd_limit`.
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-            0
-        );
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        assert_eq!(rc, 0);
         assert_eq!(soft, limit.rlim_cur);
         assert_eq!(limit.rlim_cur, limit.rlim_max);
     }
