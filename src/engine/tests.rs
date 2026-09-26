@@ -1396,28 +1396,38 @@ async fn leases_get_a_grace_period_when_the_engine_opens() {
     }
 }
 
+/// Leases a run of `wf` for `lease_ms` and runs a timer pass, as the loop
+/// does right after a claim. Returns the run id, the loop state and when
+/// the next pass is due.
+async fn leased_before_a_pass(h: &Harness, lease_ms: u64) -> (String, TimerState, i64) {
+    let id = h.start("wf").await.summary.id;
+    let mut req = poll_req(&["wf"], 1, 0);
+    req.lease_ms = Some(lease_ms);
+    h.engine.poll(req).await.expect("poll");
+    let mut state = TimerState::new(h.now());
+    let next = h
+        .engine
+        .inner
+        .run_timers(&mut state)
+        .await
+        .expect("timer pass");
+    assert_eq!(next, h.now() + lease_ms as i64, "due at the lease expiry");
+    (id, state, next)
+}
+
 /// A timer pass that starts much later than planned (the server or the
 /// machine was frozen, so no heartbeat got through) extends the leases
-/// instead of expiring them; an ordinary pass expires them.
+/// instead of expiring them; an ordinary pass expires them. Measured
+/// before with a 5 s threshold: a 7 s freeze with 2.7 s of a 3 s lease
+/// left went unnoticed, and the running step was thrown away.
 #[tokio::test]
 async fn a_late_timer_pass_extends_leases_before_expiring_them() {
     for grace in [true, false] {
         let h = manual_with(|c| c.lease_grace = grace).await;
-        let id = h.start("wf").await.summary.id;
-        let mut req = poll_req(&["wf"], 1, 0);
-        req.lease_ms = Some(3_000);
-        h.engine.poll(req).await.expect("poll");
-        let mut state = TimerState::new(h.now());
-        let next = h
-            .engine
-            .inner
-            .run_timers(&mut state)
-            .await
-            .expect("timer pass");
-        assert_eq!(next, t0() + 3_000, "sleeps until the lease expiry");
+        let (id, mut state, next) = leased_before_a_pass(&h, 3_000).await;
         state.sleeping_until(next);
-        // Frozen: the pass starts more than 5 s late.
-        h.advance(3_000 + 5_001);
+        // Frozen for 7 s: the pass starts 4 s late.
+        h.advance(7_000);
         h.engine
             .inner
             .run_timers(&mut state)
@@ -1431,9 +1441,9 @@ async fn a_late_timer_pass_extends_leases_before_expiring_them() {
             assert_eq!(run.summary.status, RunStatus::Pending);
             continue;
         }
-        // On time (within the stall threshold): expired.
+        // On time (within the stall threshold of 1 s): expired.
         state.sleeping_until(h.now() + 3_000);
-        h.advance(3_000 + 4_000);
+        h.advance(3_000 + 1_000);
         h.engine
             .inner
             .run_timers(&mut state)
@@ -1441,6 +1451,68 @@ async fn a_late_timer_pass_extends_leases_before_expiring_them() {
             .expect("timer pass");
         assert_eq!(h.run(&id).await.summary.status, RunStatus::Pending);
     }
+}
+
+/// Between two passes the loop looks at the clock every second, so a freeze
+/// is noticed however it falls between them: not only when it overshoots
+/// the next pass by more than the threshold. Measured before (a pass
+/// checked against a 5 s threshold): a 30 s freeze with 27 s of the default
+/// 30 s lease left, and a 7 s freeze with 2.7 s of a 3 s lease left,
+/// expired the leases of live workers. The last case overshoots the lease
+/// by only 0.5 s, less than the threshold itself.
+#[tokio::test]
+async fn the_timer_loop_notices_a_stall_between_two_passes() {
+    // (lease, when the freeze starts after the claim, how long it lasts)
+    for (lease, frozen_at, freeze) in [
+        (30_000, 3_000, 30_000),
+        (3_000, 300, 7_000),
+        (3_000, 100, 3_400),
+    ] {
+        let h = manual().await;
+        let (id, mut state, next) = leased_before_a_pass(&h, lease).await;
+        let lease = lease as i64;
+        // Asleep, in slices of at most a second, until the freeze begins.
+        let mut elapsed = 0;
+        let woken_at = loop {
+            let delay = state.next_sleep(h.now(), next).expect("not due yet");
+            assert!(delay <= 1_000);
+            if elapsed + delay > frozen_at {
+                // Frozen in the middle of this slice.
+                break frozen_at + freeze;
+            }
+            h.advance(delay);
+            elapsed += delay;
+        };
+        h.advance(woken_at - elapsed);
+        assert_eq!(
+            state.next_sleep(h.now(), next),
+            None,
+            "a stall: the pass runs at once"
+        );
+        h.engine
+            .inner
+            .run_timers(&mut state)
+            .await
+            .expect("timer pass");
+        let run = h.run(&id).await;
+        assert_eq!(run.summary.status, RunStatus::Running, "{lease} {freeze}");
+        assert_eq!(ms(&run.summary.lease_expires_at), Some(h.now() + lease));
+    }
+
+    // Without a freeze the loop sleeps until the lease expiry, which it
+    // then reclaims.
+    let h = manual().await;
+    let (id, mut state, next) = leased_before_a_pass(&h, 3_000).await;
+    while let Some(delay) = state.next_sleep(h.now(), next) {
+        h.advance(delay);
+    }
+    assert_eq!(h.now(), next);
+    h.engine
+        .inner
+        .run_timers(&mut state)
+        .await
+        .expect("timer pass");
+    assert_eq!(h.run(&id).await.summary.status, RunStatus::Pending);
 }
 
 // ----- steps ------------------------------------------------------------------

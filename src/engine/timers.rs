@@ -3,8 +3,9 @@
 //! retention, returning free pages to the file system and periodic
 //! `PRAGMA optimize`.
 //!
-//! The loop sleeps until the earliest due item (capped at [`MAX_SLEEP_MS`]) and
-//! is woken early through `Inner::timer_wake` whenever a commit may have moved
+//! The loop sleeps until the earliest due item (capped at [`MAX_SLEEP_MS`]),
+//! looking at the clock every [`STALL_CHECK_MS`] to notice a stall, and is
+//! woken early through `Inner::timer_wake` whenever a commit may have moved
 //! one of them earlier. All work happens in bounded batches, one write job per
 //! batch, so the writer is never blocked for long. Housekeeping (retention,
 //! vacuum) is additionally bounded per pass: a large backlog is worked off
@@ -34,11 +35,20 @@ use crate::model::*;
 const MAX_SLEEP_MS: i64 = 30_000;
 /// Pause after a failed pass or when due work could not be processed.
 const RETRY_DELAY_MS: i64 = 1_000;
-/// A pass that starts this much later than the loop planned means the
-/// server (or the whole machine) was stopped or frozen meanwhile: the
-/// workers' heartbeats could not get through either, so leases are
-/// extended before any is expired ([`Inner::extend_leases`]).
-const STALL_MS: i64 = 5_000;
+/// Waking up this much later than the loop planned means the server (or
+/// the whole machine) was stopped or frozen meanwhile: the workers'
+/// heartbeats could not get through either, so leases are extended before
+/// any is expired ([`Inner::extend_leases`]). An ordinary wake-up is late
+/// by milliseconds; a false alarm only delays reclaiming the run of a dead
+/// worker by one lease.
+const STALL_MS: i64 = 1_000;
+/// Longest the loop sleeps without looking at the clock. Between two passes
+/// it wakes up this often to check for a stall, so a freeze longer than
+/// `STALL_CHECK_MS + STALL_MS` is noticed however it falls between the
+/// passes (measured before, with only the pass itself checked against a
+/// 5 s threshold: a 7 s freeze with a 3 s lease, or a 30 s one with the
+/// default lease, expired the lease and threw the running step away).
+const STALL_CHECK_MS: i64 = 1_000;
 /// Rows per write job.
 const LEASE_BATCH: usize = 500;
 const DEADLINE_BATCH: usize = 100;
@@ -92,9 +102,31 @@ impl TimerState {
     }
 
     /// Records that the loop sleeps until `at` (epoch ms) unless woken
-    /// earlier: a pass that starts much later detects a stall.
+    /// earlier: waking up much later detects a stall.
     pub(crate) fn sleeping_until(&mut self, at: i64) {
         self.planned_at = Some(at);
+    }
+
+    /// How late (ms) the loop woke up at `now` if that means a stall
+    /// ([`STALL_MS`]).
+    fn stall(&self, now: i64) -> Option<i64> {
+        self.planned_at
+            .map(|planned| now - planned)
+            .filter(|late| *late > STALL_MS)
+    }
+
+    /// Between two passes, at `now`, with the next one due at `next`: how
+    /// long to sleep before looking at the clock again (at most
+    /// [`STALL_CHECK_MS`]), or `None` to run the pass now, because it is due
+    /// or because the loop woke up too late (a stall, which the pass
+    /// handles).
+    pub(crate) fn next_sleep(&mut self, now: i64, next: i64) -> Option<i64> {
+        if now >= next || self.stall(now).is_some() {
+            return None;
+        }
+        let delay = (next - now).min(STALL_CHECK_MS);
+        self.sleeping_until(now + delay);
+        Some(delay)
     }
 
     /// Whether the next pass starts with housekeeping.
@@ -122,16 +154,18 @@ pub(super) fn spawn(inner: &Arc<Inner>, stop: watch::Receiver<bool>) -> JoinHand
 }
 
 async fn timer_loop(inner: Weak<Inner>, wake: Arc<Notify>, mut stop: watch::Receiver<bool>) {
-    let mut state = None;
+    let mut state = match inner.upgrade() {
+        Some(inner) => TimerState::new(inner.clock.now_ms()),
+        None => return,
+    };
     loop {
-        let delay_ms = {
+        let next = {
             let Some(inner) = inner.upgrade() else {
                 return;
             };
-            let state = state.get_or_insert_with(|| TimerState::new(inner.clock.now_ms()));
             // While a pass runs every hint wakes the loop again afterwards.
             inner.timer_next.store(i64::MAX, Ordering::Release);
-            let next = match inner.run_timers(state).await {
+            let next = match inner.run_timers(&mut state).await {
                 Ok(next) => next,
                 Err(EngineError::Unavailable) => return,
                 Err(e) => {
@@ -139,16 +173,29 @@ async fn timer_loop(inner: Weak<Inner>, wake: Arc<Notify>, mut stop: watch::Rece
                     inner.clock.now_ms() + RETRY_DELAY_MS
                 }
             };
+            let next = next.min(inner.clock.now_ms() + MAX_SLEEP_MS);
             inner.timer_next.store(next, Ordering::Release);
-            let now = inner.clock.now_ms();
-            let delay_ms = (next - now).clamp(0, MAX_SLEEP_MS);
-            state.sleeping_until(now + delay_ms);
-            delay_ms
+            next
         };
-        tokio::select! {
-            _ = wake.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(delay_ms as u64)) => {}
-            _ = stop.wait_for(|stopped| *stopped) => return,
+        // Sleep until the next pass is due, looking at the clock in between.
+        loop {
+            let delay_ms = {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                state.next_sleep(inner.clock.now_ms(), next)
+            };
+            let Some(delay_ms) = delay_ms else {
+                if *stop.borrow() {
+                    return;
+                }
+                break;
+            };
+            tokio::select! {
+                _ = wake.notified() => break,
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms as u64)) => {}
+                _ = stop.wait_for(|stopped| *stopped) => return,
+            }
         }
     }
 }
@@ -158,13 +205,14 @@ impl Inner {
     /// next pass is due (epoch ms).
     pub(crate) async fn run_timers(self: &Arc<Self>, state: &mut TimerState) -> Result<i64> {
         let now = self.clock.now_ms();
-        if let Some(planned) = state.planned_at.take()
-            && now - planned > STALL_MS
+        let stall = state.stall(now);
+        state.planned_at = None;
+        if let Some(late_ms) = stall
             && self.lease_grace
         {
             let extended = self.extend_leases().await?;
             tracing::warn!(
-                late_ms = now - planned,
+                late_ms,
                 extended,
                 "the timer loop woke up late (the server or the machine was stopped or frozen?); \
                  extended the leases of running runs so that their workers can reconnect"

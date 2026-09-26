@@ -846,15 +846,24 @@ schedule fire, a pending descendant cascade (due at once), next retention
 sweep; capped at 30 s; also woken by an
 in-memory `Notify` whenever something may have moved one of these earlier
 (new run with a timeout, schedule upserts / resumes, claims, a cascade
-recorded in `cascade_pending`). On wake-up it
+recorded in `cascade_pending`). It sleeps in slices of at most 1 s, looking
+at the clock after each (no database access), so that a stall is noticed
+however it falls between two passes (step 0). On wake-up it
 processes, each in bounded batches (≤ 500 rows per write job):
 
-0. **Lease grace after a stall**: if the pass starts more than 5 s later
-   than the loop planned when it went to sleep (the server process or the
+0. **Lease grace after a stall**: if the loop wakes up more than 1 s later
+   than it planned when it went to sleep (the server process or the
    whole machine was stopped or frozen: SIGSTOP, a VM pause, a cgroup
    freeze, swapping; or the wall clock jumped forward), the workers'
-   heartbeats could not get through either. Before anything is expired,
-   every `running` run's lease is extended to `max(lease_expires_at, now +
+   heartbeats could not get through either, and the pass runs at once.
+   An ordinary wake-up is late by milliseconds; a false alarm only delays
+   reclaiming a dead worker's run by one lease. With the 1 s slices, a
+   freeze longer than about 2 s is noticed wherever it starts. (Measured
+   before, when only a pass was checked, against a 5 s threshold: a freeze
+   that outlasted a lease by up to about 5 s went unnoticed, e.g. a 7 s
+   SIGSTOP with 2.7 s of a 3 s lease left, or 30 s with 27 s of the
+   default lease left, and the running step was thrown away.) Before
+   anything is expired, every `running` run's lease is extended to `max(lease_expires_at, now +
    lease_ms)`, as a heartbeat would (jobs of 500 runs over `runs_lease`),
    and a warning is logged. The same extension runs once when the engine
    opens, before the first pass: leases that ran out while the server was
