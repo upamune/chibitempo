@@ -251,11 +251,12 @@ pub(crate) const ACTIVE_DESCENDANTS_SQL: &str = "WITH RECURSIVE tree(id, status,
      SELECT id FROM tree WHERE status IN ('pending', 'running', 'suspended') ORDER BY depth \
      LIMIT ?2";
 
-/// Descendants a run's own finish cancels in its write job. A larger tree
-/// is cancelled up to here at once and the rest by the timer loop, in jobs
-/// of [`CASCADE_BATCH`]: a single job cancelling tens of thousands of runs
-/// would hold the single writer (every client and worker) for many
-/// seconds, as its cost grows faster than the number of runs.
+/// Descendants one write job cancels itself, over all the runs it finishes
+/// (a cancel, or a timer batch of timeouts). Beyond that a tree is
+/// cancelled by the timer loop, in jobs of [`CASCADE_BATCH`]: a single job
+/// cancelling tens of thousands of runs would hold the single writer (every
+/// client and worker) for many seconds, as its cost grows faster than the
+/// number of runs.
 pub(crate) const CASCADE_INLINE: usize = 256;
 
 /// Descendants cancelled per timer-loop job of a pending cascade.
@@ -271,13 +272,15 @@ fn active_descendants(tx: &Tx<'_>, root: &str, limit: usize) -> Result<Vec<Strin
 }
 
 /// Cancels every non-terminal descendant of `root` (children of children …),
-/// parents before children: up to [`CASCADE_INLINE`] of them now, the rest
+/// parents before children: as many as the job's `cascade_budget` allows
+/// ([`CASCADE_INLINE`] over all the runs one job finishes) now, the rest
 /// (if any) through `cascade_pending`, which the timer loop works off with
 /// [`continue_cascade`].
 fn cancel_descendants(tx: &mut Tx<'_>, root: &str, reason: &str) -> Result<()> {
-    let mut ids = active_descendants(tx, root, CASCADE_INLINE + 1)?;
-    if ids.len() > CASCADE_INLINE {
-        ids.truncate(CASCADE_INLINE);
+    let budget = tx.cascade_budget;
+    let mut ids = active_descendants(tx, root, budget + 1)?;
+    if ids.len() > budget {
+        ids.truncate(budget);
         tx.conn
             .prepare_cached(
                 "INSERT INTO cascade_pending (root_id, reason, created_at) VALUES (?1, ?2, ?3) \
@@ -287,9 +290,11 @@ fn cancel_descendants(tx: &mut Tx<'_>, root: &str, reason: &str) -> Result<()> {
         tx.timer_at(tx.now);
         tracing::info!(
             run_id = root,
-            "run has more than {CASCADE_INLINE} unfinished descendants; cancelling the rest in the background"
+            cancelled_now = ids.len(),
+            "too many unfinished descendants for one write job; cancelling the rest in the background"
         );
     }
+    tx.cascade_budget -= ids.len();
     cancel_runs(tx, &ids, reason)
 }
 

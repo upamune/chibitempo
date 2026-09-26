@@ -2332,6 +2332,44 @@ async fn a_pending_cascade_survives_a_restart() {
     assert!(pending_cascades(&h).await.is_empty());
 }
 
+/// The inline part of cascades is bounded per write job, not per run: a
+/// batch of timeouts whose runs have many children each cancels at most
+/// `CASCADE_INLINE` of them and leaves the rest to the timer loop.
+#[tokio::test]
+async fn inline_cascades_are_bounded_per_job() {
+    let h = manual().await;
+    let mut parents = Vec::new();
+    let mut children = Vec::new();
+    for _ in 0..2 {
+        let mut req = start_req("parent");
+        req.timeout_ms = Some(60_000);
+        h.engine.start_run(req).await.expect("start");
+        let parent = h.claim("parent").await;
+        children.extend(invoke_many(&h, &parent, 200).await);
+        parents.push(parent.run.summary.id);
+    }
+    h.advance(60_000);
+    // Only the deadline batch, not the whole pass (which drains cascades).
+    let timed_out = h
+        .engine
+        .inner
+        .write(|tx| timers::expire_deadlines(tx, 100))
+        .await
+        .expect("deadlines");
+    assert_eq!(timed_out, 2);
+    let counts = statuses(&h, &children).await;
+    assert_eq!(counts["cancelled"], runs::CASCADE_INLINE);
+    assert_eq!(counts["pending"], 400 - runs::CASCADE_INLINE);
+    // The first parent's 200 went at once, 56 of the second one's.
+    assert_eq!(
+        pending_cascades(&h).await,
+        std::slice::from_ref(&parents[1])
+    );
+    h.tick().await;
+    assert_eq!(statuses(&h, &children).await["cancelled"], 400);
+    assert!(pending_cascades(&h).await.is_empty());
+}
+
 /// One pass cancels at most `CASCADE_JOBS_PER_PASS` jobs of `CASCADE_BATCH`
 /// runs, then asks for the next pass right away (other timer work runs in
 /// between).

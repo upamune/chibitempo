@@ -480,10 +480,11 @@ the tab) and after events of steps that start to wait or to retry (`waiting` /
   `completed_at=now`, clear `wake_at`, lease fields, `deadline_at`. Event `run.cancelled` `{reason}`.
 * Cascade: every non-terminal descendant (children of children …) is cancelled
   the same way (reason `"parent run cancelled"`), parents before children.
-  Up to 256 descendants are cancelled in the same transaction. A larger tree
-  is cancelled up to there, and its root is recorded in `cascade_pending` in
-  the same transaction; the timer loop cancels the rest in bounded jobs
-  (4.3). One job cancelling tens of thousands of runs held the single writer
+  A write job cancels at most 256 descendants itself, over all the runs it
+  finishes (one cancel, or a timer batch of timeouts whose runs each have
+  children). A larger tree is cancelled up to there, and its root is
+  recorded in `cascade_pending` in the same transaction; the timer loop
+  cancels the rest in bounded jobs (4.3). One job cancelling tens of thousands of runs held the single writer
   for tens of seconds (measured: 16,000 children, 23–45 s; the cost grows
   faster than the number of runs), stopping every client and worker; split
   this way the request returns in tens of milliseconds, the last of the
