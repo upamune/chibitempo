@@ -13,7 +13,8 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 2
 
-[*.rs]
+# Rust (rustfmt) and TOML (as in deny.toml, about.toml and .typos.toml).
+[*.{rs,toml}]
 indent_size = 4
 
 [Makefile]
