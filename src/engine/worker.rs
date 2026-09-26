@@ -13,9 +13,11 @@ use super::budget::{ByteBudget, Reservation};
 use super::json::JsonObject;
 use super::reads::{load_input, run_status, run_steps};
 use super::rows::{self, STEP_OVERHEAD_BYTES, step_cols, summary_cols, timestamp};
-use super::runs::{Finish, NewRun, StartAt, error_json, finish_run, insert_run, next_step_seq};
+use super::runs::{
+    Finish, NewRun, StartAt, error_json, finish_run, insert_run, next_step_seq, time_out_run,
+};
 use super::tx::{Stat, Tx};
-use super::validate::add_ms;
+use super::validate::{MAX_TIMESTAMP_MS, add_ms};
 use crate::error::{EngineError, Result};
 use crate::model::*;
 
@@ -25,6 +27,8 @@ pub(crate) struct PolledWorkflow {
     pub(crate) name: String,
     /// The maximum number of runs of this workflow to hand out.
     pub(crate) limit: u32,
+    /// Timeout for its runs that have none (the workflow definition's).
+    pub(crate) default_timeout_ms: Option<i64>,
 }
 
 /// A validated poll request.
@@ -148,36 +152,56 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
             ready
         }
     };
-    // First fail every oversized run, then lease: failing a run cancels its
+    // First fail every oversized run (and time out every run whose default
+    // timeout already passed), then lease: failing a run cancels its
     // descendants, which may be further down the same list (they must not be
     // leased, before or after).
     let mut sizes = Vec::with_capacity(ready.len());
-    for (_, run_id, _) in &ready {
-        let (history_bytes, input_bytes, queue): (i64, i64, String) = tx
+    for (wake_at, run_id, index) in &ready {
+        let (history_bytes, input_bytes, queue, has_timeout): (i64, i64, String, bool) = tx
             .conn
             .prepare_cached(
                 "SELECT history_bytes, \
-                 (SELECT octet_length(input) FROM run_inputs WHERE run_id = ?1), queue \
-                 FROM runs WHERE id = ?1",
+                 (SELECT octet_length(input) FROM run_inputs WHERE run_id = ?1), queue, \
+                 timeout_ms IS NOT NULL FROM runs WHERE id = ?1",
             )?
             .query_row([run_id], |row| {
                 Ok((
                     row.get(0)?,
                     row.get::<_, Option<i64>>(1)?.unwrap_or(0),
                     row.get(2)?,
+                    row.get(3)?,
                 ))
             })?;
+        let default_timeout = spec.workflows[*index]
+            .default_timeout_ms
+            .filter(|_| !has_timeout);
         if history_bytes > spec.max_history_bytes {
             fail_oversized(tx, run_id, &queue, history_bytes, spec.max_history_bytes)?;
+        } else if let Some(timeout_ms) = default_timeout
+            && wake_at.saturating_add(timeout_ms) <= now
+        {
+            // Queued for longer than the definition allows: as a run started
+            // with that timeout would have been failed while it waited.
+            // (Unless an oversized ancestor above just cancelled it.)
+            tx.conn
+                .prepare_cached(
+                    "UPDATE runs SET timeout_ms = ?2 \
+                     WHERE id = ?1 AND status IN ('pending', 'suspended')",
+                )?
+                .execute(params![run_id, timeout_ms])?;
+            if time_out_run(tx, run_id, timeout_ms)? {
+                tx.notify_queue(&queue);
+            }
         } else {
-            sizes.push((run_id, history_bytes + input_bytes));
+            sizes.push((run_id, *index, history_bytes + input_bytes));
         }
     }
     let mut tasks = Vec::with_capacity(sizes.len());
     let mut bytes = 0;
     let mut reservation = Reservation::new(&spec.budget);
     let mut budget_exhausted = false;
-    for (run_id, size) in sizes {
+    for (run_id, index, size) in sizes {
         if bytes >= MAX_POLL_BYTES {
             break;
         }
@@ -185,8 +209,9 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
             budget_exhausted = true;
             break;
         }
+        let default_timeout_ms = spec.workflows[index].default_timeout_ms;
         // `None`: cancelled above together with an oversized ancestor.
-        if let Some(task) = claim_one(tx, run_id, spec)? {
+        if let Some(task) = claim_one(tx, run_id, spec, default_timeout_ms)? {
             tasks.push(task);
             bytes += size;
         } else {
@@ -308,8 +333,15 @@ pub(crate) const DUE_TIMERS_SQL: &str = "UPDATE steps SET \
      WHERE steps.id = due.id RETURNING seq, key, kind";
 
 /// Leases one ready run and builds its task; `None` if the run is no longer
-/// claimable.
-fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Task>> {
+/// claimable. A run without a timeout gets `default_timeout_ms` (if any),
+/// its deadline counted from when it became claimable: its start time on
+/// the first claim.
+fn claim_one(
+    tx: &mut Tx<'_>,
+    run_id: &str,
+    spec: &PollSpec,
+    default_timeout_ms: Option<i64>,
+) -> Result<Option<Task>> {
     let now = tx.now;
     let lease_id = Uuid::new_v4().to_string();
     let lease_expires_at = now + spec.lease_ms;
@@ -318,7 +350,10 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Ta
         .prepare_cached(concat!(
             "UPDATE runs SET status = 'running', wake_at = NULL, wake_pending = 0, \
              attempt = attempt + 1, lease_id = ?2, lease_ms = ?3, lease_expires_at = ?4, \
-             worker_id = ?5, started_at = COALESCE(started_at, ?6), updated_at = ?6 \
+             worker_id = ?5, started_at = COALESCE(started_at, ?6), updated_at = ?6, \
+             timeout_ms = COALESCE(timeout_ms, ?7), \
+             deadline_at = CASE WHEN timeout_ms IS NULL AND ?7 IS NOT NULL \
+               THEN MIN(wake_at + ?7, ?8) ELSE deadline_at END \
              WHERE id = ?1 AND wake_at IS NOT NULL AND status IN ('pending', 'suspended') \
              RETURNING ",
             summary_cols!()
@@ -330,7 +365,9 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Ta
                 spec.lease_ms,
                 lease_expires_at,
                 spec.worker_id,
-                now
+                now,
+                default_timeout_ms,
+                MAX_TIMESTAMP_MS,
             ],
             rows::run_without_payloads,
         )
@@ -338,6 +375,9 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Ta
     let Some(mut run) = run else {
         return Ok(None);
     };
+    if let Some(deadline) = run.summary.deadline_at {
+        tx.timer_at(deadline.timestamp_millis());
+    }
     run.input = load_input(tx.conn, run_id)?;
     let data = JsonObject::new()
         .int("attempt", run.summary.attempt)

@@ -778,6 +778,14 @@ pub struct PollWorkflow {
     #[serde(default)]
     #[schema(minimum = 1)]
     pub max_tasks: Option<u32>,
+    /// The workflow definition's timeout: a run of this workflow claimed by
+    /// this poll that has no `timeout_ms` (started from the CLI, the web UI
+    /// or the raw API) gets this one, its deadline counted from when it
+    /// became claimable (its start time on the first claim). Servers before
+    /// this field reject it (`400`): omit it when it is not set.
+    #[serde(default)]
+    #[schema(minimum = 1)]
+    pub default_timeout_ms: Option<i64>,
 }
 
 /// Request body of `pollTasks`.

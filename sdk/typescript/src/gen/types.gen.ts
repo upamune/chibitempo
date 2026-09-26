@@ -271,6 +271,14 @@ export type PollWorkflow = {
      * Used by workers to enforce per-workflow concurrency limits.
      */
     max_tasks?: number | null;
+    /**
+     * The workflow definition's timeout: a run of this workflow claimed by
+     * this poll that has no `timeout_ms` (started from the CLI, the web UI
+     * or the raw API) gets this one, its deadline counted from when it
+     * became claimable (its start time on the first claim). Servers before
+     * this field reject it (`400`): omit it when it is not set.
+     */
+    default_timeout_ms?: number | null;
 };
 
 /**

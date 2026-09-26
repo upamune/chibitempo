@@ -364,9 +364,21 @@ impl Inner {
                 }
                 Some(n) => n.min(max_tasks),
             };
+            let default_timeout_ms = wf
+                .default_timeout_ms
+                .map(|t| {
+                    validate::timeout_ms(Some(t)).map_err(|_| {
+                        EngineError::invalid(
+                            "default_timeout_ms must be a positive number of milliseconds",
+                        )
+                    })
+                })
+                .transpose()?
+                .flatten();
             workflows.push(worker::PolledWorkflow {
                 name: wf.name,
                 limit,
+                default_timeout_ms,
             });
         }
         let spec = PollSpec {

@@ -522,22 +522,7 @@ pub(crate) fn expire_deadlines(tx: &mut Tx<'_>, limit: usize) -> Result<usize> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (run_id, timeout_ms) in &due {
-        let timeout_ms = timeout_ms.unwrap_or_default();
-        let error = error_json(
-            "RunTimedOut",
-            &format!("run exceeded its timeout of {timeout_ms} ms"),
-        );
-        let data = JsonObject::new().int("timeout_ms", timeout_ms).finish();
-        let finish = Finish {
-            status: RunStatus::Failed,
-            output: None,
-            error: Some(&error),
-            event: RunEventType::RunTimedOut,
-            event_data: Some(&data),
-        };
-        if finish_run(tx, run_id, &finish, Some("parent run finished"))?.is_some() {
-            tx.count(Stat::RunsTimedOut);
-        }
+        runs::time_out_run(tx, run_id, timeout_ms.unwrap_or_default())?;
     }
     Ok(due.len())
 }

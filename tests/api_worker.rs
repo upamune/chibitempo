@@ -106,6 +106,14 @@ async fn poll_validation() {
             "per-workflow max_tasks 0",
             with(json!({ "workflows": [{ "name": "a", "max_tasks": 0 }] })),
         ),
+        (
+            "default_timeout_ms 0",
+            with(json!({ "workflows": [{ "name": "a", "default_timeout_ms": 0 }] })),
+        ),
+        (
+            "unknown workflow field",
+            with(json!({ "workflows": [{ "name": "a", "priority": 1 }] })),
+        ),
         ("max_tasks 0", with(json!({ "max_tasks": 0 }))),
         ("max_tasks 101", with(json!({ "max_tasks": 101 }))),
         ("wait_ms too long", with(json!({ "wait_ms": 60_001 }))),
@@ -134,6 +142,7 @@ async fn poll_validation() {
         json!({ "lease_ms": 1000 }),
         json!({ "lease_ms": 3_600_000 }),
         json!({ "worker_id": "x".repeat(256) }),
+        json!({ "workflows": [{ "name": "a", "default_timeout_ms": 1 }] }),
     ] {
         app.post("/v1/worker/poll", with(extra))
             .await
@@ -187,6 +196,41 @@ async fn poll_respects_order_limits_queues_and_workflows() {
     // Workflow "c" is only handed to pollers that ask for it.
     let tasks = app.poll_with(&["c"], json!({ "max_tasks": 100 })).await;
     assert_eq!(tasks.len(), 1);
+}
+
+/// A poll's `default_timeout_ms` (the workflow definition's timeout) is
+/// given to the runs it hands out that have none; their own timeout wins.
+#[tokio::test]
+async fn poll_applies_a_default_timeout_to_runs_without_one() {
+    let app = TestApp::new().await;
+    let plain = app.start(json!({ "workflow": "w" })).await;
+    let own = app
+        .start(json!({ "workflow": "w", "timeout_ms": 600_000 }))
+        .await;
+    let tasks = app
+        .poll_with(
+            &[],
+            json!({ "workflows": [{ "name": "w", "default_timeout_ms": 60_000 }], "max_tasks": 10 }),
+        )
+        .await;
+    assert_eq!(tasks.len(), 2);
+    let task = |id: &Value| {
+        tasks
+            .iter()
+            .find(|t| t["run"]["id"] == *id)
+            .expect("task")
+            .clone()
+    };
+    let t = task(&plain["id"]);
+    assert_eq!(t["run"]["timeout_ms"], 60_000);
+    assert_eq!(
+        ms(&t["run"]["deadline_at"]),
+        ms(&plain["created_at"]) + 60_000
+    );
+    assert_eq!(app.run(&id_of(&plain)).await["timeout_ms"], 60_000);
+    let t = task(&own["id"]);
+    assert_eq!(t["run"]["timeout_ms"], 600_000);
+    assert_eq!(t["run"]["deadline_at"], own["deadline_at"]);
 }
 
 #[tokio::test]

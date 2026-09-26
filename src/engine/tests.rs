@@ -59,6 +59,7 @@ fn poll_req(workflows: &[&str], max_tasks: u32, wait_ms: u64) -> PollRequest {
             .map(|w| PollWorkflow {
                 name: (*w).to_owned(),
                 max_tasks: None,
+                default_timeout_ms: None,
             })
             .collect(),
         max_tasks: Some(max_tasks),
@@ -2404,6 +2405,86 @@ async fn run_timeout_fails_the_run_and_cancels_children() {
         code(h.complete_step(&task, "x", "1").await),
         ErrorCode::LeaseLost
     );
+}
+
+/// A poll carrying the workflow definition's timeout gives it to the runs
+/// that have none (started from the CLI, the web UI, the raw API), counted
+/// from when they became claimable; a run's own timeout wins.
+#[tokio::test]
+async fn a_polls_default_timeout_applies_to_runs_without_one() {
+    let h = manual().await;
+    let poll = |max_tasks: u32| {
+        let mut req = poll_req(&["wf"], max_tasks, 0);
+        req.workflows[0].default_timeout_ms = Some(10_000);
+        h.engine.poll(req)
+    };
+    let plain = h.start("wf").await.summary.id;
+    let mut req = start_req("wf");
+    req.timeout_ms = Some(60_000);
+    let own = h.engine.start_run(req).await.expect("start").run.summary.id;
+    let mut req = start_req("wf");
+    req.delay_ms = Some(5_000);
+    let delayed = h.engine.start_run(req).await.expect("start").run.summary.id;
+    let queued_too_long = {
+        let mut req = start_req("wf");
+        req.queue = Some("other".to_owned());
+        h.engine.start_run(req).await.expect("start").run.summary.id
+    };
+
+    h.advance(1_000);
+    let tasks = poll(10).await.expect("poll").tasks;
+    assert_eq!(ids_of_tasks(&tasks), [&plain, &own]);
+    let summary = &tasks[0].run.summary;
+    assert_eq!(summary.timeout_ms, Some(10_000));
+    assert_eq!(ms(&summary.deadline_at), Some(t0() + 10_000));
+    assert_eq!(
+        ms(&h.run(&plain).await.summary.deadline_at),
+        Some(t0() + 10_000)
+    );
+    let summary = &tasks[1].run.summary;
+    assert_eq!(summary.timeout_ms, Some(60_000));
+    assert_eq!(ms(&summary.deadline_at), Some(t0() + 60_000));
+
+    // A delayed start: from its start time.
+    h.advance(4_000);
+    let tasks = poll(10).await.expect("poll").tasks;
+    assert_eq!(ids_of_tasks(&tasks), [&delayed]);
+    assert_eq!(
+        ms(&tasks[0].run.summary.deadline_at),
+        Some(t0() + 5_000 + 10_000)
+    );
+
+    // The timer loop enforces it like any other timeout.
+    h.advance(5_000);
+    h.tick().await;
+    let run = h.run(&plain).await;
+    assert_eq!(run.summary.status, RunStatus::Failed);
+    let error = run.summary.error.expect("error");
+    assert_eq!(error.name, "RunTimedOut");
+    assert_eq!(error.message, "run exceeded its timeout of 10000 ms");
+
+    // A run that waited longer than the timeout is timed out, not leased.
+    let mut req = poll_req(&["wf"], 1, 0);
+    req.queue = Some("other".to_owned());
+    req.workflows[0].default_timeout_ms = Some(10_000);
+    assert!(h.engine.poll(req).await.expect("poll").tasks.is_empty());
+    let run = h.run(&queued_too_long).await;
+    assert_eq!(run.summary.status, RunStatus::Failed);
+    assert_eq!(run.summary.timeout_ms, Some(10_000));
+    assert_eq!(run.summary.error.expect("error").name, "RunTimedOut");
+    assert_eq!(
+        h.events(&queued_too_long).await,
+        [RunEventType::RunCreated, RunEventType::RunTimedOut]
+    );
+    assert_eq!(h.metrics().runs_timed_out.get(), 2);
+
+    // Validation.
+    for bad in [0, -1] {
+        let mut req = poll_req(&["wf"], 1, 0);
+        req.workflows[0].default_timeout_ms = Some(bad);
+        assert_eq!(code(h.engine.poll(req).await), ErrorCode::InvalidRequest);
+    }
+    assert_derived_counters(&h).await;
 }
 
 /// Step retries come at least `--min-retry-delay` after the failure, and

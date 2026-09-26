@@ -213,6 +213,29 @@ pub(crate) fn finish_run(
     Ok(Some(summary))
 }
 
+/// Fails a non-terminal run that exceeded its timeout of `timeout_ms`
+/// (`RunTimedOut`), cancelling its descendants. Returns whether the run was
+/// still active.
+pub(crate) fn time_out_run(tx: &mut Tx<'_>, run_id: &str, timeout_ms: i64) -> Result<bool> {
+    let error = error_json(
+        "RunTimedOut",
+        &format!("run exceeded its timeout of {timeout_ms} ms"),
+    );
+    let data = JsonObject::new().int("timeout_ms", timeout_ms).finish();
+    let finish = Finish {
+        status: RunStatus::Failed,
+        output: None,
+        error: Some(&error),
+        event: RunEventType::RunTimedOut,
+        event_data: Some(&data),
+    };
+    let active = finish_run(tx, run_id, &finish, Some("parent run finished"))?.is_some();
+    if active {
+        tx.count(Stat::RunsTimedOut);
+    }
+    Ok(active)
+}
+
 /// Non-terminal descendants of a run, parents first (uses `runs_parent`).
 ///
 /// The recursive step is a `CROSS JOIN`, which SQLite never reorders: the
