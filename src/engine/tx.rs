@@ -96,6 +96,10 @@ pub(crate) struct Tx<'c> {
     /// Server clock (epoch ms) at the start of the job.
     pub(crate) now: i64,
     pub(crate) fx: Effects,
+    /// Descendants this job may still cancel itself when runs it finishes
+    /// cascade; the rest of a cascade is left to the timer loop
+    /// (`runs::CASCADE_INLINE`).
+    pub(crate) cascade_budget: usize,
 }
 
 impl<'c> Tx<'c> {
@@ -104,6 +108,7 @@ impl<'c> Tx<'c> {
             conn,
             now,
             fx: Effects::default(),
+            cascade_budget: super::runs::CASCADE_INLINE,
         }
     }
 

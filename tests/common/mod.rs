@@ -46,6 +46,8 @@ pub struct AppOptions {
     pub retention: Option<Duration>,
     pub synchronous: SyncMode,
     pub allowed_hosts: Vec<String>,
+    /// `EngineConfig::lease_grace` (`--no-lease-grace` when false).
+    pub lease_grace: bool,
 }
 
 impl Default for AppOptions {
@@ -58,6 +60,7 @@ impl Default for AppOptions {
             retention: None,
             synchronous: SyncMode::Full,
             allowed_hosts: Vec::new(),
+            lease_grace: true,
         }
     }
 }
@@ -83,6 +86,7 @@ impl TestApp {
         cfg.default_lease = opts.default_lease;
         cfg.retention = opts.retention;
         cfg.synchronous = opts.synchronous;
+        cfg.lease_grace = opts.lease_grace;
         cfg.cache_size_kib = 1024;
         let metrics = Arc::new(Metrics::default());
         let engine = Engine::open(cfg, metrics.clone())

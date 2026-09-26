@@ -94,6 +94,21 @@ pub struct EngineConfig {
     /// that finds no room waits; a single task larger than the limit goes
     /// out alone.
     pub task_budget_bytes: u64,
+    /// A run whose lease expires this many times in a row without progress
+    /// in between (its workers crash while executing it) fails with
+    /// `LeaseExpiredRepeatedly`. `0`: never.
+    pub max_lease_expiries: u32,
+    /// Extend the leases of running runs to at least `now + lease_ms` when
+    /// the engine opens and when the timer loop wakes up much later than it
+    /// planned (the server or the machine was stopped or frozen), before
+    /// expiring any: live workers get a lease period to reconnect.
+    pub lease_grace: bool,
+    /// Order in which a poll hands out the ready runs of several workflows.
+    pub dispatch_order: DispatchOrder,
+    /// Retries of a failed step are scheduled at least this long after the
+    /// failure (`fail_step` raises a smaller `retry_delay_ms`). Zero
+    /// disables the floor.
+    pub min_retry_delay: Duration,
 }
 
 /// Default of [`EngineConfig::max_history_bytes`] (32 MiB).
@@ -101,6 +116,25 @@ pub const DEFAULT_MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Default of [`EngineConfig::task_budget_bytes`] (32 MiB: two full polls).
 pub const DEFAULT_TASK_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Default of [`EngineConfig::max_lease_expiries`].
+pub const DEFAULT_MAX_LEASE_EXPIRIES: u32 = 5;
+
+/// Default of [`EngineConfig::min_retry_delay`] (1 s).
+pub const DEFAULT_MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// How a poll orders the ready runs of the workflows it lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum DispatchOrder {
+    /// The workflow with the fewest running runs (counting those this poll
+    /// already picked) goes first; oldest first within a workflow. A
+    /// backlog of one workflow does not hold up the others on the same
+    /// queue (default).
+    #[default]
+    Fair,
+    /// Oldest first (`wake_at`, then id) across all workflows.
+    Fifo,
+}
 
 impl EngineConfig {
     /// Defaults suitable for tests: given db path, everything else default.
@@ -115,6 +149,10 @@ impl EngineConfig {
             retention: Some(Duration::from_secs(30 * 24 * 3600)),
             max_history_bytes: DEFAULT_MAX_HISTORY_BYTES,
             task_budget_bytes: DEFAULT_TASK_BUDGET_BYTES,
+            max_lease_expiries: DEFAULT_MAX_LEASE_EXPIRIES,
+            lease_grace: true,
+            dispatch_order: DispatchOrder::Fair,
+            min_retry_delay: DEFAULT_MIN_RETRY_DELAY,
         }
     }
 }
@@ -166,6 +204,13 @@ struct Inner {
     default_lease_ms: i64,
     retention_ms: Option<i64>,
     max_history_bytes: i64,
+    /// [`EngineConfig::max_lease_expiries`]; `0` means no limit.
+    max_lease_expiries: i64,
+    /// [`EngineConfig::lease_grace`].
+    lease_grace: bool,
+    dispatch_order: DispatchOrder,
+    /// [`EngineConfig::min_retry_delay`] in ms.
+    min_retry_delay_ms: i64,
     /// Memory for tasks being handed out (claimed, not yet serialized).
     task_budget: Arc<ByteBudget>,
     /// Long-polls per queue.
@@ -319,7 +364,22 @@ impl Inner {
                 }
                 Some(n) => n.min(max_tasks),
             };
-            workflows.push((wf.name, limit));
+            let default_timeout_ms = wf
+                .default_timeout_ms
+                .map(|t| {
+                    validate::timeout_ms(Some(t)).map_err(|_| {
+                        EngineError::invalid(
+                            "default_timeout_ms must be a positive number of milliseconds",
+                        )
+                    })
+                })
+                .transpose()?
+                .flatten();
+            workflows.push(worker::PolledWorkflow {
+                name: wf.name,
+                limit,
+                default_timeout_ms,
+            });
         }
         let spec = PollSpec {
             worker_id: req.worker_id,
@@ -329,6 +389,7 @@ impl Inner {
             lease_ms,
             max_history_bytes: self.max_history_bytes,
             budget: Arc::clone(&self.task_budget),
+            dispatch_order: self.dispatch_order,
         };
         Ok((spec, Duration::from_millis(wait_ms)))
     }
@@ -346,7 +407,7 @@ impl Inner {
         self.registry.record_poll(
             &spec.worker_id,
             &spec.queue,
-            spec.workflows.iter().map(|(name, _)| name.as_str()),
+            spec.workflows.iter().map(|wf| wf.name.as_str()),
             self.clock.now_ms(),
         );
         let spec = Arc::new(spec);
@@ -681,6 +742,12 @@ impl Engine {
             default_lease_ms,
             retention_ms,
             max_history_bytes: i64::try_from(config.max_history_bytes).unwrap_or(i64::MAX),
+            max_lease_expiries: i64::from(config.max_lease_expiries),
+            lease_grace: config.lease_grace,
+            dispatch_order: config.dispatch_order,
+            min_retry_delay_ms: i64::try_from(config.min_retry_delay.as_millis())
+                .unwrap_or(i64::MAX)
+                .min(validate::MAX_TIMESTAMP_MS),
             task_budget: ByteBudget::new(
                 i64::try_from(config.task_budget_bytes).unwrap_or(i64::MAX),
             ),
@@ -696,6 +763,19 @@ impl Engine {
             timer_next: AtomicI64::new(i64::MAX),
             started: Instant::now(),
         });
+        // Before the first timer pass: leases that ran out while the server
+        // was down belong to workers that may well be alive (they retry
+        // their heartbeats); give them a lease period to reconnect instead
+        // of discarding their work at once.
+        if inner.lease_grace {
+            let extended = inner.extend_leases().await?;
+            if extended > 0 {
+                tracing::info!(
+                    runs = extended,
+                    "extended the leases of running runs at startup, so that their workers can reconnect"
+                );
+            }
+        }
         let (timer_stop, stop_rx) = watch::channel(false);
         let timer = timers.then(|| timers::spawn(&inner, stop_rx));
         Ok(Arc::new(Engine {
@@ -1206,9 +1286,13 @@ impl Engine {
         if req.attempt == 0 {
             return Err(EngineError::invalid("attempt must be at least 1"));
         }
+        // A retry comes at least `--min-retry-delay` after the failure: a step
+        // failing at once with no delay would otherwise spin (a write, an
+        // fsync and an event per attempt, forever with unlimited attempts).
+        let min_delay = self.inner.min_retry_delay_ms;
         let retry_delay_ms = req
             .retry_delay_ms
-            .map(|d| validate::duration_ms_u64("retry_delay_ms", d))
+            .map(|d| validate::duration_ms_u64("retry_delay_ms", d).map(|d| d.max(min_delay)))
             .transpose()?;
         let run_id = run_id.to_owned();
         self.inner

@@ -104,7 +104,8 @@ CREATE TABLE runs (
   started_at       INTEGER,
   completed_at     INTEGER,
   history_bytes    INTEGER NOT NULL DEFAULT 0, -- size of the step history, see below
-  step_seq         INTEGER NOT NULL DEFAULT 0  -- last steps.seq handed out, see below
+  step_seq         INTEGER NOT NULL DEFAULT 0, -- last steps.seq handed out, see below
+  lease_expiries   INTEGER NOT NULL DEFAULT 0  -- consecutive lease expiries without progress (4.3)
 );
 CREATE UNIQUE INDEX runs_idempotency ON runs(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX runs_ready     ON runs(queue, wake_at)          WHERE wake_at IS NOT NULL;
@@ -212,6 +213,14 @@ CREATE TABLE schedules (
   paused_reason      TEXT                  -- reason given to pause_schedule; NULL while active
 );
 CREATE INDEX schedules_due ON schedules(next_fire_at) WHERE next_fire_at IS NOT NULL;
+
+-- Finished runs whose non-terminal descendants the timer loop still has to
+-- cancel (a tree too large for one write job, see cancel_run and 4.3).
+CREATE TABLE cascade_pending (
+  root_id    TEXT PRIMARY KEY,
+  reason     TEXT NOT NULL,                -- the descendants' cancellation reason
+  created_at INTEGER NOT NULL
+);
 ```
 
 The schema may be refined by the implementer (extra columns / indexes) as
@@ -470,7 +479,23 @@ the tab) and after events of steps that start to wait or to retry (`waiting` /
 * Otherwise: `status=cancelled`, `error = {name:"RunCancelled", message: reason ?? "cancelled"}`,
   `completed_at=now`, clear `wake_at`, lease fields, `deadline_at`. Event `run.cancelled` `{reason}`.
 * Cascade: every non-terminal descendant (children of children …) is cancelled
-  the same way (reason `"parent run cancelled"`).
+  the same way (reason `"parent run cancelled"`), parents before children.
+  A write job cancels at most 256 descendants itself, over all the runs it
+  finishes (one cancel, or a timer batch of timeouts whose runs each have
+  children). A larger tree is cancelled up to there, and its root is
+  recorded in `cascade_pending` in the same transaction; the timer loop
+  cancels the rest in bounded jobs (4.3). One job cancelling tens of thousands of runs held the single writer
+  for tens of seconds (measured: 16,000 children, 23–45 s; the cost grows
+  faster than the number of runs), stopping every client and worker; split
+  this way the request returns in tens of milliseconds, the last of the
+  16,000 is cancelled within 2 s and no other write waits more than about
+  0.2 s (50,000 children: 9 s). So the
+  cancellation of a large tree is not atomic: until the timer loop has
+  finished (usually within seconds), some descendants are still active, can
+  record steps and start children, which are then cancelled with them (a
+  descendant that finishes on its own meanwhile cancels its own
+  descendants as usual). The same applies to every cascade below (a run
+  finishing, failing, timing out).
 * Parent propagation (see 4.4) for every cancelled run that has a parent.
 * A worker holding the lease learns about it via `heartbeat` (`ok: false`) or a
   `409 lease_lost` on its next call.
@@ -483,10 +508,13 @@ the tab) and after events of steps that start to wait or to retry (`waiting` /
   reach nobody and a later retry of the parent would start the work again.
   Child runs are retried through their parent (which re-invokes them); a
   child whose parent was deleted is an ordinary run.
+* A run whose descendants are still being cancelled (`cascade_pending` has
+  it) → `409 invalid_state`: the cancellation would reach the children the
+  retried run starts. It clears within seconds.
 * Delete steps with `status='failed'` (any kind) so they run again. Keep everything else;
   renumber the kept resolved steps' `seq` to `1..n` in their existing order and
   set `step_seq = n` (and recompute `history_bytes`).
-* `status=pending`, `wake_at=now`, clear `output` (its `run_outputs` row), `error`, `completed_at`;
+* `status=pending`, `wake_at=now`, `lease_expiries = 0`, clear `output` (its `run_outputs` row), `error`, `completed_at`;
   `deadline_at = now + timeout_ms` if `timeout_ms`. Event `run.retried`. Notify queue.
 
 **delete_run** — only terminal runs (`409 invalid_state` otherwise). Deletes
@@ -582,11 +610,51 @@ costs server memory and counts against `--max-connections`).
       those polling other workflows; the probe makes that a cheap read
       instead of a write transaction on the single writer each.
    c. Claim job (writer): select up to `max_tasks` runs
-      `WHERE queue=? AND wake_at IS NOT NULL AND wake_at <= now AND workflow IN (...)`
-      `ORDER BY wake_at, id`, honouring per-workflow `max_tasks`. For each:
+      `WHERE queue=? AND wake_at IS NOT NULL AND wake_at <= now AND workflow IN (...)`,
+      honouring per-workflow `max_tasks` (one `runs_ready` range scan per
+      workflow gives its oldest ready runs, `ORDER BY wake_at, id`). Across
+      workflows the order is `--dispatch-order`:
+      * `fair` (default): repeatedly take the oldest ready run of the
+        workflow with the smallest *load*, ties broken by `(wake_at, id)`.
+        A workflow's load is its number of `running` runs (all queues, from
+        `run_counts`, a primary key lookup) plus the runs this poll already
+        took of it. So within a workflow the order stays `(wake_at, id)`;
+        a backlog of one workflow no longer holds up another one on the
+        same queue (measured before: a run queued behind 5,000 runs of
+        another workflow waited 24 s on a worker with 10 slots), since a
+        worker whose slots are full polls one task at a time and each poll
+        goes to the least busy workflow; and a workflow that is ready alone
+        gets every slot. A workflow with many running runs may see its
+        older runs wait behind newer runs of quieter workflows.
+      * `fifo`: `ORDER BY wake_at, id` across all workflows (a global FIFO).
+
+      For each selected run:
       * `status=running`, `wake_at=NULL`, `wake_pending=0`, `attempt=attempt+1`,
         `lease_id = new UUID`, `lease_ms`, `lease_expires_at = now + lease_ms`,
         `worker_id`, `started_at = COALESCE(started_at, now)`.
+      * **Default timeout**: if the poll's `PollWorkflow.default_timeout_ms`
+        is set for the run's workflow (the SDK sends the workflow
+        definition's `timeout`) and the run has no `timeout_ms` (it was
+        started from the CLI, the web UI or the raw API; the runs the SDK
+        starts itself, through `client.start`, `ctx.invoke` or its
+        schedules, carry the definition's timeout already),
+        `timeout_ms = default_timeout_ms` and `deadline_at = wake_at +
+        default_timeout_ms` (capped at the largest timestamp), `wake_at`
+        being the time the run became claimable: its start time
+        (`created_at`, or the delayed start) on the first claim; after a
+        retry or an earlier claim by a worker that did not send the field,
+        the time it became claimable again. The timer loop then enforces it
+        like any timeout (4.3), and the heartbeat and SDK stop the
+        execution. A run's own `timeout_ms` is never replaced. Before
+        leasing anything, a selected run for which `wake_at +
+        default_timeout_ms <= now` (it waited in the queue longer than its
+        timeout) is failed instead, exactly as the timer loop fails a run
+        whose deadline passed (`timeout_ms` set, `RunTimedOut`, event
+        `run.timed_out`, children cancelled), as a run started with that
+        timeout would have been. `default_timeout_ms` must be a positive
+        number of milliseconds (400 otherwise); servers before it reject
+        the field (the request types have `deny_unknown_fields`), so
+        clients send it only when set and drop it after a `400` naming it.
       * Resolve due timers of this run: `sleep` steps `waiting` with
         `wake_at <= now` → `completed`; `signal` steps `waiting` with
         `wake_at <= now` → `timed_out` (events `step.completed` / `step.timed_out`).
@@ -657,7 +725,9 @@ would stay `running` until their leases expire.
 (else 404 `not_found`), be `running` and have the same `lease_id`
 (else `409 lease_lost`). Note: an expired lease that has not been reaped yet is
 still valid. A successful lease-authenticated call extends the lease to
-`max(lease_expires_at, now + lease_ms)`.
+`max(lease_expires_at, now + lease_ms)`. Every successful one except
+`heartbeat` is progress: it sets `lease_expiries = 0` (4.3), in the same
+job, so a call that fails leaves the count alone.
 
 **heartbeat** — for each `LeaseRef`: if valid, extend and report
 `ok: true, lease_expires_at`; otherwise `ok: false` with the run's status
@@ -679,10 +749,19 @@ Event `step.completed`. Metric `steps_completed`.
 * existing step with kind ≠ `run` → `409 step_conflict`; `completed`/`failed` → `409 invalid_state`.
 * if the existing `attempts >= attempt` → duplicate report, return the step unchanged.
 * else `attempts = attempt`, `error`;
-  with `retry_delay_ms`: `status=retrying`, `wake_at = now + retry_delay_ms`,
-  event `step.retry_scheduled` `{attempt, error, wake_at}`, metric `steps_retried`;
+  with `retry_delay_ms`: `status=retrying`, `wake_at = now + max(retry_delay_ms,
+  --min-retry-delay)`, event `step.retry_scheduled` `{attempt, error: {name,
+  message}, wake_at}`, metric `steps_retried`;
   without: `status=failed`, `completed_at=now`, event `step.failed` `{attempt, error}`,
   metric `steps_failed`.
+* The floor (`--min-retry-delay`, default 1 s, `0` disables it) keeps a step
+  that fails at once with a zero delay and unlimited attempts from
+  spinning: measured, 50 such runs made about 890 retries and 1,100
+  fsyncs per second, 70 % of the server's CPU and 5 GB of history per hour,
+  and they never finish, so retention never removes them. For the same
+  reason the retry event keeps only the error's `name` and `message`, each
+  cut to 1 KiB (on a UTF-8 character boundary); the step row keeps the last
+  error whole (stack and data included), and `step.failed` carries it too.
 
 **sleep_step** — lease check. Exactly one of `duration_ms` / `until`.
 Existing step: kind ≠ `sleep` → `409 step_conflict`, else return it unchanged.
@@ -727,20 +806,67 @@ clear lease fields (keep `worker_id`). Event `run.released`. Notify the queue.
 
 One tokio task sleeps until the earliest of: next lease expiry
 (`MIN(lease_expires_at) WHERE status='running'`), next run deadline, next
-schedule fire, next retention sweep; capped at 30 s; also woken by an
+schedule fire, a pending descendant cascade (due at once), next retention
+sweep; capped at 30 s; also woken by an
 in-memory `Notify` whenever something may have moved one of these earlier
-(new run with a timeout, schedule upserts / resumes, claims). On wake-up it
+(new run with a timeout, schedule upserts / resumes, claims, a cascade
+recorded in `cascade_pending`). On wake-up it
 processes, each in bounded batches (≤ 500 rows per write job):
 
+0. **Lease grace after a stall**: if the pass starts more than 5 s later
+   than the loop planned when it went to sleep (the server process or the
+   whole machine was stopped or frozen: SIGSTOP, a VM pause, a cgroup
+   freeze, swapping; or the wall clock jumped forward), the workers'
+   heartbeats could not get through either. Before anything is expired,
+   every `running` run's lease is extended to `max(lease_expires_at, now +
+   lease_ms)`, as a heartbeat would (jobs of 500 runs over `runs_lease`),
+   and a warning is logged. The same extension runs once when the engine
+   opens, before the first pass: leases that ran out while the server was
+   down belong to workers that may well be alive, retrying their
+   heartbeats. A live worker keeps its run (measured before: a 35 s outage
+   or an 8 s freeze discarded all the work of the running steps, which
+   started over), while the run of a worker that is really gone is
+   reclaimed one lease period later than it would have been.
+   `--no-lease-grace` turns both off (strict expiry, the earlier
+   behaviour).
 1. **Lease expiry**: `running` runs with `lease_expires_at <= now` → `pending`,
-   `wake_at = now`, lease cleared, event `run.lease_expired` `{worker_id}`,
-   metric `leases_expired`, notify queue.
+   lease cleared, `lease_expiries = n` (the previous value + 1), `wake_at =
+   now` for `n = 1` (an ordinary crash recovery) and `now + min(5 s ·
+   2^(n-2), 5 min)` after that (5 s, 10 s, 20 s, 40 s, …), event
+   `run.lease_expired` `{worker_id, consecutive: n, wake_at}`, metric
+   `leases_expired`, notify queue. `lease_expiries` counts the expiries
+   since the last progress (every lease-authenticated call but a
+   heartbeat resets it, 4.2; so do `retry_run` and finishing through the
+   worker): a run that kills the worker executing it (memory, a native
+   crash, `process.exit`) would otherwise be claimed and kill its worker
+   forever, taking the other runs of that process down every time
+   (measured: 21 crashes in 45 s, the step's own retry limit never
+   applying, since the attempt never gets to report a failure). When `n`
+   reaches `--max-lease-expiries` (default 5; `0`: never) the run fails
+   instead of being re-queued: `error = {name:"LeaseExpiredRepeatedly",
+   message:…}`, event `run.failed` `{error}` after the `run.lease_expired`
+   (whose `wake_at` is then `null`), children cancelled, parent
+   propagation, as any failure. The count is per run: a run sharing the
+   crashing worker's process that records nothing between the crashes is
+   counted as well (it has no other way to tell who killed the process), so
+   it may fail with it; one that makes progress in between starts over.
+   Together with the grace above, a restart or a freeze of the server does
+   not count as an expiry of runs whose workers are alive.
 2. **Run timeouts**: non-terminal runs with `deadline_at <= now` → `failed`
    with `error = {name:"RunTimedOut", message:"run exceeded its timeout of <timeout_ms> ms"}`,
    event `run.timed_out`, children cancelled, parent propagation, waiters
    notified, metric `runs_timed_out` (+ `runs_failed`).
-3. **Schedules**: see 4.5.
-4. **Housekeeping** (hourly):
+3. **Descendant cascades** (`cascade_pending`, oldest first): one job takes
+   a root, cancels up to 500 of its non-terminal descendants (parents
+   first, reason as recorded, same events as an inline cascade) and deletes
+   the row once none is left. At most 10 jobs per pass; with work left the
+   next pass starts right away, so steps 0–2 and 4 still run between
+   slices, and every job is small enough that other writes queue behind it
+   for milliseconds, not seconds. The row is durable: after a crash the
+   next process continues. Waiters and queues are notified after each job
+   commits, as for any finish.
+4. **Schedules**: see 4.5.
+5. **Housekeeping** (hourly):
    * Retention (if configured): delete terminal runs with
      `completed_at < now - retention` in batches of 100 (cascade), metric
      `runs_purged`.
@@ -751,7 +877,7 @@ processes, each in bounded batches (≤ 500 rows per write job):
    Housekeeping is bounded per pass (10 purge jobs, 10 vacuum jobs). When work
    is left (a backlog after retention was enabled or lowered, or after
    downtime), the next pass starts right away instead of in an hour, so the
-   backlog is worked off quickly while steps 1–3 still run between every
+   backlog is worked off quickly while steps 0–4 still run between every
    slice of it.
 
 ### 4.4 Waking runs and parent propagation

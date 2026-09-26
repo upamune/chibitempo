@@ -213,6 +213,29 @@ pub(crate) fn finish_run(
     Ok(Some(summary))
 }
 
+/// Fails a non-terminal run that exceeded its timeout of `timeout_ms`
+/// (`RunTimedOut`), cancelling its descendants. Returns whether the run was
+/// still active.
+pub(crate) fn time_out_run(tx: &mut Tx<'_>, run_id: &str, timeout_ms: i64) -> Result<bool> {
+    let error = error_json(
+        "RunTimedOut",
+        &format!("run exceeded its timeout of {timeout_ms} ms"),
+    );
+    let data = JsonObject::new().int("timeout_ms", timeout_ms).finish();
+    let finish = Finish {
+        status: RunStatus::Failed,
+        output: None,
+        error: Some(&error),
+        event: RunEventType::RunTimedOut,
+        event_data: Some(&data),
+    };
+    let active = finish_run(tx, run_id, &finish, Some("parent run finished"))?.is_some();
+    if active {
+        tx.count(Stat::RunsTimedOut);
+    }
+    Ok(active)
+}
+
 /// Non-terminal descendants of a run, parents first (uses `runs_parent`).
 ///
 /// The recursive step is a `CROSS JOIN`, which SQLite never reorders: the
@@ -225,16 +248,96 @@ pub(crate) const ACTIVE_DESCENDANTS_SQL: &str = "WITH RECURSIVE tree(id, status,
        UNION ALL \
        SELECT r.id, r.status, t.depth + 1 FROM tree t CROSS JOIN runs r \
        ON r.parent_run_id = t.id) \
-     SELECT id FROM tree WHERE status IN ('pending', 'running', 'suspended') ORDER BY depth";
+     SELECT id FROM tree WHERE status IN ('pending', 'running', 'suspended') ORDER BY depth \
+     LIMIT ?2";
 
-/// Cancels every non-terminal descendant of `root` (children of children …),
-/// parents before children.
-fn cancel_descendants(tx: &mut Tx<'_>, root: &str, reason: &str) -> Result<()> {
-    let ids = tx
+/// Descendants one write job cancels itself, over all the runs it finishes
+/// (a cancel, or a timer batch of timeouts). Beyond that a tree is
+/// cancelled by the timer loop, in jobs of [`CASCADE_BATCH`]: a single job
+/// cancelling tens of thousands of runs would hold the single writer (every
+/// client and worker) for many seconds, as its cost grows faster than the
+/// number of runs.
+pub(crate) const CASCADE_INLINE: usize = 256;
+
+/// Descendants cancelled per timer-loop job of a pending cascade.
+pub(crate) const CASCADE_BATCH: usize = 500;
+
+/// Up to `limit` non-terminal descendants of `root`, parents first.
+fn active_descendants(tx: &Tx<'_>, root: &str, limit: usize) -> Result<Vec<String>> {
+    Ok(tx
         .conn
         .prepare_cached(ACTIVE_DESCENDANTS_SQL)?
-        .query_map([root], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .query_map(params![root, limit as i64], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Cancels every non-terminal descendant of `root` (children of children …),
+/// parents before children: as many as the job's `cascade_budget` allows
+/// ([`CASCADE_INLINE`] over all the runs one job finishes) now, the rest
+/// (if any) through `cascade_pending`, which the timer loop works off with
+/// [`continue_cascade`].
+fn cancel_descendants(tx: &mut Tx<'_>, root: &str, reason: &str) -> Result<()> {
+    let budget = tx.cascade_budget;
+    let mut ids = active_descendants(tx, root, budget + 1)?;
+    if ids.len() > budget {
+        ids.truncate(budget);
+        tx.conn
+            .prepare_cached(
+                "INSERT INTO cascade_pending (root_id, reason, created_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (root_id) DO NOTHING",
+            )?
+            .execute(params![root, reason, tx.now])?;
+        tx.timer_at(tx.now);
+        tracing::info!(
+            run_id = root,
+            cancelled_now = ids.len(),
+            "too many unfinished descendants for one write job; cancelling the rest in the background"
+        );
+    }
+    tx.cascade_budget -= ids.len();
+    cancel_runs(tx, &ids, reason)
+}
+
+/// One job of a pending cascade (the oldest): cancels up to `limit` more
+/// descendants of its root and drops it once none is left. Returns whether
+/// cascades remain pending.
+pub(crate) fn continue_cascade(tx: &mut Tx<'_>, limit: usize) -> Result<bool> {
+    let pending: Option<(String, String)> = tx
+        .conn
+        .prepare_cached(
+            "SELECT root_id, reason FROM cascade_pending ORDER BY created_at, root_id LIMIT 1",
+        )?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((root, reason)) = pending else {
+        return Ok(false);
+    };
+    let ids = active_descendants(tx, &root, limit)?;
+    cancel_runs(tx, &ids, &reason)?;
+    if ids.len() < limit {
+        tx.conn
+            .prepare_cached("DELETE FROM cascade_pending WHERE root_id = ?1")?
+            .execute([&root])?;
+        tracing::info!(run_id = %root, "finished cancelling the descendants of the run");
+    }
+    Ok(tx
+        .conn
+        .prepare_cached("SELECT 1 FROM cascade_pending")?
+        .exists([])?)
+}
+
+/// Whether the descendants of `run_id` are still being cancelled.
+fn cascade_pending(tx: &Tx<'_>, run_id: &str) -> Result<bool> {
+    Ok(tx
+        .conn
+        .prepare_cached("SELECT 1 FROM cascade_pending WHERE root_id = ?1")?
+        .exists([run_id])?)
+}
+
+/// Cancels the runs `ids` (descendants of a finished run, parents first),
+/// each without a cascade of its own: its descendants are cancelled as part
+/// of the same tree.
+fn cancel_runs(tx: &mut Tx<'_>, ids: &[String], reason: &str) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -247,8 +350,7 @@ fn cancel_descendants(tx: &mut Tx<'_>, root: &str, reason: &str) -> Result<()> {
         event: RunEventType::RunCancelled,
         event_data: Some(&data),
     };
-    for id in &ids {
-        // Descendants are all in `ids`, so no further cascade is needed.
+    for id in ids {
         finish_run(tx, id, &finish, None)?;
     }
     Ok(())
@@ -425,6 +527,13 @@ pub(crate) fn retry_run(tx: &mut Tx<'_>, run_id: &str) -> Result<Run> {
             "run {run_id} is a child of run {parent}; retry the parent run instead"
         )));
     }
+    // The cancellation would reach the children the retried run starts.
+    if cascade_pending(tx, run_id)? {
+        return Err(EngineError::InvalidState(format!(
+            "the descendants of run {run_id} are still being cancelled; retry it once that \
+             finished (usually within seconds)"
+        )));
+    }
     let now = tx.now;
     let deadline_at = timeout_ms
         .map(|t| add_ms(now, t, "the run deadline"))
@@ -452,7 +561,7 @@ pub(crate) fn retry_run(tx: &mut Tx<'_>, run_id: &str) -> Result<Run> {
         .prepare_cached(concat!(
             "UPDATE runs SET status = 'pending', wake_at = ?2, wake_pending = 0, \
              error = NULL, completed_at = NULL, deadline_at = ?3, updated_at = ?2, \
-             history_bytes = (SELECT COALESCE(SUM(",
+             lease_expiries = 0, history_bytes = (SELECT COALESCE(SUM(",
             step_size_sql!(),
             "), 0) FROM steps WHERE run_id = ?1), \
              step_seq = (SELECT COUNT(seq) FROM steps WHERE run_id = ?1) \

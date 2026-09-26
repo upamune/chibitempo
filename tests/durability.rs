@@ -1,6 +1,8 @@
 //! Crash / restart durability: state committed through the API survives an
 //! abrupt stop (dropped engine, or the real server killed with SIGKILL), and
-//! leases that expired while the server was down are re-queued on start-up.
+//! leases that expired while the server was down are re-queued one lease
+//! period after start-up (the grace period in which a live worker can
+//! reconnect), or at once with `--no-lease-grace`.
 
 mod common;
 
@@ -24,8 +26,9 @@ struct Seeded {
     schedule_next_fire_at: Value,
 }
 
-/// Verifies the seeded state after a restart on the same database file.
-async fn verify_after_restart(app: &TestApp, s: &Seeded) {
+/// Verifies the seeded state after a restart on the same database file,
+/// opened at `restarted_at` (epoch ms) with the lease grace (the default).
+async fn verify_after_restart(app: &TestApp, s: &Seeded, restarted_at: i64) {
     // Plain state survived.
     let pending = app.run(&s.pending).await;
     assert_eq!(pending["status"], "pending");
@@ -53,8 +56,13 @@ async fn verify_after_restart(app: &TestApp, s: &Seeded) {
     again.assert_status(StatusCode::OK);
     assert_eq!(id_of(&again.json()["run"]), s.pending);
 
-    // The run whose lease expired during the downtime is re-queued and resumes
-    // from its checkpoint.
+    // The run whose lease expired during the downtime keeps it for one more
+    // lease period (1 s) from the restart: its worker may be alive and
+    // reconnect. Then it is re-queued and resumes from its checkpoint.
+    let leased = app.run(&s.leased).await;
+    if leased["status"] == "running" {
+        assert!(ms(&leased["lease_expires_at"]) >= restarted_at + 1000);
+    }
     let t = app
         .poll_run("leased", &s.leased, Duration::from_secs(10))
         .await;
@@ -64,9 +72,13 @@ async fn verify_after_restart(app: &TestApp, s: &Seeded) {
     assert_eq!(step(steps, "charge")["output"], json!({"receipt": "r-1"}));
     let events = app.events(&s.leased).await;
     assert_eq!(count_events(&events, "run.lease_expired"), 1);
-    assert_eq!(
-        event(&events, "run.lease_expired")["data"]["worker_id"],
-        "doomed"
+    let expired = event(&events, "run.lease_expired");
+    assert_eq!(expired["data"]["worker_id"], "doomed");
+    assert_eq!(expired["data"]["consecutive"], 1);
+    assert!(
+        ms(&expired["at"]) >= restarted_at + 1000,
+        "expired {} ms after the restart",
+        ms(&expired["at"]) - restarted_at
     );
     app.complete_run(&s.leased, &lease_of(&t), json!("recovered"))
         .await
@@ -221,8 +233,51 @@ fn state_survives_an_engine_dropped_without_shutdown() {
 
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
+        let restarted_at = now_ms();
         let app = TestApp::open_at(&db, AppOptions::default()).await;
-        verify_after_restart(&app, &seeded).await;
+        verify_after_restart(&app, &seeded, restarted_at).await;
+        app.engine.shutdown().await;
+    });
+}
+
+/// With `--no-lease-grace` a lease that ran out during the downtime is
+/// expired by the first timer pass after start-up, as before the grace
+/// period existed.
+#[test]
+fn without_the_lease_grace_expired_leases_are_requeued_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("strict.db");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let id = rt.block_on(async {
+        let app = TestApp::open_at(&db, AppOptions::default()).await;
+        let id = app.start_simple("leased").await;
+        app.poll_with(&["leased"], json!({ "lease_ms": 1000 }))
+            .await
+            .pop()
+            .expect("task");
+        drop(app);
+        id
+    });
+    rt.shutdown_timeout(Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(1200));
+
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let restarted_at = now_ms();
+        let opts = AppOptions {
+            lease_grace: false,
+            ..AppOptions::default()
+        };
+        let app = TestApp::open_at(&db, opts).await;
+        let t = app.poll_run("leased", &id, Duration::from_secs(10)).await;
+        assert_eq!(t["run"]["attempt"], 2);
+        let events = app.events(&id).await;
+        let expired = event(&events, "run.lease_expired");
+        assert!(
+            ms(&expired["at"]) < restarted_at + 1000,
+            "expired {} ms after the restart",
+            ms(&expired["at"]) - restarted_at
+        );
         app.engine.shutdown().await;
     });
 }
@@ -555,8 +610,9 @@ async fn state_survives_sigkill_of_the_server_process() {
     drop(server);
 
     std::thread::sleep(Duration::from_millis(1200));
+    let restarted_at = now_ms();
     let app = TestApp::open_at(&db, AppOptions::default()).await;
-    verify_after_restart(&app, &seeded).await;
+    verify_after_restart(&app, &seeded, restarted_at).await;
     app.engine.shutdown().await;
 
     // The real server also starts on the recovered file and shuts down

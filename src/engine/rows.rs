@@ -15,7 +15,8 @@ macro_rules! summary_cols {
     () => {
         "id, workflow, queue, status, attempt, idempotency_key, parent_run_id, \
          parent_step_key, schedule_id, metadata, error, wake_at, timeout_ms, deadline_at, \
-         worker_id, lease_expires_at, created_at, updated_at, started_at, completed_at"
+         worker_id, lease_expires_at, created_at, updated_at, started_at, completed_at, \
+         lease_expiries"
     };
 }
 
@@ -143,6 +144,7 @@ pub(crate) fn run_summary(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
         deadline_at: ts_opt(row, 13)?,
         worker_id: row.get(14)?,
         lease_expires_at: ts_opt(row, 15)?,
+        lease_expiries: row.get(20)?,
         created_at: ts(row, 16)?,
         updated_at: ts(row, 17)?,
         started_at: ts_opt(row, 18)?,
@@ -154,8 +156,8 @@ pub(crate) fn run_summary(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
 pub(crate) fn run(row: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
         summary: run_summary(row)?,
-        output: json(row, 20)?,
-        input: json(row, 21)?,
+        output: json(row, 21)?,
+        input: json(row, 22)?,
     })
 }
 

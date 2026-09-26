@@ -224,6 +224,25 @@ ALTER TABLE runs DROP COLUMN output;
     r#"
 ALTER TABLE schedules ADD COLUMN paused_reason TEXT;
 "#,
+    // 11: consecutive lease expiries of each run without progress in
+    // between (a worker that dies while it holds the run, again and again):
+    // counted by lease expiry, reset by every lease-authenticated call that
+    // records progress. It delays the next claim and, at
+    // `--max-lease-expiries`, fails the run (docs/DESIGN.md §4.3).
+    r#"
+ALTER TABLE runs ADD COLUMN lease_expiries INTEGER NOT NULL DEFAULT 0;
+"#,
+    // 12: descendant cascades too large for one write job: the root whose
+    // remaining non-terminal descendants the timer loop still has to
+    // cancel, in bounded jobs (docs/DESIGN.md §4.3). A crash leaves the row,
+    // so the cancellation continues after a restart.
+    r#"
+CREATE TABLE cascade_pending (
+  root_id    TEXT PRIMARY KEY,
+  reason     TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+"#,
 ];
 
 /// Schema version of a fully migrated database.
@@ -474,5 +493,36 @@ mod tests {
             )
             .expect("schedule");
         assert_eq!(row, (true, None));
+    }
+
+    /// Runs from before version 11 start without lease expiries, and the
+    /// pending cascades of version 12 start empty.
+    #[test]
+    fn upgrading_from_version_10_adds_lease_expiries_and_cascades() {
+        let conn = Connection::open_in_memory().expect("open");
+        for sql in &MIGRATIONS[..10] {
+            conn.execute_batch(sql).expect("old migration");
+        }
+        conn.pragma_update(None, "user_version", 10)
+            .expect("version");
+        conn.execute_batch(
+            "INSERT INTO runs (id, workflow, queue, status, lease_id, lease_ms, \
+               lease_expires_at, worker_id, created_at, updated_at) VALUES \
+               ('r1', 'a', 'default', 'running', 'l', 1000, 5, 'w', 0, 0);",
+        )
+        .expect("seed");
+
+        migrate(&conn).expect("migrate");
+
+        let expiries: i64 = conn
+            .query_row("SELECT lease_expiries FROM runs WHERE id = 'r1'", [], |r| {
+                r.get(0)
+            })
+            .expect("run");
+        assert_eq!(expiries, 0);
+        let pending: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cascade_pending", [], |r| r.get(0))
+            .expect("cascades");
+        assert_eq!(pending, 0);
     }
 }

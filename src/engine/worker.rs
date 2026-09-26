@@ -4,31 +4,47 @@
 use rusqlite::{Connection, OptionalExtension as _, params};
 use uuid::Uuid;
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+use super::DispatchOrder;
 use super::budget::{ByteBudget, Reservation};
 use super::json::JsonObject;
 use super::reads::{load_input, run_status, run_steps};
 use super::rows::{self, STEP_OVERHEAD_BYTES, step_cols, summary_cols, timestamp};
-use super::runs::{Finish, NewRun, StartAt, error_json, finish_run, insert_run, next_step_seq};
+use super::runs::{
+    Finish, NewRun, StartAt, error_json, finish_run, insert_run, next_step_seq, time_out_run,
+};
 use super::tx::{Stat, Tx};
-use super::validate::add_ms;
+use super::validate::{MAX_TIMESTAMP_MS, add_ms};
 use crate::error::{EngineError, Result};
 use crate::model::*;
+
+/// A workflow of a validated poll request.
+#[derive(Debug)]
+pub(crate) struct PolledWorkflow {
+    pub(crate) name: String,
+    /// The maximum number of runs of this workflow to hand out.
+    pub(crate) limit: u32,
+    /// Timeout for its runs that have none (the workflow definition's).
+    pub(crate) default_timeout_ms: Option<i64>,
+}
 
 /// A validated poll request.
 #[derive(Debug)]
 pub(crate) struct PollSpec {
     pub(crate) worker_id: String,
     pub(crate) queue: String,
-    /// Workflow names with the maximum number of runs to hand out for each.
-    pub(crate) workflows: Vec<(String, u32)>,
+    pub(crate) workflows: Vec<PolledWorkflow>,
     pub(crate) max_tasks: u32,
     pub(crate) lease_ms: i64,
     /// Server limit on a run's step history (`history_bytes`).
     pub(crate) max_history_bytes: i64,
     /// Server-wide memory for tasks being handed out.
     pub(crate) budget: Arc<ByteBudget>,
+    /// How the ready runs of several workflows are ordered.
+    pub(crate) dispatch_order: DispatchOrder,
 }
 
 /// A poll stops leasing further runs once the tasks gathered so far carry
@@ -79,9 +95,9 @@ pub(crate) enum Probe {
 pub(crate) fn probe(conn: &Connection, spec: &PollSpec, now: i64) -> Result<Probe> {
     let mut next_wake_at: Option<i64> = None;
     let mut stmt = conn.prepare_cached(READY_SQL)?;
-    for (workflow, _) in &spec.workflows {
+    for workflow in &spec.workflows {
         let first: Option<i64> = stmt
-            .query_row(params![spec.queue, workflow, 1], |row| row.get(0))
+            .query_row(params![spec.queue, workflow.name, 1], |row| row.get(0))
             .optional()?;
         match first {
             Some(wake_at) if wake_at <= now => return Ok(Probe::Ready),
@@ -92,27 +108,32 @@ pub(crate) fn probe(conn: &Connection, spec: &PollSpec, now: i64) -> Result<Prob
     Ok(Probe::Idle { next_wake_at })
 }
 
-/// Claims up to `max_tasks` claimable runs in `(wake_at, id)` order while
-/// honouring per-workflow limits.
+/// A claimable run: `(wake_at, id, index of its workflow in the poll)`.
+type Ready = (i64, String, usize);
+
+/// Claims up to `max_tasks` claimable runs while honouring per-workflow
+/// limits, in the poll's [`DispatchOrder`]: oldest first within each
+/// workflow, and across workflows either the least busy one first
+/// ([`fair_order`]) or oldest first.
 ///
 /// One range scan of the covering `runs_ready` index per workflow returns the
 /// oldest ready runs of that workflow (and, past `now`, the next wake-up), so
 /// the cost does not depend on how many runs are queued.
 pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
     let now = tx.now;
-    let mut ready: Vec<(i64, String)> = Vec::new();
+    let mut ready: Vec<Ready> = Vec::new();
     let mut next_wake_at: Option<i64> = None;
     {
         let mut stmt = tx.conn.prepare_cached(READY_SQL)?;
-        for (workflow, limit) in &spec.workflows {
-            let mut rows = stmt.query(params![spec.queue, workflow, limit])?;
+        for (index, workflow) in spec.workflows.iter().enumerate() {
+            let mut rows = stmt.query(params![spec.queue, workflow.name, workflow.limit])?;
             while let Some(row) = rows.next()? {
                 let wake_at: i64 = row.get(0)?;
                 if wake_at > now {
                     next_wake_at = Some(next_wake_at.map_or(wake_at, |t| t.min(wake_at)));
                     break;
                 }
-                ready.push((wake_at, row.get(1)?));
+                ready.push((wake_at, row.get(1)?, index));
             }
         }
     }
@@ -122,38 +143,65 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
             budget_exhausted: false,
         });
     }
-    ready.sort_unstable();
-    ready.truncate(spec.max_tasks as usize);
-    // First fail every oversized run, then lease: failing a run cancels its
+    let max_tasks = spec.max_tasks as usize;
+    let ready = match spec.dispatch_order {
+        DispatchOrder::Fair => fair_order(tx, spec, ready, max_tasks)?,
+        DispatchOrder::Fifo => {
+            ready.sort_unstable();
+            ready.truncate(max_tasks);
+            ready
+        }
+    };
+    // First fail every oversized run (and time out every run whose default
+    // timeout already passed), then lease: failing a run cancels its
     // descendants, which may be further down the same list (they must not be
     // leased, before or after).
     let mut sizes = Vec::with_capacity(ready.len());
-    for (_, run_id) in &ready {
-        let (history_bytes, input_bytes, queue): (i64, i64, String) = tx
+    for (wake_at, run_id, index) in &ready {
+        let (history_bytes, input_bytes, queue, has_timeout): (i64, i64, String, bool) = tx
             .conn
             .prepare_cached(
                 "SELECT history_bytes, \
-                 (SELECT octet_length(input) FROM run_inputs WHERE run_id = ?1), queue \
-                 FROM runs WHERE id = ?1",
+                 (SELECT octet_length(input) FROM run_inputs WHERE run_id = ?1), queue, \
+                 timeout_ms IS NOT NULL FROM runs WHERE id = ?1",
             )?
             .query_row([run_id], |row| {
                 Ok((
                     row.get(0)?,
                     row.get::<_, Option<i64>>(1)?.unwrap_or(0),
                     row.get(2)?,
+                    row.get(3)?,
                 ))
             })?;
+        let default_timeout = spec.workflows[*index]
+            .default_timeout_ms
+            .filter(|_| !has_timeout);
         if history_bytes > spec.max_history_bytes {
             fail_oversized(tx, run_id, &queue, history_bytes, spec.max_history_bytes)?;
+        } else if let Some(timeout_ms) = default_timeout
+            && wake_at.saturating_add(timeout_ms) <= now
+        {
+            // Queued for longer than the definition allows: as a run started
+            // with that timeout would have been failed while it waited.
+            // (Unless an oversized ancestor above just cancelled it.)
+            tx.conn
+                .prepare_cached(
+                    "UPDATE runs SET timeout_ms = ?2 \
+                     WHERE id = ?1 AND status IN ('pending', 'suspended')",
+                )?
+                .execute(params![run_id, timeout_ms])?;
+            if time_out_run(tx, run_id, timeout_ms)? {
+                tx.notify_queue(&queue);
+            }
         } else {
-            sizes.push((run_id, history_bytes + input_bytes));
+            sizes.push((run_id, *index, history_bytes + input_bytes));
         }
     }
     let mut tasks = Vec::with_capacity(sizes.len());
     let mut bytes = 0;
     let mut reservation = Reservation::new(&spec.budget);
     let mut budget_exhausted = false;
-    for (run_id, size) in sizes {
+    for (run_id, index, size) in sizes {
         if bytes >= MAX_POLL_BYTES {
             break;
         }
@@ -161,8 +209,9 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
             budget_exhausted = true;
             break;
         }
+        let default_timeout_ms = spec.workflows[index].default_timeout_ms;
         // `None`: cancelled above together with an oversized ancestor.
-        if let Some(task) = claim_one(tx, run_id, spec)? {
+        if let Some(task) = claim_one(tx, run_id, spec, default_timeout_ms)? {
             tasks.push(task);
             bytes += size;
         } else {
@@ -180,6 +229,57 @@ pub(crate) fn claim(tx: &mut Tx<'_>, spec: &PollSpec) -> Result<Claim> {
     } else {
         Claim::Tasks(tasks, reservation)
     })
+}
+
+/// Running runs of a workflow (on any queue), from the trigger-maintained
+/// `run_counts` (a primary key lookup).
+pub(crate) const RUNNING_COUNT_SQL: &str =
+    "SELECT n FROM run_counts WHERE workflow = ?1 AND status = 'running'";
+
+/// Picks up to `max_tasks` of the `ready` runs (each workflow's runs
+/// together, oldest first) so that the least busy workflow goes first:
+/// again and again the oldest run of the workflow with the fewest running
+/// runs plus runs already picked by this poll, ties broken by `(wake_at,
+/// id)`. So a backlog of one workflow does not hold up another one that
+/// shares the queue (and the worker), each workflow keeps its oldest-first
+/// order, and a workflow that is ready alone gets every slot.
+fn fair_order(
+    tx: &Tx<'_>,
+    spec: &PollSpec,
+    ready: Vec<Ready>,
+    max_tasks: usize,
+) -> Result<Vec<Ready>> {
+    let mut groups: Vec<std::vec::IntoIter<Ready>> = Vec::new();
+    let mut group: Vec<Ready> = Vec::new();
+    for run in ready {
+        if group.last().is_some_and(|last| last.2 != run.2) {
+            groups.push(std::mem::take(&mut group).into_iter());
+        }
+        group.push(run);
+    }
+    groups.push(group.into_iter());
+    // Heads of the groups by (load, wake_at, id); ids are unique.
+    let mut heads = BinaryHeap::with_capacity(groups.len());
+    let mut running = tx.conn.prepare_cached(RUNNING_COUNT_SQL)?;
+    for (g, runs) in groups.iter_mut().enumerate() {
+        if let Some((wake_at, id, index)) = runs.next() {
+            let load: i64 = running
+                .query_row([&spec.workflows[index].name], |row| row.get(0))
+                .optional()?
+                .unwrap_or(0);
+            heads.push(Reverse((load, wake_at, id, index, g)));
+        }
+    }
+    let mut picked = Vec::with_capacity(max_tasks.min(heads.len() * 4));
+    while picked.len() < max_tasks
+        && let Some(Reverse((load, wake_at, id, index, g))) = heads.pop()
+    {
+        picked.push((wake_at, id, index));
+        if let Some((wake_at, id, index)) = groups[g].next() {
+            heads.push(Reverse((load + 1, wake_at, id, index, g)));
+        }
+    }
+    Ok(picked)
 }
 
 /// Fails a run whose step history grew beyond the limit instead of handing
@@ -233,8 +333,15 @@ pub(crate) const DUE_TIMERS_SQL: &str = "UPDATE steps SET \
      WHERE steps.id = due.id RETURNING seq, key, kind";
 
 /// Leases one ready run and builds its task; `None` if the run is no longer
-/// claimable.
-fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Task>> {
+/// claimable. A run without a timeout gets `default_timeout_ms` (if any),
+/// its deadline counted from when it became claimable: its start time on
+/// the first claim.
+fn claim_one(
+    tx: &mut Tx<'_>,
+    run_id: &str,
+    spec: &PollSpec,
+    default_timeout_ms: Option<i64>,
+) -> Result<Option<Task>> {
     let now = tx.now;
     let lease_id = Uuid::new_v4().to_string();
     let lease_expires_at = now + spec.lease_ms;
@@ -243,7 +350,10 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Ta
         .prepare_cached(concat!(
             "UPDATE runs SET status = 'running', wake_at = NULL, wake_pending = 0, \
              attempt = attempt + 1, lease_id = ?2, lease_ms = ?3, lease_expires_at = ?4, \
-             worker_id = ?5, started_at = COALESCE(started_at, ?6), updated_at = ?6 \
+             worker_id = ?5, started_at = COALESCE(started_at, ?6), updated_at = ?6, \
+             timeout_ms = COALESCE(timeout_ms, ?7), \
+             deadline_at = CASE WHEN timeout_ms IS NULL AND ?7 IS NOT NULL \
+               THEN MIN(wake_at + ?7, ?8) ELSE deadline_at END \
              WHERE id = ?1 AND wake_at IS NOT NULL AND status IN ('pending', 'suspended') \
              RETURNING ",
             summary_cols!()
@@ -255,7 +365,9 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Ta
                 spec.lease_ms,
                 lease_expires_at,
                 spec.worker_id,
-                now
+                now,
+                default_timeout_ms,
+                MAX_TIMESTAMP_MS,
             ],
             rows::run_without_payloads,
         )
@@ -263,6 +375,9 @@ fn claim_one(tx: &mut Tx<'_>, run_id: &str, spec: &PollSpec) -> Result<Option<Ta
     let Some(mut run) = run else {
         return Ok(None);
     };
+    if let Some(deadline) = run.summary.deadline_at {
+        tx.timer_at(deadline.timestamp_millis());
+    }
     run.input = load_input(tx.conn, run_id)?;
     let data = JsonObject::new()
         .int("attempt", run.summary.attempt)
@@ -389,17 +504,25 @@ pub(crate) enum LeaseCheck {
 
 /// Checks `lease_id` against the run and, if it is valid, extends the lease to
 /// `max(lease_expires_at, now + lease_ms)`. An expired lease that has not been
-/// reaped yet is still valid.
-pub(crate) fn check_lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<LeaseCheck> {
+/// reaped yet is still valid. With `progress` (every lease-authenticated call
+/// but a heartbeat: the worker records a step, suspends, releases or
+/// finishes the run) the run's consecutive lease expiries start over; the
+/// write is rolled back with the job if the call fails.
+pub(crate) fn check_lease(
+    tx: &Tx<'_>,
+    run_id: &str,
+    lease_id: &str,
+    progress: bool,
+) -> Result<LeaseCheck> {
     let held = tx
         .conn
         .prepare_cached(
             "UPDATE runs SET lease_expires_at = MAX(lease_expires_at, ?3 + lease_ms), \
-             updated_at = ?3 \
+             updated_at = ?3, lease_expiries = CASE WHEN ?4 THEN 0 ELSE lease_expiries END \
              WHERE id = ?1 AND status = 'running' AND lease_id = ?2 \
              RETURNING queue, wake_pending, lease_expires_at, history_bytes",
         )?
-        .query_row(params![run_id, lease_id, tx.now], |row| {
+        .query_row(params![run_id, lease_id, tx.now, progress], |row| {
             Ok(Held {
                 queue: row.get(0)?,
                 wake_pending: row.get(1)?,
@@ -417,10 +540,10 @@ pub(crate) fn check_lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<L
     })
 }
 
-/// [`check_lease`] as an error: 404 for a missing run, 409 `lease_lost`
-/// otherwise.
+/// [`check_lease`] with progress, as an error: 404 for a missing run, 409
+/// `lease_lost` otherwise.
 pub(crate) fn lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<Held> {
-    match check_lease(tx, run_id, lease_id)? {
+    match check_lease(tx, run_id, lease_id, true)? {
         LeaseCheck::Held(held) => Ok(held),
         LeaseCheck::Lost(RunStatus::Running) => Err(EngineError::LeaseLost(format!(
             "run {run_id} is leased by another worker"
@@ -433,12 +556,14 @@ pub(crate) fn lease(tx: &Tx<'_>, run_id: &str, lease_id: &str) -> Result<Held> {
     }
 }
 
-/// `heartbeat`: checks and extends every lease in one job.
+/// `heartbeat`: checks and extends every lease in one job. A heartbeat is
+/// not progress: a run whose worker keeps it alive without recording
+/// anything is not a crash loop, and its lease does not expire.
 pub(crate) fn heartbeat(tx: &Tx<'_>, leases: &[LeaseRef]) -> Result<Vec<LeaseStatus>> {
     leases
         .iter()
         .map(|l| {
-            Ok(match check_lease(tx, &l.run_id, &l.lease_id)? {
+            Ok(match check_lease(tx, &l.run_id, &l.lease_id, false)? {
                 LeaseCheck::Held(held) => LeaseStatus {
                     run_id: l.run_id.clone(),
                     ok: true,
@@ -617,6 +742,23 @@ pub(crate) fn complete_step(
     Ok(step)
 }
 
+/// Longest error name and message (in bytes, each) that a
+/// `step.retry_scheduled` event keeps.
+pub(crate) const RETRY_EVENT_MESSAGE_BYTES: usize = 1024;
+
+/// The longest prefix of `s` of at most `max` bytes that ends on a
+/// character boundary.
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// A validated `fail_step` request.
 pub(crate) struct FailStepArgs<'a> {
     pub(crate) key: &'a str,
@@ -694,9 +836,23 @@ pub(crate) fn fail_step(
             rows::step,
         )?;
     if status == StepStatus::Retrying {
+        // A step failing over and over (with a large stack or error data
+        // each time) must not grow the run's history by its full error per
+        // attempt: the event keeps the name and the start of the message,
+        // the step keeps the last error in full.
+        let brief = JsonObject::new()
+            .str(
+                "name",
+                truncate_utf8(&args.error.name, RETRY_EVENT_MESSAGE_BYTES),
+            )
+            .str(
+                "message",
+                truncate_utf8(&args.error.message, RETRY_EVENT_MESSAGE_BYTES),
+            )
+            .finish();
         let data = JsonObject::new()
             .int("attempt", args.attempt)
-            .raw("error", &error_json)
+            .raw("error", &brief)
             .time("wake_at", wake_at)
             .finish();
         tx.event(

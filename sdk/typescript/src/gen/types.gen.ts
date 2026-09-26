@@ -271,6 +271,14 @@ export type PollWorkflow = {
      * Used by workers to enforce per-workflow concurrency limits.
      */
     max_tasks?: number | null;
+    /**
+     * The workflow definition's timeout: a run of this workflow claimed by
+     * this poll that has no `timeout_ms` (started from the CLI, the web UI
+     * or the raw API) gets this one, its deadline counted from when it
+     * became claimable (its start time on the first claim). Servers before
+     * this field reject it (`400`): omit it when it is not set.
+     */
+    default_timeout_ms?: number | null;
 };
 
 /**
@@ -450,6 +458,15 @@ export type RunSummary = {
      * Lease expiry while `running`.
      */
     lease_expires_at: string | null;
+    /**
+     * Consecutive lease expiries without progress in between: the workers
+     * holding the run stopped (crashed) without recording a step, suspending
+     * or finishing it. Every expiry after the first delays the next claim;
+     * at the server's `--max-lease-expiries` the run fails with
+     * `LeaseExpiredRepeatedly`. Reset by progress. Not sent by servers
+     * older than this field.
+     */
+    lease_expiries?: number;
     created_at: string;
     updated_at: string;
     /**
