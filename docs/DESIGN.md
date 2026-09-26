@@ -976,7 +976,12 @@ handlers.
     body was completely sent, or that answered 413 / 408, is not reused:
     the server closes it without reading the rest of the body, and a write
     failing after the response (EPIPE) is ignored rather than thrown as an
-    uncaught exception. The built-in `fetch` (undici) costs several times the CPU
+    uncaught exception. When writing the request fails because the server
+    closed the connection (EPIPE / ECONNRESET, e.g. right after an early
+    413), the socket is not destroyed but reads on: the request gets the
+    response that arrived before the close, or fails with the write error
+    when there is none (or the connection is still open 1 s later).
+    The built-in `fetch` (undici) costs several times the CPU
     and short-lived memory per request, which dominated a worker's cost.
     Other runtimes use `globalThis.fetch`.
   * `new Client({ baseUrl?, token?, fetch?, headers?, requestTimeout? })` —
