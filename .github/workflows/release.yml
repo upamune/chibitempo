@@ -5,24 +5,29 @@ on:
     tags: ["v*"]
 
 # Third-party actions are pinned to full commit SHAs (the comment names the
-# release): a re-pointed tag must not be able to run with these permissions.
-permissions:
-  contents: write
-  # Build provenance attestation (verifiable with `gh attestation verify`),
-  # independent of the checksum file uploaded by this same job.
-  id-token: write
-  attestations: write
+# release): a re-pointed tag must not be able to run with the job's permissions.
+permissions: {}
 
 jobs:
   release:
+    name: Build and publish the release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload its files
+      # Build provenance attestation (verifiable with `gh attestation verify`),
+      # independent of the checksum file uploaded by this same job.
+      id-token: write # sign the attestation (Sigstore)
+      attestations: write # store the attestation
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
         with:
-          toolchain: stable
+          persist-credentials: false
+      # The toolchain pinned in rust-toolchain.toml (as in CI).
+      - run: rustup toolchain install --no-self-update
       # Embeds the dependency list so scanners can audit the released binary.
       - run: cargo install --locked cargo-auditable --version 0.7.6
+      # Collects the license notices of the crates in the binary (about.toml).
+      - run: cargo install --locked cargo-about --version 0.9.2 --features cli
       # With `tls`: the released CLI reaches servers behind an HTTPS reverse
       # proxy (the default build and the Docker image speak plain HTTP only).
       - name: Build (static glibc, see Dockerfile; with TLS for the client)
@@ -39,16 +44,29 @@ jobs:
         run: |
           name="chibitempo-${GITHUB_REF_NAME}-x86_64-linux-static"
           mkdir -p "dist/$name"
-          cp target/x86_64-unknown-linux-gnu/release/chibitempo README.md openapi.json "dist/$name/"
-          cp -r deploy "dist/$name/"
+          cp target/x86_64-unknown-linux-gnu/release/chibitempo LICENSE README.md openapi.json "dist/$name/"
+          # The license notices of the crates, the Rust standard library and
+          # the statically linked glibc (as built above, on this runner), and
+          # next to them glibc's license and copyright file: LGPL-2.1 and
+          # glibc-copyright, copied from the runner (Ubuntu).
+          scripts/third-party-licenses.sh "dist/$name/THIRD_PARTY_LICENSES" --features tls
+          test -s "dist/$name/LGPL-2.1"
+          test -s "dist/$name/glibc-copyright"
+          cp -r deploy docs "dist/$name/"
+          # Files that README.md and docs/ link to by relative path.
+          install -D -m 0644 sdk/typescript/README.md "dist/$name/sdk/typescript/README.md"
+          install -D -m 0644 src/cli/guide.md "dist/$name/src/cli/guide.md"
+          install -D -m 0644 skills/chibitempo/SKILL.md "dist/$name/skills/chibitempo/SKILL.md"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: dist/*.tar.gz
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          files: |
-            dist/*.tar.gz
-            dist/*.sha256
-          generate_release_notes: true
+      # The runner's gh CLI rather than a third-party action with write access.
+      # It refuses to replace an existing release: delete that one before
+      # re-running a failed job.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*.tar.gz dist/*.sha256

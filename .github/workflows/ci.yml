@@ -20,17 +20,22 @@ env:
 
 jobs:
   rust:
-    name: Rust (fmt, clippy, test)
+    name: Rust (fmt, clippy, doc, test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
         with:
-          toolchain: stable
-          components: rustfmt, clippy
+          persist-credentials: false
+      # The toolchain and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --locked
+      # All features: also lints the `tls` build of the release binary.
+      - run: cargo clippy --all-targets --all-features --locked
+      - name: Documentation (no broken intra-doc links)
+        run: cargo doc --no-deps --all-features --document-private-items --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
       - run: cargo test --locked
       - name: OpenAPI document is up to date
         run: |
@@ -43,18 +48,192 @@ jobs:
           path: target/debug/chibitempo
           retention-days: 1
 
+  msrv:
+    name: Rust MSRV (rust-version in Cargo.toml)
+    runs-on: ubuntu-latest
+    # The question here is only whether chibitempo compiles with that release:
+    # older compilers warn differently (e.g. unknown_lints for lints added
+    # later), so warnings are not errors (no -D warnings from the workflow's
+    # RUSTFLAGS). The rust job checks the warnings with the pinned toolchain.
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the rust-version toolchain
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          # Overrides rust-toolchain.toml for the steps below.
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo check --all-targets --all-features --locked
+
+  # The released binary is built with `tls`: run the tests whose behaviour
+  # depends on it (library and CLI) in that configuration too, next to the
+  # default build's tests in the rust job.
+  tls:
+    name: Rust tests with the tls feature (as released)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo test --locked --features tls --lib --test cli
+
+  deny:
+    name: Dependencies (cargo-deny, cargo-about)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          # On a pull request, the merge commit and its parents: the first
+          # parent is the base branch (see "Cargo.lock changed" below).
+          fetch-depth: 2
+      # cargo-deny and cargo-about read the dependency graph with `cargo metadata`.
+      - run: rustup toolchain install --no-self-update
+      # Prebuilt binaries, checked against the SHA-256 in the action's
+      # manifest. The versions are CARGO_DENY_VERSION and CARGO_ABOUT_VERSION
+      # in the Makefile (make lint-versions checks them).
+      - uses: taiki-e/install-action@4076c08d76dba979c11a7285295b0716c1d67908 # v2.87.15
+        with:
+          tool: cargo-deny@0.20.2,cargo-about@0.9.2
+      # Licenses, duplicate versions, sources (deny.toml): a change brings
+      # these in, so they fail the job.
+      - name: cargo deny (bans, licenses, sources)
+        run: cargo deny --locked check --hide-inclusion-graph bans licenses sources
+      # The license notices that the release workflow puts next to the binary
+      # (tls build): every crate's license resolves (about.toml), the
+      # clarifications still match their crates, and every crate has its own
+      # notice rather than a license template (the script fails otherwise).
+      - name: License notices (cargo-about)
+        run: |
+          mkdir -p "$RUNNER_TEMP/licenses"
+          scripts/third-party-licenses.sh "$RUNNER_TEMP/licenses/THIRD_PARTY_LICENSES" --features tls
+      - name: Cargo.lock changed
+        id: lockfile
+        if: github.event_name == 'pull_request'
+        run: |
+          # The checkout is the pull request's merge commit; HEAD^1 is the
+          # base branch. Without it, count the lock file as changed.
+          if git rev-parse --verify --quiet 'HEAD^1' >/dev/null &&
+            git diff --quiet 'HEAD^1' HEAD -- Cargo.lock; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      # RustSec advisories, last so that the steps above run either way. A
+      # new advisory is news about a dependency, not about the change under
+      # review: on a pull request that leaves Cargo.lock alone it is reported
+      # (a warning on the pull request; the job and the checks stay green)
+      # instead of blocking every open pull request. A pull request that
+      # changes Cargo.lock (it may add or bump the vulnerable crate) and a
+      # push to main fail the job.
+      - name: cargo deny (advisories)
+        id: advisories
+        continue-on-error: ${{ github.event_name == 'pull_request' && steps.lockfile.outputs.changed != 'true' }}
+        run: cargo deny --locked check --hide-inclusion-graph advisories
+      - name: Report advisories that do not block
+        if: steps.advisories.outcome == 'failure'
+        run: |
+          echo "::warning title=RustSec advisories::cargo deny check advisories failed for dependencies that this pull request does not change (see the step 'cargo deny (advisories)'). It fails the build on main: update the crate or add an exception to deny.toml."
+
+  biome:
+    name: Biome (SDK, Web UI, JSON)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      # npm ci in sdk/typescript, then `biome ci --error-on-warnings` over the
+      # repository (biome.jsonc); on GitHub it annotates the diff.
+      - run: make lint-biome
+
+  # `make lint-actions lint-docker lint-text lint-versions test-scripts`. The
+  # tool versions are those of the Makefile; the first step checks that they
+  # agree.
+  lint:
+    name: Lint (tool versions, workflows, Dockerfile, spelling, EditorConfig)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # The versions below (and those of cargo-deny, cargo-about, the Rust
+      # image) match the Makefile, Dockerfile and rust-toolchain.toml. After
+      # Dependabot bumped crate-ci/typos or hadolint-action, it says which
+      # Makefile variable to bump.
+      - name: Tool versions agree
+        run: sh scripts/check-tool-versions.sh
+      # check-tool-versions.sh and third-party-licenses.sh on fixtures, and
+      # the settings of deploy/ that the documentation relies on.
+      - name: Tests of scripts/
+        run: sh scripts/test-scripts.sh
+      # actionlint runs shellcheck (preinstalled on the runner) on every
+      # `run:` script. It has no official action: the release archive is
+      # checked against its published SHA-256.
+      - name: actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum --check --strict -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+      # Workflow security audit, including the online audits (known
+      # vulnerable actions, impostor commits) with the job's read-only token.
+      - name: zizmor
+        uses: zizmorcore/zizmor-action@cc914d7f3750a2d13d75c7f184a1060aa0e9d482 # v0.6.4
+        with:
+          version: 1.30.1
+          # Fail the job with annotations instead of uploading the findings to
+          # code scanning (which needs security-events: write).
+          advanced-security: false
+          annotations: true
+      # hadolint-action v3.5.0 runs hadolint 2.15.1 (FROM in its Dockerfile).
+      - uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+      - uses: crate-ci/typos@512fc24f32f44ab01972217aaaf3dc86ec234d53 # v1.50.2
+      - uses: editorconfig-checker/action-editorconfig-checker@51f63319f592f97930c73d9c46184d20bd206393 # v3.0.0
+        with:
+          version: v4.0.1
+      - run: editorconfig-checker
+      - name: sdk/typescript/LICENSE is a copy of LICENSE
+        run: cmp LICENSE sdk/typescript/LICENSE
+
   sdk:
-    name: TypeScript SDK (generate, lint, test, e2e)
+    name: TypeScript SDK on Node.js ${{ matrix.node }} (generate, typecheck, test, e2e)
     runs-on: ubuntu-latest
     needs: rust
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported release ("engines" in package.json) and the
+        # active LTS.
+        node: [22, 24]
     defaults:
       run:
         working-directory: sdk/typescript
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: sdk/typescript/package-lock.json
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -68,12 +247,20 @@ jobs:
           npm run generate
           git diff --exit-code src/gen
       - run: npm run typecheck
-      - run: npm run lint
       - run: npm test
       - run: npm run build
       - run: npm run test:e2e
         env:
           CHIBITEMPO_BIN: ${{ runner.temp }}/bin/chibitempo
+      # The harness keeps the server and worker logs of the files with a
+      # failed end-to-end test in target/e2e-logs (test/e2e/harness.ts).
+      - name: Upload the logs of failed end-to-end tests
+        if: failure() && hashFiles('target/e2e-logs/**') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-logs-node-${{ matrix.node }}
+          path: target/e2e-logs/
+          retention-days: 14
 
   static-build:
     name: Static release build (x86_64, static glibc)
@@ -83,9 +270,9 @@ jobs:
       RUSTFLAGS: -D warnings -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
         with:
-          toolchain: stable
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo build --release --locked --target x86_64-unknown-linux-gnu
       - name: Check that the binary is static
