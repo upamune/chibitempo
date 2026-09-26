@@ -950,6 +950,7 @@ export class Execution {
     }
     const stepContext: StepContext = {
       attempt,
+      runAttempt: this.task.run.attempt,
       signal: controller.signal,
       runId: this.runId,
       stepKey,

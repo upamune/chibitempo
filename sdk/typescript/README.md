@@ -185,7 +185,7 @@ await Promise.all(ids.map(async (id) => {
 |---|---|
 | `ctx.runId` | run の ID |
 | `ctx.workflow` | ワークフロー名 |
-| `ctx.attempt` | この run がワーカーにリースされた回数(初回は 1) |
+| `ctx.attempt` | この run がワーカーにリースされた回数(初回は 1)。suspend からの再開のたびに増え、クラッシュやリース喪失で中断した実行も数える |
 | `ctx.input` | 入力(`run` の第 2 引数と同じ。入力なしで起動された run では `undefined`) |
 | `ctx.signal` | `AbortSignal`。キャンセル、リース喪失(タイムアウト等)、ワーカー停止で abort される |
 | `ctx.log` | run に紐づいたロガー。リプレイ中は出力されない(同じログが重複しない) |
@@ -199,7 +199,7 @@ await Promise.all(ids.map(async (id) => {
 ステップ関数は `StepContext` を受け取ります。
 
 ```ts
-await ctx.step('upload', { timeout: '2m' }, async ({ attempt, signal, runId, stepKey, idempotencyKey }) => {
+await ctx.step('upload', { timeout: '2m' }, async ({ attempt, runAttempt, signal, runId, stepKey, idempotencyKey }) => {
   // signal: ステップのタイムアウト、キャンセル、リース喪失、ワーカー停止で abort される
   await fetch(url, { method: 'PUT', body, signal, headers: { 'Idempotency-Key': idempotencyKey } });
 });
@@ -207,6 +207,24 @@ await ctx.step('upload', { timeout: '2m' }, async ({ attempt, signal, runId, ste
 
 `timeout` を超えたステップは `signal` が abort され、その試行は `StepTimeoutError` で失敗します(リトライ対象)。
 `signal` を無視する関数はバックグラウンドで走り続けるので、長い処理には必ず `signal` を渡してください。
+
+`attempt` は**結果をサーバーに報告できた試行だけ**を数えます。ワーカーのクラッシュやリースの喪失で中断した試行は
+記録されないので、次の実行でも同じ `attempt` になり、リトライポリシーの `maxAttempts` とバックオフにも数えられません。
+`runAttempt` は run がリースされた回数(`ctx.attempt` と同じ)で、リースのたびに増えます。sleep やシグナル待ち、
+リトライの待ちから再開したときにも、中断された実行の後にも増えます。同じステップの `attempt` が同じなのに `runAttempt` が
+違う実行が 2 回あったら、前の実行は中断されています。たとえばステップが `idempotencyKey` ごとに開始を記録しておけば、
+中断された実行の後片付けをしたり、中断が多すぎたら諦めたりできます。
+
+```ts
+await ctx.step('import', async ({ attempt, runAttempt, idempotencyKey }) => {
+  const earlier = await startedExecutions(idempotencyKey); // 例: 自前のテーブルに記録した開始
+  if (earlier.some((e) => e.attempt === attempt && e.runAttempt < runAttempt)) {
+    await cleanUpPartialImport(idempotencyKey); // 同じ試行が前に中断されている
+  }
+  await recordStart(idempotencyKey, { attempt, runAttempt });
+  // ...
+});
+```
 
 ## リトライ
 

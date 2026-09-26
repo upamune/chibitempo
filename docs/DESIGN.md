@@ -1141,7 +1141,13 @@ handlers.
   * `WorkflowContext`: `runId`, `workflow`, `attempt`, `input`, `signal`
     (AbortSignal fired on cancellation / lost lease / shutdown), `log`
     (silent while replaying), `isReplaying`,
-    `step(key, fn)` / `step(key, opts, fn)` (fn receives `{attempt, signal, runId, stepKey, idempotencyKey}`;
+    `step(key, fn)` / `step(key, opts, fn)` (fn receives `{attempt, runAttempt, signal, runId, stepKey, idempotencyKey}`;
+    `attempt` counts only the attempts whose outcome was reported to the
+    server, so an attempt cut short by a crash or a lost lease does not
+    count (nor does the retry policy see it); `runAttempt` is the run's
+    `attempt`, which grows with every lease: after each suspension and
+    also after such an interruption, so two executions of a step with the
+    same `attempt` and different `runAttempt`s reveal an interrupted one;
     `opts`: `{ retry?, timeout? }`),
     `sleep(key, duration)`, `sleepUntil(key, date)`,
     `waitForSignal<T>(name, { key?, timeout? })` (key defaults to

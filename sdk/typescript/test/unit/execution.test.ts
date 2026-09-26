@@ -94,16 +94,50 @@ describe('basic execution', () => {
     const wf = defineWorkflow({
       name: 'step-context',
       async run(ctx) {
-        await ctx.step('a', ({ attempt, runId, stepKey, idempotencyKey, signal }) => {
+        await ctx.step('a', ({ attempt, runAttempt, runId, stepKey, idempotencyKey, signal }) => {
           expect(signal).toBeInstanceOf(AbortSignal);
-          seen.push({ attempt, runId, stepKey, idempotencyKey });
+          seen.push({ attempt, runAttempt, runId, stepKey, idempotencyKey });
         });
       },
     });
     h.startWorker([wf]);
     const handle = await h.client.start(wf);
     await handle.result();
-    expect(seen).toEqual([{ attempt: 1, runId: handle.id, stepKey: 'a', idempotencyKey: `${handle.id}:a` }]);
+    expect(seen).toEqual([
+      { attempt: 1, runAttempt: 1, runId: handle.id, stepKey: 'a', idempotencyKey: `${handle.id}:a` },
+    ]);
+  });
+
+  it('counts interrupted executions in runAttempt, but not in the step attempt', async () => {
+    const seen: Array<[number, number]> = [];
+    let first = true;
+    const wf = defineWorkflow({
+      name: 'interrupted',
+      async run(ctx) {
+        return ctx.step('a', async ({ attempt, runAttempt, signal }) => {
+          seen.push([attempt, runAttempt]);
+          if (first) {
+            first = false;
+            // This execution is cut short (like a crash): its lease is lost
+            // and nothing is reported for the attempt.
+            await new Promise((resolve) => signal.addEventListener('abort', resolve));
+            throw signal.reason;
+          }
+          return 'done';
+        });
+      },
+    });
+    h.startWorker([wf], { stepStopTimeoutMs: 1_000 });
+    const handle = await h.client.start(wf);
+    await h.server.until(() => seen.length === 1);
+    // The lease expires (as if the worker had frozen); the run is leased again.
+    const run = h.server.run(handle.id);
+    run.lease_id = 'expired-elsewhere';
+    await expect(handle.result()).resolves.toBe('done');
+    expect(seen).toEqual([
+      [1, 1],
+      [1, 2],
+    ]);
   });
 
   it('fails the run with the serialized error when the workflow throws', async () => {

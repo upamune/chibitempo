@@ -6,8 +6,25 @@ import { type RetryPolicy, resolveRetryPolicy } from './retry.js';
 
 /** What a step function receives. */
 export interface StepContext {
-  /** 1-based attempt number of this execution of the step. */
+  /**
+   * 1-based attempt number of this execution of the step. Counts only the
+   * attempts whose outcome was reported to the server: an attempt cut short
+   * because the worker crashed or lost the run's lease is not recorded, so
+   * the step's next execution has the same `attempt` (and the retry policy's
+   * `maxAttempts` and back-off do not see it). See {@link runAttempt}.
+   */
   readonly attempt: number;
+  /**
+   * How many times the run has been leased to a worker (`ctx.attempt`; 1 on
+   * the first execution). It grows with every lease: after each suspension
+   * (sleep, signal wait, child run, retry back-off), and also after an
+   * execution cut short by a crash or a lost lease, which {@link attempt}
+   * does not count. Two executions of a step with the same `attempt` but
+   * different `runAttempt`s mean that the earlier one was interrupted (e.g.
+   * noticed in a record the step keeps under its `idempotencyKey`, to clean
+   * up after it or to give up after too many).
+   */
+  readonly runAttempt: number;
   /**
    * Aborted when the step times out, the run is cancelled, the lease is lost
    * or the worker shuts down. Pass it to `fetch`, child processes etc.
@@ -75,7 +92,12 @@ export interface WorkflowContext<In = unknown> {
   readonly runId: string;
   /** Workflow name. */
   readonly workflow: string;
-  /** How many times the run has been leased to a worker (1 on the first execution). */
+  /**
+   * How many times the run has been leased to a worker (1 on the first
+   * execution). Grows on every lease: after each suspension, and also after
+   * an execution cut short by a crash or a lost lease, which the steps' own
+   * `attempt` does not count (see {@link StepContext.runAttempt}).
+   */
   readonly attempt: number;
   /**
    * The run's input (JSON-decoded). Same as the `input` argument of `run`.
