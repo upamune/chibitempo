@@ -727,7 +727,7 @@ Dependabot が Action を更新してツールのバージョンが変わった�
 
 | make | ツール | 対象 |
 |---|---|---|
-| `lint-deny` | [cargo-deny](https://embarkstudios.github.io/cargo-deny/) | 依存クレートのライセンス、脆弱性勧告(RustSec)、重複、取得元(方針は `deny.toml`) |
+| `lint-deny` | [cargo-deny](https://embarkstudios.github.io/cargo-deny/) | 依存クレートのライセンス、脆弱性勧告(RustSec)、重複、取得元(方針は `deny.toml`)。CI では、新しい勧告で無関係なプルリクエストが失敗しないよう、勧告はプルリクエストでは警告だけにして `main` への push で失敗させます(ライセンス、重複、取得元は常に失敗) |
 | `lint-actions` | [actionlint](https://github.com/rhysd/actionlint)([shellcheck](https://www.shellcheck.net/) を使用)、[zizmor](https://docs.zizmor.sh/) | ワークフローとその `run:` のスクリプト、ワークフローと Dependabot 設定のセキュリティ監査 |
 | `lint-docker` | [hadolint](https://github.com/hadolint/hadolint) | Dockerfile |
 | `lint-text` | [typos](https://github.com/crate-ci/typos)、[editorconfig-checker](https://github.com/editorconfig-checker/editorconfig-checker) | スペルミス(意図した綴りは `.typos.toml`)、`.editorconfig` の規則、`sdk/typescript/LICENSE` がルートの `LICENSE` と同じこと |

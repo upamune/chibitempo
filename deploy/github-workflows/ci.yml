@@ -99,12 +99,22 @@ jobs:
       - uses: taiki-e/install-action@4076c08d76dba979c11a7285295b0716c1d67908 # v2.87.15
         with:
           tool: cargo-deny@0.20.2,cargo-about@0.9.2
-      # Licenses, RustSec advisories, duplicate versions, sources (deny.toml).
-      - run: cargo deny --locked check --hide-inclusion-graph
+      # Licenses, duplicate versions, sources (deny.toml): a change brings
+      # these in, so they fail the job.
+      - name: cargo deny (bans, licenses, sources)
+        run: cargo deny --locked check --hide-inclusion-graph bans licenses sources
       # The license notices that the release workflow puts next to the binary
       # (tls build): every crate's license resolves (about.toml), and the
       # clarifications still match their crates.
       - run: scripts/third-party-licenses.sh "$RUNNER_TEMP/THIRD_PARTY_LICENSES" --features tls
+      # RustSec advisories, last so that the steps above run either way. A
+      # new advisory is news about a dependency, not about the change under
+      # review: on a pull request it is reported (the step fails, the job and
+      # the checks stay green) instead of blocking every open pull request;
+      # on a push to main it fails the job.
+      - name: cargo deny (advisories)
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        run: cargo deny --locked check --hide-inclusion-graph advisories
 
   biome:
     name: Biome (SDK, Web UI, JSON)

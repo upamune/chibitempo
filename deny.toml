@@ -2,7 +2,10 @@
 # crate sources (https://embarkstudios.github.io/cargo-deny/).
 # Run with `make lint-deny`; CI runs it on every push and pull request. Both
 # hide the inclusion graphs: `cargo deny check` shows which crates pull a
-# reported crate in.
+# reported crate in. In CI, bans, licenses and sources fail every run; the
+# advisories fail pushes to main but only warn on pull requests, so that a
+# new RustSec advisory does not fail unrelated pull requests (fix it in its
+# own: update the crate, or ignore the advisory below with a reason).
 
 [graph]
 # The platforms chibitempo is built for (the release binary and the Docker
