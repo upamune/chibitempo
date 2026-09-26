@@ -129,9 +129,11 @@ lint-versions: ## The tool versions in the Makefile, workflows, Dockerfile and r
 
 lint-all: lint lint-deny lint-actions lint-docker lint-text lint-versions ## lint, lint-deny, lint-actions, lint-docker, lint-text, lint-versions
 
-msrv: ## Check with the minimum supported Rust (rust-version in Cargo.toml; uses rustup)
+# As in CI, only whether it compiles: warnings are not turned into errors,
+# since older compilers warn differently (e.g. unknown_lints for newer lints).
+msrv: ## cargo check (all targets and features) with the oldest supported Rust (rust-version; uses rustup)
 	rustup toolchain install $(MSRV) --profile minimal --no-self-update
-	RUSTUP_TOOLCHAIN=$(MSRV) $(CARGO) check --all-targets --all-features
+	RUSTUP_TOOLCHAIN=$(MSRV) $(CARGO) check --locked --all-targets --all-features
 
 licenses: ## License notices of the crates in the release binary (cargo-about) -> target/THIRD_PARTY_LICENSES
 	$(call tool,cargo-about,$(CARGO_ABOUT_VERSION),Install it with: cargo install --locked cargo-about@$(CARGO_ABOUT_VERSION) --features cli)

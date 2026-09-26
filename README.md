@@ -733,7 +733,7 @@ Dependabot が Action を更新してツールのバージョンが変わった�
 | `lint-text` | [typos](https://github.com/crate-ci/typos)、[editorconfig-checker](https://github.com/editorconfig-checker/editorconfig-checker) | スペルミス(意図した綴りは `.typos.toml`)、`.editorconfig` の規則、`sdk/typescript/LICENSE` がルートの `LICENSE` と同じこと |
 | `lint-versions` | POSIX sh | Makefile、ワークフロー、Dockerfile、`rust-toolchain.toml` に書いたツールと Rust のバージョンが一致すること(`scripts/check-tool-versions.sh`) |
 | `licenses` | [cargo-about](https://github.com/EmbarkStudios/cargo-about) | リリースのバイナリに含まれる crate のライセンス表示を `target/THIRD_PARTY_LICENSES` に生成(下記「ライセンス」) |
-| `msrv` | rustup | `Cargo.toml` の `rust-version` のツールチェーンを入れてビルドできることを確かめる |
+| `msrv` | rustup | `Cargo.toml` の `rust-version` のツールチェーンを入れて `cargo check` が通ること(古いコンパイラは警告の出方が違うので、CI と同じく警告はエラーにしない) |
 
 ## ライセンス
 

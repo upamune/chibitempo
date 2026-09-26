@@ -51,6 +51,12 @@ jobs:
   msrv:
     name: Rust MSRV (rust-version in Cargo.toml)
     runs-on: ubuntu-latest
+    # The question here is only whether chibitempo compiles with that release:
+    # older compilers warn differently (e.g. unknown_lints for lints added
+    # later), so warnings are not errors (no -D warnings from the workflow's
+    # RUSTFLAGS). The rust job checks the warnings with the pinned toolchain.
+    env:
+      RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
