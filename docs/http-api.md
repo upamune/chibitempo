@@ -45,4 +45,10 @@ curl -sS -X POST http://127.0.0.1:7777/v1/runs \
 OpenAPI 3.1 仕様から任意のジェネレーターでクライアントを生成できます。TypeScript SDK の低レベル層は
 [`@hey-api/openapi-ts`](https://heyapi.dev/) で生成しています([`sdk/typescript/src/gen/`](../sdk/typescript/src/gen/))。
 ワーカーを別の言語で書く場合は、[DESIGN.md](DESIGN.md) の [§3](DESIGN.md#3-execution-model-what-the-sdk-does)(実行モデル)と
-[§4.2](DESIGN.md#42-worker-operations)(ワーカープロトコル)に従ってください。
+[§4.2](DESIGN.md#42-worker-operations)(ワーカープロトコル)に従ってください。特に次の点です。
+
+- `POST /v1/worker/poll` の各ワークフローには、`timeout_ms` なしで起動された run に付けるタイムアウト(`default_timeout_ms`)を指定できます。
+  このフィールドを知らない古いサーバーは `400` を返すので、そのときは付けずに送り直してください。
+- `503` と `507` はサーバーがリクエストを処理しなかったことを示します。heartbeat やポーリングは `Retry-After` の時間だけ待って送り直してください。
+- ステップのリトライ間隔は最短 1 秒に引き上げられます(`--min-retry-delay`)。進捗(heartbeat 以外の呼び出し)のないままリースが続けて切れた run は、
+  再実行を遅らされ、`--max-lease-expiries` 回目に `LeaseExpiredRepeatedly` で失敗します(Run の `lease_expiries`、`run.lease_expired` イベントの `consecutive`)。
