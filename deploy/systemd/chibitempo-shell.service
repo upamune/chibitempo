@@ -1,5 +1,5 @@
 # chibitempo-shell: runs the durable shell jobs of /etc/chibitempo/jobs.json
-# (see the SDK README, "Shell jobs"), sandboxed.
+# (see docs/shell-jobs.md, and the SDK README for the job file reference), sandboxed.
 #
 #   sudo npm install --prefix /opt/chibitempo-shell chibitempo
 #   sudo install -D -m 0644 jobs.json /etc/chibitempo/jobs.json

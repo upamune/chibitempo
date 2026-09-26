@@ -43,7 +43,7 @@ jobs:
           name="chibitempo-${GITHUB_REF_NAME}-x86_64-linux-static"
           mkdir -p "dist/$name"
           cp target/x86_64-unknown-linux-gnu/release/chibitempo LICENSE README.md openapi.json "dist/$name/"
-          cp -r deploy "dist/$name/"
+          cp -r deploy docs "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
