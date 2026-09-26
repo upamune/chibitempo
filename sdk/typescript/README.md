@@ -743,6 +743,8 @@ npm run format      # Biome で整形と安全な自動修正(設定はリポジ
   同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズとステップ履歴の上限、
   `chibitempo-shell`(リトライ、`kill -9` からの再開、cron、`start --wait` の終了コード)などを検証します。
   バイナリが無い場合はスキップされます。先に `cargo build` してください。
+  テストが失敗すると、そのファイルのサーバーのログ(既定で 1 リクエスト 1 行。`CHIBITEMPO_E2E_SERVER_LOG` で変えられる)と
+  ワーカーのログを `CHIBITEMPO_E2E_LOG_DIR`(既定はリポジトリの `target/e2e-logs/`)に残します。
 
 ## ライセンス
 

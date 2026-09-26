@@ -23,6 +23,7 @@ make check-all      # check に加えて lint-all、msrv、test-tls、licenses(�
 (CI はさらに SDK を Node.js 22 と 24 で動かし、zizmor のオンラインの監査も行います)。
 SDK の npm の依存(Biome を含む)は、`package.json` か `package-lock.json` が前回の `npm ci` より新しいときに入れ直します。
 cargo を実行するレシピの行は `+` で始まるので、`make -j` では cargo が make の jobserver を共有します(その行は `make -n` でも実行されます)。
+E2E テストが失敗すると、そのテストファイルのサーバーのログを `target/e2e-logs/` に残します(CI では artifact になります)。
 
 ## リポジトリ構成
 
