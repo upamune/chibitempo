@@ -1,15 +1,21 @@
-# Keeps pinned dependencies (base image digest, action SHAs, crates, npm
-# packages) moving. Security updates are opened regardless of this schedule.
+# Keeps pinned dependencies (base image digest, action SHAs, the Rust
+# toolchain, crates, npm packages) moving. A new release is proposed after a
+# 7-day cooldown (time for a compromised or broken release to be caught and
+# yanked); security updates are opened at once, regardless of the schedule.
 version: 2
 updates:
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
@@ -19,10 +25,14 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -30,6 +40,8 @@ updates:
     directory: /sdk/typescript
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       minor-and-patch:
         update-types: [minor, patch]

@@ -5,19 +5,23 @@ on:
     tags: ["v*"]
 
 # Third-party actions are pinned to full commit SHAs (the comment names the
-# release): a re-pointed tag must not be able to run with these permissions.
-permissions:
-  contents: write
-  # Build provenance attestation (verifiable with `gh attestation verify`),
-  # independent of the checksum file uploaded by this same job.
-  id-token: write
-  attestations: write
+# release): a re-pointed tag must not be able to run with the job's permissions.
+permissions: {}
 
 jobs:
   release:
+    name: Build and publish the release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload its files
+      # Build provenance attestation (verifiable with `gh attestation verify`),
+      # independent of the checksum file uploaded by this same job.
+      id-token: write # sign the attestation (Sigstore)
+      attestations: write # store the attestation
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # The toolchain pinned in rust-toolchain.toml (as in CI).
       - run: rustup toolchain install --no-self-update
       # Embeds the dependency list so scanners can audit the released binary.
@@ -45,9 +49,11 @@ jobs:
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: dist/*.tar.gz
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          files: |
-            dist/*.tar.gz
-            dist/*.sha256
-          generate_release_notes: true
+      # The runner's gh CLI rather than a third-party action with write access.
+      # It refuses to replace an existing release: delete that one before
+      # re-running a failed job.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*.tar.gz dist/*.sha256
