@@ -2,6 +2,8 @@
 
 CARGO ?= cargo
 SDK_DIR := sdk/typescript
+# Biome is one of the SDK's devDependencies (`npm ci` installs it).
+BIOME := $(SDK_DIR)/node_modules/.bin/biome
 STATIC_TARGET := x86_64-unknown-linux-gnu
 IMAGE ?= chibitempo:dev
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
@@ -17,7 +19,7 @@ CARGO_DENY_VERSION := 0.20.2
 tool = @command -v $(1) >/dev/null 2>&1 || { echo "$(1) is not installed (CI uses $(2)). $(3)" >&2; exit 1; }; \
 	$(1) --version 2>&1 | grep -qF '$(2)' || echo "note: CI uses $(1) $(2), found: $$($(1) --version 2>&1 | head -n 1)" >&2
 
-.PHONY: help build release static docker docker-run test lint lint-deny msrv fmt openapi sdk sdk-test e2e check run clean
+.PHONY: help build release static docker docker-run test lint lint-biome lint-deny msrv fmt openapi sdk sdk-test e2e check run clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-10s %s\n", $$1, $$2}'
@@ -49,10 +51,17 @@ docker-run: ## Run the image hardened on 127.0.0.1:7777 (needs CHIBITEMPO_AUTH_T
 test: ## Rust tests
 	$(CARGO) test
 
-lint: ## rustfmt check, clippy and rustdoc (all features)
+lint: lint-biome ## rustfmt, clippy and rustdoc (all features) and Biome: needs only cargo and npm
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --all-targets --all-features -- -D warnings
 	RUSTDOCFLAGS='-D warnings' $(CARGO) doc --no-deps --all-features --document-private-items
+
+lint-biome: $(BIOME) ## Biome: format and lint check of the SDK, the Web UI and JSON files
+	$(BIOME) ci --error-on-warnings
+
+$(BIOME):
+	@command -v npm >/dev/null 2>&1 || { echo "npm is not installed: Biome comes with the SDK's devDependencies (Node.js 22 or later)." >&2; exit 1; }
+	cd $(SDK_DIR) && npm ci
 
 lint-deny: ## Dependencies: licenses, advisories, duplicates, sources (cargo-deny)
 	$(call tool,cargo-deny,$(CARGO_DENY_VERSION),Install it with: cargo install --locked cargo-deny@$(CARGO_DENY_VERSION))
@@ -62,8 +71,9 @@ msrv: ## Check with the minimum supported Rust (rust-version in Cargo.toml; uses
 	rustup toolchain install $(MSRV) --profile minimal --no-self-update
 	RUSTUP_TOOLCHAIN=$(MSRV) $(CARGO) check --all-targets --all-features
 
-fmt: ## Format Rust code
+fmt: $(BIOME) ## Format Rust (rustfmt), the SDK and JSON files (Biome, with its safe fixes)
 	$(CARGO) fmt --all
+	$(BIOME) check --write
 
 openapi: ## Regenerate openapi.json and the TypeScript client
 	$(CARGO) run --quiet -- openapi -o openapi.json

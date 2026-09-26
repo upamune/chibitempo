@@ -9,7 +9,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%239a8cff'/%3E%3Cstop offset='1' stop-color='%235b45e0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M26.5 12h11c2.6 0 4.1 1.3 4.8 3.8l10.4 34.7c1 3.4-.9 5.9-4.4 5.9H15.7c-3.5 0-5.4-2.5-4.4-5.9l10.4-34.7c.7-2.5 2.2-3.8 4.8-3.8z' fill='url(%23g)'/%3E%3Cellipse cx='32' cy='44' rx='14' ry='9.5' fill='%23fff7ee'/%3E%3Cellipse cx='26.6' cy='43.4' rx='2.4' ry='3' fill='%231d1738'/%3E%3Cellipse cx='37.4' cy='43.4' rx='2.4' ry='3' fill='%231d1738'/%3E%3Cpath d='M32 33 44 4' stroke='%231d1738' stroke-width='3' stroke-linecap='round'/%3E%3Crect x='37' y='12' width='9' height='7' rx='2' transform='rotate(22 41.5 15.5)' fill='%23ff6f9f'/%3E%3Ccircle cx='32' cy='33' r='2.6' fill='%23ffc53d'/%3E%3Cpath d='M29.4 48.4q2.6 2.6 5.2 0' fill='none' stroke='%231d1738' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
 <script>
 // Resolve the colour theme before first paint to avoid a flash of the wrong theme.
-(function () {
+(() => {
   var pref = null;
   try { pref = localStorage.getItem('chibitempo.theme'); } catch (e) { /* storage unavailable */ }
   var dark = pref === 'dark' || (pref !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
@@ -705,7 +705,7 @@ table.steps tfoot td:last-child { border-bottom-right-radius: calc(var(--radius)
   <symbol id="i-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
   <symbol id="i-dots" viewBox="0 0 24 24"><path d="M6 12h.01M12 12h.01M18 12h.01"/></symbol>
 </svg>
-<template id="tpl-chibi"><span class="chibi" aria-hidden="true"><svg viewBox="0 0 64 64">
+<template id="tpl-chibi"><span class="chibi" aria-hidden="true"><svg viewBox="0 0 64 64" aria-hidden="true">
 <ellipse class="c-shadow" cx="32" cy="60.6" rx="17" ry="2.4"/>
 <rect class="c-foot" x="19" y="52" width="9" height="6.5" rx="3.2"/><rect class="c-foot" x="36" y="52" width="9" height="6.5" rx="3.2"/>
 <path class="c-shell" d="M26.5 14h11c2.6 0 4.1 1.3 4.8 3.8l9.9 32.7c1 3.4-.9 5.9-4.4 5.9H16.2c-3.5 0-5.4-2.5-4.4-5.9l9.9-32.7c.7-2.5 2.2-3.8 4.8-3.8z"/>
@@ -724,7 +724,7 @@ table.steps tfoot td:last-child { border-bottom-right-radius: calc(var(--radius)
 <path class="c-line alt m-worried" d="M28.8 49q.8-1 1.6 0t1.6 0 1.6 0 1.6 0"/>
 <circle class="c-fill alt m-sleep" cx="32" cy="48.6" r="1.2"/>
 <path class="c-line alt m-confused m-guard" d="M30.2 48.5h3.6"/>
-</svg><svg class="chibi-arm" viewBox="0 0 64 64"><path class="c-rod" d="M32 34.3V5.5"/><rect class="c-weight" x="28.2" y="9" width="7.6" height="5.8" rx="1.8"/><circle class="c-pivot" cx="32" cy="34.3" r="2"/></svg><span class="chibi-z"><i>z</i><i>z</i><i>z</i></span><span class="chibi-q">?</span><span class="chibi-drop"></span><span class="chibi-key"><svg class="ic" viewBox="0 0 24 24"><use href="#i-key"/></svg></span><span class="chibi-fx"><i></i><i></i><i></i><i></i></span></span></template>
+</svg><svg class="chibi-arm" viewBox="0 0 64 64" aria-hidden="true"><path class="c-rod" d="M32 34.3V5.5"/><rect class="c-weight" x="28.2" y="9" width="7.6" height="5.8" rx="1.8"/><circle class="c-pivot" cx="32" cy="34.3" r="2"/></svg><span class="chibi-z"><i>z</i><i>z</i><i>z</i></span><span class="chibi-q">?</span><span class="chibi-drop"></span><span class="chibi-key"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-key"/></svg></span><span class="chibi-fx"><i></i><i></i><i></i><i></i></span></span></template>
 <div class="sky" aria-hidden="true"></div>
 <a class="skip" href="#main" id="skip">Skip to content</a>
 <header class="top">
@@ -1110,11 +1110,13 @@ function cheer(el) {
     { transform: 'translateY(0) scale(1.06, .94)', offset: .8 },
     { transform: 'none' },
   ], { duration: 760, easing: 'ease-out' });
-  el.querySelectorAll('.chibi-fx i').forEach((s, i) => fx(s, [
-    { transform: 'scale(0) rotate(0deg)', opacity: 0 },
-    { transform: 'scale(1.25) rotate(90deg)', opacity: 1, offset: .4 },
-    { transform: 'scale(0) rotate(180deg)', opacity: 0 },
-  ], { duration: 820, delay: 120 + i * 90, easing: 'ease-out' }));
+  el.querySelectorAll('.chibi-fx i').forEach((s, i) => {
+    fx(s, [
+      { transform: 'scale(0) rotate(0deg)', opacity: 0 },
+      { transform: 'scale(1.25) rotate(90deg)', opacity: 1, offset: .4 },
+      { transform: 'scale(0) rotate(180deg)', opacity: 0 },
+    ], { duration: 820, delay: 120 + i * 90, easing: 'ease-out' });
+  });
 }
 
 const brandChibi = chibi('awake', 38);
@@ -1223,7 +1225,7 @@ function showError(e, title = 'Request failed') {
     const p = e.problem;
     toast(`${p.title || title}${e.status ? ` (${e.status})` : ''}`, { kind: 'error', detail: p.detail || p.code || '' });
   } else {
-    toast(title, { kind: 'error', detail: String(e && e.message ? e.message : e) });
+    toast(title, { kind: 'error', detail: String(e?.message ? e.message : e) });
   }
 }
 
@@ -1467,7 +1469,7 @@ function confirmDialog({ title, message, confirm, danger = true, body = [] }) {
 /** Runs an action from a button, disabling it meanwhile and reporting errors. */
 async function act(btn, fn) {
   if (btn) btn.disabled = true;
-  try { await fn(); } catch (e) { showError(e); } finally { if (btn && btn.isConnected) btn.disabled = false; }
+  try { await fn(); } catch (e) { showError(e); } finally { if (btn?.isConnected) btn.disabled = false; }
 }
 
 // ---- Shared state: header, stats, theme, live refresh, token ----
@@ -1719,7 +1721,7 @@ async function refreshStats(force) {
   if (!force && t0 < statsDue) return false;
   const took = stopwatch();
   const s = await api('GET', '/v1/stats');
-  const every = backoff(took(), (current && current.view.statsMs) || STATS_MS);
+  const every = backoff(took(), current?.view.statsMs || STATS_MS);
   // Half a tick of slack: stats due "at" the next tick are not put off by one more.
   statsDue = t0 + every - REFRESH_MS / 2;
   const prev = state.stats;
@@ -1769,13 +1771,13 @@ async function refresh(force) {
   if (!force && (!state.live || document.hidden || document.querySelector('dialog[open]'))) return;
   if (refreshing) { refreshAgain = refreshAgain || force; return; }
   refreshing = true;
-  const view = current && current.view;
+  const view = current?.view;
   let viewMs = 0;
   // How long the view's requests kept the server busy. One-off work the view
   // reports (`oneOffMs`: reading a run's whole history when it is opened) does
   // not slow down the refreshes that follow.
   const timedView = async () => {
-    if (!view || !view.refresh) return;
+    if (!view?.refresh) return;
     const took = stopwatch(), o0 = view.oneOffMs || 0;
     try { await view.refresh(force); } finally { viewMs = Math.max(0, took() - ((view.oneOffMs || 0) - o0)); }
   };
@@ -2272,7 +2274,8 @@ function flowHero() {
     if (luts[id]) return luts[id];
     const p = paths[id], len = p.getTotalLength(), pts = new Float32Array((LUT_N + 1) * 2);
     for (let i = 0; i <= LUT_N; i++) { const q = p.getPointAtLength((len * i) / LUT_N); pts[2 * i] = q.x; pts[2 * i + 1] = q.y; }
-    return (luts[id] = pts);
+    luts[id] = pts;
+    return pts;
   }
 
   const pool = [], live = [];
@@ -2436,11 +2439,14 @@ function RunsView(q) {
   const loading = loadingBlock('Loading runs…');
   const foot = h('div', { class: 'foot', hidden: true }, count, h('span', { style: 'margin-left:auto' }), more);
 
+  wfSel.id = uid('f');
+  queueIn.id = uid('f');
+  jumpIn.id = uid('f');
   const el = h('section', null, head.el, hero.el,
     h('div', { class: 'filters' }, chips,
-      h('div', { class: 'fgroup' }, h('label', { for: wfSel.id = uid('f') }, 'Workflow'), wfSel),
-      h('div', { class: 'fgroup' }, h('label', { for: queueIn.id = uid('f') }, 'Queue'), queueIn),
-      h('div', { class: 'fgroup jump' }, h('label', { for: jumpIn.id = uid('f') }, 'Go to run'), jump)),
+      h('div', { class: 'fgroup' }, h('label', { for: wfSel.id }, 'Workflow'), wfSel),
+      h('div', { class: 'fgroup' }, h('label', { for: queueIn.id }, 'Queue'), queueIn),
+      h('div', { class: 'fgroup jump' }, h('label', { for: jumpIn.id }, 'Go to run'), jump)),
     tags,
     h('div', { class: 'card' }, loading, h('div', { class: 'tw' }, tbl), empty, foot));
   tbl.hidden = true;

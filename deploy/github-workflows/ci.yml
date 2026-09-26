@@ -79,8 +79,24 @@ jobs:
       # Licenses, RustSec advisories, duplicate versions, sources (deny.toml).
       - run: cargo deny --locked check --hide-inclusion-graph
 
+  biome:
+    name: Biome (SDK, Web UI, JSON)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      # npm ci in sdk/typescript, then `biome ci --error-on-warnings` over the
+      # repository (biome.jsonc); on GitHub it annotates the diff.
+      - run: make lint-biome
+
   sdk:
-    name: TypeScript SDK (generate, lint, test, e2e)
+    name: TypeScript SDK (generate, typecheck, test, e2e)
     runs-on: ubuntu-latest
     needs: rust
     defaults:
@@ -104,7 +120,6 @@ jobs:
           npm run generate
           git diff --exit-code src/gen
       - run: npm run typecheck
-      - run: npm run lint
       - run: npm test
       - run: npm run build
       - run: npm run test:e2e

@@ -718,7 +718,7 @@ npm install
 npm run check       # typecheck + lint (Biome) + ユニットテスト
 npm run build       # dist/ に ESM と .d.ts を出力
 npm run test:e2e    # 実サーバーを起動する E2E テスト
-npm run format      # Biome でフォーマット
+npm run format      # Biome で整形と安全な自動修正(設定はリポジトリルートの biome.jsonc)
 ```
 
 - ユニットテスト(`test/unit/`)は HTTP API のインメモリ実装(`test/support/fake-server.ts`)に対して動き、
