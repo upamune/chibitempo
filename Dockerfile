@@ -129,8 +129,12 @@ LABEL org.opencontainers.image.title="chibitempo" \
 
 COPY --from=build /rootfs/ /
 
+# MALLOC_ARENA_MAX: few malloc arenas, so that memory freed after a large
+# request is reused instead of staying resident (the binary is statically
+# linked glibc, like the release; chibitempo.service sets the same).
 ENV CHIBITEMPO_LISTEN=0.0.0.0:7777 \
-    CHIBITEMPO_DB=/data/chibitempo.db
+    CHIBITEMPO_DB=/data/chibitempo.db \
+    MALLOC_ARENA_MAX=2
 USER 65532:65532
 WORKDIR /data
 VOLUME ["/data"]

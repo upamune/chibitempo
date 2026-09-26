@@ -29,6 +29,10 @@ services:
     environment:
       CHIBITEMPO_AUTH_TOKEN_FILE: /run/secrets/auth-token
       CHIBITEMPO_LOG_FORMAT: json
+      # Few malloc arenas: memory freed after a large request is reused
+      # instead of staying resident (images built before it was set in the
+      # Dockerfile lack it).
+      MALLOC_ARENA_MAX: "2"
     # File secrets are bind-mounted with the host file's owner and mode, so
     # the file must be readable by uid 65532 (see the chown above).
     secrets:

@@ -3,7 +3,9 @@
 # (`make test-scripts`). Each case runs a script in a temporary directory, on
 # fixture files, with fake tools on PATH (cargo, rustc, getconf, dpkg-query),
 # so it needs nothing but a POSIX shell and the usual text tools. Run it from
-# the repository root.
+# the repository root. The last cases check the settings of deploy/ and the
+# Dockerfile that the documentation relies on (stop timeouts, OOM policy,
+# weights, malloc arenas).
 set -eu
 
 repo=$(pwd)
@@ -304,6 +306,71 @@ expect_status "licenses: no glibc" nonzero &&
 run licenses LGPL_2_1_FILE="$lic/missing"
 expect_status "licenses: no LGPL text" nonzero &&
   expect_output "licenses: no LGPL text" "$lic/missing not found" && no_output "licenses: no LGPL text" && pass
+
+# ---- deploy/ and the Dockerfile ----
+
+# setting NAME FILE KEY: prints the value of KEY= in FILE (the last one).
+setting() {
+  sed -n "s/^$2=//p" "$1" | tail -n 1
+}
+
+# seconds VALUE: a systemd time span such as 60s, 1min or 1min 30s in seconds.
+seconds() {
+  echo "$1" | awk '{
+    total = 0
+    for (i = 1; i <= NF; i++) {
+      n = $i + 0; unit = $i; sub(/^[0-9.]+/, "", unit)
+      if (unit == "min" || unit == "m") n *= 60
+      else if (unit == "h") n *= 3600
+      total += n
+    }
+    print int(total)
+  }'
+}
+
+# deploy_case NAME CONDITION...: passes when the test command succeeds.
+deploy_case() {
+  name=$1
+  shift
+  if "$@" 2>/dev/null; then pass; else
+    echo "deploy: $name" >"$work/out"
+    fail_case "deploy: $name"
+  fi
+}
+
+units=$repo/deploy/systemd
+server_unit=$units/chibitempo.service
+shell_unit=$units/chibitempo-shell.service
+worker_unit=$units/chibitempo-worker@.service
+
+# The worker unit's stop timeout covers shutdownGraceMs (30 s) +
+# stepStopTimeoutMs (15 s) + handing runs back (about 7 s); the shell unit's
+# --shutdown-grace (30 s) + killGracePeriod (10 s) + about 10 s.
+deploy_case "chibitempo-worker@: TimeoutStopSec >= 60s" \
+  test "$(seconds "$(setting "$worker_unit" TimeoutStopSec)")" -ge 60
+deploy_case "chibitempo-shell: TimeoutStopSec >= 50s" \
+  test "$(seconds "$(setting "$shell_unit" TimeoutStopSec)")" -ge 50
+# One job's OOM kill must not stop the unit (and every other job).
+deploy_case "chibitempo-shell: OOMPolicy=continue" test "$(setting "$shell_unit" OOMPolicy)" = continue
+deploy_case "chibitempo-worker@: OOMPolicy=continue" test "$(setting "$worker_unit" OOMPolicy)" = continue
+# The jobs yield CPU and IO to the server.
+deploy_case "CPUWeight: server > shell jobs" \
+  test "$(setting "$server_unit" CPUWeight)" -gt "$(setting "$shell_unit" CPUWeight)"
+deploy_case "IOWeight: server > shell jobs" \
+  test "$(setting "$server_unit" IOWeight)" -gt "$(setting "$shell_unit" IOWeight)"
+deploy_case "chibitempo.service: MemoryLow" test -n "$(setting "$server_unit" MemoryLow)"
+# The server waits for the clock where time-sync.target does.
+deploy_case "chibitempo.service: Wants=time-sync.target" \
+  grep -q '^Wants=.*time-sync\.target' "$server_unit"
+deploy_case "chibitempo.service: After=time-sync.target" \
+  grep -q '^After=.*time-sync\.target' "$server_unit"
+# Few malloc arenas wherever the server runs.
+deploy_case "chibitempo.service: MALLOC_ARENA_MAX=2" \
+  grep -q '^Environment=MALLOC_ARENA_MAX=2$' "$server_unit"
+deploy_case "Dockerfile: ENV MALLOC_ARENA_MAX=2" \
+  grep -q '^ *MALLOC_ARENA_MAX=2$' "$repo/Dockerfile"
+deploy_case "compose.yaml: MALLOC_ARENA_MAX" \
+  grep -q '^ *MALLOC_ARENA_MAX: "2"$' "$repo/deploy/docker/compose.yaml"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures of $cases script tests failed" >&2

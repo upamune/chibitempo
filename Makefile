@@ -82,7 +82,7 @@ test: ## Rust tests (default features)
 test-tls: ## Rust tests of the library and CLI with the tls feature (as released)
 	+$(CARGO) test --features tls --lib --test cli
 
-test-scripts: ## Tests of scripts/ (check-tool-versions.sh, third-party-licenses.sh; needs only sh)
+test-scripts: ## Tests of scripts/ and of the settings in deploy/ that the docs rely on (needs only sh)
 	sh scripts/test-scripts.sh
 
 # ---- Formatters and linters. `lint` and `fmt` need only cargo and npm. ----

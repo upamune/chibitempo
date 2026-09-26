@@ -26,7 +26,13 @@
 [Unit]
 Description=chibitempo durable execution engine
 Documentation=https://github.com/upamune/chibitempo
-After=network.target
+# Leases, sleeps, schedules and timeouts use the wall clock. time-sync.target
+# waits for the clock to be synchronized only when a unit such as
+# systemd-time-wait-sync.service is enabled: do that on machines without a
+# real-time clock (Raspberry Pi), whose clock starts in the past after a
+# power cut (`sudo systemctl enable systemd-time-wait-sync`).
+Wants=time-sync.target
+After=network.target time-sync.target
 
 [Service]
 Type=exec
@@ -61,6 +67,15 @@ TimeoutStopSec=30s
 MemoryHigh=128M
 MemoryMax=256M
 TasksMax=64
+# The server's share when the CPU or the disk is contended: twice an ordinary
+# service's (weight 100), ten times the shell jobs' (chibitempo-shell.service:
+# 20), so that heartbeats and commits stay fast next to busy jobs. IOWeight
+# needs the BFQ I/O scheduler or io.cost on the device (see
+# docs/operations.md). MemoryLow keeps its working set from being reclaimed
+# (swapped out) for other units under memory pressure.
+CPUWeight=200
+IOWeight=200
+MemoryLow=64M
 
 # Hardening
 NoNewPrivileges=yes

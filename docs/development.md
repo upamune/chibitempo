@@ -12,7 +12,7 @@ make lint           # lint-rust(rustfmt、clippy、rustdoc。全 feature)、次�
 make sdk            # SDK のビルド、型チェック、lint
 make sdk-test       # SDK の単体テスト
 make e2e            # 実サーバーに対する SDK の E2E テスト
-make test-scripts   # scripts/ のシェルスクリプトのテスト(sh だけで動く)
+make test-scripts   # scripts/ のシェルスクリプトと、deploy/ の設定のテスト(sh だけで動く)
 make openapi        # openapi.json と TypeScript クライアント(src/gen)の再生成
 make openapi-check  # openapi.json と src/gen が最新か(target/ に生成して比較。CI と同じ検査)
 make check          # cargo と npm だけで動く一式: lint、test、test-scripts、openapi-check、sdk、sdk-test、e2e
