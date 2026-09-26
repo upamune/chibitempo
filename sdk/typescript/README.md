@@ -31,6 +31,7 @@
 - [Duration の書式](#duration-の書式)
 - [生成クライアントの再生成](#生成クライアントの再生成)
 - [開発とテスト](#開発とテスト)
+- [ライセンス](#ライセンス)
 
 ## インストール
 
@@ -728,3 +729,7 @@ npm run format      # Biome でフォーマット
   同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズとステップ履歴の上限、
   `chibitempo-shell`(リトライ、`kill -9` からの再開、cron、`start --wait` の終了コード)などを検証します。
   バイナリが無い場合はスキップされます。先に `cargo build` してください。
+
+## ライセンス
+
+[MIT License](LICENSE) です(chibitempo 本体と同じ)。

@@ -46,6 +46,7 @@ export const nightlyBackup = defineWorkflow({
 - [パフォーマンス](#パフォーマンス)
 - [制限事項](#制限事項)
 - [開発](#開発)
+- [ライセンス](#ライセンス)
 
 ## 仕組み
 
@@ -700,3 +701,7 @@ make check     # CI と同じ一式
 | `docs/DESIGN.md` | 設計とセマンティクスの仕様 |
 
 CI、リリース、Docker イメージの GitHub Actions ワークフローは `deploy/github-workflows/` にあります。有効にするには `.github/workflows/` に移動してください。
+
+## ライセンス
+
+[MIT License](LICENSE) です。TypeScript SDK(`sdk/typescript/`)も同じライセンスです。
