@@ -1,6 +1,6 @@
-//! The timer loop (`docs/DESIGN.md` §4.3): lease expiry, run timeouts,
-//! schedule firing, retention, returning free pages to the file system and
-//! periodic `PRAGMA optimize`.
+//! The timer loop (`docs/DESIGN.md` §4.3): lease expiry (with a grace period
+//! after a stall), run timeouts, schedule firing, retention, returning free
+//! pages to the file system and periodic `PRAGMA optimize`.
 //!
 //! The loop sleeps until the earliest due item (capped at [`MAX_SLEEP_MS`]) and
 //! is woken early through `Inner::timer_wake` whenever a commit may have moved
@@ -33,6 +33,11 @@ use crate::model::*;
 const MAX_SLEEP_MS: i64 = 30_000;
 /// Pause after a failed pass or when due work could not be processed.
 const RETRY_DELAY_MS: i64 = 1_000;
+/// A pass that starts this much later than the loop planned means the
+/// server (or the whole machine) was stopped or frozen meanwhile: the
+/// workers' heartbeats could not get through either, so leases are
+/// extended before any is expired ([`Inner::extend_leases`]).
+const STALL_MS: i64 = 5_000;
 /// Rows per write job.
 const LEASE_BATCH: usize = 500;
 const DEADLINE_BATCH: usize = 100;
@@ -67,6 +72,8 @@ pub(crate) struct TimerState {
     next_optimize_at: i64,
     /// Runs purged by the current retention sweep (logged when it ends).
     purged_in_sweep: usize,
+    /// When the loop planned to run this pass (set before it sleeps).
+    planned_at: Option<i64>,
 }
 
 impl TimerState {
@@ -76,7 +83,14 @@ impl TimerState {
             next_housekeeping_at: now,
             next_optimize_at: now + OPTIMIZE_INTERVAL_MS,
             purged_in_sweep: 0,
+            planned_at: None,
         }
+    }
+
+    /// Records that the loop sleeps until `at` (epoch ms) unless woken
+    /// earlier: a pass that starts much later detects a stall.
+    pub(crate) fn sleeping_until(&mut self, at: i64) {
+        self.planned_at = Some(at);
     }
 
     /// Whether the next pass starts with housekeeping.
@@ -122,7 +136,10 @@ async fn timer_loop(inner: Weak<Inner>, wake: Arc<Notify>, mut stop: watch::Rece
                 }
             };
             inner.timer_next.store(next, Ordering::Release);
-            (next - inner.clock.now_ms()).clamp(0, MAX_SLEEP_MS)
+            let now = inner.clock.now_ms();
+            let delay_ms = (next - now).clamp(0, MAX_SLEEP_MS);
+            state.sleeping_until(now + delay_ms);
+            delay_ms
         };
         tokio::select! {
             _ = wake.notified() => {}
@@ -137,6 +154,18 @@ impl Inner {
     /// next pass is due (epoch ms).
     pub(crate) async fn run_timers(self: &Arc<Self>, state: &mut TimerState) -> Result<i64> {
         let now = self.clock.now_ms();
+        if let Some(planned) = state.planned_at.take()
+            && now - planned > STALL_MS
+            && self.lease_grace
+        {
+            let extended = self.extend_leases().await?;
+            tracing::warn!(
+                late_ms = now - planned,
+                extended,
+                "the timer loop woke up late (the server or the machine was stopped or frozen?); \
+                 extended the leases of running runs so that their workers can reconnect"
+            );
+        }
         let due = self.read(reads::next_due).await?;
         if due.lease_expiry.is_some_and(|t| t <= now) {
             let max = self.max_lease_expiries;
@@ -175,6 +204,16 @@ impl Inner {
         }
         next = next.min(state.next_housekeeping_at);
         Ok(next.min(state.next_optimize_at))
+    }
+
+    /// Extends the lease of every running run to at least `now + lease_ms`
+    /// (its own lease duration), in jobs of [`LEASE_BATCH`] runs, as a
+    /// successful heartbeat would. Returns the number of runs extended.
+    pub(crate) async fn extend_leases(self: &Arc<Self>) -> Result<usize> {
+        // One instant for every job: each run is extended once.
+        let at = self.clock.now_ms();
+        self.batches(LEASE_BATCH, move |tx| extend_leases(tx, at, LEASE_BATCH))
+            .await
     }
 
     /// Runs `job` repeatedly while it processes full batches.
@@ -334,6 +373,13 @@ pub(crate) fn lease_expiry_delay_ms(n: i64) -> i64 {
     }
 }
 
+/// Extends the leases of up to `?2` running runs to `?1 + lease_ms` (uses
+/// `runs_lease`); runs whose lease already lasts that long are left alone,
+/// so repeating it with the same `?1` terminates.
+pub(crate) const EXTEND_LEASES_SQL: &str = "UPDATE runs SET lease_expires_at = ?1 + lease_ms \
+     WHERE id IN (SELECT id FROM runs INDEXED BY runs_lease \
+                  WHERE status = 'running' AND lease_expires_at < ?1 + lease_ms LIMIT ?2)";
+
 /// A batch of runs past their deadline (uses `runs_deadline`).
 pub(crate) const DUE_DEADLINES_SQL: &str =
     "SELECT id, timeout_ms FROM runs WHERE deadline_at <= ?1 ORDER BY deadline_at LIMIT ?2";
@@ -424,6 +470,16 @@ fn fail_poisoned(tx: &mut Tx<'_>, run_id: &str, consecutive: i64) -> Result<()> 
         );
     }
     Ok(())
+}
+
+/// Extends the leases of up to `limit` running runs to at least
+/// `at + lease_ms`. Returns the number of runs extended.
+pub(crate) fn extend_leases(tx: &mut Tx<'_>, at: i64, limit: usize) -> Result<usize> {
+    // Expiries only move later: the timer loop needs no wake-up.
+    Ok(tx
+        .conn
+        .prepare_cached(EXTEND_LEASES_SQL)?
+        .execute(params![at, limit as i64])?)
 }
 
 /// Fails non-terminal runs whose deadline passed (`RunTimedOut`), cancelling

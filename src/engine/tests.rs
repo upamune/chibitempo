@@ -1275,6 +1275,111 @@ async fn unlimited_lease_expiries_only_delay() {
     assert_eq!(timers::lease_expiry_delay_ms(60), 300_000);
 }
 
+/// Leases that ran out while the server was down are extended by their
+/// lease duration when it starts again, before the first timer pass: a live
+/// worker reconnects and keeps its run. `lease_grace: false` expires them
+/// at once, as before.
+#[tokio::test]
+async fn leases_get_a_grace_period_when_the_engine_opens() {
+    for grace in [true, false] {
+        let h = manual_with(|c| c.lease_grace = grace).await;
+        let short = h.start("short").await.summary.id;
+        let long = h.start("long").await.summary.id;
+        let mut req = poll_req(&["short"], 1, 0);
+        req.lease_ms = Some(2_000);
+        let task = h.engine.poll(req).await.expect("poll").tasks.remove(0);
+        let mut req = poll_req(&["long"], 1, 0);
+        req.lease_ms = Some(600_000);
+        h.engine.poll(req).await.expect("poll");
+        h.engine.shutdown().await;
+        // Down for a minute: the short lease ran out, the long one did not.
+        h.clock.advance(60_000);
+        let restarted = t0() + 60_000;
+        let h = open_configured(h.dir, h.clock, |c| c.lease_grace = grace).await;
+        h.tick().await;
+        let run = h.run(&short).await;
+        let long = h.run(&long).await;
+        // Extended as a heartbeat would: to at least now + lease_ms.
+        let expected = if grace { restarted } else { t0() };
+        assert_eq!(ms(&long.summary.lease_expires_at), Some(expected + 600_000));
+        if !grace {
+            assert_eq!(run.summary.status, RunStatus::Pending);
+            assert_eq!(run.summary.lease_expiries, 1);
+            continue;
+        }
+        assert_eq!(run.summary.status, RunStatus::Running);
+        assert_eq!(ms(&run.summary.lease_expires_at), Some(restarted + 2_000));
+        // The worker's next heartbeat keeps it.
+        h.advance(1_000);
+        let beat = h
+            .engine
+            .heartbeat(HeartbeatRequest {
+                worker_id: "worker-1".to_owned(),
+                leases: vec![LeaseRef {
+                    run_id: short.clone(),
+                    lease_id: task.lease_id.clone(),
+                }],
+            })
+            .await
+            .expect("heartbeat");
+        assert!(beat.leases[0].ok);
+        h.complete_step(&task, "a", "1").await.expect("step");
+        // A worker that is really gone loses the run one lease later.
+        h.advance(2_000);
+        h.tick().await;
+        let run = h.run(&short).await;
+        assert_eq!(run.summary.status, RunStatus::Pending);
+        assert_eq!(run.summary.lease_expiries, 1);
+    }
+}
+
+/// A timer pass that starts much later than planned (the server or the
+/// machine was frozen, so no heartbeat got through) extends the leases
+/// instead of expiring them; an ordinary pass expires them.
+#[tokio::test]
+async fn a_late_timer_pass_extends_leases_before_expiring_them() {
+    for grace in [true, false] {
+        let h = manual_with(|c| c.lease_grace = grace).await;
+        let id = h.start("wf").await.summary.id;
+        let mut req = poll_req(&["wf"], 1, 0);
+        req.lease_ms = Some(3_000);
+        h.engine.poll(req).await.expect("poll");
+        let mut state = TimerState::new(h.now());
+        let next = h
+            .engine
+            .inner
+            .run_timers(&mut state)
+            .await
+            .expect("timer pass");
+        assert_eq!(next, t0() + 3_000, "sleeps until the lease expiry");
+        state.sleeping_until(next);
+        // Frozen: the pass starts more than 5 s late.
+        h.advance(3_000 + 5_001);
+        h.engine
+            .inner
+            .run_timers(&mut state)
+            .await
+            .expect("timer pass");
+        let run = h.run(&id).await;
+        if grace {
+            assert_eq!(run.summary.status, RunStatus::Running);
+            assert_eq!(ms(&run.summary.lease_expires_at), Some(h.now() + 3_000));
+        } else {
+            assert_eq!(run.summary.status, RunStatus::Pending);
+            continue;
+        }
+        // On time (within the stall threshold): expired.
+        state.sleeping_until(h.now() + 3_000);
+        h.advance(3_000 + 4_000);
+        h.engine
+            .inner
+            .run_timers(&mut state)
+            .await
+            .expect("timer pass");
+        assert_eq!(h.run(&id).await.summary.status, RunStatus::Pending);
+    }
+}
+
 // ----- steps ------------------------------------------------------------------
 
 #[tokio::test]
@@ -4523,8 +4628,9 @@ async fn list_runs_queries_use_their_indexes() {
 #[tokio::test]
 async fn hot_queries_use_their_indexes() {
     let h = manual().await;
-    let cases: [(&str, &[&str]); 15] = [
+    let cases: [(&str, &[&str]); 16] = [
         (worker::READY_SQL, &["COVERING INDEX runs_ready"]),
+        (timers::EXTEND_LEASES_SQL, &["runs_lease"]),
         (
             reads::STEPS_AFTER_SEQ_SQL,
             &["SEARCH steps USING INDEX steps_seq (run_id=? AND seq>?)"],

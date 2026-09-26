@@ -216,6 +216,14 @@ pub struct ServeArgs {
     #[arg(long, env = "CHIBITEMPO_MAX_LEASE_EXPIRIES", default_value_t = DEFAULT_MAX_LEASE_EXPIRIES)]
     pub max_lease_expiries: u32,
 
+    /// Expire leases strictly, even right after a start or a stall. By
+    /// default the leases of running runs are extended by their lease
+    /// duration when the server starts and when it notices that it (or the
+    /// machine) was stopped or frozen for a while, so that live workers can
+    /// reconnect instead of having their work discarded.
+    #[arg(long, env = "CHIBITEMPO_NO_LEASE_GRACE")]
+    pub no_lease_grace: bool,
+
     /// Disable the embedded web UI.
     #[arg(long, env = "CHIBITEMPO_NO_UI")]
     pub no_ui: bool,
@@ -250,6 +258,7 @@ impl ServeArgs {
             max_history_bytes: self.max_history_bytes,
             task_budget_bytes: crate::engine::DEFAULT_TASK_BUDGET_BYTES,
             max_lease_expiries: self.max_lease_expiries,
+            lease_grace: !self.no_lease_grace,
         }
     }
 

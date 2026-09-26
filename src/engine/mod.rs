@@ -98,6 +98,11 @@ pub struct EngineConfig {
     /// in between (its workers crash while executing it) fails with
     /// `LeaseExpiredRepeatedly`. `0`: never.
     pub max_lease_expiries: u32,
+    /// Extend the leases of running runs to at least `now + lease_ms` when
+    /// the engine opens and when the timer loop wakes up much later than it
+    /// planned (the server or the machine was stopped or frozen), before
+    /// expiring any: live workers get a lease period to reconnect.
+    pub lease_grace: bool,
 }
 
 /// Default of [`EngineConfig::max_history_bytes`] (32 MiB).
@@ -123,6 +128,7 @@ impl EngineConfig {
             max_history_bytes: DEFAULT_MAX_HISTORY_BYTES,
             task_budget_bytes: DEFAULT_TASK_BUDGET_BYTES,
             max_lease_expiries: DEFAULT_MAX_LEASE_EXPIRIES,
+            lease_grace: true,
         }
     }
 }
@@ -176,6 +182,8 @@ struct Inner {
     max_history_bytes: i64,
     /// [`EngineConfig::max_lease_expiries`]; `0` means no limit.
     max_lease_expiries: i64,
+    /// [`EngineConfig::lease_grace`].
+    lease_grace: bool,
     /// Memory for tasks being handed out (claimed, not yet serialized).
     task_budget: Arc<ByteBudget>,
     /// Long-polls per queue.
@@ -692,6 +700,7 @@ impl Engine {
             retention_ms,
             max_history_bytes: i64::try_from(config.max_history_bytes).unwrap_or(i64::MAX),
             max_lease_expiries: i64::from(config.max_lease_expiries),
+            lease_grace: config.lease_grace,
             task_budget: ByteBudget::new(
                 i64::try_from(config.task_budget_bytes).unwrap_or(i64::MAX),
             ),
@@ -707,6 +716,19 @@ impl Engine {
             timer_next: AtomicI64::new(i64::MAX),
             started: Instant::now(),
         });
+        // Before the first timer pass: leases that ran out while the server
+        // was down belong to workers that may well be alive (they retry
+        // their heartbeats); give them a lease period to reconnect instead
+        // of discarding their work at once.
+        if inner.lease_grace {
+            let extended = inner.extend_leases().await?;
+            if extended > 0 {
+                tracing::info!(
+                    runs = extended,
+                    "extended the leases of running runs at startup, so that their workers can reconnect"
+                );
+            }
+        }
         let (timer_stop, stop_rx) = watch::channel(false);
         let timer = timers.then(|| timers::spawn(&inner, stop_rx));
         Ok(Arc::new(Engine {
