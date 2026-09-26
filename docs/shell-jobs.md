@@ -1,0 +1,111 @@
+# シェルジョブ (chibitempo-shell)
+
+← [README](../README.md)
+
+TypeScript を書かなくても、SDK に同梱の `chibitempo-shell` コマンドで既存のシェルスクリプトを durable なジョブにできます。
+各コマンドが 1 つのステップになり、完了したコマンドは記録され、失敗したコマンドは指数バックオフでリトライされ、
+ワーカーが落ちても中断したステップから再開します(完了済みのコマンドは再実行しません)。cron スケジュール、キャンセル、
+ダッシュボードでの確認もそのまま使えます。
+
+このページは定義の例、動かし方、systemd での常駐の手順をまとめます。定義ファイルの全フィールドとコマンドのオプションは
+SDK の README にあります([リファレンス](#リファレンス))。
+
+## インストール
+
+`chibitempo-shell` は npm パッケージ `chibitempo`(TypeScript SDK)に含まれるコマンドで、Node.js 22 以上で動きます。
+SDK を入れたディレクトリでは `npx chibitempo-shell` で実行できます(SDK の入れ方は README の [クイックスタート](../README.md#2-ワークフローとワーカーを書く))。
+サーバーの常駐用には `/opt/chibitempo-shell` に入れます([systemd で常駐させる](#systemd-で常駐させる))。
+
+## ジョブを定義する
+
+```json
+{
+  "jobs": [
+    {
+      "name": "nightly-backup",
+      "timeout": "4h",
+      "retry": { "maxAttempts": 4, "initialInterval": "1m" },
+      "env": { "SOURCE": "/srv/app/data", "BACKUP_DIR": "/var/backups/app" },
+      "schedules": [{ "cron": "30 3 * * *", "timezone": "Asia/Tokyo" }],
+      "steps": [
+        { "name": "archive", "timeout": "1h",
+          "run": "tar -czf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
+        { "name": "upload", "retry": { "maxAttempts": 8 },
+          "run": "rclone copy \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" offsite:backups" },
+        { "name": "prune", "continueOnError": true,
+          "run": ["find", "/var/backups/app", "-name", "data-*.tar.gz", "-mtime", "+14", "-delete"] }
+      ]
+    }
+  ]
+}
+```
+
+## 動かす
+
+```sh
+chibitempo-shell validate --config jobs.json                        # 定義ファイルを検証するだけ
+chibitempo-shell --config jobs.json                                 # ワーカーとして常駐(スケジュールも登録される)
+chibitempo-shell start nightly-backup --config jobs.json --wait     # 今すぐ実行して完了を待つ(終了コードが結果を表す)
+```
+
+## 動きの要点
+
+- `run` が文字列なら `/bin/sh -c` で、配列ならシェルを通さずに実行します。コマンドは独立したプロセスグループで動き、
+  キャンセル・タイムアウト・ワーカーの停止ではグループ全体に SIGTERM(猶予後に SIGKILL)が送られます。停止による中断は失敗として数えられず、
+  run は中断したステップから再開します。run がサーバーに返却されるのはコマンドが終了した後なので、同じステップが 2 か所で同時に動くことはありません。
+  ワーカーの停止中は新しいステップを始めず、次のステップの手前で run を返却します。
+- 出力は 1 行ずつワーカーのログに流れ、各ステップの結果として終了コード・所要時間・stdout / stderr の末尾 4 KiB が記録されます
+  (ダッシュボードの Run 詳細で見られます)。失敗は `ShellCommandFailed` エラー(終了コード・シグナル・出力の末尾付き)としてリトライされます。
+- コマンドには `CHIBITEMPO_RUN_ID`、`CHIBITEMPO_STEP_KEY`、`CHIBITEMPO_ATTEMPT`、`CHIBITEMPO_IDEMPOTENCY_KEY` が渡されるので、
+  2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。
+- run の入力(`start -e KEY=VALUE` など)で上書きできる環境変数は、ジョブの `inputEnv` に列挙したものだけです
+  (`PATH` や `LD_PRELOAD` で固定のコマンドに任意の処理を実行させられないようにするため)。`inputEnv` を `{ "KEEP": "[1-9][0-9]{0,2}" }`
+  のようなオブジェクトにすると値も正規表現で制限できます。入力の値はそのままコマンドに渡るので、必ず引用符で囲み、`$((...))` や `eval` には使わないでください。
+- ステップから `chibitempo-shell start other-job` を呼ぶと、ワーカーと同じサーバー・トークンファイルで、同じ定義ファイルのジョブのキューとタイムアウトで
+  run を開始できます(ワーカーが `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN_FILE` / `CHIBITEMPO_SHELL_CONFIG` をコマンドに渡します)。
+- TypeScript からは `import { defineShellWorkflow } from 'chibitempo/shell'` で同じことができます。
+
+## systemd で常駐させる
+
+シェルジョブ(`chibitempo-shell`)用のユニットは [deploy/systemd/chibitempo-shell.service](../deploy/systemd/chibitempo-shell.service) です。
+`/etc/chibitempo/jobs.json` のジョブを実行します。
+
+```sh
+sudo npm install --prefix /opt/chibitempo-shell chibitempo   # npm 公開前は chibitempo の代わりに npm pack で作った .tgz のパス
+sudo install -D -m 0644 jobs.json /etc/chibitempo/jobs.json
+/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell validate --config /etc/chibitempo/jobs.json
+sudo install -m 0644 deploy/systemd/chibitempo-shell.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo-shell
+```
+
+トークンは `LoadCredential` + `CHIBITEMPO_AUTH_TOKEN_FILE` で渡し、停止時(`KillMode=mixed`)は新しいステップを始めず、実行中のコマンドを猶予付きで止め、
+終了してから run をサーバーに返却します。コマンドは既定で一時的な UID(`DynamicUser`)で動き、`/tmp` と `/var/tmp` はユニット専用です。
+状態ディレクトリ(`/var/lib/chibitempo-shell`)以外に書き込むジョブは、drop-in で `DynamicUser=no` と `User=backup` のような固定アカウントに切り替えてから、
+そのアカウントが書き込めるディレクトリを `ReadWritePaths=` で、ホストの `/var/tmp` 以下は `BindPaths=` で、読むだけのディレクトリは `BindReadOnlyPaths=` で許可してください
+(`ReadWritePaths=` は見え方を変えるだけで、ファイルの権限はそのまま適用されます)。`cp -a` や `rsync -a` によるグループの変更は許可されており、
+サンドボックスで禁止されたシステムコールは SIGSYS で強制終了されず EPERM エラーになります。
+
+```ini
+# sudo systemctl edit chibitempo-shell
+[Service]
+DynamicUser=no
+User=backup
+ReadWritePaths=/var/backups/app
+BindPaths=/var/tmp/app-scratch
+BindReadOnlyPaths=/srv/app/data
+```
+
+- ユニットはサーバーと同じトークンファイル `/etc/chibitempo/auth-token` を読み込みます(無いと起動しません)。
+  サーバーのユニットとトークンの作り方は [運用ガイドの systemd](operations.md#systemd) を参照してください。
+- `jobs.json` を変更したら `sudo systemctl restart chibitempo-shell` で読み込み直します。実行中のステップはサーバーに返却され、新しいプロセスが続きから再開します。
+- `chibitempo-shell` のワーカーを `SIGKILL` で止めると、実行中のコマンドは孤児プロセスとして残ります(systemd で動かせばユニットの停止時に cgroup ごと止まります)。
+
+## リファレンス
+
+定義ファイルの全フィールド、終了コード、セキュリティについては [sdk/typescript/README.md のシェルジョブの節](../sdk/typescript/README.md#シェルジョブ-chibitempo-shell)、
+実践的な例(バックアップ・一時ファイルの掃除・ヘルスチェック)は [sdk/typescript/examples/jobs.json](../sdk/typescript/examples/jobs.json) を参照してください。
+
+- [ジョブ定義ファイル](../sdk/typescript/README.md#ジョブ定義ファイル) — ジョブとステップの全フィールド
+- [コマンドの実行のされ方](../sdk/typescript/README.md#コマンドの実行のされ方) — プロセスグループ、出力、コマンドに渡る環境変数
+- [コマンドラインリファレンス](../sdk/typescript/README.md#コマンドラインリファレンス) — オプションと終了コード
+- [セキュリティ](../sdk/typescript/README.md#セキュリティ) — `inputEnv` と値の制限、トークンの渡し方

@@ -1,0 +1,182 @@
+# 運用ガイド
+
+← [README](../README.md)
+
+サーバーを常駐させて運用するための設定、セキュリティ、systemd と Docker での動かし方、バックアップ、監視、データの保持をまとめます。
+
+- [設定](#設定)
+- [セキュリティ](#セキュリティ)
+- [systemd](#systemd)
+- [Docker](#docker)
+- [バックアップとリストア](#バックアップとリストア)
+- [メトリクスとヘルスチェック](#メトリクスとヘルスチェック)
+- [データの保持とアップグレード](#データの保持とアップグレード)
+
+## 設定
+
+`chibitempo serve` のすべてのフラグは環境変数でも指定できます(クライアントのコマンドの接続先と出力の設定は
+[接続先とトークン](cli.md#接続先とトークン)を参照してください)。
+
+| フラグ | 環境変数 | 既定値 | 説明 |
+|---|---|---|---|
+| `--listen` | `CHIBITEMPO_LISTEN` | `127.0.0.1:7777` | 待ち受けアドレス |
+| `--db` | `CHIBITEMPO_DB` | `chibitempo.db` | SQLite ファイル(無ければ作成) |
+| `--auth-token` | `CHIBITEMPO_AUTH_TOKEN` | なし | API に Bearer トークンを要求する |
+| `--auth-token-file` | `CHIBITEMPO_AUTH_TOKEN_FILE` | なし | トークンをファイルから読む(systemd credential 向け) |
+| `--insecure-no-auth` | `CHIBITEMPO_INSECURE_NO_AUTH` | | トークン無しでループバック以外のアドレスで待ち受けることを明示的に許可する |
+| `--allowed-hosts` | `CHIBITEMPO_ALLOWED_HOSTS` | なし | トークン無しのとき、`localhost` 以外に受け付ける `Host` 名(カンマ区切り) |
+| `--max-connections` | `CHIBITEMPO_MAX_CONNECTIONS` | `256` | 同時接続数の上限(1 接続あたり約 11 KiB。起動時に open file 上限を引き上げ、それに合わせて自動で下げる) |
+| `--synchronous` | `CHIBITEMPO_SYNCHRONOUS` | `full` | `full` は電源断に耐える / `normal` は速い |
+| `--cache-size-kib` | `CHIBITEMPO_CACHE_SIZE_KIB` | `4096` | SQLite のページキャッシュ(接続ごと) |
+| `--mmap-size-mib` | `CHIBITEMPO_MMAP_SIZE_MIB` | `0` | SQLite の mmap サイズ |
+| `--read-connections` | `CHIBITEMPO_READ_CONNECTIONS` | `2` | 読み取り専用接続の数 |
+| `--threads` | `CHIBITEMPO_THREADS` | `2` | 非同期ランタイムのスレッド数 |
+| `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | ワーカーがリース期間を指定しない場合の既定値(TypeScript SDK は常に `leaseMs`(既定 30 秒)を指定する) |
+| `--retention` | `CHIBITEMPO_RETENTION` | `30d` | 終了した run を削除するまでの期間(`0` で無期限) |
+| `--max-body-bytes` | `CHIBITEMPO_MAX_BODY_BYTES` | `4194304` | リクエストボディの上限 |
+| `--max-history-bytes` | `CHIBITEMPO_MAX_HISTORY_BYTES` | `33554432` | 1 つの run のステップ履歴(結果・エラー)の合計サイズ上限 |
+| `--no-ui` | `CHIBITEMPO_NO_UI` | | Web UI を無効にする |
+| `--log-format` | `CHIBITEMPO_LOG_FORMAT` | `text` | `text` / `json` |
+| `--log` | `CHIBITEMPO_LOG` | `info` | ログフィルタ(`RUST_LOG` より優先。不正な値は起動エラー) |
+
+`--max-connections` の決め方(ワーカーの同時実行数との関係、ファイルディスクリプタの上限)は DESIGN.md の
+[HTTP server](DESIGN.md#http-server) の「Connections and file descriptors」を参照してください。
+
+## セキュリティ
+
+- `127.0.0.1` 以外で待ち受けるには `--auth-token`(または `--auth-token-file`)が必要です。トークン無しで公開したい場合は
+  `--insecure-no-auth` を明示する必要があります。
+- トークン無しで動かしている間は、ブラウザ経由の攻撃を防ぐため、別オリジンからの状態変更リクエスト(`Sec-Fetch-Site` / `Origin` で判定)と、
+  `localhost` / IP アドレス / `--allowed-hosts` 以外の `Host` ヘッダー(DNS リバインディング)を `403` で拒否します。
+- HTTP サーバーにはヘッダー読み取り・アイドル・ボディ送信のタイムアウトと同時接続数の上限があります。
+- `/docs` の API リファレンスは CDN から読み込むスクリプトをバージョン固定 + SRI ハッシュ付きで読み込み、専用の CSP で配信します。
+- Web UI はトークンをブラウザの `localStorage` に保存します([Web UI の認証トークン](web-ui.md#認証トークン))。
+- シェルジョブで run の入力から受け付ける環境変数は `inputEnv` で制限します([シェルジョブのセキュリティ](../sdk/typescript/README.md#セキュリティ))。
+
+タイムアウトの値など HTTP サーバーの詳細は DESIGN.md の [HTTP server](DESIGN.md#http-server) にあります。
+
+## systemd
+
+[deploy/systemd/chibitempo.service](../deploy/systemd/chibitempo.service) は `DynamicUser`、`StateDirectory`、各種サンドボックス設定、
+メモリ上限を入れたユニットです。
+
+```sh
+sudo install -m 0755 target/release/chibitempo /usr/local/bin/chibitempo
+sudo install -d -m 0755 /etc/chibitempo
+openssl rand -hex 32 | sudo install -m 0600 /dev/stdin /etc/chibitempo/auth-token
+sudo install -m 0644 deploy/systemd/chibitempo.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo
+curl -H "Authorization: Bearer $(sudo cat /etc/chibitempo/auth-token)" http://127.0.0.1:7777/v1/stats
+```
+
+ユニットは既定で `/etc/chibitempo/auth-token` のトークンを `LoadCredential` で読み込み、API に Bearer トークンを要求します
+(ファイルが無いとユニットは起動しません: status 243/CREDENTIALS)。トークン無しだと同じマシンのどのユーザー・プロセスからでも run を開始でき、
+`chibitempo-shell` のジョブのコマンドも実行できてしまうためです。単一ユーザーのマシンでトークン無しで動かす場合は、ユニットの `LoadCredential=` と
+`Environment=CHIBITEMPO_AUTH_TOKEN_FILE=` の 2 行を削除してください。ワーカー用ユニット(`chibitempo-worker@.service`, `chibitempo-shell.service`)も同じファイルを読み込みます。
+
+TypeScript のワーカーを systemd で動かすためのテンプレートは
+[deploy/systemd/chibitempo-worker@.service](../deploy/systemd/chibitempo-worker@.service) です。
+
+シェルジョブ(`chibitempo-shell`)用のユニット [deploy/systemd/chibitempo-shell.service](../deploy/systemd/chibitempo-shell.service) の
+インストールとサンドボックスの調整は [シェルジョブの systemd の節](shell-jobs.md#systemd-で常駐させる) を参照してください。
+
+## Docker
+
+公開イメージ(CI の workflow を有効にすると `main` への push とタグごとに GHCR へ公開されます。有効にする方法は
+[deploy/github-workflows/README.md](../deploy/github-workflows/README.md)):
+
+```sh
+docker pull ghcr.io/upamune/chibitempo:edge     # main の最新
+docker pull ghcr.io/upamune/chibitempo:0.1.0    # リリース(タグ v0.1.0)
+```
+
+手元でビルドする場合:
+
+```sh
+make docker   # または docker build -t chibitempo:dev .
+
+docker run -d --name chibitempo --restart unless-stopped \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -p 127.0.0.1:7777:7777 -v chibitempo:/data \
+  -e CHIBITEMPO_AUTH_TOKEN=change-me ghcr.io/upamune/chibitempo:edge
+```
+
+Docker Compose 用の設定は [deploy/docker/compose.yaml](../deploy/docker/compose.yaml) にあります(トークンは secret ファイルで渡し、
+読み取り専用のルートファイルシステム、全 capability の削除、`no-new-privileges`、メモリと PID の上限を設定済み)。
+
+イメージの中身は静的リンクされたバイナリ 1 つだけです。
+
+| | |
+|---|---|
+| ベース | `scratch`(シェル、libc、パッケージマネージャー無し) |
+| サイズ | 圧縮 約 5.1 MB / 展開 約 18 MB |
+| メモリ | アイドル時 約 4 MiB |
+| ユーザー | 非 root(UID/GID 65532)。書き込めるのは `/data` だけなので `--read-only` で動く |
+| ヘルスチェック | `HEALTHCHECK`(`chibitempo healthcheck` が `/readyz` を確認) |
+| 脆弱性スキャン | バイナリに [cargo-auditable](https://github.com/rust-secure-code/cargo-auditable) で依存 crate の一覧を埋め込んでいるので、Trivy / Grype / Syft が中身の crate を検査できる |
+| 再現性 | ビルド用イメージはダイジェストで固定、`Cargo.lock` を使う `--locked` ビルド |
+
+- バイナリは musl ではなく **glibc の静的リンク**です。このプログラムは NSS(DNS や /etc/passwd の参照)を使わないので静的 glibc でも問題が無く、
+  musl より約 1.8 倍のスループットが出ます(`tests/bench.rs` で計測)。
+- コンテナ内では `0.0.0.0` で待ち受けるため、トークン(`CHIBITEMPO_AUTH_TOKEN` または `CHIBITEMPO_AUTH_TOKEN_FILE`)の指定が必須です。
+  指定しないと起動を拒否します(意図的に認証無しで動かす場合は `CHIBITEMPO_INSECURE_NO_AUTH=true`)。
+- バックアップ: `docker exec chibitempo chibitempo backup --db /data/chibitempo.db /data/backup.db`
+- リストア(コンテナを止めてから): `docker run --rm -v chibitempo:/data ghcr.io/upamune/chibitempo:edge restore --db /data/chibitempo.db /data/backup.db`
+  (ホストから持ち込むバックアップは、コンテナのユーザー(UID 65532)が読めるようにしてからボリュームに置いてください)
+- SQLite の WAL は共有メモリとファイルロックを使うので、`/data` はローカルのボリュームにしてください(NFS / SMB は不可)。
+
+### CI でのビルドと公開
+
+[deploy/github-workflows/docker.yml](../deploy/github-workflows/docker.yml) は、イメージをビルドして次の順に処理します。
+
+1. 起動テスト: 読み取り専用・capability 無しで起動して API を叩き、graceful stop の終了コードと、トークン無しでは起動を拒否することを確認
+2. Trivy でスキャン: 結果を GitHub の Code scanning に送り、修正版のある HIGH / CRITICAL があれば失敗させる
+3. `main` と `v*` タグでは GHCR(`ghcr.io/<owner>/<repo>`)に push: `edge` / `1.2.3` / `1.2` / `sha-<commit>` の各タグ、SBOM と SLSA provenance 付き
+4. cosign によるキーレス署名と、GitHub の artifact attestation
+
+公開されたイメージは次のように検証できます。
+
+```sh
+cosign verify ghcr.io/upamune/chibitempo:edge \
+  --certificate-identity-regexp 'https://github.com/upamune/chibitempo/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/upamune/chibitempo:edge --owner upamune
+```
+
+ベースイメージのダイジェスト、Actions のコミット SHA、crate、npm パッケージは [.github/dependabot.yml](../.github/dependabot.yml) で自動更新されます。
+
+## バックアップとリストア
+
+```sh
+# サーバーを止めずに一貫したスナップショットを取る(VACUUM INTO)
+chibitempo backup --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-$(date +%F).db
+
+# リストア(サーバーを止めてから)
+sudo systemctl stop chibitempo
+sudo chibitempo restore --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-2026-09-25.db
+sudo systemctl start chibitempo
+```
+
+ファイルを手でコピーして戻さないでください。古い `-wal` ファイルが残っていると、SQLite がそれを復元したファイルに適用して壊してしまいます。
+`chibitempo restore` はバックアップを検査し(`integrity_check`、スキーマのバージョン)、`-wal` / `-shm` を片付け、元の DB を `<db>.pre-restore` として残し、
+元のファイルの所有者とパーミッションを引き継いでアトミックに置き換えます。サーバーは DB ファイルをロックするので、
+動作中のサーバーに対するリストアや、同じ DB での 2 つ目のサーバーの起動は拒否されます。
+また、`<db>.pre-restore` が既に残っている場合(前回のリストアで退避した元データを守るため)、`<db>` がシンボリックリンクの場合、
+他のプロセスが DB を開いていてチェックポイントできない場合も、何も変更せずに中断します。バックアップファイルは所有者だけが読めるモード(0600)で作成されます。
+
+手順の詳細は DESIGN.md の [§4.8](DESIGN.md#48-database-ownership-backup-and-restore) を参照してください。
+
+## メトリクスとヘルスチェック
+
+- `GET /metrics`(Prometheus 形式): `chibitempo_runs{status}`, `chibitempo_runs_created_total`, `chibitempo_runs_finished_total{status}`,
+  `chibitempo_steps_completed_total`, `chibitempo_steps_retried_total`, `chibitempo_leases_expired_total`,
+  `chibitempo_schedule_fires_total`, `chibitempo_db_write_batches_total`, `chibitempo_db_write_jobs_total`,
+  `chibitempo_db_size_bytes`, `chibitempo_wal_size_bytes`, `process_resident_memory_bytes` など
+- `GET /healthz`(プロセスが生きている)、`GET /readyz`(DB に問い合わせられる)、`chibitempo healthcheck`(コンテナ用)、
+  `chibitempo server status`(準備状態に加えて、トークンが通るか、バージョン、run の件数)
+
+## データの保持とアップグレード
+
+- 終了した run は `--retention`(既定 30 日)を過ぎると、ステップや履歴と一緒に自動で削除され、空き領域は徐々に OS に返されます。
+- スキーマは `PRAGMA user_version` で管理され、新しいバージョンのバイナリは起動時に自動でマイグレーションします。
+  新しいスキーマの DB を古いバイナリで開こうとすると起動を拒否します。
