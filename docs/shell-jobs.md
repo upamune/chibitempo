@@ -73,6 +73,8 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
 - コマンドには `CHIBITEMPO_RUN_ID`、`CHIBITEMPO_STEP_KEY`、`CHIBITEMPO_ATTEMPT`、`CHIBITEMPO_RUN_ATTEMPT`、`CHIBITEMPO_IDEMPOTENCY_KEY` が渡されるので、
   2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。`CHIBITEMPO_ATTEMPT` は結果が記録された試行だけを数え、
   ワーカーのクラッシュで中断した試行は数えません。クラッシュ後の引き継ぎも数えるのは `CHIBITEMPO_RUN_ATTEMPT`(run がワーカーに渡された回数)です。
+- 同じキューに複数のジョブがあるとき、`concurrency` を指定していないジョブは `--concurrency` − 1(最低 1)までしか同時に動かず、
+  1 つのジョブに溜まった run が他のジョブを待たせません。`timeout` がジョブにもステップにも無いジョブは、止まったコマンドが枠を占有し続けるので起動時に警告します。
 - run の入力(`start -e KEY=VALUE` など)で上書きできる環境変数は、ジョブの `inputEnv` に列挙したものだけです
   (`PATH` や `LD_PRELOAD` で固定のコマンドに任意の処理を実行させられないようにするため)。`inputEnv` を `{ "KEEP": "[1-9][0-9]{0,2}" }`
   のようなオブジェクトにすると値も正規表現で制限できます。入力の値はそのままコマンドに渡るので、必ず引用符で囲み、`$((...))` や `eval` には使わないでください。

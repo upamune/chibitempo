@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CONFIG_ENV, EXIT, jobWorkflow, loadConfig, main } from '../../src/internal/shell-cli.js';
+import { CONFIG_ENV, EXIT, jobWorkflow, loadConfig, main, queueWorkflows } from '../../src/internal/shell-cli.js';
 import { checkInputEnv, parseInputEnv, parseJobsConfig } from '../../src/internal/shell-config.js';
 import { MAX_STDOUT_BACKLOG, OutputLogLimiter, TokenBucket } from '../../src/internal/shell-log.js';
 import { guardArgs, LineSplitter, TailBuffer } from '../../src/internal/shell-process.js';
@@ -26,7 +26,7 @@ import {
   type ShellWorkflowOutput,
   waitForShellCommands,
 } from '../../src/shell.js';
-import { createHarness, delay, type Harness } from '../support/harness.js';
+import { captureLogger, createHarness, delay, type Harness, type LogEntry } from '../support/harness.js';
 
 const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -530,6 +530,11 @@ describe('job files', () => {
     for (const job of config.jobs) {
       expect(jobWorkflow(job).name).toBe(job.name);
     }
+    // Every job of the example is bounded in time: no warning.
+    const logs: LogEntry[] = [];
+    const byQueue = queueWorkflows(config, 4, captureLogger(logs));
+    expect(logs.map((l) => l.level)).toEqual(['info']);
+    expect(byQueue.get('shell')?.map((w) => w.concurrency)).toEqual([1, 3, 3]);
   });
 
   it('keeps the inputs of the example to plain values', () => {
@@ -605,6 +610,54 @@ describe('job files', () => {
       [false, 0],
       [true, undefined],
     ]);
+  });
+
+  it('lets jobs without a concurrency of their own take all but one slot of a shared queue, and warns about jobs without a timeout', () => {
+    const quick = { name: 's', run: 'true' };
+    const config = parseJobsConfig(
+      JSON.stringify({
+        jobs: [
+          { name: 'backlog', queue: 'q', steps: [quick] },
+          { name: 'limited', queue: 'q', concurrency: 4, timeout: '1h', steps: [quick] },
+          { name: 'step-timeouts', queue: 'q', steps: [{ ...quick, timeout: '1m' }] },
+          { name: 'alone', steps: [quick] },
+        ],
+      }),
+      'jobs.json',
+    );
+    const logs: LogEntry[] = [];
+    const byQueue = queueWorkflows(config, 4, captureLogger(logs));
+    expect([...byQueue].map(([queue, wfs]) => [queue, wfs.map((w) => [w.name, w.concurrency])])).toEqual([
+      [
+        'q',
+        [
+          ['backlog', 3],
+          ['limited', 4],
+          ['step-timeouts', 3],
+        ],
+      ],
+      ['default', [['alone', undefined]]],
+    ]);
+    expect(logs).toEqual([
+      {
+        level: 'info',
+        message: expect.stringContaining('at most 3 of the 4 runs of queue q at once'),
+        fields: { queue: 'q', jobs: ['backlog', 'step-timeouts'], concurrency: 3 },
+      },
+      {
+        level: 'warn',
+        message: expect.stringContaining('jobs without a timeout'),
+        fields: { jobs: ['backlog', 'alone'] },
+      },
+    ]);
+    // With a single slot there is none to keep free.
+    const single: LogEntry[] = [];
+    expect(
+      queueWorkflows(config, 1, captureLogger(single))
+        .get('q')
+        ?.map((w) => w.concurrency),
+    ).toEqual([undefined, 4, undefined]);
+    expect(single.map((l) => l.level)).toEqual(['warn']);
   });
 
   const step = { name: 's', run: 'true' };

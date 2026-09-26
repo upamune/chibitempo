@@ -455,8 +455,8 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 | `name` | ワークフロー名(必須、サーバー全体で一意) |
 | `description` | 説明(任意) |
 | `queue` | キュー(既定 `default`)。キューごとに 1 つのワーカーが動く |
-| `concurrency` | このジョブを同時に実行する run の最大数(ワーカーごと) |
-| `timeout` | run 全体のタイムアウト(`"4h"` など) |
+| `concurrency` | このジョブを同時に実行する run の最大数(ワーカーごと)。同じキューにジョブが 2 つ以上あるとき、指定の無いジョブは `--concurrency` − 1(最低 1)になります。1 つのジョブに溜まった run が枠を埋めて、他のジョブの run を待たせないようにするためです(起動時にログに出ます) |
+| `timeout` | run 全体のタイムアウト(`"4h"` など)。ジョブにもステップにも無いと、止まったコマンドが run とワーカーの枠をキャンセルされるまで占有し続けるので、起動時に警告します |
 | `retry` | ステップの既定リトライポリシー `{ maxAttempts, initialInterval, backoffCoefficient, maxInterval, nonRetryableErrors }` |
 | `env` | 全ステップの環境変数 |
 | `inputEnv` | run の入力(`start -e` や `--input`)で上書きしてよい環境変数。名前のリスト、または名前と値の正規表現のオブジェクト(`{ "KEEP": "[0-9]{1,3}" }`。値全体が一致する必要があり、`""` は任意の値)。既定は空(下記「セキュリティ」) |
@@ -560,7 +560,7 @@ chibitempo-shell validate --config <file>          定義ファイルを検証�
 | オプション | 説明 |
 |---|---|
 | `--url` / `--token` / `--token-file` | 接続先とトークン(既定は `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN` / `CHIBITEMPO_AUTH_TOKEN_FILE`)。`--token` は `ps` から見えるので `--token-file` を推奨 |
-| `--concurrency <n>` | 同時に実行する run の数(キューごと、既定 4) |
+| `--concurrency <n>` | 同時に実行する run の数(キューごと、既定 4)。ジョブが 2 つ以上あるキューでは、`concurrency` の無いジョブは 1 つ少ない数まで |
 | `--prune-schedules` | このファイルのジョブのスケジュールのうち、ファイルに無くなったものを起動時に削除する |
 | `--shutdown-grace <time>` | 停止時(SIGTERM / SIGINT / SIGHUP)に実行中のステップの完了を待つ時間(既定 30s)。この間は新しいステップを始めない。過ぎたらコマンドを止め、終了したら run をサーバーに返却する。2 回目の SIGTERM / SIGINT で猶予を打ち切り、3 回目で残ったコマンドを SIGKILL する |
 | `--lease <time>` / `--worker-id <id>` | リース期間(既定 30s)/ ワーカー ID |

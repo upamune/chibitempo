@@ -1245,7 +1245,15 @@ handlers.
       `//` are comments), as are duplicate job names, step names within a
       job and schedule ids; every error names its field
       (`jobs.json: jobs[1].steps[0].run: ...`). One `Worker` per queue
-      (`--concurrency`, default 4, applies to each); `--prune-schedules`,
+      (`--concurrency`, default 4, applies to each). So that a backlog of
+      one job cannot take all slots of its queue's worker and hold up the
+      other jobs' runs (for backlog × duration ÷ slots), where a queue has
+      two or more jobs, those without a `concurrency` of their own get
+      `max(1, --concurrency − 1)`, which leaves a slot for the others
+      (logged at startup). Jobs with no
+      `timeout`, neither their own nor on every step, are named in a
+      warning at startup: a command that hangs holds its run and a slot
+      until the run is cancelled. `--prune-schedules`,
       `--shutdown-grace`, `--lease`, `--worker-id`, `--log-level`,
       `--log-format` map onto the worker options; `--url`, `--token`,
       `--token-file` default to `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`,
