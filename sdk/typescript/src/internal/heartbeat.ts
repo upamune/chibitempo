@@ -3,10 +3,15 @@ import { type IntervalHistogram, monitorEventLoopDelay } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { Worker as ThreadWorker } from 'node:worker_threads';
 import {
+  CLOCK_EXTENDED,
+  CLOCK_SLOTS,
+  CLOCK_STALL_END,
+  CLOCK_TICK,
   type ExtendedLease,
   type FromHeartbeatThread,
   HEARTBEAT_THREAD_KEY,
   type HeartbeatThreadConfig,
+  type StderrFormat,
   type ToHeartbeatThread,
 } from './heartbeat-thread.js';
 import type { ConnectionInfo } from './transport.js';
@@ -38,21 +43,35 @@ export interface HeartbeatThreadOptions {
   readonly workerId: string;
   readonly leaseMs: number;
   readonly maxEventLoopBlockMs: number;
+  /** How the thread writes its messages about a stuck event loop to stderr itself (see `HeartbeatThreadConfig`). */
+  readonly stderr?: StderrFormat | undefined;
   /** A heartbeat extended these leases. */
   readonly onExtended: (leases: ReadonlyArray<ExtendedLease>) => void;
   /** The server no longer accepts a lease. */
   readonly onLost: (runId: string, leaseId: string, runStatus: string | null) => void;
-  /** The thread has something to log. */
+  /** The thread has something to log (`onStderr`: it wrote it to stderr already, in the `stderr` format). */
   readonly onLog: (
     level: 'debug' | 'info' | 'warn' | 'error',
     message: string,
     fields: Record<string, unknown>,
+    onStderr: boolean,
   ) => void;
   /** The thread could not be started or died (it is gone; called at most once, never after {@link HeartbeatThread.stop}). */
   readonly onFailure: (error: unknown) => void;
   /** The script to run (tests). Default {@link heartbeatThreadScript}. */
   readonly script?: URL | undefined;
 }
+
+/**
+ * What the heartbeat thread did while the event loop was blocked (see
+ * {@link HeartbeatThread.activityDuring}).
+ * - `stopped`: it could not run either: the whole process was stopped or
+ *   frozen (SIGSTOP, a VM pause, swapping), so no lease was extended.
+ * - `extended`: it extended the leases meanwhile.
+ * - `silent`: it ran, but no heartbeat extended a lease (the server did not
+ *   answer in time, or there was no lease to extend).
+ */
+export type BlockActivity = 'stopped' | 'extended' | 'silent';
 
 /**
  * Runs the heartbeat loop of a worker on a `node:worker_threads` thread (see
@@ -81,7 +100,7 @@ export class HeartbeatThread {
     if (script === undefined) {
       throw new Error(`the heartbeat thread script was not found next to ${import.meta.url}`);
     }
-    const buffer = new SharedArrayBuffer(BigInt64Array.BYTES_PER_ELEMENT);
+    const buffer = new SharedArrayBuffer(BigInt64Array.BYTES_PER_ELEMENT * CLOCK_SLOTS);
     this.clock = new BigInt64Array(buffer);
     this.tick();
     const config: HeartbeatThreadConfig = {
@@ -92,6 +111,7 @@ export class HeartbeatThread {
       leaseMs: options.leaseMs,
       maxEventLoopBlockMs: options.maxEventLoopBlockMs,
       clock: buffer,
+      stderr: options.stderr,
     };
     this.thread = new ThreadWorker(script, {
       name: 'chibitempo-heartbeat',
@@ -128,9 +148,20 @@ export class HeartbeatThread {
     await this.exited;
   }
 
+  /**
+   * What the thread did while the event loop was blocked for `blockedMs`,
+   * as {@link EventLoopDelayMonitor} reported `reportedAgoMs` ago (the block
+   * ended up to one check interval before that). Call it a little after
+   * the event loop runs again: the thread records that it could not run
+   * itself only once it runs.
+   */
+  activityDuring(blockedMs: number, reportedAgoMs = 0): BlockActivity {
+    return blockActivity(this.clock, process.hrtime.bigint(), blockedMs, TICK_MS + reportedAgoMs);
+  }
+
   /** Records that the event loop runs (see `HeartbeatThreadConfig.clock`). */
   private tick(): void {
-    Atomics.store(this.clock, 0, process.hrtime.bigint());
+    Atomics.store(this.clock, CLOCK_TICK, process.hrtime.bigint());
   }
 
   private send(message: ToHeartbeatThread): void {
@@ -151,7 +182,7 @@ export class HeartbeatThread {
         this.options.onLost(message.runId, message.leaseId, message.runStatus);
         break;
       case 'log':
-        this.options.onLog(message.level, message.message, { ...message.fields });
+        this.options.onLog(message.level, message.message, { ...message.fields }, message.onStderr === true);
         break;
     }
   }
@@ -165,6 +196,19 @@ export class HeartbeatThread {
     void this.thread.terminate();
     this.options.onFailure(error);
   }
+}
+
+/**
+ * {@link HeartbeatThread.activityDuring} on the thread's `clock` at `now`
+ * (`process.hrtime.bigint()`): the block began no earlier than `blockedMs +
+ * slackMs` before `now`.
+ */
+export function blockActivity(clock: BigInt64Array, now: bigint, blockedMs: number, slackMs: number): BlockActivity {
+  const since = now - BigInt(Math.round(blockedMs + slackMs)) * 1_000_000n;
+  if (Atomics.load(clock, CLOCK_STALL_END) >= since) {
+    return 'stopped';
+  }
+  return Atomics.load(clock, CLOCK_EXTENDED) >= since ? 'extended' : 'silent';
 }
 
 /**

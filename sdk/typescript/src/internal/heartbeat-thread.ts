@@ -9,7 +9,12 @@
  * writes a timestamp into a shared buffer every second. While that timestamp
  * is older than `maxEventLoopBlockMs`, the main thread is stuck, and the
  * thread stops extending leases: runs of a process that no longer makes
- * progress go to another worker after all.
+ * progress go to another worker after all. It says so on stderr at once
+ * (its log messages reach the worker's logger only through the stuck main
+ * thread). In the same buffer the thread records when it last extended
+ * leases and when it last could not run itself (the whole process was
+ * stopped), so that the main thread can tell what a block of its event
+ * loop cost.
  *
  * Deliberately self-contained: this file imports nothing but Node.js
  * built-ins and uses only TypeScript syntax that type stripping erases, so
@@ -17,6 +22,7 @@
  * tests), and as compiled JavaScript from `dist`.
  */
 
+import { writeSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { isMainThread, type MessagePort, parentPort, workerData } from 'node:worker_threads';
@@ -35,11 +41,44 @@ export interface HeartbeatThreadConfig {
   /** The thread stops extending leases while the main thread's tick is older than this. */
   readonly maxEventLoopBlockMs: number;
   /**
-   * Eight bytes: the main thread's last tick as `process.hrtime.bigint()`
-   * nanoseconds (a monotonic clock shared by all threads of the process).
+   * {@link CLOCK_SLOTS} signed 64-bit slots of `process.hrtime.bigint()`
+   * nanoseconds (a monotonic clock shared by all threads of the process),
+   * see the `CLOCK_*` indices. (A buffer of one slot has the main thread's
+   * tick only.)
    */
   readonly clock: SharedArrayBuffer;
+  /**
+   * How to write the messages about a stuck event loop straight to stderr
+   * (as the worker's console logger would; `undefined`: text, from `warn`).
+   */
+  readonly stderr?: StderrFormat | undefined;
 }
+
+/** The format and minimum level of the lines the thread writes to stderr itself. */
+export interface StderrFormat {
+  readonly format: 'text' | 'json';
+  readonly level: 'debug' | 'info' | 'warn' | 'error';
+}
+
+/** Slot of {@link HeartbeatThreadConfig.clock}: the main thread's last tick (written every second). */
+export const CLOCK_TICK = 0;
+/**
+ * Slot: when the thread last sent a heartbeat that extended a lease (not
+ * right after it could not run itself: that one says nothing about a block).
+ */
+export const CLOCK_EXTENDED = 1;
+/** Slot: when the thread last woke up after it could not run for a while (the whole process was stopped). */
+export const CLOCK_STALL_END = 2;
+/** Slot: how long (ns) that was. */
+export const CLOCK_STALL_NS = 3;
+/** Slots of {@link HeartbeatThreadConfig.clock}. */
+export const CLOCK_SLOTS = 4;
+/**
+ * The thread woke up this much later than it planned: it could not run
+ * meanwhile (SIGSTOP, a VM pause, swapping, CPU starvation), and neither
+ * could the main thread.
+ */
+export const THREAD_STALL_MS = 250;
 
 /** Messages from the main thread. */
 export type ToHeartbeatThread =
@@ -68,6 +107,8 @@ export type FromHeartbeatThread =
       readonly level: 'debug' | 'info' | 'warn' | 'error';
       readonly message: string;
       readonly fields: Readonly<Record<string, unknown>>;
+      /** Already written to stderr (in {@link HeartbeatThreadConfig.stderr}'s format). */
+      readonly onStderr?: boolean;
     };
 
 /** A response of the server, as far as the heartbeat needs it. */
@@ -109,6 +150,7 @@ export async function runHeartbeatThread(
   config: HeartbeatThreadConfig,
   stop: AbortSignal,
   post: HeartbeatHttpPost = createHttpPost(config),
+  writeStderr: (line: string) => void = writeToStderr,
 ): Promise<void> {
   /** Lease id per run id. */
   const leases = new Map<string, string>();
@@ -122,7 +164,24 @@ export async function runHeartbeatThread(
   const send = (message: FromHeartbeatThread): void => port.postMessage(message);
   const log = (level: 'debug' | 'info' | 'warn' | 'error', message: string, fields: Record<string, unknown>): void =>
     send({ type: 'log', level, message, fields });
+  /** Logs, and writes the line to stderr right away (the main thread, which logs, may be stuck). */
+  const shout = (level: 'warn' | 'error', message: string, fields: Record<string, unknown>): void => {
+    const stderr = config.stderr ?? { format: 'text', level: 'warn' };
+    if (LEVELS[level] >= LEVELS[stderr.level]) {
+      try {
+        writeStderr(`${formatLine(stderr.format, level, message, { ...fields, worker_id: config.workerId })}\n`);
+      } catch {
+        // Nowhere to report it; the main thread logs it once it runs.
+      }
+    }
+    send({ type: 'log', level, message, fields, onStderr: true });
+  };
   const clock = new BigInt64Array(config.clock);
+  const record = (slot: number, value: bigint): void => {
+    if (slot < clock.length) {
+      Atomics.store(clock, slot, value);
+    }
+  };
   const interval = Math.max(100, Math.floor(config.leaseMs / 3));
   const minTimeout = Math.min(interval, MIN_HEARTBEAT_TIMEOUT_MS);
   // When the last successful heartbeat was sent; leases acquired later expire later.
@@ -140,16 +199,28 @@ export async function runHeartbeatThread(
     } else {
       delay = Math.min(Math.max(backoff(failures), Math.min(retryAfterMs, MAX_RETRY_AFTER_MS)), interval);
     }
+    delay = Math.max(0, delay);
+    const sleptFrom = process.hrtime.bigint();
     try {
-      await sleep(Math.max(0, delay), stop);
+      await sleep(delay, stop);
     } catch {
       return;
     }
-    const blockedMs = Number((process.hrtime.bigint() - Atomics.load(clock, 0)) / 1_000_000n);
+    const now = process.hrtime.bigint();
+    // Woken up late: this thread could not run either, so the whole process
+    // was stopped (and the main thread's silence meanwhile is no block).
+    const stalledNs = now - sleptFrom - BigInt(delay) * 1_000_000n;
+    const stalled = stalledNs > BigInt(THREAD_STALL_MS) * 1_000_000n;
+    if (stalled) {
+      record(CLOCK_STALL_END, now);
+      record(CLOCK_STALL_NS, stalledNs);
+    }
+    const silentNs = now - Atomics.load(clock, CLOCK_TICK) - (stalled ? stalledNs : 0n);
+    const blockedMs = Number(silentNs / 1_000_000n);
     if (blockedMs > config.maxEventLoopBlockMs) {
       if (blockedSince === undefined) {
         blockedSince = Date.now() - blockedMs;
-        log(
+        shout(
           'error',
           'the event loop has been blocked for longer than maxEventLoopBlockMs; no longer extending leases, so that other workers can take over the runs of this worker',
           { blocked_ms: blockedMs, max_event_loop_block_ms: config.maxEventLoopBlockMs, leases: leases.size },
@@ -158,13 +229,14 @@ export async function runHeartbeatThread(
       continue;
     }
     if (blockedSince !== undefined) {
-      log('warn', 'the event loop responds again; extending leases again (those that expired meanwhile are lost)', {
+      shout('warn', 'the event loop responds again; extending leases again (those that expired meanwhile are lost)', {
         blocked_ms: Date.now() - blockedSince,
       });
       blockedSince = undefined;
     }
     const sent = [...leases];
     const startedAt = Date.now();
+    const sentAt = process.hrtime.bigint();
     const timeoutMs = Math.max(minTimeout, Math.min(interval, extendedAt + config.leaseMs - startedAt));
     try {
       const response = await post(
@@ -197,6 +269,9 @@ export async function runHeartbeatThread(
         }
       }
       if (extended.length > 0) {
+        if (!stalled) {
+          record(CLOCK_EXTENDED, sentAt);
+        }
         send({ type: 'extended', leases: extended });
       }
     } catch (err) {
@@ -294,6 +369,41 @@ export function createHttpPost(config: HeartbeatThreadConfig): HeartbeatHttpPost
       });
       request.end(payload);
     });
+}
+
+const LEVELS: Readonly<Record<'debug' | 'info' | 'warn' | 'error', number>> = {
+  debug: 10,
+  info: 20,
+  warn: 30,
+  error: 40,
+};
+
+/** Writes to file descriptor 2 at once (the thread's `process.stderr` goes through the main thread). */
+function writeToStderr(line: string): void {
+  writeSync(2, line);
+}
+
+/**
+ * One log line as the SDK's console logger writes it (`logger.ts`, which
+ * this file does not import): `text` or `json`, fields of plain values.
+ */
+export function formatLine(
+  format: 'text' | 'json',
+  level: 'debug' | 'info' | 'warn' | 'error',
+  message: string,
+  fields: Record<string, unknown>,
+): string {
+  const time = new Date().toISOString();
+  if (format === 'json') {
+    return JSON.stringify({ time, level, msg: message, ...fields });
+  }
+  let line = `${time} ${level.toUpperCase().padEnd(5)} ${message}`;
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined) {
+      line += ` ${key}=${typeof value === 'string' && /^[\w.:/@#-]+$/.test(value) ? value : JSON.stringify(value)}`;
+    }
+  }
+  return line;
 }
 
 /** Resolves after `ms`, or rejects as soon as `signal` is aborted. */

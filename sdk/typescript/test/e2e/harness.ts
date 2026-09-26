@@ -318,6 +318,11 @@ export class WorkerProcess {
     return this.output;
   }
 
+  /** Sends `signal` (without waiting for anything). */
+  signal(signal: NodeJS.Signals): void {
+    this.child.kill(signal);
+  }
+
   /** Sends `signal` and waits for the process to exit; returns the exit code. */
   async kill(signal: NodeJS.Signals): Promise<number | null> {
     if (this.child.exitCode === null && this.child.signalCode === null) {

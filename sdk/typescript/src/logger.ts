@@ -62,12 +62,32 @@ export function createConsoleLogger(options: ConsoleLoggerOptions = {}): Logger 
     }
   };
 
-  return {
+  const logger: Logger = {
     debug: (message, fields) => write('debug', message, fields),
     info: (message, fields) => write('info', message, fields),
     warn: (message, fields) => write('warn', message, fields),
     error: (message, fields) => write('error', message, fields),
   };
+  Object.defineProperty(logger, CONSOLE_LOGGER, { value: { format, level } satisfies ConsoleLoggerSettings });
+  return logger;
+}
+
+/** How a logger made by {@link createConsoleLogger} writes. */
+export interface ConsoleLoggerSettings {
+  readonly format: 'text' | 'json';
+  readonly level: LogLevel;
+}
+
+/** Key of the {@link ConsoleLoggerSettings} of a console logger (not part of the `Logger` interface). */
+const CONSOLE_LOGGER: unique symbol = Symbol('chibitempo.consoleLogger');
+
+/**
+ * The settings of a logger made by {@link createConsoleLogger}, `undefined`
+ * for any other logger. (The Worker's heartbeat thread writes a few lines
+ * straight to stderr, in the same format.)
+ */
+export function consoleLoggerSettings(logger: Logger): ConsoleLoggerSettings | undefined {
+  return (logger as { [CONSOLE_LOGGER]?: ConsoleLoggerSettings })[CONSOLE_LOGGER];
 }
 
 /** A logger that discards everything. */

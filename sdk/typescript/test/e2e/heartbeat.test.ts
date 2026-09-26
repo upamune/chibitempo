@@ -9,7 +9,7 @@ import {
   Worker,
   type WorkerOptions,
 } from '../../src/index.js';
-import { readLines, serverAvailable, TestServer, tempDir, WorkerProcess, waitFor } from './harness.js';
+import { delay, readLines, serverAvailable, TestServer, tempDir, WorkerProcess, waitFor } from './harness.js';
 
 /** Blocks the event loop for `ms`, like a synchronous computation in a step. */
 function busy(ms: number): void {
@@ -178,6 +178,51 @@ describe.skipIf(!serverAvailable)('heartbeats (real server)', () => {
       await expect(handle.result({ timeout: '30s' })).rejects.toMatchObject({ info: { name: 'RunTimedOut' } });
     } else {
       await expect(handle.result({ timeout: '30s' })).resolves.toBe('ok');
+    }
+  });
+
+  it('says on stderr at once, while its event loop is still blocked, that the heartbeat thread gives up (worker process)', async () => {
+    const channel = join(side, 'busy.log');
+    const worker = new WorkerProcess(server.url, { SIDE_CHANNEL: channel, MAX_BLOCK_MS: '1500' });
+    try {
+      const handle = await client.start<number>('e2e-busy', { ms: 6_000 });
+      await waitFor(() => readLines(channel).includes('busy-start'), 20_000, 'the busy step');
+      await waitFor(() => worker.log.includes('no longer extending leases'), 5_500, 'the error on stderr');
+      // Still blocked: before, it appeared only once the event loop ran again.
+      expect(readLines(channel)).not.toContain('busy-done');
+      await expect(handle.result({ timeout: '60s' })).resolves.toBe(6_000);
+      await waitFor(() => worker.log.includes('the event loop responds again'), 5_000, 'the warning');
+      // Once each: the default console logger does not log them a second time.
+      expect(worker.log.split('no longer extending leases').length).toBe(2);
+      expect(worker.log.split('the event loop responds again').length).toBe(2);
+    } finally {
+      await worker.kill('SIGTERM');
+    }
+  });
+
+  it('warns that the whole process stood still after a SIGSTOP, not that the leases were kept alive', async () => {
+    const channel = join(side, 'stop.log');
+    const worker = new WorkerProcess(server.url, { SIDE_CHANNEL: channel });
+    try {
+      // Once the worker has polled, and its heartbeat thread has started
+      // (a stop while it is still starting goes unnoticed by it).
+      await waitFor(async () => (await client.workers()).length > 0, 20_000, 'the worker to poll');
+      await delay(1_000);
+      const handle = await client.start<number>('e2e-wait', { ms: 3_000 });
+      await waitFor(() => readLines(channel).includes('wait-start'), 20_000, 'the step');
+      worker.signal('SIGSTOP');
+      await delay(2_500);
+      worker.signal('SIGCONT');
+      await waitFor(() => worker.log.includes('and so did the heartbeat thread'), 10_000, 'the warning');
+      expect(worker.log).toMatch(
+        /the event loop stood still for \d+ ms, and so did the heartbeat thread: the whole process was stopped/,
+      );
+      expect(worker.log).not.toMatch(/kept alive from the heartbeat thread/);
+      // The lease expired meanwhile: the step ran again.
+      await expect(handle.result({ timeout: '60s' })).resolves.toBe(3_000);
+      expect(readLines(channel).filter((l) => l === 'wait-start').length).toBeGreaterThan(1);
+    } finally {
+      await worker.kill('SIGTERM');
     }
   });
 

@@ -1387,7 +1387,17 @@ operations that can answer it.
       (default 5 min), the thread sends no heartbeats and logs an error, so
       that the runs of a stuck process go to other workers after all (it
       logs a warning and resumes once the event loop runs again; leases that
-      expired meanwhile are lost). Up to that bound, a step blocking the
+      expired meanwhile are lost). Those two messages reach the worker's
+      logger only through the stuck event loop, so the thread also writes
+      them to stderr at once (`fs.writeSync(2)`, in the format and from the
+      level of a `createConsoleLogger` logger, which then does not log them
+      again; text from `warn` for any other logger). In the same buffer the
+      thread records when it last sent a heartbeat that extended a lease,
+      and when it last woke up more than 250 ms later than it planned: it
+      could not run either, so the whole process was stopped (SIGSTOP, a VM
+      pause, swapping, CPU starvation). Such a stall does not count as a
+      block of the event loop for `maxEventLoopBlockMs`, and no heartbeat
+      right after it counts as keeping leases alive through a block. Up to that bound, a step blocking the
       event loop keeps its lease, and so does every other run of the worker.
       The thread is terminated when the worker stops; it costs about 15 MB
       of RSS per `Worker` (a Node.js isolate of its own). Without it —
@@ -1399,7 +1409,13 @@ operations that can answer it.
       delay (`perf_hooks.monitorEventLoopDelay`, checked every second) and
       warns, at most once a minute (debug in between), when it was blocked
       for longer than `leaseMs / 3`, naming the workflows whose runs were
-      executing.
+      executing and, 250 ms later (when the thread has run again), what the
+      block cost: the leases were kept alive by the thread, which extended
+      them meanwhile; or the thread was stopped as well (the whole process
+      was), so leases may have been lost; or it ran but got no lease
+      extended (the server did not answer). Before, it said that the leases
+      were kept alive whenever the thread existed, also right before the
+      `lease lost` of a whole-process SIGSTOP.
     * Late tasks: a task whose `lease_expires_at` has passed, or is less
       than `min(1 s, leaseMs / 10)` away, when the poll response is
       processed (it waited in the socket while the process was frozen or

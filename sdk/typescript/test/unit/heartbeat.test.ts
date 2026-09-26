@@ -6,16 +6,29 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { MessageChannel } from 'node:worker_threads';
 import { describe, expect, it } from 'vitest';
-import { Client, defineWorkflow, Worker } from '../../src/index.js';
-import { EventLoopDelayMonitor, HeartbeatThread, heartbeatThreadScript } from '../../src/internal/heartbeat.js';
+import { Client, createConsoleLogger, defineWorkflow, Worker } from '../../src/index.js';
 import {
+  blockActivity,
+  EventLoopDelayMonitor,
+  HeartbeatThread,
+  heartbeatThreadScript,
+} from '../../src/internal/heartbeat.js';
+import {
+  CLOCK_EXTENDED,
+  CLOCK_SLOTS,
+  CLOCK_STALL_END,
+  CLOCK_STALL_NS,
   type ExtendedLease,
   type FromHeartbeatThread,
+  formatLine,
   type HeartbeatHttpPost,
   type HeartbeatHttpResponse,
   runHeartbeatThread,
+  type StderrFormat,
   type ToHeartbeatThread,
 } from '../../src/internal/heartbeat-thread.js';
+import { consoleLoggerSettings } from '../../src/logger.js';
+import { blockedEventLoopMessage } from '../../src/worker.js';
 import { FakeServer } from '../support/fake-server.js';
 import { captureLogger, delay, type LogEntry } from '../support/harness.js';
 import { serveOverHttp } from '../support/http.js';
@@ -62,10 +75,13 @@ function loopUnderTest(options: {
   leaseMs: number;
   maxEventLoopBlockMs?: number;
   respond?: (leases: ReadonlyArray<LeaseRef>, index: number) => HeartbeatHttpResponse;
+  stderr?: StderrFormat;
 }) {
   const { port1, port2 } = new MessageChannel();
-  const clock = new SharedArrayBuffer(8);
+  const clock = new SharedArrayBuffer(8 * CLOCK_SLOTS);
   const view = new BigInt64Array(clock);
+  /** Lines the loop wrote to stderr itself, with when. */
+  const stderr: Array<{ at: number; line: string }> = [];
   let frozen = false;
   const tick = (): void => {
     if (!frozen) {
@@ -97,13 +113,17 @@ function loopUnderTest(options: {
       leaseMs: options.leaseMs,
       maxEventLoopBlockMs: options.maxEventLoopBlockMs ?? 60_000,
       clock,
+      stderr: options.stderr,
     },
     stop.signal,
     post,
+    (line) => stderr.push({ at: Date.now(), line }),
   );
   return {
     requests,
     received,
+    stderr,
+    view,
     send: (message: ToHeartbeatThread) => port1.postMessage(message),
     /** Makes the "main thread" look blocked since `ms` ago, until {@link thaw}. */
     freeze(ms: number): void {
@@ -170,7 +190,14 @@ describe('heartbeat thread loop', () => {
         expect.objectContaining({
           message: expect.stringMatching(/blocked for longer than maxEventLoopBlockMs; no longer extending leases/),
           fields: expect.objectContaining({ max_event_loop_block_ms: 1_000, leases: 1 }),
+          onStderr: true,
         }),
+      ]);
+      // Written to stderr at once too: the main thread, which logs, is stuck.
+      expect(loop.stderr.map((l) => l.line)).toEqual([
+        expect.stringMatching(
+          /^\S+ ERROR the event loop has been blocked for longer than maxEventLoopBlockMs; no longer extending leases, .* blocked_ms=\d+ max_event_loop_block_ms=1000 leases=1 worker_id=w-loop\n$/,
+        ),
       ]);
       loop.thaw();
       await until(() => loop.requests.length > whileBlocked, 3_000, 'heartbeats to resume');
@@ -178,6 +205,59 @@ describe('heartbeat thread loop', () => {
       expect(loop.logs('warn')).toEqual([
         expect.objectContaining({ message: expect.stringMatching(/event loop responds again; extending leases/) }),
       ]);
+      expect(loop.stderr.map((l) => l.line)).toEqual([
+        expect.stringMatching(/ ERROR the event loop has been blocked/),
+        expect.stringMatching(/^\S+ WARN {2}the event loop responds again; extending leases/),
+      ]);
+    } finally {
+      await loop.stop();
+    }
+  });
+
+  it('writes to stderr in the format and from the level of the console logger', async () => {
+    const loop = loopUnderTest({
+      leaseMs: 300,
+      maxEventLoopBlockMs: 1_000,
+      stderr: { format: 'json', level: 'error' },
+    });
+    try {
+      await until(() => loop.requests.length > 0);
+      loop.freeze(1_500);
+      await until(() => loop.stderr.length > 0, 3_000, 'the error on stderr');
+      loop.thaw();
+      await until(() => loop.logs('warn').length > 0, 3_000, 'the warning');
+      // The warning is below the level: logged, not written.
+      expect(loop.stderr).toHaveLength(1);
+      expect(JSON.parse(loop.stderr[0]?.line ?? '')).toMatchObject({
+        level: 'error',
+        msg: expect.stringMatching(/^the event loop has been blocked for longer than maxEventLoopBlockMs/),
+        max_event_loop_block_ms: 1_000,
+        worker_id: 'w-loop',
+      });
+    } finally {
+      await loop.stop();
+    }
+  });
+
+  it('records the heartbeats that extended leases, and a stall of its own, which is no blocked event loop', async () => {
+    const loop = loopUnderTest({ leaseMs: 300, maxEventLoopBlockMs: 1_000 });
+    try {
+      loop.send({ type: 'add', runId: 'r1', leaseId: 'l1' });
+      await until(() => loop.view[CLOCK_EXTENDED] !== 0n, 3_000, 'an extension');
+      expect(loop.view[CLOCK_STALL_END]).toBe(0n);
+      // This thread (the loop's and the ticker's) cannot run for 1.5 s: as
+      // when the whole process is stopped. Afterwards, the loop looks at the
+      // main thread's tick before the main thread ticks again.
+      loop.freeze(0);
+      busy(1_500);
+      setTimeout(() => loop.thaw(), 100);
+      await until(() => loop.view[CLOCK_STALL_END] !== 0n, 3_000, 'the stall');
+      expect(Number(loop.view[CLOCK_STALL_NS]) / 1e6).toBeGreaterThan(1_000);
+      const seen = loop.requests.length;
+      await until(() => loop.requests.length > seen + 2, 3_000, 'heartbeats to go on');
+      // Not taken for an event loop blocked longer than maxEventLoopBlockMs.
+      expect(loop.logs('error')).toEqual([]);
+      expect(loop.stderr).toEqual([]);
     } finally {
       await loop.stop();
     }
@@ -300,6 +380,60 @@ describe('HeartbeatThread', () => {
   });
 });
 
+describe('what a blocked event loop cost', () => {
+  const ms = (n: number): bigint => BigInt(n) * 1_000_000n;
+
+  it('tells a stopped process from a heartbeat thread that extended the leases, or did not', () => {
+    const clock = new BigInt64Array(CLOCK_SLOTS);
+    const now = ms(100_000);
+    // Blocked for 5 s, reported up to 1 s after it ended: since 94 s.
+    expect(blockActivity(clock, now, 5_000, 1_000)).toBe('silent');
+    clock[CLOCK_EXTENDED] = ms(93_000);
+    expect(blockActivity(clock, now, 5_000, 1_000)).toBe('silent');
+    clock[CLOCK_EXTENDED] = ms(97_000);
+    expect(blockActivity(clock, now, 5_000, 1_000)).toBe('extended');
+    // The thread could not run itself meanwhile: the process was stopped.
+    clock[CLOCK_STALL_END] = ms(99_500);
+    clock[CLOCK_STALL_NS] = ms(4_900);
+    expect(blockActivity(clock, now, 5_000, 1_000)).toBe('stopped');
+    // An earlier stall does not count.
+    clock[CLOCK_STALL_END] = ms(90_000);
+    expect(blockActivity(clock, now, 5_000, 1_000)).toBe('extended');
+  });
+
+  it('says so in the warning', () => {
+    expect(blockedEventLoopMessage(1_200, 'extended')).toMatch(
+      /^the event loop was blocked for 1200 ms, more than a third of leaseMs: the leases were kept alive from the heartbeat thread .*; run CPU-heavy work in worker_threads/,
+    );
+    const stopped = blockedEventLoopMessage(10_024, 'stopped');
+    expect(stopped).toMatch(
+      /^the event loop stood still for 10024 ms, and so did the heartbeat thread: the whole process was stopped or could not run \(SIGSTOP, a VM pause, swapping, CPU starvation\), so no lease was extended meanwhile; runs of this worker may have lost their leases/,
+    );
+    expect(stopped).not.toMatch(/kept alive|CPU-heavy/);
+    expect(blockedEventLoopMessage(1_200, 'silent')).toMatch(
+      /the heartbeat thread did not get a lease extended meanwhile .* may have lost their leases/,
+    );
+    expect(blockedEventLoopMessage(1_200, undefined)).toMatch(/no heartbeat could be sent meanwhile/);
+  });
+
+  it('formats the lines it writes itself as the console logger does', () => {
+    expect(formatLine('text', 'warn', 'hello', { n: 1, s: 'a b', t: 'plain' })).toMatch(
+      /^\d{4}-\d\d-\d\dT[\d:.]+Z WARN {2}hello n=1 s="a b" t=plain$/,
+    );
+    expect(JSON.parse(formatLine('json', 'error', 'hello', { n: 1 }))).toEqual({
+      time: expect.any(String),
+      level: 'error',
+      msg: 'hello',
+      n: 1,
+    });
+    expect(consoleLoggerSettings(createConsoleLogger({ format: 'json', level: 'warn' }))).toEqual({
+      format: 'json',
+      level: 'warn',
+    });
+    expect(consoleLoggerSettings({ debug() {}, info() {}, warn() {}, error() {} })).toBeUndefined();
+  });
+});
+
 describe('EventLoopDelayMonitor', () => {
   it('reports an event loop blocked for longer than its threshold, once', async () => {
     const checks: Array<number | undefined> = [];
@@ -400,8 +534,10 @@ describe('Worker heartbeats', () => {
       expect(w.logs.filter((l) => l.level === 'warn')).toEqual([
         {
           level: 'warn',
+          // (The fake server answers from the blocked event loop: whether a
+          // heartbeat got through in the meantime depends on timing.)
           message: expect.stringMatching(
-            /^the event loop was blocked for \d+ ms, more than a third of leaseMs: the leases were kept alive from the heartbeat thread/,
+            /^the event loop was blocked for \d+ ms, more than a third of leaseMs: (the leases were kept alive from the heartbeat thread|the heartbeat thread did not get a lease extended)/,
           ),
           fields: { blocked_ms: expect.any(Number), lease_ms: 1_500, workflows: ['cpu-bound'] },
         },

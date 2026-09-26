@@ -6,7 +6,7 @@ import { isApiError, LeaseLostError } from './errors.js';
 import type { LeaseStatus, PollRequest, PollResponse, PollWorkflow, RunStatus, Task } from './gen/types.gen.js';
 import { linkSignals, sleep } from './internal/async.js';
 import { DEFAULT_STEP_STOP_TIMEOUT_MS, Execution, leaseMarginMs, stepStopTimeoutOf } from './internal/execution.js';
-import { EventLoopDelayMonitor, HeartbeatThread } from './internal/heartbeat.js';
+import { type BlockActivity, EventLoopDelayMonitor, HeartbeatThread } from './internal/heartbeat.js';
 import {
   isInsufficientStorage,
   isTransient,
@@ -14,7 +14,7 @@ import {
   type Transport,
   transientRetryDelayMs,
 } from './internal/transport.js';
-import { createConsoleLogger, type LogFields, type Logger, withFields } from './logger.js';
+import { consoleLoggerSettings, createConsoleLogger, type LogFields, type Logger, withFields } from './logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
 import { type AnyWorkflow, validateName } from './workflow.js';
 
@@ -118,6 +118,12 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 30_000;
 const DEFAULT_MAX_EVENT_LOOP_BLOCK_MS = 300_000;
 /** Warnings about a blocked event loop are logged at most this often (debug in between). */
 const EVENT_LOOP_WARNING_INTERVAL_MS = 60_000;
+/**
+ * A blocked event loop is reported this long after it was noticed: by then
+ * the heartbeat thread, if the whole process was stopped, has run again
+ * and recorded that it could not run either.
+ */
+const BLOCK_REPORT_DELAY_MS = 250;
 /** Timeout of the heartbeat that confirms the leases of tasks that arrived late. */
 const CONFIRM_TIMEOUT_MS = 5_000;
 /** Signals that shut the worker down gracefully (with `handleSignals`). */
@@ -868,12 +874,16 @@ export class Worker {
   private startHeartbeats(): void {
     const connection = this.transport.connection;
     if (this.useHeartbeatThread && connection !== undefined) {
+      // A console logger writes to stderr as the thread does when the event
+      // loop is stuck: its messages are then not logged a second time.
+      const consoleLogger = consoleLoggerSettings(this.logger);
       try {
         this.heartbeatThread = new HeartbeatThread({
           connection,
           workerId: this.workerId,
           leaseMs: this.leaseMs,
           maxEventLoopBlockMs: this.maxEventLoopBlockMs,
+          stderr: consoleLogger,
           onExtended: (leases) => {
             for (const lease of leases) {
               const execution = this.executions.get(lease.runId);
@@ -888,7 +898,11 @@ export class Worker {
               this.leaseLost(execution, runStatus as RunStatus | null);
             }
           },
-          onLog: (level, message, fields) => this.logger[level](message, withErrorField(fields)),
+          onLog: (level, message, fields, onStderr) => {
+            if (!(onStderr && consoleLogger !== undefined)) {
+              this.logger[level](message, withErrorField(fields));
+            }
+          },
           onFailure: (err) => {
             this.heartbeatThread = undefined;
             if (!this.heartbeatController.signal.aborted) {
@@ -937,7 +951,10 @@ export class Worker {
   /**
    * Warns when the event loop was blocked for more than a third of the
    * lease (the heartbeat interval), naming the workflows that were running
-   * (the one that blocked it may have finished by the time it is noticed).
+   * (the one that blocked it may have finished by the time it is noticed),
+   * and saying what it cost: with the heartbeat thread, whether that
+   * extended the leases meanwhile, or could not run either because the
+   * whole process was stopped.
    */
   private startEventLoopMonitor(): void {
     try {
@@ -953,14 +970,26 @@ export class Worker {
         if (warn) {
           this.lastEventLoopWarningAt = now;
         }
-        const consequence = this.heartbeatThread
-          ? 'the leases were kept alive from the heartbeat thread (up to maxEventLoopBlockMs), but every run of this worker stood still'
-          : 'no heartbeat could be sent meanwhile: runs of this worker may have lost their leases, and another worker may execute their steps again';
-        (warn ? this.logger.warn : this.logger.debug).call(
-          this.logger,
-          `the event loop was blocked for ${blockedMs} ms, more than a third of leaseMs: ${consequence}; run CPU-heavy work in worker_threads or a child process, or give its workflow a Worker process of its own`,
-          { blocked_ms: blockedMs, lease_ms: this.leaseMs, workflows },
-        );
+        const report = (activity: BlockActivity | undefined): void => {
+          (warn ? this.logger.warn : this.logger.debug).call(
+            this.logger,
+            blockedEventLoopMessage(blockedMs, activity),
+            {
+              blocked_ms: blockedMs,
+              lease_ms: this.leaseMs,
+              workflows,
+            },
+          );
+        };
+        const thread = this.heartbeatThread;
+        if (thread === undefined) {
+          report(undefined);
+          return;
+        }
+        setTimeout(
+          () => report(thread.activityDuring(blockedMs, BLOCK_REPORT_DELAY_MS)),
+          BLOCK_REPORT_DELAY_MS,
+        ).unref();
       });
     } catch (err) {
       this.logger.debug('cannot monitor the event loop delay', { error: err });
@@ -1114,6 +1143,29 @@ export class Worker {
         process.off(signal, handler);
       }
     };
+  }
+}
+
+const CPU_WORK_ADVICE =
+  'run CPU-heavy work in worker_threads or a child process, or give its workflow a Worker process of its own';
+
+/**
+ * The warning about an event loop blocked for `blockedMs`, by what the
+ * heartbeat thread did meanwhile (`undefined`: there is none, the leases
+ * are extended from the event loop).
+ */
+export function blockedEventLoopMessage(blockedMs: number, activity: BlockActivity | undefined): string {
+  const blocked = `the event loop was blocked for ${blockedMs} ms, more than a third of leaseMs`;
+  const mayBeLost = 'runs of this worker may have lost their leases, and another worker may execute their steps again';
+  switch (activity) {
+    case 'stopped':
+      return `the event loop stood still for ${blockedMs} ms, and so did the heartbeat thread: the whole process was stopped or could not run (SIGSTOP, a VM pause, swapping, CPU starvation), so no lease was extended meanwhile; ${mayBeLost}`;
+    case 'extended':
+      return `${blocked}: the leases were kept alive from the heartbeat thread (up to maxEventLoopBlockMs), but every run of this worker stood still; ${CPU_WORK_ADVICE}`;
+    case 'silent':
+      return `${blocked}: the heartbeat thread did not get a lease extended meanwhile (see its warnings: the server did not answer?), so ${mayBeLost}; ${CPU_WORK_ADVICE}`;
+    default:
+      return `${blocked}: no heartbeat could be sent meanwhile: ${mayBeLost}; ${CPU_WORK_ADVICE}`;
   }
 }
 

@@ -1,9 +1,10 @@
 // Worker process used by the end-to-end tests (runs the built SDK from dist/).
 //
 // Environment:
-//   CHIBITEMPO_URL  server URL
-//   SIDE_CHANNEL    file that step functions append progress lines to
-//   HANG_STEP       if "1", the step `two` never finishes (so the test can kill -9 the process)
+//   CHIBITEMPO_URL        server URL
+//   SIDE_CHANNEL          file that step functions append progress lines to
+//   HANG_STEP             if "1", the step `two` never finishes (so the test can kill -9 the process)
+//   MAX_BLOCK_MS          the Worker's maxEventLoopBlockMs
 
 import { appendFileSync } from 'node:fs';
 import { Client, defineWorkflow, Worker } from '../../../dist/index.js';
@@ -39,6 +40,48 @@ const crashy = defineWorkflow({
   },
 });
 
+/** Blocks the event loop for `input.ms` on its first attempt (a synchronous computation). */
+const busy = defineWorkflow({
+  name: 'e2e-busy',
+  concurrency: 1,
+  run: (ctx, input) =>
+    ctx.step('busy', () => {
+      note('busy-start');
+      const end = Date.now() + (ctx.attempt === 1 ? input.ms : 0);
+      while (Date.now() < end) {
+        // spin
+      }
+      note('busy-done');
+      return input.ms;
+    }),
+});
+
+/** Waits `input.ms` (honouring its signal). */
+const wait = defineWorkflow({
+  name: 'e2e-wait',
+  concurrency: 1,
+  run: (ctx, input) =>
+    ctx.step(
+      'wait',
+      ({ signal }) =>
+        new Promise((resolve, reject) => {
+          note('wait-start');
+          const timer = setTimeout(() => resolve(input.ms), input.ms);
+          signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+          });
+        }),
+    ),
+});
+
+const number = (name) => (process.env[name] === undefined ? undefined : Number(process.env[name]));
 const client = new Client();
-const worker = new Worker({ client, workflows: [crashy], leaseMs: 1_000, pollWaitMs: 1_000 });
+const worker = new Worker({
+  client,
+  workflows: [crashy, busy, wait],
+  leaseMs: 1_000,
+  pollWaitMs: 1_000,
+  maxEventLoopBlockMs: number('MAX_BLOCK_MS'),
+});
 await worker.run();
