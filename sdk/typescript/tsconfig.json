@@ -22,5 +22,5 @@
     },
     "noEmit": true
   },
-  "include": ["src", "test", "examples", "*.ts"]
+  "include": ["src", "test", "examples", "bench", "*.ts"]
 }

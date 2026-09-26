@@ -5,7 +5,7 @@
 各ステップの結果がサーバー(SQLite)にチェックポイントされ、ワーカーのクラッシュ・デプロイ・再起動の後も
 **最後に完了したステップから再開**できます。
 
-- ランタイム依存ゼロ(`fetch` と Node.js 標準ライブラリのみ)。ESM + 型定義付き。Node.js 20 以上
+- ランタイム依存ゼロ(`fetch` と Node.js 標準ライブラリのみ)。ESM + 型定義付き。Node.js 22 以上
 - `defineWorkflow` から入力・出力の型が推論され、`client.start()` / `ctx.invoke()` まで型が通る
 - ステップの自動リトライ(指数バックオフ + ジッター、durable)、durable sleep、シグナル、子ワークフロー、cron スケジュール
 - ワーカーの同時実行数制限(全体 / ワークフロー単位)、リース heartbeat、SIGINT / SIGTERM での graceful shutdown
