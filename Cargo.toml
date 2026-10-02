@@ -28,7 +28,7 @@ tower = { version = "0.5", default-features = false }
 tower-http = { version = "0.7", features = ["trace", "catch-panic", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-utoipa = { version = "5.4", features = ["axum_extras", "chrono", "preserve_order", "preserve_path_order"] }
+utoipa = { version = "6.0", features = ["axum_extras", "chrono", "preserve_order", "preserve_path_order"] }
 utoipa-axum = "0.2"
 uuid = { version = "1", features = ["v7", "v4"] }
 # Blocking HTTP client of the command line client (`chibitempo run ...`) and
