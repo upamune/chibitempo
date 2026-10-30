@@ -60,7 +60,7 @@ jobs:
       PUBLISH: ${{ github.event_name != 'pull_request' }}
       LOCAL_TAG: chibitempo:ci
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -178,7 +178,7 @@ jobs:
           exit-code: "0"
       - name: Upload scan report
         if: always() && hashFiles('trivy.sarif') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trivy-sarif
           path: trivy.sarif
@@ -196,7 +196,7 @@ jobs:
       # 4. Publish: same Dockerfile and cache, so this reuses every layer.
       - name: Log in to GHCR
         if: env.PUBLISH == 'true'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
