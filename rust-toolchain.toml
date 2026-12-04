@@ -3,6 +3,6 @@
 # checks it). The oldest release that must still compile chibitempo is
 # rust-version in Cargo.toml (make msrv).
 [toolchain]
-channel = "1.94.1"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 profile = "minimal"
