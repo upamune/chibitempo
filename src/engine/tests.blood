@@ -1,0 +1,79 @@
+namespace chibitempo
+
+/// Runs `body` with an engine on a fresh database and a clock the test sets.
+fn on_engine(name: str, change: (mut EngineConfig) -> (), body: (Engine) -> Result<(), Error> from {}) needs { Host } fails { Error } {
+    let dir = "/tmp/chibitempo-tests"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail Error.internal("$e") }
+    let path = "$dir/$name.db"
+    for suffix in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.remove("$path$suffix") }
+    let config = EngineConfig.new(path)
+    config.db.full_sync = false
+    change(mut config)
+    let e = Engine.open(config, log.Logger.silent(), 1000000)?
+    let result = body(e)
+    e.close()
+    result?
+}
+
+fn Engine.advance(e: Engine, ms: i64) { let _ = e.manual_now.fetch_add(ms, .Relaxed) }
+
+fn plain_run(workflow: str) -> StartRun {
+    StartRun { workflow: workflow.clone(), queue: .None, input: .None, idempotency_key: .None, start_at: .None, delay_ms: .None, timeout_ms: .None, metadata: .None }
+}
+
+fn poll_for(worker: str, workflow: str, n: i64) -> Poll {
+    Poll { worker_id: worker.clone(), queue: .None, workflows: [PollWorkflow { name: workflow.clone(), max_tasks: .None, default_timeout_ms: .None }], max_tasks: .Some(n), wait_ms: .Some(0), lease_ms: .None }
+}
+
+fn completes_a_run(e: Engine) needs { Host } fails { Error } {
+    let r = plain_run("w")
+    r.input = .Some("{\"a\":1}")
+    r.idempotency_key = .Some("k")
+    let first = e.start_run(r)?
+    assert first.created
+    let again = e.start_run(r)?
+    assert !again.created
+    assert again.run.summary.id == first.run.summary.id
+    r.workflow = "other"
+    assert (try e.start_run(r)) is .Err(_)
+
+    let tasks = e.poll(poll_for("me", "w", 1), { => false })?
+    assert tasks.items.len() == 1
+    assert e.budget.used() > 0
+    e.release_tasks(tasks)
+    assert e.budget.used() == 0
+    let t = tasks.items[0].clone()
+    let id = t.run.summary.id.clone()
+    assert t.run.input == .Some("{\"a\":1}")
+    let s = e.complete_step(id, t.lease_id, "one", .Some("2"))?
+    assert s.seq == .Some(1)
+    let slept = e.sleep_step(id, t.lease_id, "nap", .Some(5000), .None)?
+    assert slept.status == "waiting"
+    let parked = e.suspend_run(id, t.lease_id)?
+    assert parked.wake_at == .Some(1005000)
+    assert e.poll(poll_for("me", "w", 1), { => false })?.items.len() == 0
+    e.advance(5000)
+    let next = e.poll(poll_for("me", "w", 1), { => false })?
+    e.release_tasks(next)
+    assert next.items[0].steps.len() == 2
+    assert next.items[0].steps[1].status == "completed"
+    let done = e.complete_run(id, next.items[0].lease_id, .Some("true"))?
+    assert done.status == "completed"
+    assert (try e.complete_run(id, next.items[0].lease_id, .None)) is .Err(.LeaseLost(_))
+    let kinds: Vec<str> = []
+    for ev in e.list_events(id, .None, .None)?.items { kinds.push(ev.kind.clone()) }
+    assert kinds == ["run.created", "run.started", "step.completed", "step.sleeping", "run.suspended", "run.started", "step.completed", "run.completed"]
+    let found = e.wait_runs([id, "nope"], .Some(0), { => false })?
+    assert found.runs.len() == 1
+    assert found.missing == ["nope"]
+    e.release_finished(found)
+    assert e.budget.used() == 0
+    assert e.stats()?.runs.completed == 1
+    assert e.hub.len() == 0
+}
+
+test "a run goes from start to completion" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        on_engine("complete", { mut _ => }, { e => try completes_a_run(e) })?
+    }
+}

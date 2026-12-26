@@ -1,0 +1,172 @@
+/// Writes with group commit, and the pool of read connections.
+///
+/// All mutations go through the only read-write connection, one job at a time.
+/// Jobs that arrive while another one runs share its transaction: whoever
+/// holds the connection leaves the transaction open for the callers already
+/// waiting, and the last of them commits for all. Each job is wrapped in its
+/// own savepoint, so that a failing job is rolled back without affecting the
+/// others, and every caller gets its result only after the commit. Under load
+/// this spreads the cost of an `fsync` over many operations.
+namespace chibitempo
+
+/// The most jobs committed in one transaction.
+const MAX_BATCH: u64 = 256
+
+/// The outcome of a transaction, awaited by the jobs that did not commit it.
+struct Batch { done: std.sync.WaitFlag, failed: std.sync.Atomic<bool> }
+
+struct Writer {
+    tx: Tx
+    /// The open transaction's jobs so far; 0: none is open.
+    jobs: u64
+    /// When it was opened (monotonic ns).
+    began: u64
+    batch: Shared<Batch>
+}
+
+fn new_batch() -> Shared<Batch> { Shared.new(Batch { done: std.sync.WaitFlag.new(), failed: std.sync.Atomic.new(false) }) }
+
+fn Writer.new(move tx: Tx) -> Writer { Writer { tx, jobs: 0, began: 0, batch: new_batch() } }
+
+/// Commits the open transaction, if any, and tells its other callers.
+fn Writer.commit(mut w: Writer, metrics: Metrics) -> Option<str> needs { Host } {
+    if w.jobs == 0 { return .None }
+    let problem: Option<str> = .None
+    let result = try w.tx.conn.batch("COMMIT")
+    if result is .Err(e) {
+        problem = .Some("committing write transaction: ${e.message()}")
+        if !w.tx.conn.autocommit() { let _ = try w.tx.conn.batch("ROLLBACK") }
+    }
+    metrics.db_write_batches.add(1)
+    metrics.db_write_jobs.add(w.jobs)
+    metrics.db_write_micros.add((std.sys.Clock.now() - w.began) / 1000)
+    w.jobs = 0
+    let failed = problem is .Some(_)
+    let batch = std.mem.replace(mut w.batch, new_batch())
+    Shared.with(batch, { b =>
+        b.failed.store(failed, .SeqCst)
+        b.done.notify_all()
+    })
+    Shared.release(move batch)
+    problem
+}
+
+/// Starts a job in a savepoint of the open transaction (opening one if
+/// needed); what went wrong, if anything did.
+fn Writer.start(mut w: Writer, now: i64) -> Option<Error> needs { Host } {
+    if w.jobs == 0 {
+        let opened = try w.tx.conn.batch("BEGIN IMMEDIATE")
+        if opened is .Err(why) { return .Some(why.clone()) }
+        w.began = std.sys.Clock.now()
+    }
+    w.jobs += 1
+    w.tx.begin(now)
+    let saved = try w.tx.conn.batch("SAVEPOINT job")
+    if saved is .Err(why) { return .Some(why.clone()) }
+    .None
+}
+
+/// Ends the job, keeping or undoing what it wrote.
+fn Writer.end(mut w: Writer, keep: bool) -> Option<Error> needs { Host } {
+    w.tx.conn.finish()
+    let ended = try w.tx.conn.batch(if keep { "RELEASE job" } else { "ROLLBACK TO job; RELEASE job" })
+    if ended is .Err(why) { return .Some(why.clone()) }
+    .None
+}
+
+/// Leaves the transaction to the callers waiting for the connection, or
+/// commits it.
+fn Engine.settle(e: Engine, mut w: Writer) -> Option<Error> needs { Host } {
+    if w.jobs < MAX_BATCH && e.waiting.load(.SeqCst) > 0 { return .None }
+    match w.commit(e.metrics) {
+        .Some(why) => .Some(Error.internal(why))
+        .None => .None
+    }
+}
+
+/// Runs `job` in a write transaction and returns its result once that has been
+/// committed.
+fn Engine.write<T>(e: Engine, job: (mut Tx) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
+    let out: Option<T> = .None
+    e.transact({ mut tx =>
+        let result = job(mut tx)
+        match move result {
+            .Ok(v) => {
+                out = .Some(v)
+                .None
+            }
+            .Err(why) => .Some(why)
+        }
+    })?
+    match move out {
+        .Some(v) => v
+        .None => fail Error.Unavailable
+    }
+}
+
+/// Runs `job` in a write transaction; what it returns undoes it. Its effects
+/// (wake-ups, metrics) are applied once the transaction has been committed.
+fn Engine.transact(e: Engine, job: (mut Tx) -> Option<Error>) needs { Host } fails { Error } {
+    if e.is_closed() { fail Error.Unavailable }
+    let _ = e.waiting.fetch_add(1, .SeqCst)
+    let (problem, fx, batch) = std.sync.Mutex.with(e.writer, { mut w =>
+        let _ = e.waiting.fetch_sub(1, .SeqCst)
+        let problem = w.start(e.now())
+        if problem is .None {
+            problem = job(mut w.tx)
+            let undone = w.end(problem is .None)
+            if problem is .None { problem = undone }
+        }
+        let fx = std.mem.replace(mut w.tx.fx, Effects.none())
+        let mine = w.batch.share()
+        let failed = e.settle(mut w)
+        if problem is .None { problem = failed }
+        // Still open: somebody else commits it. A job that failed has written
+        // nothing and need not wait.
+        if w.jobs > 0 && problem is .None {
+            (problem, fx, Option.Some(mine))
+        } else {
+            Shared.release(move mine)
+            (problem, fx, Option<Shared<Batch>>.None)
+        }
+    })
+    match move batch {
+        .Some(b) => {
+            let failed = Shared.with(b, { b =>
+                let _ = b.done.wait_cancel(.None)
+                b.failed.load(.SeqCst)
+            })
+            Shared.release(move b)
+            if failed { fail Error.internal("committing write transaction failed") }
+        }
+        .None => {}
+    }
+    if problem is .Some(why) { fail why.clone() }
+    e.apply(fx)
+}
+
+/// Applies what a committed job causes in memory.
+fn Engine.apply(e: Engine, fx: Effects) {
+    for queue in fx.queues { e.hub.notify("q:$queue") }
+    for id in fx.finished { e.hub.notify("r:$id") }
+    if fx.timer_at is .Some(at) {
+        if at < e.timer_next.load(.SeqCst) { e.timer_wake.release(1) }
+    }
+    for t in fx.counts { e.metrics.count(t.stat, t.n) }
+}
+
+/// Runs `query` on a connection of the read pool.
+fn Engine.read<T>(e: Engine, query: (mut sqlite.Conn) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
+    if e.is_closed() { fail Error.Unavailable }
+    e.read_permits.acquire(1)
+    let taken = std.sync.Mutex.with(e.readers, { mut pool => pool.try_pop() })
+    let .Some(c) = move taken else {
+        e.read_permits.release(1)
+        fail Error.Unavailable
+    }
+    let result = query(mut c)
+    c.finish()
+    std.sync.Mutex.with(e.readers, { mut pool => pool.push(c) })
+    e.read_permits.release(1)
+    result?
+}

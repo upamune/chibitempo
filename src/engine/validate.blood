@@ -1,0 +1,106 @@
+/// Request validation shared by all operations (docs/DESIGN.md §4). Every
+/// failure is an `invalid_request` (HTTP 400).
+namespace chibitempo
+
+fn check_text(field: str, value: str, max: u64, control: bool) fails { Error } {
+    let count: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b & 0xc0) != 0x80 { count += 1 }
+        if !control && (b < 32 || b == 127) {
+            fail Error.invalid("$field must not contain control characters")
+        }
+    }
+    if count == 0 || count > max { fail Error.invalid("$field must be 1-$max characters long") }
+}
+
+/// Workflow, queue and signal names: 1-256 characters, no control characters.
+fn check_name(field: str, value: str) fails { Error } { check_text(field, value, 256, false)? }
+
+/// The queue of a request, `default` when it names none.
+fn check_queue(value: Option<str>) -> str fails { Error } {
+    match value {
+        .Some(q) => {
+            check_name("queue", q)?
+            q.clone()
+        }
+        .None => DEFAULT_QUEUE
+    }
+}
+
+fn check_step_key(value: str) fails { Error } { check_text("key", value, 512, false)? }
+
+fn check_idempotency_key(value: Option<str>) fails { Error } {
+    if value is .Some(v) { check_text("idempotency_key", v, 512, true)? }
+}
+
+fn check_worker_id(value: str) fails { Error } { check_text("worker_id", value, 256, true)? }
+
+/// Schedule ids: 1-128 characters of `[A-Za-z0-9._:-]`.
+fn check_schedule_id(value: str) fails { Error } {
+    let ok = value.len() > 0 && value.len() <= 128
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        ok = ok && (std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == ':' || b == '-')
+    }
+    if !ok { fail Error.invalid("schedule id must be 1-128 characters of [A-Za-z0-9._:-]") }
+}
+
+/// The timeout of a run: at least 1 ms.
+fn check_timeout(field: str, value: Option<i64>) fails { Error } {
+    if value is .Some(t) {
+        if t < 1 || t > MAX_TIMESTAMP_MS {
+            fail Error.invalid("$field must be a positive number of milliseconds")
+        }
+    }
+}
+
+fn check_duration(field: str, value: i64) -> i64 fails { Error } {
+    if value < 0 || value > MAX_TIMESTAMP_MS {
+        fail Error.invalid("$field must be a non-negative number of milliseconds")
+    }
+    value
+}
+
+/// A point in time (at most the year 9999).
+fn check_instant(field: str, ms: i64) -> i64 fails { Error } {
+    if ms > MAX_TIMESTAMP_MS { fail Error.invalid("$field is too far in the future") }
+    ms
+}
+
+/// `base + delta`, which must not lie beyond the year 9999.
+fn add_ms(base: i64, delta: i64, what: str) -> i64 fails { Error } {
+    if delta > MAX_TIMESTAMP_MS || base > MAX_TIMESTAMP_MS - delta {
+        fail Error.invalid("$what is too far in the future")
+    }
+    base + delta
+}
+
+/// A page size within `1..=max`.
+fn check_limit(value: Option<i64>, default: i64, max: i64) -> i64 fails { Error } {
+    let n = value ?? default
+    if n < 1 || n > max { fail Error.invalid("limit must be between 1 and $max") }
+    n
+}
+
+test "names and ids" {
+    assert (try check_name("workflow", std.text.repeat("é", 256))).is_ok()
+    assert !(try check_name("workflow", std.text.repeat("a", 257))).is_ok()
+    for bad in ["", "a\nb", "a\u{7f}"] { assert !(try check_name("workflow", bad)).is_ok() }
+    assert (try check_idempotency_key(.Some("with\ttab"))).is_ok()
+    assert !(try check_worker_id("")).is_ok()
+    assert check_queue(.None)? == "default"
+    assert (try check_schedule_id("nightly-backup:v1.2_x")).is_ok()
+    for bad in ["", "a b", "é", std.text.repeat("a", 129)] { assert !(try check_schedule_id(bad)).is_ok() }
+}
+
+test "numbers" {
+    assert !(try check_timeout("timeout_ms", .Some(0))).is_ok()
+    assert (try check_timeout("timeout_ms", .Some(5))).is_ok()
+    assert !(try check_duration("delay_ms", -1)).is_ok()
+    assert !(try add_ms(MAX_TIMESTAMP_MS, 1, "x")).is_ok()
+    assert !(try add_ms(1, 0x7fffffffffffffff, "x")).is_ok()
+    assert check_limit(.None, 50, 500)? == 50
+    assert !(try check_limit(.Some(0), 50, 500)).is_ok()
+    assert !(try check_limit(.Some(501), 50, 500)).is_ok()
+}

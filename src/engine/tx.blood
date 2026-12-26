@@ -1,0 +1,106 @@
+/// The context of a write job, and what a job causes in memory once it has
+/// been committed.
+namespace chibitempo
+
+/// Counters bumped by write jobs; the names are those of `Metrics`.
+@derive(Copy, Eq)
+pub enum Stat {
+    RunsCreated
+    RunsCompleted
+    RunsFailed
+    RunsCancelled
+    RunsTimedOut
+    RunsLeased
+    LeasesExpired
+    StepsCompleted
+    StepsFailed
+    StepsRetried
+    SignalsReceived
+    ScheduleFires
+    ScheduleSkips
+    RunsPurged
+}
+
+struct Tally { stat: Stat, n: u64 }
+
+/// In-memory consequences of a write job, applied once it has committed.
+pub struct Effects {
+    /// Queues whose long-polls must look for claimable runs again.
+    queues: Vec<str>
+    /// Runs that reached a terminal state or were deleted.
+    finished: Vec<str>
+    /// The earliest new deadline for the timer loop.
+    timer_at: Option<i64>
+    counts: Vec<Tally>
+}
+
+fn Effects.none() -> Effects { Effects { queues: [], finished: [], timer_at: .None, counts: [] } }
+
+/// Handed to every write job: the connection (inside the batch's
+/// transaction), the time the job started and the effects it accumulates.
+pub struct Tx {
+    pub conn: sqlite.Conn
+    /// The server's clock (epoch ms) at the start of the job.
+    pub now: i64
+    pub fx: Effects
+    /// Descendants this job may still cancel itself; the rest of a cascade
+    /// is left to the timer loop (`CASCADE_INLINE`).
+    cascade_budget: i64
+    ids: std.uuid.Sequence
+    log: log.Logger
+}
+
+pub fn Tx.new(move conn: sqlite.Conn, now: i64, log: log.Logger) -> Tx {
+    Tx { conn, now, fx: Effects.none(), cascade_budget: CASCADE_INLINE, ids: std.uuid.Sequence {}, log }
+}
+
+/// Prepares for the next job.
+fn Tx.begin(mut tx: Tx, now: i64) {
+    tx.now = now
+    tx.fx = Effects.none()
+    tx.cascade_budget = CASCADE_INLINE
+}
+
+fn Tx.new_id(mut tx: Tx) -> str needs { Host } fails { Error } {
+    let id = tx.ids.next() catch { e => fail Error.internal("generating an id: $e") }
+    id.text()
+}
+
+/// Appends a history event; an empty step key or data is stored as NULL.
+fn Tx.event(mut tx: Tx, run_id: str, kind: str, step_key: str, data: str) needs { Host } fails { Error } {
+    let q = tx.conn.prepare("INSERT INTO events (run_id, type, step_key, data, at) VALUES (?1, ?2, ?3, ?4, ?5)")?
+    q.text(1, run_id)?
+    q.text(2, kind)?
+    if step_key.len() > 0 { q.text(3, step_key)? }
+    if data.len() > 0 { q.text(4, data)? }
+    q.int(5, tx.now)?
+    let _ = q.exec()?
+}
+
+/// Wakes the long-polls on `queue` after the commit.
+fn Tx.notify_queue(mut tx: Tx, queue: str) {
+    for q in tx.fx.queues { if q == queue { return } }
+    tx.fx.queues.push(queue.clone())
+}
+
+/// Wakes those waiting for the run after the commit.
+fn Tx.run_finished(mut tx: Tx, run_id: str) { tx.fx.finished.push(run_id.clone()) }
+
+/// Tells the timer loop that something is due at `at`.
+fn Tx.timer_at(mut tx: Tx, at: i64) {
+    let first = tx.fx.timer_at ?? at
+    tx.fx.timer_at = .Some(if first < at { first } else { at })
+}
+
+fn Tx.count(mut tx: Tx, stat: Stat) { tx.add(stat, 1) }
+
+fn Tx.add(mut tx: Tx, stat: Stat, n: u64) {
+    if n == 0 { return }
+    for i in 0..tx.fx.counts.len() {
+        if tx.fx.counts[i].stat == stat {
+            tx.fx.counts[i].n += n
+            return
+        }
+    }
+    tx.fx.counts.push(Tally { stat, n })
+}

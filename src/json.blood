@@ -661,6 +661,18 @@ pub fn Object.texts(mut o: Object, name: str, items: Vec<str>) {
     o.close_list()
 }
 
+/// The JSON array of the strings `items`.
+pub fn array_of(items: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(items.len() * 40 + 2)
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
 /// Starts an object as the value of `name`.
 pub fn Object.open(mut o: Object, name: str) {
     o.key(name)
