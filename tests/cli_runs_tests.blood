@@ -1,0 +1,425 @@
+/// The command line client's commands for runs, against a real server: every
+/// output format and exit code.
+namespace chibitempo
+
+test "the guide, the skill and the catalog of commands" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let dir = temp_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let c = Console.at(dir)
+        let guide = c.run("guide")?.must(0)?.stdout
+        assert guide.starts_with("# chibitempo CLI guide")
+        assert guide.contains("| 124 |")
+        let skill = c.run("guide --skill")?.must(0)?.stdout
+        assert skill == (std.sys.Fs.read_text("skills/chibitempo/SKILL.md") ?? "")
+        assert skill.starts_with("---\nname: chibitempo\ndescription: ")
+
+        let catalog = c.json("commands --json")?
+        let commands = catalog.list("commands")
+        let leaves: u64 = 0
+        for k in commands {
+            for a in k.list("options") { assert a.at("type").is_text() && a.at("help").is_text() }
+            for a in k.list("arguments") { assert a.at("type").is_text() && a.at("help").is_text() }
+            if k.list("subcommands").len() > 0 { continue }
+            leaves += 1
+            // Every client command is explained in the guide.
+            let name = k.s("command")
+            if !cli.one_of(name, ["chibitempo serve", "chibitempo openapi", "chibitempo healthcheck", "chibitempo backup", "chibitempo restore"]) && !guide.contains(name) {
+                fail Broken { why: "the guide does not mention $name" }
+            }
+        }
+        assert leaves >= 35
+        assert catalog.list("exit_codes").len() == 8
+        // JSON when piped, a table in text mode.
+        c.json("commands")?
+        c.text("commands")?.shows(["chibitempo run execute"])?
+        assert c.run("commands -o jsonl")?.must(0)?.lines()?.len() == commands.len()
+        c.run("run --help")?.must(0)?.shows(["execute"])?
+    }
+}
+
+test "starting, describing, listing and counting runs" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let c = app.console()
+        // Input on the command line, text output.
+        c.text("run start -w report -i {'user':'u-1','n':12345678901234567890123}")?.shows(["Started run", "${app.url()}/#/runs/"])?
+
+        // Input from a file, metadata from standard input, a key; JSON output.
+        let input = "${app.dir}/input.json"
+        write_file(input, "{'from': 'file'}")?
+        let started = c.feed("run start --workflow report --input @$input --metadata - --id report:1 --queue reports --timeout 1h", "{'origin': 'stdin'}")?.must(0)?.json()?
+        assert started.j("created") == "true"
+        assert started.j("run.input") == js("{'from':'file'}")
+        assert started.j("run.metadata") == js("{'origin':'stdin'}")
+        assert started.s("run.queue") == "reports"
+        assert started.n("run.timeout_ms") == 3600000
+        let id = started.s("run.id")
+        assert started.s("dashboard_url") == "${app.url()}/#/runs/$id"
+
+        // The same key again returns the same run, and conflicts for another
+        // workflow.
+        let again = c.json("run start -w report --idempotency-key report:1")?
+        assert again.j("created") == "false"
+        assert again.s("run.id") == id
+        let clash = c.refused("run start -w other --idempotency-key report:1", 4)?
+        assert clash.s("code") == "idempotency_conflict"
+        assert clash.s("run_id") == id
+
+        assert c.json("run start -w later --input-file $input --delay 10m")?.j("run.input") == js("{'from':'file'}")
+        assert c.json("run start -w later --start-at 2099-01-01T09:00:00+09:00")?.s("run.wake_at") == "2099-01-01T00:00:00.000Z"
+
+        // Describe: the API's run as JSON, a card as text.
+        let run = c.json("run describe $id")?
+        assert run.s("id") == id
+        assert run.j("input") == js("{'from':'file'}")
+        let keys: Vec<str> = []
+        for (k, _) in run.members() { keys.push(k.clone()) }
+        assert std.text.join(keys, " ").starts_with("id workflow queue status ")
+        c.text("run describe $id")?.shows(["Run ID", "Workflow", "report", "Status", "pending", "Idem. key", "Timeout", "Dashboard"])?
+        assert c.json("run describe $id --raw -o text")?.s("id") == id
+        assert !c.json("run get $id --summary")?.has("input")
+        assert !c.text("run describe $id --summary")?.stdout.contains("Input")
+        assert lines_of(c.run("run describe $id -o jsonl")?.must(0)?.stdout) == 1
+
+        // An unknown run: exit 3 with the server's problem.
+        let e = c.refused("run describe no-such-run", 3)?
+        assert e.s("code") == "not_found"
+        assert e.n("status") == 404
+        assert e.s("title") == "Not Found"
+        assert c.run("run describe no-such-run -o text")?.must(3)?.stderr.starts_with("error: run no-such-run not found (not_found, HTTP 404)")
+
+        // List with filters, in every format.
+        let all = c.json("run list")?
+        assert all.list("items").len() == 4
+        assert all.j("next_cursor") == "null"
+        assert c.json("runs ls --workflow report --queue reports")?.column("items", "id") == [id.clone()]
+        assert c.run("run list -s pending -o jsonl")?.must(0)?.lines()?.len() == 4
+        let text = c.text("run list")?
+        assert text.stdout.starts_with("RUN ID")
+        text.shows(["wakes in"])?
+        assert c.text("run list --status failed")?.stdout.trim() == "No runs."
+        assert c.run("run list -o none")?.must(0)?.stdout == ""
+
+        let count = c.json("run count")?
+        assert count.n("total") == 4
+        assert count.n("counts.pending") == 4
+        assert c.json("run count --by-workflow")?.list("workflows").len() == 2
+        let one = c.json("run count -w later")?
+        assert one.n("total") == 2
+        assert one.s("workflow") == "later"
+        c.text("run count --by-workflow")?.shows(["WORKFLOW"])?
+    }
+}
+
+test "invalid input is a usage error" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let c = app.console()
+        for (line, needle) in [
+            ("run start -w x -i {oops", "--input: invalid JSON"),
+            ("run start -w x -i hello", "double quotes"),
+            ("run start -w x --metadata @/nonexistent.json", "/nonexistent.json"),
+            ("run start -w x --delay 10", "no unit"),
+            ("run start -w x --start-at tomorrow", "RFC 3339"),
+            ("run start -w x --delay 1m --start-at 2030-01-01T00:00:00Z", "cannot be used with"),
+            ("run describe", "RUN_ID"),
+            ("run frobnicate", "frobnicate"),
+            ("run list --limit 0", "--limit"),
+            ("schedule toggle x", "--pause"),
+        ] {
+            let e = c.refused(line, 2)?
+            assert e.s("code") == "usage"
+            assert e.j("status") == "null"
+            if !"${e.s("message")} ${e.s("hint")}".contains(needle) { fail Broken { why: "$line: ${e.raw}" } }
+        }
+        // Only one of the two can read standard input.
+        assert c.feed("run start -w x -i - --metadata -", "{}")?.must(2)?.error()?.s("message").contains("standard input")
+        // The server's own validation: exit 2 with the problem.
+        let e = c.refused("run start -w ${"w".repeat(300)}", 2)?
+        assert e.s("code") == "invalid_request"
+        assert e.n("status") == 400
+        assert c.run("run describe -o text")?.must(2)?.stderr.starts_with("error:")
+        // Nothing was started.
+        assert c.json("run count")?.n("total") == 0
+    }
+}
+
+/// Starts `n` runs of `workflow`.
+fn App.start_many(a: App, workflow: str, n: u64) needs { Rig } fails { Broken } { for _ in 0u64..n { a.start_simple(workflow)? } }
+
+test "lists follow cursors across pages" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let c = app.console()
+        app.start_many("bulk", 512)?
+        let all = c.json("run list --all -w bulk")?
+        let ids = all.column("items", "id")
+        assert ids.len() == 512
+        assert all.j("next_cursor") == "null"
+        // Newest first, no duplicates.
+        for i in 1..ids.len() { assert ids[i - 1] > ids[i] }
+        // A limit beyond one page, then the rest from the cursor.
+        let first = c.json("run list --limit 505")?
+        assert first.column("items", "id") == ids[..505]
+        let rest = c.json("run list --cursor ${first.s("next_cursor")} --limit 100")?
+        assert rest.column("items", "id") == ids[505..]
+        assert rest.j("next_cursor") == "null"
+        assert c.run("run list --all -o jsonl")?.must(0)?.lines()?.len() == 512
+        let text = c.text("run list --limit 3")?
+        assert lines_of(text.stdout) == 4
+        text.notes(["--cursor"])?
+    }
+}
+
+test "executing a run follows it to its result" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let c = app.console()
+        c.meanwhile("run execute -w greet -i {'user':'u-1'} -o text", { =>
+            let t = app.leased("greet")?
+            app.complete_step(t, "build", "{'rows':3}")?.ok(200)?
+            nap(300)
+            app.complete_step(t, "send", "null")?.ok(200)?
+            app.complete(t, "{'sent':true}")?.ok(200)?
+        })?.must(0)?.shows(["Running", "run.created", "run.started", "step.completed", "build", "send", "run.completed", "Result", js("{'sent':true}")])?
+
+        // jsonl: each event, then the final run; exit 1 on failure.
+        let out = c.meanwhile("run execute -w flaky -o jsonl", { =>
+            let t = app.leased("flaky")?
+            app.fail_step(t, "call", "boom")?
+            app.fail_run(t, "step call failed: boom")?
+        })?.must(1)?
+        let lines = out.lines()?
+        assert std.text.join(column(lines, "type"), " ").starts_with("run.created run.started step.failed run.failed ")
+        assert lines[lines.len() - 1].s("status") == "failed"
+        let e = out.error()?
+        assert e.s("code") == "run_failed"
+        assert e.s("run_status") == "failed"
+        assert e.s("run_error.message") == "step call failed: boom"
+
+        // JSON: the final run.
+        let run = c.meanwhile("run execute -w quick", { => app.complete(app.leased("quick")?, "42")?.ok(200)? })?.must(0)?.json()?
+        assert run.s("status") == "completed"
+        assert run.n("output") == 42
+
+        // Nobody works on it: --command-timeout ends the command with 124.
+        assert c.refused("run execute -w nobody --command-timeout 1s", 124)?.s("code") == "command_timeout"
+    }
+}
+
+test "exit codes of run result and run wait" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let c = app.console()
+        let done = app.completed("job", "{'answer':42}")?
+        let failed = app.failed("job", "boom")?
+        let cancelled = app.start_simple("job")?
+        c.run("run cancel $cancelled --reason not~needed")?.must(0)?
+        let pending = app.start_simple("idle")?
+
+        assert c.json("run result $done")?.compact() == js("{'answer':42}")
+        c.text("run result $done")?.shows([js("'answer': 42")])?
+        let out = c.run("run result $failed")?.must(1)?
+        assert out.stdout == ""
+        assert out.error()?.s("code") == "run_failed"
+        c.run("run result $cancelled -o text")?.must(1)?.notes(["cancelled", "not needed"])?
+        assert c.refused("run result $pending --timeout 500ms", 124)?.s("code") == "wait_timeout"
+        c.run("run result no-such-run")?.must(3)?
+
+        // wait: {runs, missing, pending}.
+        let w = c.json("run wait $done")?
+        assert w.j("runs.0.output") == js("{'answer':42}")
+        assert w.j("missing") == "[]"
+        assert w.j("pending") == "[]"
+        assert c.run("run wait $done $failed")?.must(1)?.json()?.list("runs").len() == 2
+        out = c.run("run wait $done $pending --timeout 1s")?.must(124)?
+        assert out.json()?.j("pending") == js("['$pending']")
+        assert out.error()?.j("run_ids") == js("['$pending']")
+        assert c.run("run wait $done no-such-run")?.must(3)?.json()?.j("missing") == js("['no-such-run']")
+        c.run("run wait $done $failed $pending --timeout 300ms -o text")?.must(124)?.shows(["completed", "failed", "unfinished", "boom"])?
+
+        // A run that finishes while waited for.
+        let later = app.start_simple("later")?
+        let waited = c.meanwhile("run wait $later --timeout 30s", { =>
+            nap(500)
+            app.complete(app.leased("later")?, "'done'")?.ok(200)?
+        })?
+        assert waited.must(0)?.json()?.s("runs.0.output") == "done"
+    }
+}
+
+test "cancelling, retrying and deleting runs, one and many" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let k = app.console()
+        let done = app.completed("job", "1")?
+        let failed = app.failed("job", "boom")?
+        let a = app.start_simple("stale")?
+        let b = app.start_simple("stale")?
+        let c = app.start_simple("stale")?
+
+        // One run: the API's run.
+        let run = k.json("run cancel $a --reason obsolete")?
+        assert run.s("status") == "cancelled"
+        assert run.s("error.message") == "obsolete"
+        // Cancelling again changes nothing, and text says so.
+        assert k.text("run cancel $a")?.stdout == "Run $a was already cancelled; nothing changed\n"
+        assert k.text("run cancel $a --reason again")?.stdout == "Run $a was already cancelled; nothing changed (the reason it has is kept)\n"
+        assert k.json("run cancel $a --reason again")?.s("error.message") == "obsolete"
+        let solo = app.start_simple("solo")?
+        k.text("run cancel $solo")?.shows(["Cancelled run $solo: now cancelled"])?
+        k.run("run delete $solo")?.must(0)?
+        assert k.refused("run cancel $done", 4)?.s("code") == "invalid_state"
+        k.text("run retry $failed")?.shows(["pending"])?
+        k.run("run retry $failed")?.must(4)?
+        k.run("run delete $failed")?.must(4)?
+        assert k.json("run delete $done")?.compact() == js("{'deleted':true,'run_id':'$done'}")
+        k.run("run describe $done")?.must(3)?
+        k.run("run delete $done -o text")?.must(3)?
+
+        // Filters need --yes; --dry-run lists.
+        assert k.refused("run cancel --workflow stale", 2)?.n("matched") == 2
+        let report = k.json("run cancel --workflow stale --dry-run")?
+        assert report.j("dry_run") == "true"
+        assert report.n("matched") == 2
+        k.text("run cancel --workflow stale --dry-run")?.shows(["Would cancel 2 run(s)"])?
+        assert k.json("run count -w stale")?.n("counts.pending") == 2
+        report = k.json("run cancel -w stale --yes --reason cleanup")?
+        assert report.n("succeeded") == 2
+        assert report.n("failed") == 0
+        assert report.column("results", "status") == ["cancelled", "cancelled"]
+
+        // Several ids: a report, and the first failure's exit code.
+        k.text("run retry $b $c")?.shows(["2 succeeded, 0 failed"])?
+        report = k.run("run cancel $b no-such-run")?.must(3)?.json()?
+        assert report.n("succeeded") == 1
+        assert report.n("failed") == 1
+        assert report.s("results.1.error.code") == "not_found"
+        assert k.json("run retry $b $c --dry-run")?.s("results.0.status") == "cancelled"
+
+        // Everything finished, at once.
+        k.text("run delete --status cancelled --yes")?.shows(["2 succeeded"])?
+        assert k.json("run count")?.n("total") == 2
+        // Ids and filters together, or neither.
+        k.run("run cancel $c --workflow stale")?.must(2)?
+        k.run("run delete")?.must(2)?
+        ()
+    }
+}
+
+test "several statuses select runs" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let c = app.console()
+        let done = app.completed("job", "1")?
+        let failed = app.failed("job", "boom")?
+        let pending = app.start_simple("job")?
+        for (options, expected) in [
+            ("-s pending,failed", "$failed $pending"),
+            ("--status pending -s failed", "$failed $pending"),
+            ("-s failed,failed", failed.clone()),
+            ("--unfinished", pending.clone()),
+            ("--finished", "$done $failed"),
+            ("--finished -w other", ""),
+        ] {
+            // Newest first; the ids sort by the time of creation.
+            let ids = c.json("run list $options")?.column("items", "id")
+            ids.sort()
+            if std.text.join(ids, " ") != expected { fail Broken { why: "run list $options" } }
+        }
+        // Unknown statuses and contradicting options.
+        for options in ["-s pending,bogus", "--unfinished --finished", "--unfinished -s failed"] { c.run("run list $options")?.must(2)? }
+
+        // Batches: narrowed to the runs the action applies to.
+        let report = c.json("run retry --finished --dry-run")?
+        assert report.n("matched") == 1
+        assert report.s("results.0.run_id") == failed
+        assert c.refused("run cancel -s completed,failed --yes", 2)?.s("message").contains("applies only to pending, running or suspended runs")
+        report = c.json("run cancel --unfinished --yes")?
+        assert report.n("matched") == 1
+        assert report.n("succeeded") == 1
+        assert c.json("run list --unfinished")?.list("items").len() == 0
+        assert c.json("run list -s cancelled")?.column("items", "id") == [pending.clone()]
+    }
+}
+
+test "signals, steps, history and the tree of a run" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let c = app.console()
+        // A parent that starts two children and waits for a signal.
+        let id = app.start_simple("parent")?
+        let t = app.leased("parent")?
+        let first = app.lease(t, "steps/invoke", "'key':'resize','workflow':'child'")?.json(200)?.s("child_run_id")
+        let second = app.lease(t, "steps/invoke", "'key':'notify','workflow':'child'")?.json(200)?.s("child_run_id")
+        app.lease(t, "steps/wait-signal", "'key':'approval','signal':'approve'")?.ok(200)?
+        app.suspend(t)?.ok(200)?
+
+        let sig = c.json("run signal $id --name approve -i {'by':'alice'} --idempotency-key approve:1")?
+        assert sig.s("delivered_to_step") == "approval"
+        assert sig.j("duplicate") == "false"
+        c.text("run signal $id -n approve --idempotency-key approve:1")?.shows(["duplicate"])?
+        let payload = "${app.dir}/payload.json"
+        write_file(payload, "[1,2]")?
+        c.text("run signal $id -n later --input-file $payload")?.shows(["buffered"])?
+        c.run("run signal no-such-run -n x")?.must(3)?
+
+        assert c.json("run steps $id")?.column("items", "key") == ["resize", "notify", "approval"]
+        assert c.json("run steps $id --after-seq 0")?.list("items").len() == 1
+        c.text("run steps $id")?.shows(["SEQ", "resize", "invoke", "waiting", first.clone(), "approval", "completed"])?
+        assert c.run("run steps $id -o jsonl")?.must(0)?.lines()?.len() == 3
+
+        let tree = c.json("run trace $id")?
+        assert tree.s("run.id") == id
+        assert tree.column("children", "run.id") == [first.clone(), second.clone()]
+        c.text("run trace $id")?.shows(["├── child  [resize]", "└── child  [notify]"])?
+        assert c.json("run list --parent $id")?.list("items").len() == 2
+
+        let types = c.json("run show $id")?.column("items", "type")
+        assert std.text.join(types, " ").starts_with("run.created run.started step.child_started")
+        assert cli.one_of("signal.received", types)
+        let limited = c.json("run events $id --limit 2")?
+        assert limited.list("items").len() == 2
+        assert c.run("run show $id --after ${limited.n("next_after")} -o jsonl")?.must(0)?.lines()?.len() == types.len() - 2
+        c.text("run show $id")?.shows(["step.child_started", "+0.000s"])?
+
+        // --follow ends when the run (of a trace: every run) is finished.
+        let followed = c.meanwhile("run show $id --follow -o jsonl --command-timeout 30s", { =>
+            for _ in 0u64..2 { app.complete(app.leased("child")?, "'ok'")?.ok(200)? }
+            nap(300)
+            app.complete(app.leased("parent")?, "{'done':true}")?.ok(200)?
+        })?
+        let lines = followed.must(0)?.lines()?
+        assert lines[lines.len() - 1].s("type") == "run.completed"
+        assert c.json("run trace $id --follow --command-timeout 30s")?.column("children", "run.status") == ["completed", "completed"]
+        c.text("run show $id --follow")?.shows(["run.completed"])?
+        assert c.json("run show $id --follow")?.list("items").len() >= types.len()
+    }
+}
+
+test "steps by status" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let c = app.console()
+        let id = app.start_simple("gated")?
+        let t = app.leased("gated")?
+        app.complete_step(t, "fetch", "{'rows':3}")?.ok(200)?
+        app.lease(t, "steps/wait-signal", "'key':'gate','signal':'decision'")?.ok(200)?
+        app.suspend(t)?.ok(200)?
+        for (options, keys) in [("", "fetch gate"), ("-s waiting,retrying", "gate"), ("--status completed --status timed_out", "fetch")] {
+            assert std.text.join(c.json("run steps $id $options")?.column("items", "key"), " ") == keys
+        }
+        c.run("run steps $id -s pending")?.must(2)?
+        ()
+    }
+}
