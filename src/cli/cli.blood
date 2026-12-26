@@ -94,10 +94,43 @@ fn is_server_command(path: Vec<str>) -> bool {
     }
 }
 
+/// The command that a command line leads to although an option before it was
+/// refused, and whether it asks for help.
+fn meant(words: Vec<str>) -> (Place, bool) {
+    let i: u64 = 0
+    while i < words.len() {
+        match client_option(words[i]) {
+            .Some(true) => i += 2
+            .Some(false) => i += 1
+            .None => break
+        }
+    }
+    let help = i < words.len() && words[i] == "help"
+    let p = Place.root()
+    let _ = p.follow(words, if help { i + 1 } else { i })
+    (p, help)
+}
+
 /// Prints why a command line was not understood, on standard error.
 pub fn report(m: Mistake, words: Vec<str>) needs { std.sys.Env, std.sys.Stdio } {
     let message = m.message.clone()
     let tips = m.tips.clone()
+    let usage = m.usage.clone()
+    let name = m.name.clone()
+    let path = m.path.clone()
+    if path.len() == 0 && m.unknown.len() == 0 {
+        let (target, help) = meant(words)
+        if help {
+            tips = [help_advice(target.path)]
+            usage = ""
+        } else {
+            path = target.path.clone()
+            if !is_server_command(path) {
+                usage = target.usage()
+                name = target.name()
+            }
+        }
+    }
     if m.unknown.len() > 0 && m.path.len() == 0 {
         if command_hint(m.unknown) is .Some(h) { tips.insert(0, h) ?? () }
     }
@@ -109,8 +142,8 @@ pub fn report(m: Mistake, words: Vec<str>) needs { std.sys.Env, std.sys.Stdio } 
         std.sys.Stdio.eprintln(m.help.trim_end())
         return
     }
-    if json && !is_server_command(m.path) {
-        if m.usage.len() > 0 { tips.push("usage: ${m.usage}; see `${m.name} --help`") }
+    if json && !is_server_command(path) {
+        if usage.len() > 0 { tips.push("usage: $usage; see `$name --help`") }
         std.sys.Stdio.eprintln(CliError.usage(message).with("hint", std.text.join(tips, "; ")).to_json())
         return
     }
@@ -118,6 +151,6 @@ pub fn report(m: Mistake, words: Vec<str>) needs { std.sys.Env, std.sys.Stdio } 
     let text = "$label $message\n"
     for t in tips { text.push("\n  tip: $t") }
     if tips.len() > 0 { text.push("\n") }
-    if m.usage.len() > 0 { text.push("\nUsage: ${m.usage}\n\nFor more information, try '--help'.") }
+    if usage.len() > 0 { text.push("\nUsage: $usage\n\nFor more information, try '--help'.") }
     std.sys.Stdio.eprintln(text.trim_end())
 }

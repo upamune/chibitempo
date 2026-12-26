@@ -1,0 +1,328 @@
+/// Parts of the command line client that need no server.
+namespace chibitempo.cli
+
+/// The words of a command line; `~` stands for a space within a word.
+fn argv(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { if w != "" { out.push(w.replace("~", " ")) } }
+    out
+}
+
+/// Parses a command line written without the program's name.
+fn parsed(line: str) -> Parsed needs { std.sys.Env } fails { Stop } { parse(normalized(argv(line)))? }
+
+fn is_refused(line: str) -> bool needs { std.sys.Env } {
+    match try parsed(line) { .Err(.Bad { problem: _ }) => true, _ => false }
+}
+
+fn moved(line: str) -> str { std.text.join(normalized(argv(line)), " ") }
+
+test "options before the noun are moved after it" {
+    assert moved("-o json run list") == "run -o json list"
+    assert moved("--address http://h:1 --token-file /t --output=json -ojsonl run list -w x") == "run --address http://h:1 --token-file /t --output=json -ojsonl list -w x"
+    assert moved("--env prod server status") == "server status --env prod"
+    // Left alone: server commands, unknown options, nothing to move.
+    for line in ["--token x serve", "--address http://h:1 server start-dev", "--bogus run list", "run list -o json", "-o", "-o run list"] {
+        assert moved(line) == line
+    }
+    provide { std.sys.Env.Empty } {
+        for line in ["-o json run list", "--output=json run list", "-ojson --url http://h:1 runs ls", "run -o json list --address http://h:1"] {
+            let p = parsed(line)?
+            assert p.path == ["run", "list"]
+            assert p.word("output") == "json"
+        }
+        // Still an error before a server command.
+        assert is_refused("--token x serve")
+    }
+}
+
+test "aliases, required choices and options that exclude each other" {
+    provide { std.sys.Env.Empty } {
+        for (line, noun) in [("runs list", "run"), ("schedules list", "schedule"), ("workers list", "worker")] {
+            assert parsed(line)?.path == [noun.clone(), "list"]
+        }
+        let p = parsed("run list --url http://h:1")?
+        assert p.typed("address")
+        assert p.word("address") == "http://h:1"
+        assert !parsed("run list")?.typed("address")
+        for line in [
+            "schedule toggle x",
+            "schedule toggle x --pause --unpause",
+            "schedule update s --paused --unpaused",
+            "run start",
+            "run start -w x --delay 5m --start-at 2026-01-01T00:00:00Z",
+            "run start -w x -i 1 --input-file f",
+            "run start -w x --delay 5",
+            "run list -o yaml",
+        ] {
+            assert is_refused(line)
+        }
+        for line in ["schedule toggle x --pause", "run terminate r1", "schedule pause s --reason why", "schedule resume s", "schedule unpause s"] {
+            let _ = parsed(line)?
+        }
+        // An update keeps what is not given: no defaults, and none in its help.
+        let update = parsed("schedule update s --unpaused")?
+        assert update.flag("unpaused")
+        for id in ["timezone", "queue", "overlap", "catchup-window"] { assert update.text(id) is .None }
+        let .Err(.Show { text }) = try parsed("schedule update --help") else { assert false; return }
+        for option in ["--timezone", "--queue", "--overlap", "--catchup-window"] {
+            let found = false
+            for l in text.split("\n") {
+                if l.contains(option) {
+                    found = true
+                    assert !l.contains("default")
+                }
+            }
+            assert found
+        }
+    }
+}
+
+/// What a command line that does not parse prints on standard error.
+fn complaint(line: str) -> str {
+    provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let words = normalized(argv(line))
+        if (try parse(words)) is .Err(.Bad { problem }) { report(problem, words) }
+        return std.sys.Stdio.Capture.stderr_text() ?? "not UTF-8"
+    }
+}
+
+/// The error object of a JSON report.
+fn complaint_doc(line: str) -> Doc { Doc { raw: complaint(line).trim().clone() }.get("error") }
+
+test "usage errors are short and become JSON when asked" {
+    let missing = complaint_doc("run describe -o json")
+    assert missing.word("code") == "usage"
+    assert missing.word("message").contains("RUN_ID")
+    let text = complaint("run describe -o text")
+    assert text.starts_with("error: ")
+    assert text.contains("Usage: chibitempo run describe")
+    let unit = complaint_doc("run start -w x --delay 15 -o json")
+    assert unit.word("message").contains("has no unit")
+    assert unit.word("hint").contains("usage: chibitempo run start [OPTIONS] --workflow <NAME>")
+    let both = complaint_doc("run start -w x --delay 1m --start-at 2030-01-01T00:00:00Z --address http://h:1 -o json")
+    assert both.word("message").contains("cannot be used with")
+    assert !both.word("hint").contains("--address")
+    assert complaint_doc("run list -o yaml -o json").word("message").contains("yaml")
+    // Server commands report as text always.
+    assert complaint("-o json serve").starts_with("error: ")
+    assert complaint("serve --bogus -o json").starts_with("error: ")
+}
+
+test "mistakes at the top level come with advice" {
+    for (line, hint) in [("stats -o json", "chibitempo server status"), ("workflow list -o jsonl", "chibitempo run list"), ("schedule pauze x -o json", "pause"), ("-o json help", "`chibitempo help` or `chibitempo --help`")] {
+        assert complaint_doc(line).word("hint").contains(hint)
+    }
+    assert complaint_doc("--bogus run list -o json").word("message").contains("--bogus")
+    assert complaint_doc("run -o json").word("message").contains("start, execute")
+    assert complaint_doc("api /v1/stats -o json").word("message") == "METHOD missing: did you mean `chibitempo api GET /v1/stats`?"
+    assert complaint("api /v1/stats -o text").starts_with("error: METHOD missing: did you mean")
+    for line in ["-o json help run", "help run -o json"] {
+        assert complaint_doc(line).word("hint") == "help takes command names only, no options: `chibitempo help run` or `chibitempo run --help`"
+    }
+    let text = complaint("help run -o text")
+    assert text.contains("tip: help takes command names only")
+    assert !text.contains("Usage:")
+}
+
+test "base URLs" {
+    assert normalize_url("http://127.0.0.1:7777/")? == "http://127.0.0.1:7777"
+    assert normalize_url(" http://example.com/chibi// ")? == "http://example.com/chibi"
+    assert normalize_url("https://host")? == "https://host"
+    for bad in ["127.0.0.1:7777", "http://", "http://user:pw@host", "http://host/?x=1", "http://host/\x1b[2J"] {
+        assert !(try normalize_url(bad)).is_ok()
+    }
+    assert same_server("http://127.0.0.1:7777/", "http://127.0.0.1:7777")
+    assert same_server("http://Host:1/p", "http://host:1/p/")
+    for (a, b) in [("http://host:1/P", "http://host:1/p"), ("http://localhost:7777", "http://127.0.0.1:7777"), ("http://a:1", "not a url")] {
+        assert !same_server(a, b)
+    }
+    for host in ["localhost", "LocalHost.", "api.localhost"] { assert is_localhost(host) }
+    for host in ["localhost.example.com", "mylocalhost"] { assert !is_localhost(host) }
+}
+
+test "paths and queries are encoded" {
+    assert encode("abc-1.2_~") == "abc-1.2_~"
+    assert encode("a b/c?d") == "a%20b%2Fc%3Fd"
+    assert encode("日") == "%E6%97%A5"
+    assert with_query("/v1/runs", [("status", .Some("failed,x")), ("workflow", .None), ("cursor", .Some("a/b"))]) == "/v1/runs?status=failed%2Cx&cursor=a%2Fb"
+    assert with_query("/v1/runs", [("x", .None)]) == "/v1/runs"
+}
+
+test "tokens, links and retries of a client" {
+    for bad in ["", "a b", "a\nb", "é"] { assert !(try check_token(bad)).is_ok() }
+    check_token("s3cret-._~+/=")?
+    provide { std.sys.Host } {
+        // The token would cross the network in clear text.
+        for (url, warned) in [("http://10.0.0.5:7777", true), ("http://jobs.example.com/prefix", true), ("https://10.0.0.5", false), ("http://127.0.0.1:7777", false), ("http://127.1.2.3", false), ("http://[::1]:7777", false), ("http://localhost:7777", false), ("http://api.localhost", false)] {
+            assert (Client.new(url, .Some("t"), .None)?.plain_http_warning() is .Some) == warned
+            assert Client.new(url, .None, .None)?.plain_http_warning() is .None
+        }
+        let c = Client.new("http://127.0.0.1:7777/", .None, .None)?
+        assert c.dashboard_url() == "http://127.0.0.1:7777/"
+        assert c.run_url("0199-a") == "http://127.0.0.1:7777/#/runs/0199-a"
+        for _ in 0u64..100 {
+            let d = jitter(1000)
+            assert d >= 800 && d <= 1200
+        }
+        // Advisory lookups never outlast the command.
+        assert advisory(c, .Some(mono_ms())) is .None
+        let left = advisory(Client.new("http://127.0.0.1:1", .None, .Some(100))?, .None) ?? c
+        assert (left.remaining() ?? 1000) <= 100
+    }
+    assert Request.new(.Get, "/x").retry == .Safe
+    assert Request.new(.Put, "/x").retry == .Safe
+    assert Request.post("/x", .None).retry == .Unsafe
+    assert Request.new(.Delete, "/x").retry == .Unsafe
+    assert Request.post("/v1/runs", .None).is_write()
+    assert !Request.post("/v1/runs/wait", .None).is_write()
+    assert !Request.new(.Get, "/v1/runs").is_write()
+}
+
+fn object(s: str) -> Doc { Doc { raw: s.replace("'", "\"") } }
+
+test "the outcome of a wait is its most important error" {
+    let failed = object("{'id':'b','status':'failed','error':{'name':'Error','message':'boom'}}")
+    let cancelled = object("{'id':'c','status':'cancelled','error':{'name':'RunCancelled','message':'stop'}}")
+    let w = WaitOutcome { runs: [object("{'id':'a','status':'completed'}")], missing: [], pending: [] }
+    assert w.error() is .None
+    w.runs.push(failed.clone())
+    let one = w.error() ?? CliError.usage("none")
+    assert one.exit == .RunFailed
+    assert one.code == "run_failed"
+    assert one.message == "run b failed: Error: boom"
+    assert one.detail("run_error") == .Some(failed.get("error").raw)
+    w.runs.push(cancelled.clone())
+    assert (w.error() ?? CliError.usage("none")).message == "2 run(s) failed or were cancelled"
+    w.pending.push("d")
+    assert (w.error() ?? CliError.usage("none")).exit == .Timeout
+    w.missing.push("e")
+    assert (w.error() ?? CliError.usage("none")).exit == .NotFound
+    assert run_failure(cancelled).code == "run_cancelled"
+    assert w.doc().get("pending").raw == "[\"d\"]"
+    assert w.doc().get("missing").raw == "[\"e\"]"
+}
+
+test "counts, trees and workers" {
+    let stats = object("{'runs':{'pending':1,'running':2,'suspended':0,'completed':5,'failed':1,'cancelled':0},'workflows':[{'workflow':'a','counts':{'pending':1,'running':0,'suspended':0,'completed':5,'failed':0,'cancelled':0}},{'workflow':'b','counts':{'pending':0,'running':2,'suspended':0,'completed':0,'failed':1,'cancelled':0}}]}")
+    let all = count_runs(stats, .None, false)
+    assert all.get("total").as_whole() == .Some(9)
+    assert !all.has("workflows")
+    let b = count_runs(stats, .Some("b"), false)
+    assert b.get("total").as_whole() == .Some(3)
+    assert b.word("workflow") == "b"
+    assert count_runs(stats, .Some("zzz"), false).get("total").as_whole() == .Some(0)
+    assert count_runs(stats, .None, true).get("workflows").items()[1].get("total").as_whole() == .Some(3)
+
+    assert !trace_finished(object("{'run':{'status':'completed'},'children':[{'run':{'status':'completed'},'children':[]},{'run':{'status':'running'},'children':[]}]}"))
+    assert trace_finished(object("{'run':{'status':'failed'},'children':[{'run':{'status':'cancelled'},'children':[]}]}"))
+
+    let workers = object("{'items':[{'worker_id':'w1','queue':'default','workflows':['greet','import']},{'worker_id':'w2','queue':'gpu','workflows':['resize']}]}")
+    assert no_worker_hint_in(workers, "greet", "default") is .None
+    assert no_worker_hint_in(workers, "resize", "gpu") is .None
+    assert no_worker_hint_in(workers, "transcode", "gpu") == .Some("no worker has polled queue \"gpu\" for workflow \"transcode\" recently; the run stays pending until one does")
+    // A worker for the workflow on another queue does not count.
+    assert no_worker_hint_in(workers, "greet", "gpu") is .Some
+    assert RunFilter {}.is_empty()
+    assert !RunFilter { statuses: ["pending"] }.is_empty()
+}
+
+test "events, trees and waits as text" {
+    for (data, shown) in [
+        ("{'workflow':'send-report','queue':'default','wake_at':null}", "workflow=send-report queue=default"),
+        ("{'attempt':2,'error':{'name':'Error','message':'boom'}}", "attempt=2 error=\"Error: boom\""),
+        ("null", ""),
+        ("{'reason':'two words'}", "reason=\"two words\""),
+    ] {
+        assert event_details(object(data)) == shown
+    }
+    let evil = event_details(object("{'worker':'evil\\u001b[2J','why':'a \\u001b]0;x\\u0007 b'}"))
+    assert !evil.contains("\x1b") && !evil.contains("\x07")
+    provide { std.sys.Host } {
+        let now = Doc.text("2026-09-25T12:00:00.000Z").as_time() ?? 0
+        let out = plain("relative", now)
+        let e = object("{'id':7,'run_id':'r','type':'step.completed','step_key':'build','data':null,'at':'2026-09-25T12:00:01.250Z'}")
+        assert event_line(out, e, .Some(now)) == "   +1.250s  step.completed        build"
+
+        let kid = "'workflow':'child','created_at':'2026-09-25T12:00:00.000Z','completed_at':'2026-09-25T12:00:01.000Z','error':{'name':'Error','message':'boom'}},'children':[]}"
+        let tree = object("{'run':{'id':'root','workflow':'parent','status':'completed','created_at':'2026-09-25T12:00:00.000Z','completed_at':'2026-09-25T12:00:02.000Z'},'children':[{'run':{'id':'a','status':'completed','parent_step_key':'one',$kid,{'run':{'id':'b','status':'failed','parent_step_key':'two',$kid]}")
+        let lines: Vec<str> = []
+        tree_lines(out, tree, "", true, true, mut lines)
+        assert lines == ["parent  root  completed  took 2.0s", "├── child  [one]  a  completed  took 1.0s", "└── child  [two]  b  failed  Error: boom"]
+
+        let steps = object("{'items':[{'key':'fetch','kind':'run','status':'completed'},{'key':'approval','kind':'signal','status':'waiting','signal':'decision','wake_at':'2026-09-25T12:59:00.000Z'},{'key':'nap','kind':'sleep','status':'waiting','wake_at':'2026-09-25T12:05:00.000Z'},{'key':'sub','kind':'invoke','status':'waiting','child_run_id':'c1'},{'key':'call','kind':'run','status':'retrying','wake_at':'2026-09-25T12:00:30.000Z'}]}")
+        assert waits(out, steps) == ["signal \"decision\" (times out in 59m)", "sleep nap (until in 5m)", "child run c1 (step sub)", "retry of step call (at in 30s)"]
+
+        let workers = object("{'items':[{'queue':'default','workflows':['greet']}]}")
+        let greet = object("{'status':'pending','workflow':'greet','queue':'default'}")
+        let other = object("{'status':'pending','workflow':'transcode','queue':'default'}")
+        assert run_info(out, greet, .Some(workers.clone())) == ""
+        assert run_info(out, other, .Some(workers)).contains("no worker")
+        assert run_info(out, other, .None) == ""
+    }
+}
+
+test "formats, colours and payloads" {
+    assert format_of("auto", true) == .Text
+    assert format_of("auto", false) == .Json
+    assert format_of("text", false) == .Text
+    assert format_of("jsonl", true) == .Jsonl
+    assert format_of("none", true) == .None
+    provide { std.sys.Env.Empty } {
+        assert colored("auto", true)
+        assert !colored("auto", false)
+        assert colored("always", false)
+        assert !colored("never", true)
+    }
+    assert payload(object("{'a':1}")) == "{\"a\":1}"
+    let long = object("{'k':'${"x".repeat(200)}'}")
+    assert payload(long).contains("\n")
+    assert char_count(compact(long, 10)) == 10
+    assert error_text(object("{'name':'E','message':'m'}")) == "E: m"
+    assert error_text(Doc.null()) == "-"
+    // Layout changes, numbers and strings do not.
+    let raw = " {\"a\" : [1, 2.50, 12345678901234567890123, 1e400],\"s\":\"x, \\\"y\\\": [z]\",\"e\":{ },\"f\":[ ],\"o\":{\"k\":true}} "
+    assert reindent(raw, false) == "{\"a\":[1,2.50,12345678901234567890123,1e400],\"s\":\"x, \\\"y\\\": [z]\",\"e\":{},\"f\":[],\"o\":{\"k\":true}}"
+    assert reindent(raw, true) == "{\n  \"a\": [\n    1,\n    2.50,\n    12345678901234567890123,\n    1e400\n  ],\n  \"s\": \"x, \\\"y\\\": [z]\",\n  \"e\": {},\n  \"f\": [],\n  \"o\": {\n    \"k\": true\n  }\n}"
+}
+
+test "timestamps and names" {
+    assert parse_timestamp("2026-09-25T18:00:00+09:00")? == (Doc.text("2026-09-25T09:00:00.000Z").as_time() ?? 0)
+    match try parse_timestamp("tomorrow") {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.why.contains("RFC 3339") }
+    }
+    for name in ["prod", "stg-2.eu_west"] { check_name(name)? }
+    for name in ["", "a b", "x".repeat(65)] { assert !(try check_name(name)).is_ok() }
+}
+
+test "saved environments are private and read back" {
+    provide { std.sys.Host } {
+        let dir = chibitempo.temp_dir()?
+        let path = "$dir/sub/cli.json"
+        assert load_environments(path)?.len() == 0
+        let e = Environment { name: "prod", url: .Some("http://10.0.0.1:7777"), token_file: .Some("/etc/chibitempo/token"), token: .None }
+        save_environments(path, [e])?
+        assert std.sys.Fs.stat(path)?.mode.to_i64() & 0o777 == 0o600
+        assert std.sys.Fs.stat("$dir/sub")?.mode.to_i64() & 0o777 == 0o700
+        let back = load_environments(path)?
+        assert back.len() == 1
+        assert back[0].name == "prod"
+        assert back[0].url == .Some("http://10.0.0.1:7777")
+        assert back[0].token_file == .Some("/etc/chibitempo/token")
+        std.sys.Fs.write(path, std.bytes.of_str("{not json"))?
+        assert !(try load_environments(path)).is_ok()
+
+        let token = "$dir/token"
+        std.sys.Fs.write(token, std.bytes.of_str("  s3cret\n"))?
+        assert read_token_file(token)? == "s3cret"
+        std.sys.Fs.write(token, std.bytes.of_str("\n"))?
+        for (file, why) in [(token.clone(), "empty"), ("$dir/missing", "missing")] {
+            match try read_token_file(file) {
+                .Ok(_) => { assert false }
+                .Err(refused) => { assert refused.message.contains(why) }
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

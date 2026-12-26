@@ -1,0 +1,131 @@
+/// Databases written by older versions keep their data when they are upgraded.
+namespace chibitempo.db
+
+struct Broken { why: str }
+
+bundle Storage = { chibitempo.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio }
+
+/// Fills a database of schema `version` with `seed` and upgrades it for `body`.
+fn upgraded(version: i64, seed: str, body: (mut chibitempo.sqlite.Conn) -> Result<(), chibitempo.Error> from {}) needs { Storage } fails { Broken } {
+    let c = chibitempo.sqlite.Conn.open(":memory:", 6) catch { why => fail Broken { why: why.message() } }
+    let result: Result<(), chibitempo.Error> = try {
+        c.batch("PRAGMA foreign_keys = ON")?
+        migrate(mut c, version, chibitempo.log.Logger.silent())?
+        assert c.scalar("PRAGMA user_version")? == version
+        c.batch(seed)?
+        migrate(mut c, SCHEMA_VERSION, chibitempo.log.Logger.silent())?
+        assert c.scalar("PRAGMA user_version")? == SCHEMA_VERSION
+        body(mut c)?
+    }
+    c.finish()
+    c.close()
+    if result is .Err(why) { fail Broken { why: why.message() } }
+}
+
+/// The rows of a query, one per line, with `|` between the columns.
+fn chibitempo.sqlite.Conn.lines(mut c: chibitempo.sqlite.Conn, sql: str) -> str needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
+    let out: Vec<str> = []
+    let q = c.prepare(sql)?
+    while q.step()? { out.push(q.get_text(0)?) }
+    q.done()
+    std.text.join(out, "\n")
+}
+
+fn chibitempo.sqlite.Conn.has_column(mut c: chibitempo.sqlite.Conn, table: str, column: str) -> bool needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
+    c.scalar("SELECT COUNT(*) FROM pragma_table_info('$table') WHERE name = '$column'")? > 0
+}
+
+/// The derived tables (`run_inputs`, `run_counts`, `history_bytes`) are filled in.
+test "upgrading from version 3 fills in the derived state" {
+    provide { std.sys.Host, chibitempo.sqlite.Sqlite } {
+        upgraded(3, r#"
+            INSERT INTO runs (id, workflow, queue, status, input, created_at, updated_at) VALUES
+              ('r1', 'a', 'default', 'pending', '{"n":1}', 0, 0),
+              ('r2', 'a', 'default', 'completed', NULL, 0, 0),
+              ('r3', 'b', 'default', 'completed', '[1,2]', 0, 0);
+            INSERT INTO steps (run_id, key, kind, status, output, error, created_at, updated_at) VALUES
+              ('r1', 'k1', 'run', 'completed', '"abc"', NULL, 0, 0),
+              ('r1', 'k22', 'run', 'failed', NULL, '{"name":"E"}', 0, 0);"#, { mut c => try {
+            assert c.lines("SELECT run_id || '|' || input FROM run_inputs ORDER BY run_id")? == "r1|{\"n\":1}\nr3|[1,2]"
+            assert !c.has_column("runs", "input")?
+            assert c.lines("SELECT workflow || '|' || status || '|' || n FROM run_counts ORDER BY 1")? == "a|completed|1\na|pending|1\nb|completed|1"
+            assert c.scalar("SELECT history_bytes FROM runs WHERE id = 'r1'")? == 256 + 2 + 5 + (256 + 3 + 12)
+            // Deleting a run cascades to its input.
+            c.finish()
+            c.batch("DELETE FROM runs WHERE id = 'r3'")?
+            assert c.scalar("SELECT COUNT(*) FROM run_inputs")? == 1
+        } })?
+    }
+}
+
+/// The resolved steps of every run are numbered in `(completed_at, id)`
+/// order, and each run's counter is set to match.
+test "upgrading from version 6 numbers the resolved steps" {
+    provide { std.sys.Host, chibitempo.sqlite.Sqlite } {
+        upgraded(6, r#"
+            INSERT INTO runs (id, workflow, queue, status, created_at, updated_at) VALUES
+              ('r1', 'a', 'default', 'suspended', 0, 0),
+              ('r2', 'a', 'default', 'completed', 0, 0),
+              ('r3', 'a', 'default', 'pending', 0, 0);
+            INSERT INTO steps (id, run_id, key, kind, status, error, wake_at, signal, created_at, updated_at, completed_at) VALUES
+              (1, 'r1', 'late', 'run', 'completed', NULL, NULL, NULL, 0, 0, 300),
+              (2, 'r1', 'open', 'run', 'retrying', '{"name":"E","message":"m"}', 900, NULL, 0, 0, NULL),
+              (3, 'r1', 'early', 'run', 'failed', '{"name":"E","message":"m"}', NULL, NULL, 0, 0, 100),
+              (4, 'r1', 'tie-b', 'signal', 'timed_out', NULL, 50, 'go', 0, 0, 200),
+              (5, 'r1', 'tie-a', 'sleep', 'completed', NULL, 50, NULL, 0, 0, 200),
+              (6, 'r2', 'only', 'run', 'completed', NULL, NULL, NULL, 0, 0, 5),
+              (7, 'r3', 'waiting', 'signal', 'waiting', NULL, NULL, 'go', 0, 0, NULL);"#, { mut c => try {
+            assert c.lines("SELECT run_id || '|' || key || '|' || coalesce(seq, '-') FROM steps ORDER BY id")?
+                == "r1|late|4\nr1|open|-\nr1|early|1\nr1|tie-b|2\nr1|tie-a|3\nr2|only|1\nr3|waiting|-"
+            assert c.lines("SELECT id || '|' || step_seq FROM runs ORDER BY id")? == "r1|4\nr2|1\nr3|0"
+        } })?
+    }
+}
+
+/// No large value is left in `runs` ahead of the summary columns.
+test "upgrading from version 8 moves the outputs out of the runs" {
+    provide { std.sys.Host, chibitempo.sqlite.Sqlite } {
+        upgraded(8, r#"
+            INSERT INTO runs (id, workflow, queue, status, output, error, created_at, updated_at, completed_at) VALUES
+              ('r1', 'a', 'default', 'completed', '{"n":1}', NULL, 0, 0, 7),
+              ('r2', 'a', 'default', 'failed', NULL, '{"name":"E","message":"m"}', 0, 0, 8),
+              ('r3', 'a', 'default', 'pending', NULL, NULL, 0, 0, NULL);"#, { mut c => try {
+            assert c.lines("SELECT run_id || '|' || output FROM run_outputs ORDER BY run_id")? == "r1|{\"n\":1}"
+            assert !c.has_column("runs", "output")?
+            assert c.scalar("SELECT completed_at FROM runs WHERE id = 'r1'")? == 7
+            // Deleting a run cascades to its output.
+            c.finish()
+            c.batch("DELETE FROM runs WHERE id = 'r1'")?
+            assert c.scalar("SELECT COUNT(*) FROM run_outputs")? == 0
+        } })?
+    }
+}
+
+test "upgrading from version 9 keeps paused schedules paused, without a reason" {
+    provide { std.sys.Host, chibitempo.sqlite.Sqlite } {
+        upgraded(9, "INSERT INTO schedules (id, cron, timezone, workflow, queue, overlap_policy, catchup_window_ms, paused, created_at, updated_at) VALUES ('s', '@daily', 'UTC', 'w', 'default', 'skip', 0, 1, 0, 0)", { mut c => try {
+            assert c.lines("SELECT id || '|' || paused || '|' || coalesce(paused_reason, '-') FROM schedules")? == "s|1|-"
+        } })?
+    }
+}
+
+test "upgrading from version 10 starts without lease expiries and cascades" {
+    provide { std.sys.Host, chibitempo.sqlite.Sqlite } {
+        upgraded(10, "INSERT INTO runs (id, workflow, queue, status, lease_id, lease_ms, lease_expires_at, worker_id, created_at, updated_at) VALUES ('r1', 'a', 'default', 'running', 'l', 1000, 5, 'w', 0, 0)", { mut c => try {
+            assert c.scalar("SELECT lease_expiries FROM runs WHERE id = 'r1'")? == 0
+            assert c.scalar("SELECT COUNT(*) FROM cascade_pending")? == 0
+        } })?
+    }
+}
+
+test "a database of a newer version is refused" {
+    provide { std.sys.Host, chibitempo.sqlite.Sqlite } {
+        let c = chibitempo.sqlite.Conn.open(":memory:", 6) catch { why => fail Broken { why: why.message() } }
+        let _ = try c.batch("PRAGMA user_version = 13")
+        let result = try migrate(mut c, SCHEMA_VERSION, chibitempo.log.Logger.silent())
+        c.finish()
+        c.close()
+        let .Err(why) = result else { fail Broken { why: "accepted" } }
+        assert why.message().contains("database schema version 13 is newer than this binary supports (12)")
+    }
+}

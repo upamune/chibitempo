@@ -692,24 +692,37 @@ fn missing_command(p: Place) -> Stop needs { std.sys.Env } {
     } }
 }
 
-/// `help run start`: the help of the command named by the words from `i`.
+/// Goes down the commands named by the words from `from`, over all others.
+/// Returns the first word that names none.
+fn Place.follow(mut p: Place, words: Vec<str>, from: u64) -> Option<str> {
+    let unknown: Option<str> = .None
+    for i in from..words.len() {
+        match p.command.sub(words[i]) {
+            .Some(s) => p.enter(s)
+            .None => { if unknown is .None { unknown = .Some(words[i].clone()) } }
+        }
+    }
+    unknown
+}
+
+/// Advice for `help` with anything but the names of commands.
+fn help_advice(path: Vec<str>) -> str {
+    let target = std.text.join(path, " ")
+    let help = if target.len() > 0 { "`chibitempo help $target` or `chibitempo $target --help`" } else { "`chibitempo help` or `chibitempo --help`" }
+    "help takes command names only, no options: $help"
+}
+
+/// `help run start`: the help of the command named by the words from `from`.
 fn help_for(p: Place, words: Vec<str>, from: u64) -> Stop needs { std.sys.Env } {
     let at = Place { path: p.path.clone(), command: p.command.clone(), inherited: p.inherited.clone() }
-    for i in from..words.len() {
-        match at.command.sub(words[i]) {
-            .Some(s) => at.enter(s)
-            .None => {
-                let target = std.text.join(at.path, " ")
-                let help = if target.len() > 0 { "`chibitempo help $target` or `chibitempo $target --help`" } else { "`chibitempo help` or `chibitempo --help`" }
-                return .Bad { problem: Mistake {
-                    message: "unrecognized subcommand '${words[i]}'"
-                    tips: ["help takes command names only, no options: $help"]
-                    usage: ""
-                    name: at.name()
-                    path: at.path.clone()
-                } }
-            }
-        }
+    if at.follow(words, from) is .Some(unknown) {
+        return .Bad { problem: Mistake {
+            message: "unrecognized subcommand '$unknown'"
+            tips: [help_advice(at.path)]
+            usage: ""
+            name: at.name()
+            path: at.path.clone()
+        } }
     }
     .Show { text: at.help(true) }
 }

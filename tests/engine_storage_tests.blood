@@ -423,7 +423,6 @@ fn conditions_of(s: str) -> Vec<str> {
 test "frequent queries use the indexes" {
     provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
-            let steps = "SEARCH steps USING INDEX steps_seq (run_id=? AND seq>?)"
             for (sql, index) in [
                 (READY, "COVERING INDEX runs_ready"),
                 // The same range, reading `lease_expiries` per row.
@@ -431,8 +430,8 @@ test "frequent queries use the indexes" {
                 (HOLDS_SUSPECT, "runs_lease"),
                 (RUNNING_COUNT, "SEARCH run_counts USING PRIMARY KEY (workflow=? AND status=?)"),
                 (EXTEND_LEASES, "runs_lease"),
-                (steps_sql("key", [], true), steps.clone()),
-                (steps_sql("COUNT(*)", [], true), steps.clone()),
+                (steps_sql("key", [], true), "SEARCH steps USING INDEX steps_seq (run_id=? AND seq>?)"),
+                (steps_sql("COUNT(*)", [], true), "COVERING INDEX steps_seq (run_id=? AND seq>?)"),
                 (steps_sql("key", ["waiting", "retrying"], true), "steps_seq (run_id=? AND seq>?)"),
                 (steps_sql("key", ["waiting", "retrying"], false), "sqlite_autoindex_steps_1 (run_id=?)"),
                 (steps_sql("COUNT(*)", ["waiting", "retrying"], false), "sqlite_autoindex_steps_1 (run_id=?)"),

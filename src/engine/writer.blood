@@ -19,6 +19,8 @@ struct Writer {
     tx: Tx
     /// The open transaction's jobs so far; 0: none is open.
     jobs: u64
+    /// How many of them wrote something to keep.
+    kept: u64
     /// When it was opened (monotonic ns).
     began: u64
     batch: Shared<Batch>
@@ -26,7 +28,7 @@ struct Writer {
 
 fn new_batch() -> Shared<Batch> { Shared.new(Batch { done: std.sync.WaitFlag.new(), failed: std.sync.Atomic.new(false) }) }
 
-fn Writer.new(move tx: Tx) -> Writer { Writer { tx, jobs: 0, began: 0, batch: new_batch() } }
+fn Writer.new(move tx: Tx) -> Writer { Writer { tx, jobs: 0, kept: 0, began: 0, batch: new_batch() } }
 
 /// Commits the open transaction, if any, and tells its other callers.
 fn Writer.commit(mut w: Writer, metrics: Metrics) -> Option<str> needs { Host } {
@@ -38,10 +40,11 @@ fn Writer.commit(mut w: Writer, metrics: Metrics) -> Option<str> needs { Host } 
         if !w.tx.conn.autocommit() { let _ = try w.tx.conn.batch("ROLLBACK") }
     }
     metrics.db_write_batches.add(1)
-    metrics.db_write_jobs.add(w.jobs)
     metrics.db_write_micros.add((std.sys.Clock.now() - w.began) / 1000)
-    w.jobs = 0
     let failed = problem is .Some(_)
+    if !failed { metrics.db_write_jobs.add(w.kept) }
+    w.jobs = 0
+    w.kept = 0
     let batch = std.mem.replace(mut w.batch, new_batch())
     Shared.with(batch, { b =>
         b.failed.store(failed, .SeqCst)
@@ -116,6 +119,7 @@ fn Engine.transact(e: Engine, job: (mut Tx) -> Option<Error>) needs { Host } fai
             problem = job(mut w.tx)
             let undone = w.end(problem is .None)
             if problem is .None { problem = undone }
+            if problem is .None { w.kept += 1 }
         }
         let fx = std.mem.replace(mut w.tx.fx, Effects.none())
         let mine = w.batch.share()
