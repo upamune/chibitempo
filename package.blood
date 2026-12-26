@@ -1,0 +1,33 @@
+Package {
+    name: "chibitempo"
+    version: "0.1.0"
+    entry: "chibitempo.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy"]
+        common: Link {
+            c_sources: ["vendor/sqlite/sqlite3.c"]
+            c_flags: [
+                "-O2",
+                "-DSQLITE_CORE",
+                "-DSQLITE_THREADSAFE=2",
+                "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+                "-DSQLITE_ENABLE_API_ARMOR",
+                "-DSQLITE_ENABLE_DBSTAT_VTAB",
+                "-DSQLITE_ENABLE_MEMORY_MANAGEMENT",
+                "-DSQLITE_ENABLE_STAT4",
+                "-DHAVE_USLEEP=1",
+                "-DHAVE_ISNAN",
+            ]
+            include_dirs: ["vendor/sqlite"]
+        }
+    }
+}
