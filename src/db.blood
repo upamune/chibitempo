@@ -1,0 +1,66 @@
+/// Opening the database: the lock file, connections and their pragmas
+/// (docs/DESIGN.md §1).
+namespace chibitempo.db
+
+const SETUP_WRITE: str = "PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 1000; PRAGMA foreign_keys = ON"
+
+/// How the database is opened.
+pub struct Options {
+    pub path: str
+    /// `PRAGMA synchronous = FULL` instead of `NORMAL`.
+    pub full_sync: bool
+    pub cache_kib: u64
+    pub mmap_bytes: u64
+}
+
+/// The directory `path` is in.
+pub fn parent(path: str) -> str {
+    match (try path.rfind("/")).ok() {
+        .Some(0) => "/"
+        .Some(at) => path[..at].clone()
+        .None => "."
+    }
+}
+
+/// Takes the advisory lock (`flock` on the database file itself, independent
+/// of SQLite's own locks) that marks the database as in use by a server,
+/// creating the file and its directory if needed.
+pub fn lock(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { chibitempo.Error } {
+    std.sys.Fs.make_dir_all(parent(path)) catch { e => fail chibitempo.Error.internal("creating directory ${parent(path)}: $e") }
+    let held = std.sys.Fs.try_lock_path(path) catch { e => fail chibitempo.Error.internal("opening $path: $e") }
+    match move held {
+        .Some(l) => l
+        .None => fail chibitempo.Error.InvalidState("database $path is in use by another chibitempo process")
+    }
+}
+
+fn common(c: chibitempo.sqlite.Conn, o: Options) needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
+    c.batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -${o.cache_kib}; PRAGMA mmap_size = ${o.mmap_bytes}")?
+}
+
+/// Opens the read-write connection, creating the file if needed, and
+/// migrates the schema.
+pub fn open_writer(o: Options, log: chibitempo.log.Logger) -> chibitempo.sqlite.Conn needs { chibitempo.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio } fails { chibitempo.Error } {
+    let c = chibitempo.sqlite.Conn.open(o.path, chibitempo.sqlite.OPEN_READWRITE | chibitempo.sqlite.OPEN_CREATE | chibitempo.sqlite.OPEN_NOMUTEX)?
+    c.busy_timeout(5000)
+    // Must precede the creation of any table to take effect.
+    c.batch("PRAGMA auto_vacuum = INCREMENTAL")?
+    let mode = c.scalar_text("PRAGMA journal_mode = WAL")?
+    if !std.text.eq_ignore_ascii_case(mode, "wal") {
+        fail chibitempo.Error.internal("could not enable WAL mode (journal_mode is $mode)")
+    }
+    c.batch("PRAGMA synchronous = ${if o.full_sync { "FULL" } else { "NORMAL" }}; $SETUP_WRITE")?
+    common(c, o)?
+    migrate(mut c, SCHEMA_VERSION, log)?
+    c.finish()
+    c
+}
+
+/// Opens a read-only (`query_only`) connection to an existing database.
+pub fn open_reader(o: Options) -> chibitempo.sqlite.Conn needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
+    let c = chibitempo.sqlite.Conn.open(o.path, chibitempo.sqlite.OPEN_READWRITE | chibitempo.sqlite.OPEN_NOMUTEX)?
+    c.busy_timeout(5000)
+    c.batch("PRAGMA query_only = ON")?
+    common(c, o)?
+    c
+}

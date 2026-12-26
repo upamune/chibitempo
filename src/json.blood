@@ -574,17 +574,27 @@ pub fn format_time(ms: i64) -> str {
     out.into_str() ?? ""
 }
 
-/// Builds an object field by field.
-pub struct Object { priv buf: std.bytes.Bytes }
+/// Builds an object field by field, with nested objects and lists written in
+/// place between `open` / `open_list` and `close` / `close_list`.
+pub struct Object {
+    priv buf: std.bytes.Bytes
+    /// Nothing has been written yet since the innermost opening bracket.
+    priv fresh: bool
+}
 
 pub fn Object.new() -> Object {
     let buf = std.bytes.Bytes.with_capacity(128)
     buf.push_byte('{')
-    Object { buf }
+    Object { buf, fresh: true }
+}
+
+fn Object.separate(mut o: Object) {
+    if !o.fresh { o.buf.push_byte(',') }
+    o.fresh = false
 }
 
 fn Object.key(mut o: Object, name: str) {
-    if o.buf.len() > 1 { o.buf.push_byte(',') }
+    o.separate()
     o.buf.push_byte('"')
     o.buf.push_str(name)
     o.buf.push_str("\":")
@@ -641,15 +651,50 @@ pub fn Object.opt_raw(mut o: Object, name: str, json: Option<str>) {
     }
 }
 
-/// The array of `items`, each appended by `write`.
-pub fn Object.list<T>(mut o: Object, name: str, items: Vec<T>, write: (mut std.bytes.Bytes, T) -> () from { write }) {
+/// An array of strings.
+pub fn Object.texts(mut o: Object, name: str, items: Vec<str>) {
+    o.open_list(name)
+    for item in items {
+        o.separate()
+        std.json.push_str(mut o.buf, item)
+    }
+    o.close_list()
+}
+
+/// Starts an object as the value of `name`.
+pub fn Object.open(mut o: Object, name: str) {
+    o.key(name)
+    o.buf.push_byte('{')
+    o.fresh = true
+}
+
+/// Starts an object as the next element of a list.
+pub fn Object.open_item(mut o: Object) {
+    o.separate()
+    o.buf.push_byte('{')
+    o.fresh = true
+}
+
+pub fn Object.close(mut o: Object) {
+    o.buf.push_byte('}')
+    o.fresh = false
+}
+
+pub fn Object.open_list(mut o: Object, name: str) {
     o.key(name)
     o.buf.push_byte('[')
-    for i in 0..items.len() {
-        if i > 0 { o.buf.push_byte(',') }
-        write(mut o.buf, items[i])
-    }
+    o.fresh = true
+}
+
+/// Adds encoded JSON as the next element of a list.
+pub fn Object.raw_item(mut o: Object, json: str) {
+    o.separate()
+    o.buf.push_str(json)
+}
+
+pub fn Object.close_list(mut o: Object) {
     o.buf.push_byte(']')
+    o.fresh = false
 }
 
 pub fn Object.finish_bytes(move o: Object) -> std.bytes.Bytes {
@@ -714,6 +759,20 @@ test "writes objects" {
     o.raw("r", "[1,2]")
     assert o.finish() == "{\"s\":\"a\\\"b\\\\c\\n\\u0001é\",\"none\":null,\"n\":-42,\"t\":\"1970-01-01T00:00:00.000Z\",\"r\":[1,2]}"
     assert Object.new().finish() == "{}"
+    let nested = Object.new()
+    nested.open("a")
+    nested.int("b", 1)
+    nested.close()
+    nested.open_list("c")
+    nested.open_item()
+    nested.close()
+    nested.open_item()
+    nested.texts("d", ["x", "y"])
+    nested.close()
+    nested.raw_item("3")
+    nested.close_list()
+    nested.bool("e", true)
+    assert nested.finish() == "{\"a\":{\"b\":1},\"c\":[{},{\"d\":[\"x\",\"y\"]},3],\"e\":true}"
     assert format_time(-1) == "1969-12-31T23:59:59.999Z"
     assert format_time(253402300799999) == "9999-12-31T23:59:59.999Z"
 }

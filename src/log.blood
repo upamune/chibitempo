@@ -1,0 +1,140 @@
+/// The server's log: one line per event on standard output.
+namespace chibitempo.log
+
+/// The services the engine, the server and the command line run on.
+pub bundle chibitempo.Host = { chibitempo.sqlite.Sqlite, chibitempo.disk.Statvfs, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+
+/// Where the log goes, how it looks, and from which level on.
+@derive(Copy)
+pub struct Logger {
+    pub json: bool
+    pub color: bool
+    pub level: std.log.Level
+    /// Drops everything (tests, client commands).
+    pub quiet: bool
+}
+
+pub fn Logger.silent() -> Logger { Logger { json: false, color: false, level: .Error, quiet: true } }
+
+fn name(level: std.log.Level) -> str {
+    match level {
+        .Trace => "TRACE"
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+    }
+}
+
+fn paint(level: std.log.Level) -> str {
+    match level {
+        .Trace => "35"
+        .Debug => "34"
+        .Info => "32"
+        .Warn => "33"
+        .Error => "31"
+    }
+}
+
+fn shown(f: std.log.Field) -> str {
+    match f {
+        .Str(_, v) => v.to_owned()
+        .Int(_, v) => "$v"
+        .Uint(_, v) => "$v"
+        .Float(_, v) => "$v"
+        .Bool(_, v) => if v { "true" } else { "false" }
+    }
+}
+
+fn Logger.line(l: Logger, at: i64, level: std.log.Level, message: str, fields: [std.log.Field]) -> str {
+    let time = chibitempo.json.format_time(at)
+    if l.json {
+        let o = chibitempo.json.Object.new()
+        o.text("timestamp", time)
+        o.text("level", name(level))
+        o.text("message", message)
+        for f in fields {
+            let key = f.key().to_owned()
+            if f is .Str(_, _) { o.text(key, shown(f)) } else { o.raw(key, shown(f)) }
+        }
+        return "${o.finish()}\n"
+    }
+    let label = name(level)
+    if label.len() < 5 { label = " $label" }
+    if l.color { label = "\u{1b}[${paint(level)}m$label\u{1b}[0m" }
+    let out = "$time $label $message"
+    for f in fields { out.push(" ${f.key()}=${shown(f)}") }
+    out.push("\n")
+    out
+}
+
+pub fn Logger.write(l: Logger, level: std.log.Level, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } {
+    if l.quiet || level < l.level { return }
+    let _ = try std.sys.Stdio.write_out(l.line(std.sys.Clock.wall().ns / 1000000, level, message, fields))
+}
+
+pub fn Logger.debug(l: Logger, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Debug, message, fields) }
+pub fn Logger.info(l: Logger, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Info, message, fields) }
+pub fn Logger.warn(l: Logger, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Warn, message, fields) }
+pub fn Logger.error(l: Logger, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Error, message, fields) }
+
+/// The level a filter such as `info`, `chibitempo=debug` or
+/// `warn,chibitempo=info` sets; `.None` if it is not one. `off` is `.Error`
+/// with nothing below it.
+pub fn parse_filter(filter: str) -> Option<std.log.Level> {
+    let level: Option<std.log.Level> = .None
+    let specific = false
+    let from: u64 = 0
+    loop {
+        let end = filter.find_from(",", from) ?? filter.len()
+        let part = std.text.ascii_lower_str(filter[from..end].trim())
+        if part.len() > 0 {
+            let at = part.find("=") ?? part.len()
+            let word = if at < part.len() { part[at + 1..].clone() } else { part.clone() }
+            let parsed: Option<std.log.Level> = match word {
+                "trace" => .Some(.Trace)
+                "debug" => .Some(.Debug)
+                "info" => .Some(.Info)
+                "warn" => .Some(.Warn)
+                "error" => .Some(.Error)
+                "off" => .Some(.Error)
+                _ => .None
+            }
+            // A bare target means everything from it.
+            if parsed is .None {
+                if at < part.len() { return .None }
+                for i in 0..part.len() {
+                    let c = part.byte(i)
+                    if !(std.text.is_ascii_alnum(c) || c == '_' || c == ':' || c == '-') { return .None }
+                }
+                if part == "chibitempo" {
+                    level = .Some(.Trace)
+                    specific = true
+                }
+            } else if at == part.len() {
+                if !specific { level = parsed }
+            } else if part.starts_with("chibitempo") {
+                level = parsed
+                specific = true
+            }
+        }
+        if end == filter.len() { break }
+        from = end + 1
+    }
+    if level is .None { .Some(.Error) } else { level }
+}
+
+test "filters" {
+    assert parse_filter("info") is .Some(.Info)
+    assert parse_filter("chibitempo=debug,warn") is .Some(.Debug)
+    assert parse_filter("hyper=trace") is .Some(.Error)
+    assert parse_filter("a=b=c") is .None
+}
+
+test "lines" {
+    let l = Logger { json: false, color: false, level: .Info, quiet: false }
+    let fields: [std.log.Field; 2] = [.Str("run_id", "r1"), .Int("n", 3)]
+    assert l.line(0, .Warn, "hello", fields) == "1970-01-01T00:00:00.000Z  WARN hello run_id=r1 n=3\n"
+    l.json = true
+    assert l.line(0, .Info, "hello", fields) == "{\"timestamp\":\"1970-01-01T00:00:00.000Z\",\"level\":\"INFO\",\"message\":\"hello\",\"run_id\":\"r1\",\"n\":3}\n"
+}
