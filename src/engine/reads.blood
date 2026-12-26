@@ -329,6 +329,7 @@ fn totals(mut c: sqlite.Conn) -> Totals needs { Host } fails { Error } {
 }
 
 /// The earliest work of the timer loop of each kind (epoch ms).
+@derive(Copy)
 struct Due {
     lease_expiry: Option<i64>
     deadline: Option<i64>

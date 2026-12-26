@@ -47,7 +47,7 @@ pub fn colored(choice: str, tty: bool) -> bool needs { std.sys.Env } {
     choice != "never" && tty && std.sys.Env.var_non_empty("NO_COLOR") is .None
 }
 
-pub fn Out.new(p: Parsed) -> Out needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+pub fn Out.new(p: Parsed) -> Out needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let tty = std.sys.Stdio.is_tty(1)
     let color = p.text("color") ?? "never"
     let times = p.text("time_format") ?? "raw"

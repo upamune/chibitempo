@@ -180,14 +180,14 @@ test "retention deletes old finished runs" {
 }
 
 /// The first column of the first row of a query, on a connection of its own.
-fn query(path: str, sql: str) -> str needs { sqlite.Sqlite, std.sys.Clock } fails { Error } {
+fn query(path: str, sql: str) -> str needs { sqlite.Sqlite } fails { Error } {
     let c = sqlite.Conn.open(path, sqlite.OPEN_READWRITE | sqlite.OPEN_NOMUTEX)?
     let found = try first_text(mut c, sql)
     (move c).close()
     found?
 }
 
-fn first_text(mut c: sqlite.Conn, sql: str) -> str needs { sqlite.Sqlite, std.sys.Clock } fails { Error } {
+fn first_text(mut c: sqlite.Conn, sql: str) -> str needs { sqlite.Sqlite } fails { Error } {
     let q = c.prepare(sql)?
     if q.step()? { q.get_text(0)? } else { "" }
 }

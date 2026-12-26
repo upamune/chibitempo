@@ -88,7 +88,7 @@ fn refusal(allowed: Vec<str>, r: Request) -> Option<str> {
 }
 
 /// A request with the header lines `headers`.
-fn sent(method: str, headers: str) -> Request {
+priv fn sent(method: str, headers: str) -> Request {
     parse_head("$method / HTTP/1.1\n$headers\n") ?? Request { method: "", path: "", query: "", headers: [], framing: .Length(0), old: false, keep_alive: false }
 }
 

@@ -22,6 +22,8 @@ fn js(s: str) -> str { s.replace("'", "\"") }
 
 fn doc(s: str) -> cli.Doc { cli.Doc { raw: js(s) } }
 
+fn chibitempo.log.Logger.silent() -> log.Logger { log.Logger { json: false, color: false, level: .Error, quiet: true } }
+
 /// The value at a path such as `runs.0.id`; null if there is none.
 fn chibitempo.cli.Doc.at(d: cli.Doc, path: str) -> cli.Doc {
     let at = d.clone()
@@ -251,7 +253,7 @@ fn spawn_command(args: [str], env: [str], stdin: std.sys.StdinMode, stdout: std.
     let c = std.sys.command(binary())
     for a in args { c.args.push(a.clone()) }
     c.env = .Some(clean_env(env))
-    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: stdin.clone(), stdout: stdout.clone(), stderr: stderr.clone(), own_group: false, reset_sigpipe: true, detached }) catch { e => fail broken("starting ${c.program}", e) }
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin, stdout: stdout.clone(), stderr: stderr.clone(), own_group: false, reset_sigpipe: true, detached }) catch { e => fail broken("starting ${c.program}", e) }
 }
 
 /// Options of a server under test beyond the defaults of the tests: no disk
@@ -497,14 +499,14 @@ const INVARIANTS: [(str, str); 21] = [
 
 /// What is wrong with the database at `path`, read through a connection of its
 /// own; empty if all is well.
-fn violations(path: str) -> str needs { sqlite.Sqlite, std.sys.Clock } fails { Error } {
+fn violations(path: str) -> str needs { sqlite.Sqlite } fails { Error } {
     let c = sqlite.Conn.open(path, sqlite.OPEN_READONLY | sqlite.OPEN_NOMUTEX)?
     let found = try list_violations(mut c)
     (move c).close()
     found?
 }
 
-fn list_violations(mut c: sqlite.Conn) -> str needs { sqlite.Sqlite, std.sys.Clock } fails { Error } {
+fn list_violations(mut c: sqlite.Conn) -> str needs { sqlite.Sqlite } fails { Error } {
     let out = ""
     for (what, sql) in INVARIANTS {
         let q = c.prepare(sql)?

@@ -494,7 +494,7 @@ fn Engine.run_op(e: Engine, op: Op, id: str, r: Request, body: std.bytes.Bytes, 
     }
 }
 
-fn routed(method: str, path: str) -> str {
+priv fn routed(method: str, path: str) -> str {
     match find_route(method, path) {
         .Op { op: _, param } => "op $param"
         .Not { allow } => allow.clone()

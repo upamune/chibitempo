@@ -129,7 +129,7 @@ test "the dashboard is served compressed and with strong entity tags" {
 
         // Accepting gzip: the compressed copy, with a tag of its own.
         let bytes = send_raw(app.port, request_text("GET", "/", "Accept-Encoding: gzip, deflate, br\r\n", .None))?.rest()
-        let gz = read_answer(bytes.clone())?
+        let gz = read_answer(bytes)?
         assert gz.status == 200
         assert gz.header("content-encoding") == "gzip"
         assert gz.header("content-type").starts_with("text/html")
@@ -153,7 +153,7 @@ test "the dashboard is served compressed and with strong entity tags" {
             let r = app.as("GET", "/", [("Accept-Encoding", accept.clone())], "")?
             assert r.status == 200
             assert r.has("content-encoding") == gzip
-            assert r.header("etag") == (if gzip { gz_etag.clone() } else { etag.clone() })
+            assert r.header("etag") == (if gzip { gz_etag } else { etag })
         }
 
         // A matching If-None-Match gets a 304 without a body.

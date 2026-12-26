@@ -2,6 +2,7 @@
 namespace chibitempo
 
 /// A row to insert, and whether the job fails after that.
+@derive(Copy)
 struct Insert { n: i64, failing: bool }
 
 /// What the thread of one job needs.
@@ -25,7 +26,7 @@ fn insert_at_once(e: Shared<Engine>, jobs: Vec<Insert>) -> str needs { Host, std
     let missing = false
     Shared.with(e, { x => std.sync.Mutex.with(x.writer, { mut _ =>
         for j in jobs {
-            let inserting = Inserting { engine: Shared.share(e), job: j.clone() }
+            let inserting = Inserting { engine: Shared.share(e), job: j }
             match move std.sys.Thread.spawn(move inserting, std.sys.Thread.Options { name: .Some("job"), stack_bytes: .Some(1048576) }, { move i => i.run() }) {
                 .Ok(t) => threads.push_linear(move t)
                 .Err(failed) => {

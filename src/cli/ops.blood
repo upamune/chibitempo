@@ -440,6 +440,7 @@ pub fn batch_apply(c: Client, action: BatchAction, targets: Vec<Doc>, dry_run: b
 }
 
 /// How many runs a trace has read, and whether it left some out.
+@derive(Copy)
 struct Traced { count: u64, truncated: bool }
 
 /// The run tree below a run: `{run, children}` with summaries, children

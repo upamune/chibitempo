@@ -224,6 +224,7 @@ fn claim(mut tx: Tx, spec: PollSpec, budget: Budget, mut held: i64) -> Claim nee
 }
 
 /// The next run of a workflow and how busy the workflow is.
+@derive(Copy)
 struct Head { load: i64, group: u64, at: u64 }
 
 /// Picks up to `max_tasks` of the ready runs (one group per workflow, oldest

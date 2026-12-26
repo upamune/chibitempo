@@ -193,7 +193,7 @@ fn Engine.needs_room(e: Engine, line: str, body: str) -> cli.Doc needs { Host } 
         .Ok(())
     })
     // The response was encoded: nothing stays reserved.
-    assert e.budget.used() == 0
+    assert e.budget.used.load(.SeqCst) == 0
     d?
 }
 
@@ -266,7 +266,7 @@ test "waiting for runs without room in the budget" {
             assert d.j("missing") == js("['zzzz-not-a-run']")
             let none = e.ok("POST /v1/runs/wait", "{'run_ids':['$id'],'timeout_ms':100}")?
             assert none.list("runs").len() == 0
-            assert e.budget.used() == e.budget.limit
+            assert e.budget.used.load(.SeqCst) == e.budget.limit
             e.give_back(held)
         } })?
     }

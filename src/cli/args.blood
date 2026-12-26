@@ -2,6 +2,7 @@
 namespace chibitempo.cli
 
 /// What the text of a value must be.
+@derive(Copy)
 pub enum Check {
     Text
     Whole { min: i64, max: i64 }

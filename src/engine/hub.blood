@@ -85,9 +85,6 @@ fn Hub.clear(h: Hub, slot: u64) {
     while h.wake[slot].try_acquire_one() {}
 }
 
-/// Number of topics somebody waits for.
-fn Hub.len(h: Hub) -> u64 { std.sync.Mutex.with(h.topics, { mut t => t.slots.len() }) }
-
 test "wake-ups are kept until the waiter looks, and topics go with their waiters" {
     let h = Hub.new(2)
     let a = h.subscribe(["q", "b"]) ?? 9

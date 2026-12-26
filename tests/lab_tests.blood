@@ -29,6 +29,9 @@ fn in_lab(change: (mut EngineConfig) -> () from { change }, body: (Engine) -> Re
     result?
 }
 
+/// Number of topics somebody waits for.
+fn Hub.len(h: Hub) -> u64 { std.sync.Mutex.with(h.topics, { mut t => t.slots.len() }) }
+
 fn Engine.advance(e: Engine, ms: i64) { let _ = e.manual_now.fetch_add(ms, .SeqCst) }
 
 /// The time of the engine.

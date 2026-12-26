@@ -131,6 +131,7 @@ fn Registry.list(r: Registry, now: i64) -> Vec<WorkerInfo> {
 const DEPARTURE_TTL_MS: i64 = 120000
 const MAX_DEPARTURES: u64 = 1024
 
+@derive(Copy)
 struct Departure { seq: i64, at: i64 }
 
 /// Recent deregistrations, so that polls a worker still had in flight when it

@@ -20,10 +20,10 @@ fn rows_of(path: str) -> i64 needs { Host } fails { Broken } {
     with_database(path, sqlite.OPEN_READWRITE, 1000, { mut c => try c.scalar("SELECT COUNT(*) FROM t") }) catch { why => fail lab_error(why) }
 }
 
-fn restored(source: str, path: str) -> Option<str> needs { Host, Posix } fails { Broken } { restore(source, path, log.Logger.silent()) catch { why => fail lab_error(why) } }
+fn restored(source: str, path: str) -> Option<str> needs { Host, Posix, std.os.Libc } fails { Broken } { restore(source, path, log.Logger.silent()) catch { why => fail lab_error(why) } }
 
 /// Why a restore is refused.
-fn restore_refusal(source: str, path: str) -> str needs { Host, Posix } fails { Broken } {
+fn restore_refusal(source: str, path: str) -> str needs { Host, Posix, std.os.Libc } fails { Broken } {
     match try restore(source, path, log.Logger.silent()) {
         .Ok(_) => fail Broken { why: "restored $source" }
         .Err(e) => e.message()
@@ -37,7 +37,7 @@ fn link_to(target: str, path: str) needs { std.sys.Fs } fails { Broken } { std.s
 fn text_of(path: str) -> str needs { std.sys.Fs } fails { Broken } { std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { e => fail broken("reading", e) }) }
 
 test "a restore never follows a planted temporary link" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix } {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.os.Libc } {
         in_dir({ dir => try {
             make_database("$dir/live.db", 3)?
             make_database("$dir/bk.db", 1)?
@@ -52,7 +52,7 @@ test "a restore never follows a planted temporary link" {
 }
 
 test "a restore refuses a symbolic link as the database" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix } {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.os.Libc } {
         in_dir({ dir => try {
             make_database("$dir/real.db", 3)?
             make_database("$dir/bk.db", 1)?
@@ -64,7 +64,7 @@ test "a restore refuses a symbolic link as the database" {
 }
 
 test "a second restore never replaces the kept copy" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix } {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.os.Libc } {
         in_dir({ dir => try {
             let path = "$dir/live.db"
             make_database(path, 3)?
@@ -84,7 +84,7 @@ test "a second restore never replaces the kept copy" {
 /// Another connection keeps the log from being folded into the database, so
 /// the kept copy would be incomplete.
 test "a restore refuses while another connection reads the database" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix } {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.os.Libc } {
         in_dir({ dir => try {
             let path = "$dir/live.db"
             make_database(path, 3)?
@@ -105,7 +105,7 @@ test "a restore refuses while another connection reads the database" {
 }
 
 test "backups are private and never written through a link" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix } {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.os.Libc } {
         in_dir({ dir => try {
             make_database("$dir/live.db", 3)?
             backup("$dir/live.db", "$dir/bk.db") catch { why => fail lab_error(why) }

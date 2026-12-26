@@ -30,7 +30,7 @@ fn with_http(http: HttpConfig, body: (Local) -> Result<(), Broken> from {}) need
     let hosting = Hosting { server: Shared.new(Server.new(move e, http)), listener: move listener, stop: stop.fd }
     match move std.sys.Thread.spawn(move hosting, std.sys.Thread.Options { name: .Some("server"), stack_bytes: .Some(1048576) }, { move h => h.run(); 0u8 }) {
         .Ok(t) => {
-            let result = body(Local { port, run, stop: stop.clone() })
+            let result = body(Local { port, run, stop })
             stop.raise()
             let _ = std.sys.Thread.join(move t)
             let _ = try std.sys.Fs.remove_tree(dir)
@@ -64,7 +64,7 @@ fn get_text(uri: str) -> str { "GET $uri HTTP/1.1\r\nHost: localhost\r\n\r\n" }
 fn Local.get(s: Local, uri: str) -> Answer needs { std.sys.Net } fails { Broken } { send_raw(s.port, std.bytes.of_str(request_text("GET", uri, "", .None)))?.answer()? }
 
 /// Reads one short response of a connection that stays open.
-fn Pending.next(p: Pending) -> Answer needs { std.sys.Net, std.sys.Clock } fails { Broken } {
+fn Pending.next(p: Pending) -> Answer needs { std.sys.Net } fails { Broken } {
     let all = std.bytes.Bytes.new()
     loop {
         let n = std.sys.Net.recv_upto(p.fd, mut all, 65536) catch { e => fail broken("reading", e) }

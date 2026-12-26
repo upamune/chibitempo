@@ -40,6 +40,7 @@ const OPTIMIZE_INTERVAL_MS: i64 = 21600000
 const KEEP_FREE_PAGES: i64 = 1024
 
 /// What the timer loop remembers between passes.
+@derive(Copy)
 struct Timers {
     /// When housekeeping runs next; not later than now while a backlog is
     /// worked off.
@@ -222,14 +223,12 @@ fn due_schedules(mut c: sqlite.Conn, now: i64) -> Vec<str> needs { Host } fails 
 fn Engine.housekeeping(e: Engine, now: i64, mut t: Timers) -> bool needs { Host } fails { Error } {
     if e.config.retention_ms is .Some(retention) {
         let cutoff = now - retention
-        let more = true
-        for _ in 0..JOBS_PER_PASS {
+        let more = for _ in 0..JOBS_PER_PASS {
             let n = e.write({ mut tx => try purge_runs(mut tx, cutoff, PURGE_BATCH) })?
             t.purged += n
-            if n < PURGE_BATCH || e.is_stopping() {
-                more = false
-                break
-            }
+            if n < PURGE_BATCH || e.is_stopping() { break false }
+        } else {
+            true
         }
         if more { return true }
         if t.purged > 0 {

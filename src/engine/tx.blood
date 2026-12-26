@@ -21,6 +21,7 @@ pub enum Stat {
     RunsPurged
 }
 
+@derive(Copy)
 struct Tally { stat: Stat, n: u64 }
 
 /// In-memory consequences of a write job, applied once it has committed.

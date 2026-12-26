@@ -141,7 +141,7 @@ test "sizes" {
 test "a low disk refuses new work" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null } {
         let w = Watermark.new(".", 1000)
-        let quiet = chibitempo.log.Logger.silent()
+        let quiet = chibitempo.log.Logger { json: false, color: false, level: .Error, quiet: true }
         assert (try w.check()).is_ok()
         w.record(.Some(999), quiet)
         assert !(try w.check()).is_ok()

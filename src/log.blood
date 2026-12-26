@@ -16,8 +16,6 @@ pub struct Logger {
     pub requests: bool = false
 }
 
-pub fn Logger.silent() -> Logger { Logger { json: false, color: false, level: .Error, quiet: true } }
-
 fn name(level: std.log.Level) -> str {
     match level {
         .Trace => "TRACE"
@@ -88,6 +86,7 @@ pub fn Logger.warn(l: Logger, message: str, fields: [std.log.Field]) needs { std
 pub fn Logger.error(l: Logger, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Error, message, fields) }
 
 /// The levels a filter such as `info` or `warn,chibitempo=debug` sets.
+@derive(Copy)
 pub struct Filter {
     /// Of the server's own events; `.None` for `off`.
     pub level: Option<std.log.Level>

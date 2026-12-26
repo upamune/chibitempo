@@ -207,7 +207,7 @@ fn Query.run_filter(q: Query) -> RunFilter fails { Problem } {
     }
 }
 
-fn why_not(b: str) -> str {
+priv fn why_not(b: str) -> str {
     match try decode_poll(b) {
         .Ok(_) => "ok"
         .Err(f) => "${f.path}: ${f.message}"
@@ -227,7 +227,7 @@ test "bodies" {
     assert decode_wait_runs("{\"run_ids\":[\"a\", \"b\"]}")?.run_ids == ["a", "b"]
 }
 
-fn query_error(text: str) -> str {
+priv fn query_error(text: str) -> str {
     match try parse_query(text).run_filter() {
         .Ok(_) => "ok"
         .Err(p) => p.detail[36..].clone()

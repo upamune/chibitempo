@@ -10,8 +10,6 @@ pub shareable extern service Posix {
     /// `limit` is `struct rlimit`: the soft, then the hard limit.
     fn getrlimit(resource: i32, @ptr mut limit: [u64]) -> i32 = "getrlimit";
     fn setrlimit(resource: i32, @ptr limit: [u64]) -> i32 = "setrlimit";
-    /// `into` is a `struct statx` of 256 bytes, laid out alike everywhere.
-    fn statx(dir: i32, path: std.ffi.CStr, flags: i32, mask: u32, @ptr mut into: [u64]) -> i32 = "statx";
     fn fchown(fd: i32, user: u32, group: u32) -> i32 = "fchown";
     fn fchmod(fd: i32, mode: u32) -> i32 = "fchmod";
 }
@@ -22,6 +20,7 @@ const EFD_NONBLOCK_CLOEXEC: i32 = 0x80800
 const RLIMIT_NOFILE: i32 = 7
 
 /// A flag that waits on file descriptors can watch: raised once, for good.
+@derive(Copy)
 pub struct Alarm { fd: i32 }
 
 pub fn Alarm.new() -> Alarm needs { Posix } { Alarm { fd: Posix.eventfd(0, EFD_NONBLOCK_CLOEXEC) } }
@@ -69,15 +68,7 @@ pub fn raise_fd_limit() -> Option<u64> needs { Posix } {
 pub struct Owner { pub user: u32, pub group: u32 }
 
 /// Who owns the file at `path` (a symbolic link is not followed).
-pub fn owner_of(path: str) -> Option<Owner> needs { Posix } {
-    let at_cwd: i32 = 0 - 100
-    let no_follow: i32 = 0x100
-    let owner_mask: u32 = 0x18
-    let s: [u64; 32] = [0; 32]
-    let code = provide { std.mem.Arena } {
-        let name = std.ffi.CStr.from_str(path) catch { _ => return .None }
-        Posix.statx(at_cwd, name, no_follow, owner_mask, mut s)
-    }
-    if code != 0 { return .None }
-    .Some(Owner { user: (s[2] >> 32).to_u32(), group: (s[3] & 0xFFFFFFFF).to_u32() })
+pub fn owner_of(path: str) -> Option<Owner> needs { std.os.Libc } {
+    let .Ok(s) = (try std.os.lstat_bytes(std.bytes.of_str(path))) else { return .None }
+    .Some(Owner { user: std.sys.stat_uid(s), group: std.sys.stat_gid(s) })
 }

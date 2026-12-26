@@ -53,7 +53,7 @@ const RESTORE_BUSY_MS: i32 = 5000
 /// to, so it never follows a symbolic link there: `db` must not be one, the
 /// temporary copy is created exclusively, and owner and mode are set on the
 /// open file.
-pub fn restore(source: str, db: str, log: log.Logger) -> Option<str> needs { Host, Posix } fails { Error } {
+pub fn restore(source: str, db: str, log: log.Logger) -> Option<str> needs { Host, Posix, std.os.Libc } fails { Error } {
     check_backup(source)?
     let existing = stat_or_none(db)?
     if existing is .Some(s) {
@@ -101,7 +101,7 @@ fn move_file(from: str, to: str) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.rename(from, to) catch { e => fail io_error("renaming $from to $to", e) }
 }
 
-fn restore_locked(source: str, db: str, held: std.os.Fd, existing: Option<std.sys.Stat>, log: log.Logger) -> Option<str> needs { Host, Posix } fails { Error } {
+fn restore_locked(source: str, db: str, held: std.os.Fd, existing: Option<std.sys.Stat>, log: log.Logger) -> Option<str> needs { Host, Posix, std.os.Libc } fails { Error } {
     chibitempo.db.hold(held, db) catch { e => fail Error.internal("stop the server before restoring: ${e.message()}") }
     let keep = existing is .Some(s) && s.len > 0
     let kept = "$db.pre-restore"
@@ -149,7 +149,7 @@ fn fold_wal(db: str, log: log.Logger) needs { Host } fails { Error } {
 
 /// Copies the backup to a new file with the owner and mode of the database it
 /// replaces, or else the owner of its directory.
-fn copy_backup(source: str, db: str, temp: str, old: Option<std.sys.Stat>) needs { Host, Posix } fails { Error } {
+fn copy_backup(source: str, db: str, temp: str, old: Option<std.sys.Stat>) needs { Host, Posix, std.os.Libc } fails { Error } {
     let from = std.sys.Fs.open(source, .Read) catch { e => fail io_error("opening $source", e) }
     let to = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600) catch { e => {
         std.sys.Fs.close(move from) ?? ()

@@ -41,6 +41,7 @@ pub fn Request.list(r: Request, name: str) -> Vec<str> {
 }
 
 /// The request head cannot be understood.
+@derive(Copy)
 pub struct BadHead {}
 
 fn is_token(s: str) -> bool {

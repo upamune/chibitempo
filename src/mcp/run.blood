@@ -217,6 +217,7 @@ fn wait_tool(s: Mcp, c: Client, call: ToolCall, ids: Vec<str>, timeout: i64) -> 
 }
 
 /// The last progress notification of a wait.
+@derive(Copy)
 struct Progress { at: i64, finished: u64, sent: i64 }
 
 /// Sends `notifications/progress` (seconds waited of the timeout), if the

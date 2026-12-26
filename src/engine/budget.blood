@@ -17,9 +17,6 @@ pub struct Budget {
 
 fn Budget.new(limit: i64) -> Budget { Budget { used: std.sync.Atomic.new(0i64), limit } }
 
-/// Bytes currently reserved.
-pub fn Budget.used(b: Budget) -> i64 { b.used.load(.SeqCst) }
-
 /// Reserves `bytes` and adds them to `held`, if there is room. A response
 /// larger than the whole budget still goes out, alone.
 fn Budget.reserve(b: Budget, bytes: i64, mut held: i64) -> bool {
@@ -48,7 +45,7 @@ test "reservations fit the budget, but one task always goes out" {
     let c: i64 = 0
     assert !b.reserve(1, mut c)
     b.release(1000, mut a)
-    assert b.used() == 0
+    assert b.used.load(.SeqCst) == 0
     assert b.reserve(60, mut c)
     assert b.reserve(40, mut c)
     assert !b.reserve(1, mut c)
