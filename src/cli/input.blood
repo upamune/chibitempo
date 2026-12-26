@@ -1,0 +1,279 @@
+/// Parsing of command line values: JSON arguments, durations and timestamps.
+///
+/// JSON arguments (`--input`, `--metadata`, `--data`, ...) are inline JSON,
+/// `@path` (a file) or `-` (standard input). They are checked here and sent to
+/// the server as the exact text given, so numbers and key order reach it
+/// unchanged.
+namespace chibitempo.cli
+
+/// Deepest nesting of a JSON argument: answers embed it a few levels down and
+/// readers commonly stop at 127.
+const MAX_JSON_DEPTH: u64 = 120
+
+/// Standard input can be read by only one argument per command.
+pub struct Stdin { priv used: str }
+
+pub fn Stdin.new() -> Stdin { Stdin { used: "" } }
+
+fn Stdin.take(mut s: Stdin, flag: str) -> str needs { std.sys.Stdio } fails { CliError } {
+    if s.used.len() > 0 {
+        fail CliError.usage("$flag: standard input was already read for ${s.used}; use @file for one of them")
+    }
+    s.used = flag.clone()
+    let bytes = std.sys.Stdio.read_all_bytes(MAX_RESPONSE_BYTES) catch { e => fail CliError.usage("$flag: reading standard input: ${io_why(e.kind)}") }
+    std.bytes.to_str(bytes.view_of()) catch { _ => fail CliError.usage("$flag: reading standard input: stream did not contain valid UTF-8") }
+}
+
+/// A JSON argument: inline JSON, `@path` or `-` (standard input).
+pub fn json_arg(flag: str, raw: str, mut stdin: Stdin) -> str needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if raw == "-" { return checked_json(flag, "standard input", stdin.take(flag)?)? }
+    if raw.starts_with("@") { return json_file(flag, raw[1..raw.len()])? }
+    checked_json(flag, "the argument", raw)?
+}
+
+pub fn json_file(flag: str, path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let text = read_file(path) catch { e => fail CliError.usage("$flag: reading $path: ${e.why}") }
+    checked_json(flag, path, text)?
+}
+
+/// The text of a file, or why it cannot be read.
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { Unreadable } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Unreadable { why: io_why(kind) }
+        std.Malformed { .. } => fail Unreadable { why: "stream did not contain valid UTF-8" }
+    }
+}
+
+/// Either `--input` (inline, @file or -) or `--input-file`.
+pub fn json_arg_or_file(p: Parsed, mut stdin: Stdin) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if p.text("input") is .Some(raw) { return .Some(json_arg("--input", raw, mut stdin)?) }
+    if p.text("input_file") is .Some(path) { return .Some(json_file("--input", path)?) }
+    .None
+}
+
+fn checked_json(flag: str, source: str, text: str) -> str fails { CliError } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 { fail CliError.usage("$flag: $source is empty; expected a JSON value (use null for none)") }
+    let at: u64 = 0
+    try {
+        chibitempo.json.skip_value(trimmed, mut at)?
+        chibitempo.json.finish(trimmed, at)?
+    } catch {
+        e => {
+            let message = "$flag: invalid JSON in $source: ${e.describe(trimmed)}"
+            let c = trimmed.byte(0)
+            if c == '\'' || c >= 128 || (std.text.is_ascii_alpha(c) && trimmed != "true" && trimmed != "false" && trimmed != "null") {
+                message.push("; a JSON string needs double quotes, e.g. $flag '\"${trimmed.trim_matches("'")}\"'")
+            }
+            fail CliError.usage(message)
+        }
+    }
+    let depth = json_depth(trimmed)
+    if depth > MAX_JSON_DEPTH {
+        fail CliError.usage("$flag: the JSON in $source is nested $depth levels deep; at most $MAX_JSON_DEPTH are allowed (the client could not read it back)")
+    }
+    if out_of_range(trimmed) is .Some(number) {
+        fail CliError.usage("$flag: the JSON in $source could not be read back by this client (number out of range: $number); send numbers beyond the range of a 64-bit float as strings")
+    }
+    trimmed
+}
+
+/// Calls `see` with every byte outside of strings.
+fn outside_strings(text: str, see: (u64, u8) -> () from { see }) {
+    let in_string = false
+    let escaped = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if in_string {
+            if escaped { escaped = false } else if b == '\\' { escaped = true } else if b == '"' { in_string = false }
+            continue
+        }
+        if b == '"' { in_string = true }
+        see(i, b)
+    }
+}
+
+/// Deepest nesting of arrays and objects in valid JSON.
+fn json_depth(text: str) -> u64 {
+    let depth: u64 = 0
+    let deepest: u64 = 0
+    outside_strings(text, { _i, b => {
+        if b == '[' || b == '{' {
+            depth += 1
+            deepest = std.num.max(deepest, depth)
+        } else if b == ']' || b == '}' {
+            depth -= 1
+        }
+    } })
+    deepest
+}
+
+/// The first number of valid JSON that does not fit a 64-bit float.
+fn out_of_range(text: str) -> Option<str> {
+    let start: Option<u64> = .None
+    let found: Option<str> = .None
+    outside_strings("$text ", { i, b => {
+        let part = std.text.is_ascii_digit(b) || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E'
+        if part && start is .None && b != 'e' {
+            start = .Some(i)
+        } else if !part {
+            if start is .Some(from) {
+                if found is .None && !std.f64.is_finite(std.num.parse_f64(text[from..i]) ?? 0.0) { found = .Some(text[from..i].clone()) }
+            }
+            start = .None
+        }
+    } })
+    found
+}
+
+pub fn io_why(kind: std.sys.IoKind) -> str { kind.message() }
+
+/// Why a value cannot be read.
+pub struct Unreadable { pub why: str }
+
+struct Unit { name: str, ms: i64 }
+
+const UNITS: [Unit; 5] = [
+    Unit { name: "d", ms: 86400000 },
+    Unit { name: "h", ms: 3600000 },
+    Unit { name: "m", ms: 60000 },
+    Unit { name: "s", ms: 1000 },
+    Unit { name: "ms", ms: 1 },
+]
+
+/// A duration in milliseconds: whole numbers with the units `ms`, `s`, `m`,
+/// `h` and `d` (lower case), each at most once and the largest first, such as
+/// `500ms`, `5m` or `1h30m`; `0` is zero. Anything else is refused rather than
+/// guessed: a bare number, `5M` (months? minutes?), `1.5h`, `1 hour`, `30m1h`.
+pub fn parse_duration(s: str) -> i64 fails { Unreadable } {
+    let t = s.trim()
+    if t == "0" { return 0 }
+    let invalid = "invalid duration ${std.text.fmt_quoted(t)}: use whole numbers with the units ms, s, m, h or d (lower case), e.g. 500ms, 30s, 5m, 1h30m, 2d"
+    if t.len() == 0 { fail Unreadable { why: invalid } }
+    let total: i64 = 0
+    let next_unit: u64 = 0
+    let at: u64 = 0
+    while at < t.len() {
+        let digits = t.skip_bytes(at, { b => std.text.is_ascii_digit(b) })
+        if digits == t.len() && at == 0 { fail Unreadable { why: no_unit(t) } }
+        let end = t.skip_bytes(digits, { b => std.text.is_ascii_alpha(b) })
+        let index: Option<u64> = .None
+        for i in 0..5u64 { if UNITS[i].name == t[digits..end] { index = .Some(i) } }
+        let .Some(unit) = index else { fail Unreadable { why: invalid } }
+        if digits == at { fail Unreadable { why: invalid } }
+        if unit < next_unit {
+            fail Unreadable { why: "invalid duration ${std.text.fmt_quoted(t)}: give each unit at most once, largest first (e.g. 1h30m, 2m30s, 1s500ms)" }
+        }
+        next_unit = unit + 1
+        let n = std.text.parse_i64(t[at..digits]) catch { _ => fail Unreadable { why: "duration ${std.text.fmt_quoted(t)} is too large" } }
+        let part = n.checked_mul(UNITS[unit].ms) ?? fail Unreadable { why: "duration ${std.text.fmt_quoted(t)} is too large" }
+        total = total.checked_add(part) ?? fail Unreadable { why: "duration ${std.text.fmt_quoted(t)} is too large" }
+        at = end
+    }
+    total
+}
+
+/// The error for a number without a unit.
+fn no_unit(t: str) -> str { "${std.text.fmt_quoted(t)} has no unit; write e.g. ${t}s, ${t}ms or ${t}m (units: ms, s, m, h, d)" }
+
+const LOOSE_UNITS: [(str, i64); 11] = [
+    ("ms msec millis millisecond milliseconds", 1),
+    ("s sec secs second seconds", 1000),
+    ("m min mins minute minutes", 60000),
+    ("h hr hrs hour hours", 3600000),
+    ("d day days", 86400000),
+    ("w wk wks week weeks", 604800000),
+    ("M month months", 2630016000),
+    ("y yr yrs year years", 31557600000),
+    ("ns nsec nanos nanosecond nanoseconds", 0),
+    ("us µs usec micros microsecond microseconds", 0),
+    ("", 0),
+]
+
+/// A duration of a server option in milliseconds: numbers with units, such as
+/// `30d`, `1h 30min` or `500ms`; `0` is zero. Units below a millisecond count
+/// as nothing.
+pub fn parse_loose_duration(s: str) -> i64 fails { Unreadable } {
+    let t = s.trim()
+    if t == "0" { return 0 }
+    if t.len() == 0 { fail Unreadable { why: "value was empty" } }
+    let total: i64 = 0
+    let at: u64 = 0
+    while at < t.len() {
+        if t.byte(at) == ' ' {
+            at += 1
+            continue
+        }
+        let digits = t.skip_bytes(at, { b => std.text.is_ascii_digit(b) })
+        if digits == at { fail Unreadable { why: "expected number at $at" } }
+        let from = t.skip_bytes(digits, { b => b == ' ' })
+        let end = t.skip_bytes(from, { b => b != ' ' && !std.text.is_ascii_digit(b) })
+        let unit = t[from..end].clone()
+        if unit.len() == 0 { fail Unreadable { why: "time unit needed, for example ${t[at..digits]}sec or ${t[at..digits]}ms" } }
+        let ms: Option<i64> = .None
+        for (names, size) in LOOSE_UNITS {
+            for n in names.split(" ") { if n == unit { ms = .Some(size) } }
+        }
+        let .Some(size) = ms else {
+            fail Unreadable { why: "unknown time unit ${std.text.fmt_quoted(unit)}, supported units: ns, us/µs, ms, sec, min, hours, days, weeks, months, years (and few variations)" }
+        }
+        let n = std.text.parse_i64(t[at..digits]) catch { _ => fail Unreadable { why: "number is too large" } }
+        let part = n.checked_mul(size) ?? fail Unreadable { why: "number is too large" }
+        total = total.checked_add(part) ?? fail Unreadable { why: "number is too large" }
+        at = end
+    }
+    total
+}
+
+/// A duration as `parse_duration` reads it: `1h30m`, `45s`, `3500ms`.
+pub fn format_duration(ms: i64) -> str {
+    if ms <= 0 { return "0s" }
+    if ms % 1000 != 0 && ms < 60000 { return "${ms}ms" }
+    let left = ms
+    let out: str = ""
+    for u in UNITS {
+        if left >= u.ms { out.push("${left / u.ms}${u.name}") }
+        left = left % u.ms
+    }
+    out
+}
+
+/// An RFC 3339 time (any offset) as epoch milliseconds.
+pub fn parse_timestamp(s: str) -> i64 fails { Unreadable } {
+    chibitempo.json.parse_time(s.trim()) catch {
+        _ => fail Unreadable { why: "invalid timestamp ${std.text.fmt_quoted(s)}; expected RFC 3339, e.g. 2026-09-25T09:00:00Z" }
+    }
+}
+
+test "durations are read strictly" {
+    for (text, ms) in [("0", 0i64), ("500ms", 500), ("30s", 30000), ("5m", 300000), ("1h30m", 5400000), (" 2d ", 172800000), ("1s500ms", 1500), ("0s", 0)] {
+        assert (parse_duration(text) ?? -1) == ms
+    }
+    for text in ["", "5", "-5s", "5M", "1.5h", "1 hour", "1h1h", "30m1h", "5S", "s", "99999999999d", "h1"] {
+        assert !(try parse_duration(text)).is_ok()
+    }
+    for ms in [1i64, 500, 1000, 3500, 60000, 90500, 5400000, 172800000] {
+        assert (parse_duration(format_duration(ms)) ?? -1) == ms
+    }
+    assert format_duration(90500) == "1m30s500ms"
+    assert (parse_loose_duration("1h 30min") ?? -1) == 5400000
+    assert (parse_loose_duration("30d") ?? -1) == 2592000000
+    assert !(try parse_loose_duration("3 parsecs")).is_ok()
+}
+
+priv fn json_refusal(text: str) -> str {
+    match try checked_json("--input", "the argument", text) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "JSON arguments keep their text and must be readable" {
+    assert checked_json("--input", "the argument", " {\"b\": 1.10, \"a\":12345678901234567890}\n")? == "{\"b\": 1.10, \"a\":12345678901234567890}"
+    assert json_refusal("hello") == "--input: invalid JSON in the argument: expected value at line 1 column 1; a JSON string needs double quotes, e.g. --input '\"hello\"'"
+    assert json_refusal(" ").contains("is empty")
+    assert json_refusal("[1e999]").contains("number out of range")
+    assert json_refusal("[\"1e999\", -1e308, 5e-999]") == "ok"
+    assert json_refusal("${"[".repeat(121)}${"]".repeat(121)}").contains("nested 121 levels")
+    assert json_refusal("${"[".repeat(120)}${"]".repeat(120)}") == "ok"
+}

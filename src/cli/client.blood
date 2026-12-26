@@ -1,0 +1,2 @@
+namespace chibitempo.cli
+pub const MAX_RESPONSE_BYTES: u64 = 67108864

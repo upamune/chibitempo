@@ -1,0 +1,216 @@
+/// JSON answers, kept as the text the server sent: members are found by
+/// scanning, so numbers and strings come out exactly as they went in.
+namespace chibitempo.cli
+
+/// Valid JSON text of one value.
+@derive(Eq)
+pub struct Doc { pub raw: str }
+
+pub fn Doc.null() -> Doc { Doc { raw: "null" } }
+
+pub fn Doc.text(s: str) -> Doc { Doc { raw: quote(s) } }
+
+/// `s` as a JSON string.
+pub fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut out, s)
+    out.into_str_lossy()
+}
+
+/// Reads one JSON document; an empty one is `null`.
+pub fn Doc.parse(body: [u8]) -> Doc fails { chibitempo.json.Fault } {
+    let at: u64 = 0
+    chibitempo.json.skip_space(body, mut at)
+    if at == body.len() { return Doc.null() }
+    let from = at
+    chibitempo.json.skip_value(body, mut at)?
+    chibitempo.json.finish(body, at)?
+    let raw = std.bytes.to_str(body[from..at]) catch { _ => fail chibitempo.json.Fault { data: false, path: "", message: "invalid unicode code point", at: from } }
+    Doc { raw }
+}
+
+pub fn Doc.is_null(d: Doc) -> bool { d.raw.byte(0) == 'n' }
+pub fn Doc.is_true(d: Doc) -> bool { d.raw.byte(0) == 't' }
+pub fn Doc.is_text(d: Doc) -> bool { d.raw.byte(0) == '"' }
+pub fn Doc.is_object(d: Doc) -> bool { d.raw.byte(0) == '{' }
+
+/// The offsets of the values in an object or a list, with their ends, and in
+/// an object their keys.
+struct Part { key: str, from: u64, to: u64 }
+
+fn Doc.parts(d: Doc, only: Option<str>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let open = d.raw.byte(0)
+    if open != '{' && open != '[' { return out }
+    let src = std.bytes.of_str(d.raw)
+    let at: u64 = 1
+    loop {
+        chibitempo.json.skip_space(src, mut at)
+        let c = src[at]
+        if c == '}' || c == ']' { return out }
+        if c == ',' {
+            at += 1
+            continue
+        }
+        let key: str = ""
+        if open == '{' {
+            key = chibitempo.json.read_string(src, mut at) ?? ""
+            chibitempo.json.skip_space(src, mut at)
+            at += 1
+            chibitempo.json.skip_space(src, mut at)
+        }
+        let from = at
+        chibitempo.json.skip_value(src, mut at) ?? ()
+        let wanted = match only { .Some(k) => k == key, .None => true }
+        if wanted { out.push(Part { key, from, to: at }) }
+    }
+}
+
+/// The member `key`; `null` if there is none.
+pub fn Doc.get(d: Doc, key: str) -> Doc {
+    let found = d.parts(.Some(key.clone()))
+    if found.len() == 0 { return Doc.null() }
+    let last = found[found.len() - 1].clone()
+    Doc { raw: d.raw[last.from..last.to].clone() }
+}
+
+pub fn Doc.has(d: Doc, key: str) -> bool { d.parts(.Some(key.clone())).len() > 0 }
+
+/// The elements of a list; of anything else none.
+pub fn Doc.items(d: Doc) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    if d.raw.byte(0) != '[' { return out }
+    for p in d.parts(.None) { out.push(Doc { raw: d.raw[p.from..p.to].clone() }) }
+    out
+}
+
+pub fn Doc.members(d: Doc) -> Vec<(str, Doc)> {
+    let out: Vec<(str, Doc)> = []
+    if d.raw.byte(0) != '{' { return out }
+    for p in d.parts(.None) { out.push((p.key.clone(), Doc { raw: d.raw[p.from..p.to].clone() })) }
+    out
+}
+
+pub fn Doc.as_text(d: Doc) -> Option<str> {
+    if !d.is_text() { return .None }
+    let at: u64 = 0
+    (try chibitempo.json.read_string(d.raw, mut at)).ok()
+}
+
+pub fn Doc.as_whole(d: Doc) -> Option<i64> {
+    let v: Option<i64> = try std.text.parse_i64(d.raw)
+    v
+}
+
+/// The string member `key`, empty if it is not there.
+pub fn Doc.word(d: Doc, key: str) -> str { d.get(key).as_text() ?? "" }
+
+/// A time field as epoch milliseconds.
+pub fn Doc.as_time(d: Doc) -> Option<i64> {
+    match d.as_text() {
+        .Some(s) => (try chibitempo.json.parse_time(s)).ok()
+        .None => .None
+    }
+}
+
+pub fn Doc.compact(d: Doc) -> str { reindent(d.raw, false) }
+pub fn Doc.pretty(d: Doc) -> str { reindent(d.raw, true) }
+
+/// Whether two documents say the same: the order of members, white space and
+/// the spelling of strings do not count.
+pub fn Doc.same(a: Doc, b: Doc) -> bool {
+    if a.is_text() && b.is_text() { return (a.as_text() ?? "") == (b.as_text() ?? "") }
+    let c = a.raw.byte(0)
+    if c != b.raw.byte(0) { return false }
+    if c == '{' {
+        let left = a.members()
+        if left.len() != b.members().len() { return false }
+        for (k, v) in left { if !b.has(k) || !v.same(b.get(k)) { return false } }
+        return true
+    }
+    if c == '[' {
+        let left = a.items()
+        let right = b.items()
+        if left.len() != right.len() { return false }
+        for i in 0..left.len() { if !left[i].same(right[i]) { return false } }
+        return true
+    }
+    a.raw == b.raw
+}
+
+/// The list of `items`.
+pub fn list_of(items: Vec<Doc>) -> Doc {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(items[i].raw)
+    }
+    out.push_byte(']')
+    Doc { raw: out.into_str_lossy() }
+}
+
+/// Re-indents valid JSON without touching its values: `pretty` with two
+/// spaces, else without any white space.
+pub fn reindent(raw: str, pretty: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 4)
+    let depth: u64 = 0
+    let src = std.bytes.of_str(raw)
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src[i]
+        i += 1
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' { continue }
+        if c == '"' {
+            let from = i - 1
+            while src[i] != '"' { i += if src[i] == '\\' { 2 } else { 1 } }
+            i += 1
+            out.push_bytes(src[from..i])
+            continue
+        }
+        if c == '{' || c == '[' {
+            chibitempo.json.skip_space(src, mut i)
+            out.push_byte(c)
+            if src[i] == '}' || src[i] == ']' {
+                out.push_byte(src[i])
+                i += 1
+            } else {
+                depth += 1
+                push_line_start(mut out, depth, pretty)
+            }
+            continue
+        }
+        if c == '}' || c == ']' {
+            depth -= 1
+            push_line_start(mut out, depth, pretty)
+        }
+        out.push_byte(c)
+        if c == ',' { push_line_start(mut out, depth, pretty) }
+        if c == ':' && pretty { out.push_byte(' ') }
+    }
+    out.into_str_lossy()
+}
+
+fn push_line_start(mut out: std.bytes.Bytes, depth: u64, pretty: bool) {
+    if !pretty { return }
+    out.push_byte('\n')
+    for _i in 0..depth { out.push_str("  ") }
+}
+
+test "documents are read without being changed" {
+    let d = Doc.parse(" {\"a\" : [1.10, {\"b\":null}], \"s\":\"x\\u00e9\\\"\", \"n\":12345678901234567890, \"e\":{}, \"a\":2}")?
+    assert d.get("a").raw == "2"
+    assert d.word("s") == "xé\""
+    assert d.get("n").raw == "12345678901234567890"
+    assert d.get("n").as_whole() is .None
+    assert d.get("zz").is_null() && !d.has("zz")
+    assert d.members().len() == 5
+    let l = Doc.parse("[1.10, {\"b\":null} ,[ ]]")?
+    assert l.items().len() == 3
+    assert l.compact() == "[1.10,{\"b\":null},[]]"
+    assert l.pretty() == "[\n  1.10,\n  {\n    \"b\": null\n  },\n  []\n]"
+    assert Doc.parse("")?.is_null()
+    assert !(try Doc.parse("{")).is_ok()
+    assert Doc.parse("{\"a\":1,\"b\":[\"\\u0041\"]}")?.same(Doc.parse("{ \"b\":[\"A\"], \"a\":1}")?)
+    assert !Doc.parse("{\"a\":1}")?.same(Doc.parse("{\"a\":2}")?)
+}

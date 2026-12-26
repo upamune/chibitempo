@@ -1,0 +1,353 @@
+/// Output of the command line client.
+///
+/// `json` is the API's JSON (or a documented wrapper), `jsonl` one compact
+/// value per line, `text` tables and cards for people, `none` nothing.
+/// Errors always go to standard error: `{"error": {...}}` in the JSON formats,
+/// one line of text otherwise.
+///
+/// Strings from the server have their control characters escaped before text
+/// output: an escape sequence could otherwise rewrite the terminal.
+namespace chibitempo.cli
+
+/// What the commands use of the machine, besides the network.
+pub bundle Shell = { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+
+@derive(Copy, Eq)
+pub enum Format { Text, Json, Jsonl, None }
+
+/// Where and how a command prints.
+pub struct Out {
+    pub format: Format
+    /// `relative`, `iso` or `raw`.
+    pub times: str
+    pub color: bool
+    pub err_color: bool
+    /// Standard output is a terminal (for live redraws).
+    pub tty: bool
+    pub now: i64
+}
+
+/// The time as epoch milliseconds.
+pub fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+/// `auto` is text on a terminal and JSON otherwise.
+fn format_of(name: str, tty: bool) -> Format {
+    match name {
+        "text" => .Text
+        "json" => .Json
+        "jsonl" => .Jsonl
+        "none" => .None
+        _ => if tty { .Text } else { .Json }
+    }
+}
+
+/// `--color` for a stream (<https://no-color.org>).
+pub fn colored(choice: str, tty: bool) -> bool needs { std.sys.Env } {
+    if choice == "always" { return true }
+    choice != "never" && tty && std.sys.Env.var_non_empty("NO_COLOR") is .None
+}
+
+pub fn Out.new(p: Parsed) -> Out needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let tty = std.sys.Stdio.is_tty(1)
+    let color = p.text("color") ?? "never"
+    let times = p.text("time_format") ?? "raw"
+    Out {
+        format: format_of(p.text("output") ?? "text", tty)
+        color: colored(color, tty)
+        err_color: colored(color, std.sys.Stdio.is_tty(2))
+        tty
+        now: wall_ms()
+        times
+    }
+}
+
+pub fn Out.is_text(o: Out) -> bool { o.format == .Text }
+pub fn Out.is_json(o: Out) -> bool { o.format == .Json || o.format == .Jsonl }
+
+/// Writes to standard output. A reader that went away (`| head -1`) ends the
+/// program quietly with exit 0, another failure (a full disk) with exit 6.
+pub fn write_stdout(s: str, json_errors: bool) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.write_out_no_sigpipe(s) catch { e => {
+        if e.kind is .BrokenPipe { std.sys.Process.exit(0) }
+        let error = CliError.transport("io", "writing to standard output: ${io_why(e.kind)}")
+        std.sys.Stdio.eprintln(if json_errors { error.to_json() } else { "error: ${error.to_text()}" })
+        std.sys.Process.exit(Exit.Server.code())
+    } }
+}
+
+/// Writes `s` as it is, whatever the format.
+pub fn Out.print(o: Out, s: str) needs { std.sys.Stdio, std.sys.Process } { write_stdout(s, o.is_json()) }
+
+pub fn Out.println(o: Out, s: str) needs { std.sys.Stdio, std.sys.Process } { write_stdout("$s\n", o.is_json()) }
+
+/// Prints a JSON document (json: indented, jsonl: one line).
+pub fn Out.doc(o: Out, d: Doc) needs { std.sys.Stdio, std.sys.Process } {
+    match o.format {
+        .Json => o.println(d.pretty())
+        .Jsonl => o.println(d.compact())
+        _ => ()
+    }
+}
+
+/// Prints a list: jsonl one item per line, json the whole `d`.
+pub fn Out.list(o: Out, d: Doc, items: Vec<Doc>) needs { std.sys.Stdio, std.sys.Process } {
+    if o.format == .Jsonl {
+        for i in items { o.doc(i) }
+    } else {
+        o.doc(d)
+    }
+}
+
+/// Prints a line of text output.
+pub fn Out.line(o: Out, s: str) needs { std.sys.Stdio, std.sys.Process } { if o.is_text() { o.println(s) } }
+
+/// A remark on standard error (not in `none` mode).
+pub fn Out.note(o: Out, s: str) needs { std.sys.Stdio } {
+    if o.format == .None { return }
+    let text = sanitize(s, true)
+    std.sys.Stdio.eprintln(if o.err_color { "\x1b[2m$text\x1b[0m" } else { text })
+}
+
+/// A value for a machine on standard error, such as `{"next_cursor": ...}`
+/// after a `jsonl` list.
+pub fn Out.note_json(o: Out, d: Doc) needs { std.sys.Stdio } { if o.format != .None { std.sys.Stdio.eprintln(d.compact()) } }
+
+/// Prints an error; as text its `hint`, if any, on a second line.
+pub fn Out.error(o: Out, e: CliError) needs { std.sys.Stdio } {
+    if o.is_json() {
+        std.sys.Stdio.eprintln(e.to_json())
+        return
+    }
+    let label = if o.err_color { "\x1b[1;31merror:\x1b[0m" } else { "error:" }
+    std.sys.Stdio.eprintln("$label ${sanitize(e.to_text(), true)}")
+    if e.detail("hint") is .Some(h) { std.sys.Stdio.eprintln("hint: ${sanitize(Doc { raw: h }.as_text() ?? "", true)}") }
+}
+
+fn Out.paint(o: Out, code: str, s: str) -> str { if o.color && s.len() > 0 { "\x1b[${code}m$s\x1b[0m" } else { s.clone() } }
+
+pub fn Out.bold(o: Out, s: str) -> str { o.paint("1", s) }
+pub fn Out.dim(o: Out, s: str) -> str { o.paint("2", s) }
+pub fn Out.red(o: Out, s: str) -> str { o.paint("31", s) }
+pub fn Out.green(o: Out, s: str) -> str { o.paint("32", s) }
+pub fn Out.yellow(o: Out, s: str) -> str { o.paint("33", s) }
+
+/// The status of a run, a step or a schedule, colored by meaning.
+pub fn Out.status(o: Out, s: str) -> str {
+    match s {
+        "completed" | "ok" | "active" => o.paint("32", s)
+        "failed" | "timed_out" | "error" => o.paint("31", s)
+        "cancelled" | "retrying" | "paused" => o.paint("33", s)
+        "running" => o.paint("36", s)
+        "suspended" | "waiting" => o.paint("35", s)
+        "pending" => o.paint("34", s)
+        _ => s.clone()
+    }
+}
+
+/// A time field (`null`: `-`) as `--time-format` asks.
+pub fn Out.time(o: Out, d: Doc) -> str needs { std.sys.Clock } {
+    let .Some(s) = d.as_text() else { return "-" }
+    let .Some(at) = d.as_time() else { return sanitize(s, false) }
+    match o.times {
+        "iso" => local_time(at)
+        "relative" => relative(at, o.now)
+        _ => sanitize(s, false)
+    }
+}
+
+/// `2026-01-02T12:04:05.678+09:00`
+fn local_time(ms: i64) -> str needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1000000 }) ?? 0
+    let there = chibitempo.json.format_time(ms + offset * 1000)
+    let minutes = (if offset < 0 { 0 - offset } else { offset }) / 60
+    let suffix = "${if offset < 0 { "-" } else { "+" }}${two(minutes / 60)}:${two(minutes % 60)}"
+    "${there[0..there.len() - 1]}$suffix"
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A time in a history: relative mode shows the time since `origin`.
+pub fn Out.event_time(o: Out, d: Doc, origin: Option<i64>) -> str needs { std.sys.Clock } {
+    if o.times == "relative" && origin is .Some(from) && d.as_time() is .Some(at) {
+        let ms = std.num.max(at - from, 0)
+        let rest = "${ms % 1000}"
+        return "+${ms / 1000}.${"0".repeat(3 - rest.len())}${rest}s"
+    }
+    o.time(d)
+}
+
+/// Prints rows as an aligned table under `headers`.
+pub fn Out.table(o: Out, headers: [str], rows: Vec<Vec<str>>) needs { std.sys.Stdio, std.sys.Process } {
+    if !o.is_text() { return }
+    let widths: Vec<u64> = []
+    let title: Vec<str> = []
+    for h in headers {
+        widths.push(h.len())
+        title.push(o.bold(h))
+    }
+    for r in rows { for i in 0..r.len() { widths[i] = std.num.max(widths[i], visible_len(r[i])) } }
+    let text = table_row(title, widths)
+    for r in rows { text.push(table_row(r, widths)) }
+    o.print(text)
+}
+
+fn table_row(cells: Vec<str>, widths: Vec<u64>) -> str {
+    let line: str = ""
+    for i in 0..cells.len() {
+        line.push(cells[i])
+        if i + 1 < cells.len() { line.push(" ".repeat(widths[i] - visible_len(cells[i]) + 2)) }
+    }
+    "${line.trim_end()}\n"
+}
+
+/// Prints `label  value` lines with aligned values.
+pub fn Out.card(o: Out, rows: Vec<(str, str)>) needs { std.sys.Stdio, std.sys.Process } {
+    if !o.is_text() { return }
+    let width: u64 = 0
+    for (label, _) in rows { width = std.num.max(width, label.len()) }
+    let text: str = ""
+    for (label, value) in rows {
+        let lines = value.split("\n")
+        text.push("${o.bold(label)}${" ".repeat(width - label.len() + 2)}${lines[0]}\n")
+        for i in 1..lines.len() { text.push("${" ".repeat(width + 2)}${lines[i]}\n") }
+    }
+    o.print(text)
+}
+
+fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c <= 0x9F) }
+
+/// Escapes control characters (C0, DEL, C1) as `\u{1b}`; with `multiline`,
+/// line feeds and tabs stay.
+pub fn sanitize(s: str, multiline: bool) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let n: u32 = c
+        if is_control(n) && !(multiline && (n == 10 || n == 9)) {
+            out.push("\\u{${std.text.fmt_hex_u64(n.to_u64(), 1)}}")
+        } else {
+            out.push_scalar(n)
+        }
+    }
+    out
+}
+
+/// JSON with DEL and C1 characters escaped too; it means the same.
+pub fn json_text(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let n: u32 = c
+        if n >= 0x7F && n <= 0x9F { out.push("\\u00${std.text.fmt_hex_u64(n.to_u64(), 2)}") } else { out.push_scalar(n) }
+    }
+    out
+}
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.is_char_boundary(i) { n += 1 } }
+    n
+}
+
+/// Characters of a string without its color codes.
+pub fn visible_len(s: str) -> u64 {
+    let n: u64 = 0
+    let escape = false
+    for c in s.chars() {
+        let v: u32 = c
+        if escape { if v == 0x6D { escape = false } } else if v == 0x1B { escape = true } else { n += 1 }
+    }
+    n
+}
+
+/// `just now`, `42s ago`, `5m ago`, `in 2h`, `3d ago`.
+pub fn relative(at: i64, now: i64) -> str {
+    let secs = (now - at) / 1000
+    let n = if secs < 0 { 0 - secs } else { secs }
+    if n < 2 { return "just now" }
+    let amount = if n < 60 { "${n}s" } else if n < 3600 { "${n / 60}m" } else if n < 172800 { "${n / 3600}h" } else { "${n / 86400}d" }
+    if secs < 0 { "in $amount" } else { "$amount ago" }
+}
+
+/// `850ms`, `12.3s`, `4m 5s`, `3h 2m`, `2d 4h`.
+pub fn human_duration(of: i64) -> str {
+    let ms = std.num.max(of, 0)
+    let s = ms / 1000
+    if ms < 1000 { return "${ms}ms" }
+    if s < 60 { return "${std.text.fmt_f64_fixed(ms.to_f64() / 1000.0, 1)}s" }
+    if s < 3600 { return "${s / 60}m ${s % 60}s" }
+    if s < 86400 { return "${s / 3600}h ${s % 3600 / 60}m" }
+    "${s / 86400}d ${s % 86400 / 3600}h"
+}
+
+/// Milliseconds between two time fields, if both are set.
+pub fn span_ms(from: Doc, to: Doc) -> Option<i64> {
+    let .Some(a) = from.as_time() else { return .None }
+    let .Some(b) = to.as_time() else { return .None }
+    .Some(b - a)
+}
+
+/// A JSON value on one line, cut to `max` characters.
+pub fn compact(d: Doc, max: u64) -> str { truncate(json_text(d.compact()), max) }
+
+/// A JSON value for a card: on one line when short.
+pub fn payload(d: Doc) -> str {
+    let line = json_text(d.compact())
+    if char_count(line) <= 100 { line } else { json_text(d.pretty()) }
+}
+
+/// `name: message` of an error on one line, or `-`.
+pub fn error_text(d: Doc) -> str {
+    let name = d.get("name").as_text()
+    let message = d.get("message").as_text()
+    sanitize(match name {
+        .Some(n) => match message { .Some(m) => "$n: $m", .None => n.clone() }
+        .None => message ?? "-"
+    }, false)
+}
+
+/// The string member `key` on one line, or `-`.
+pub fn text(d: Doc, key: str) -> str { sanitize(d.get(key).as_text() ?? "-", false) }
+
+priv fn plain(times: str, now: i64) -> Out {
+    Out { format: .Text, times: times.clone(), color: false, err_color: false, tty: false, now }
+}
+
+priv layer TokyoClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 32400 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "times and durations for people" {
+    let at = Doc.text("2026-01-02T03:04:05.678Z")
+    let ms = at.as_time() ?? 0
+    provide { TokyoClock } {
+        assert plain("iso", 0).time(at) == "2026-01-02T12:04:05.678+09:00"
+        assert plain("raw", 0).time(at) == "2026-01-02T03:04:05.678Z"
+        assert plain("relative", ms + 42500).time(at) == "42s ago"
+        assert plain("relative", ms - 7200000).time(at) == "in 2h"
+        assert plain("relative", ms).time(Doc.null()) == "-"
+        assert plain("relative", 0).event_time(at, .Some(ms - 1005)) == "+1.005s"
+    }
+    assert relative(0, 1999) == "just now" && relative(0, 172800000) == "2d ago" && relative(0, 172799000) == "47h ago"
+    for (n, shown) in [(850i64, "850ms"), (12345, "12.3s"), (245000, "4m 5s"), (10920000, "3h 2m"), (187200000, "2d 4h"), (-5, "0ms")] {
+        assert human_duration(n) == shown
+    }
+}
+
+test "control characters cannot reach the terminal" {
+    assert sanitize("a\x1b[2Jb\n\u{85}é", false) == "a\\u{1b}[2Jb\\u{a}\\u{85}é"
+    assert sanitize("a\nb\tc", true) == "a\nb\tc"
+    assert json_text("\"\u{7f}é\"") == "\"\\u007fé\""
+    assert visible_len("\x1b[31mréd\x1b[0m") == 3
+}
+
+test "tables align what is visible" {
+    provide { std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let o = plain("raw", 0)
+        o.color = true
+        o.table(["A", "LONG"], [[o.red("x"), "1"], ["yyy", "2"]])
+        o.card([("Run", "1"), ("Status", "a\nb")])
+        assert std.sys.Stdio.Capture.stdout_text()? == "\x1b[1mA\x1b[0m    \x1b[1mLONG\x1b[0m\n\x1b[31mx\x1b[0m    1\nyyy  2\n\x1b[1mRun\x1b[0m     1\n\x1b[1mStatus\x1b[0m  a\n        b\n"
+    }
+}

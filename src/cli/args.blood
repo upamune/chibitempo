@@ -1,0 +1,783 @@
+/// Command lines: what a command accepts, reading it, and its `--help`.
+namespace chibitempo.cli
+
+/// What the text of a value must be.
+pub enum Check {
+    Text
+    Whole { min: i64, max: i64 }
+    /// `1h30m`, as `parse_duration` reads it.
+    Duration
+    /// `1 hour 30min`, as `parse_loose_duration` reads it.
+    LooseDuration
+    Timestamp
+    Size
+    Ip
+    Address
+}
+
+/// One of the fixed values of an option.
+pub struct Choice {
+    pub name: str
+    pub help: str = ""
+}
+
+/// An option, a flag or a positional argument.
+pub struct Arg {
+    /// Its name in the code; the long option is spelled with dashes.
+    pub id: str
+    pub help: str
+    /// What `--help` calls its value; empty for a flag.
+    pub value: str = ""
+    pub short: str = ""
+    pub alias: str = ""
+    pub positional: bool = false
+    pub needed: bool = false
+    pub many: bool = false
+    /// One occurrence may hold several values, separated by commas.
+    pub commas: bool = false
+    /// The variable that sets it when the command line does not.
+    pub env: str = ""
+    /// Do not show the variable's value.
+    pub secret: bool = false
+    pub preset: str = ""
+    pub choices: Vec<Choice> = []
+    pub check: Check = .Text
+    pub heading: str = ""
+    /// The options it cannot be combined with.
+    pub clashes: Vec<str> = []
+    /// Also an option of every subcommand.
+    pub shared: bool = false
+}
+
+pub struct Command {
+    pub name: str
+    pub about: str
+    /// Other names, shown in help.
+    pub aliases: Vec<str> = []
+    /// Other names, not shown.
+    pub hidden: Vec<str> = []
+    pub args: Vec<Arg> = []
+    /// Exactly one of these flags must be given.
+    pub one_of: Vec<str> = []
+    pub subs: Vec<Command> = []
+    pub epilog: str = ""
+}
+
+pub fn Arg.long(a: Arg) -> str { a.id.replace("_", "-") }
+
+/// `--queue <NAME>`, `--all` or `<RUN_ID>`.
+pub fn Arg.shown(a: Arg) -> str {
+    if a.positional { return if a.many { "<${a.value}>..." } else { "<${a.value}>" } }
+    if a.value.len() == 0 { return "--${a.long()}" }
+    "--${a.long()} <${a.value}>"
+}
+
+fn Arg.choice_names(a: Arg) -> str {
+    let names: Vec<str> = []
+    for c in a.choices { names.push(c.name.clone()) }
+    std.text.join(names, ", ")
+}
+
+pub fn Command.goes_by(c: Command, word: str) -> bool {
+    if c.name == word { return true }
+    for a in c.aliases { if a == word { return true } }
+    for a in c.hidden { if a == word { return true } }
+    false
+}
+
+/// The subcommand called `word`.
+pub fn Command.sub(c: Command, word: str) -> Option<u64> {
+    for i in 0..c.subs.len() { if c.subs[i].goes_by(word) { return .Some(i) } }
+    .None
+}
+
+/// The arguments a command accepts: its own and the shared ones above it.
+fn Command.accepted(c: Command, inherited: Vec<Arg>) -> Vec<Arg> {
+    let all = c.args.clone()
+    for a in inherited { all.push(a.clone()) }
+    all
+}
+
+fn Command.passed_down(c: Command, inherited: Vec<Arg>) -> Vec<Arg> {
+    let down = inherited.clone()
+    for a in c.args { if a.shared { down.push(a.clone()) } }
+    down
+}
+
+/// A command and where it is in the program.
+pub struct Place {
+    /// `["run", "start"]`
+    pub path: Vec<str>
+    pub command: Command
+    /// The shared options of the commands above it.
+    pub inherited: Vec<Arg>
+}
+
+pub fn Place.root() -> Place { Place { path: [], command: program(), inherited: [] } }
+
+pub fn Place.name(p: Place) -> str {
+    if p.path.len() == 0 { "chibitempo" } else { "chibitempo ${std.text.join(p.path, " ")}" }
+}
+
+fn Place.enter(mut p: Place, i: u64) {
+    let down = p.command.passed_down(p.inherited)
+    let next = p.command.subs[i].clone()
+    p.path.push(next.name.clone())
+    p.inherited = move down
+    p.command = move next
+}
+
+/// `chibitempo run start [OPTIONS] --workflow <NAME>`
+pub fn Place.usage(p: Place) -> str {
+    let out = p.name()
+    let args = p.command.accepted(p.inherited)
+    let optional = false
+    let needed: str = ""
+    let positional: str = ""
+    for a in args {
+        let grouped = false
+        for id in p.command.one_of { if id == a.id { grouped = true } }
+        if a.positional {
+            positional.push(if a.needed { " ${a.shown()}" } else { " [${a.value}]${if a.many { "..." } else { "" }}" })
+        } else if a.needed {
+            needed.push(" ${a.shown()}")
+        } else if !grouped {
+            optional = true
+        }
+    }
+    if optional { out.push(" [OPTIONS]") }
+    out.push(needed)
+    if p.command.one_of.len() > 0 { out.push(" ${group_shown(p.command.one_of)}") }
+    out.push(positional)
+    if p.command.subs.len() > 0 { out.push(" <COMMAND>") }
+    out
+}
+
+/// `<--pause|--unpause>`
+fn group_shown(ids: Vec<str>) -> str {
+    let flags: Vec<str> = []
+    for id in ids { flags.push("--${id.replace("_", "-")}") }
+    "<${std.text.join(flags, "|")}>"
+}
+
+// ----- help -------------------------------------------------------------------
+
+/// One option with what help says about it.
+struct Entry { spec: str, arg: Arg }
+
+fn entry(a: Arg) -> Entry {
+    let short = if a.short.len() > 0 { "-${a.short}, " } else { "    " }
+    let spec = if a.positional { if a.needed { a.shown() } else { "[${a.value}]${if a.many { "..." } else { "" }}" } } else { "$short${a.shown()}" }
+    Entry { spec, arg: a.clone() }
+}
+
+/// `[env: X=1]`, `[default: 5]`, ...: the brackets after an option's help.
+fn brackets(a: Arg, with_choices: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if a.env.len() > 0 {
+        let set = if a.secret { Option<str>.None } else { std.sys.Env.var(a.env) }
+        out.push(match set {
+            .Some(v) => "[env: ${a.env}=$v]"
+            .None => "[env: ${a.env}]"
+        })
+    }
+    if a.preset.len() > 0 { out.push("[default: ${a.preset}]") }
+    if a.alias.len() > 0 { out.push("[alias: --${a.alias}]") }
+    if with_choices && a.choices.len() > 0 { out.push("[possible values: ${a.choice_names()}]") }
+    out
+}
+
+fn explains_choices(a: Arg) -> bool {
+    for c in a.choices { if c.help.len() > 0 { return true } }
+    false
+}
+
+fn padded(s: str, width: u64) -> str {
+    let out = s.clone()
+    for _i in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out
+}
+
+const INDENT: str = "          "
+
+fn push_section(mut out: str, heading: str, entries: Vec<Entry>, long: bool) needs { std.sys.Env } {
+    if entries.len() == 0 { return }
+    out.push("\n$heading:\n")
+    let widest: u64 = 0
+    for e in entries { widest = std.num.max(widest, e.spec.len()) }
+    // As clap decides it for a terminal of 100 columns: when the options take
+    // over 40 of them and a help text does not fit into the rest, every help
+    // text goes on a line of its own.
+    let below = long
+    let taken = widest + 8
+    for e in entries {
+        let width = e.arg.help.len() + std.text.join(brackets(e.arg, true), " ").len()
+        if taken > 40 && (taken > 100 || width > 100 - taken) { below = true }
+    }
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if long && i > 0 { out.push("\n") }
+        let notes = brackets(e.arg, !(long && explains_choices(e.arg)))
+        if !below {
+            out.push("  ${padded(e.spec, widest)}  ${e.arg.help}")
+            for n in notes { out.push(" $n") }
+            out.push("\n")
+            continue
+        }
+        out.push("  ${e.spec}\n$INDENT${e.arg.help}")
+        if !long {
+            for n in notes { out.push(" $n") }
+            out.push("\n")
+            continue
+        }
+        out.push("\n")
+        if explains_choices(e.arg) {
+            out.push("\n${INDENT}Possible values:\n")
+            let longest: u64 = 0
+            for c in e.arg.choices { longest = std.num.max(longest, c.name.len()) }
+            for c in e.arg.choices {
+                out.push(if c.help.len() > 0 { "$INDENT- ${padded("${c.name}:", longest + 1)} ${c.help}\n" } else { "$INDENT- ${c.name}\n" })
+            }
+        }
+        if notes.len() > 0 {
+            out.push("$INDENT\n")
+            for n in notes { out.push("$INDENT$n\n") }
+        }
+    }
+}
+
+/// What `--help` (`full`) or `-h` prints.
+pub fn Place.help(p: Place, full: bool) -> str needs { std.sys.Env } {
+    let args = p.command.accepted(p.inherited)
+    let has_more = false
+    for a in args { if explains_choices(a) { has_more = true } }
+    let long = full && has_more
+    let out = "${p.command.about}\n\nUsage: ${p.usage()}\n"
+    if p.command.subs.len() > 0 {
+        out.push("\nCommands:\n")
+        let widest: u64 = 4
+        for s in p.command.subs { widest = std.num.max(widest, s.name.len()) }
+        for s in p.command.subs {
+            let also = if s.aliases.len() > 0 { " [alias: ${std.text.join(s.aliases, ", ")}]" } else { "" }
+            out.push("  ${padded(s.name, widest)}  ${s.about}$also\n")
+        }
+        out.push("  ${padded("help", widest)}  Print this message or the help of the given subcommand(s)\n")
+    }
+    let positionals: Vec<Entry> = []
+    let options: Vec<Entry> = []
+    let headings: Vec<str> = []
+    for a in args {
+        if a.positional {
+            positionals.push(entry(a))
+        } else if a.heading.len() == 0 {
+            options.push(entry(a))
+        } else {
+            let seen = false
+            for h in headings { if h == a.heading { seen = true } }
+            if !seen { headings.push(a.heading.clone()) }
+        }
+    }
+    let about_help = if !has_more { "Print help" } else if long { "Print help (see a summary with '-h')" } else { "Print help (see more with '--help')" }
+    options.push(entry(Arg { id: "help", short: "h", help: about_help }))
+    options.push(entry(Arg { id: "version", short: "V", help: "Print version" }))
+    push_section(mut out, "Arguments", positionals, long)
+    push_section(mut out, "Options", options, long)
+    for h in headings {
+        let under: Vec<Entry> = []
+        for a in args { if a.heading == h { under.push(entry(a)) } }
+        push_section(mut out, h, under, long)
+    }
+    if p.command.epilog.len() > 0 { out.push("\n${p.command.epilog}\n") }
+    out
+}
+
+// ----- parsing ----------------------------------------------------------------
+
+/// A command line as given, with variables and defaults filled in.
+pub struct Parsed {
+    pub path: Vec<str>
+    priv values: Vec<Given>
+}
+
+struct Given {
+    id: str
+    texts: Vec<str>
+    /// It is on the command line, not from a variable or a default.
+    typed: bool
+}
+
+/// Why a command line does not lead to a command.
+pub enum Stop {
+    /// Print this and succeed.
+    Show { text: str }
+    Bad { problem: Mistake }
+}
+
+pub struct Mistake {
+    pub message: str
+    /// Advice, one line each.
+    pub tips: Vec<str>
+    /// The usage line.
+    pub usage: str
+    /// `chibitempo run start`
+    pub name: str
+    pub path: Vec<str>
+    /// The unknown subcommand, if that is the mistake.
+    pub unknown: str = ""
+    /// The help of a command given without its subcommand.
+    pub help: str = ""
+    /// The positional arguments given before a required one was missing.
+    pub words: Vec<str> = []
+}
+
+fn bad(p: Place, message: str, tips: [str]) -> Stop {
+    let advice: Vec<str> = []
+    for t in tips { advice.push(t.clone()) }
+    .Bad { problem: Mistake { message: message.clone(), tips: advice, usage: p.usage(), name: p.name(), path: p.path.clone() } }
+}
+
+fn index_of(values: Vec<Given>, id: str) -> Option<u64> {
+    for i in 0..values.len() { if values[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Parsed.text(p: Parsed, id: str) -> Option<str> {
+    if index_of(p.values, id) is .Some(i) {
+        if p.values[i].texts.len() > 0 { return .Some(p.values[i].texts[0].clone()) }
+    }
+    .None
+}
+
+/// A value that is always there: required, or with a default.
+pub fn Parsed.word(p: Parsed, id: str) -> str { p.text(id) ?? "" }
+
+pub fn Parsed.all(p: Parsed, id: str) -> Vec<str> {
+    match index_of(p.values, id) {
+        .Some(i) => p.values[i].texts.clone()
+        .None => []
+    }
+}
+
+pub fn Parsed.flag(p: Parsed, id: str) -> bool { p.word(id) == "true" }
+
+/// Whether it was given on the command line.
+pub fn Parsed.typed(p: Parsed, id: str) -> bool {
+    match index_of(p.values, id) {
+        .Some(i) => p.values[i].typed
+        .None => false
+    }
+}
+
+pub fn Parsed.whole(p: Parsed, id: str) -> Option<i64> {
+    match p.text(id) {
+        .Some(t) => read_whole(t)
+        .None => .None
+    }
+}
+
+/// A duration in milliseconds.
+pub fn Parsed.millis(p: Parsed, id: str) -> Option<i64> {
+    match p.text(id) {
+        .Some(t) => .Some(parse_duration(t) ?? parse_loose_duration(t) ?? 0)
+        .None => .None
+    }
+}
+
+/// Words that look alike, best last (the order clap lists them in).
+fn similar(word: str, known: Vec<str>) -> Vec<str> {
+    let found: Vec<(f64, str)> = []
+    for k in known {
+        let score = jaro(word, k)
+        if score > 0.7 {
+            let at = found.len()
+            while at > 0 && found[at - 1].0 > score { at -= 1 }
+            found.insert(at, (score, k.clone())) ?? ()
+        }
+    }
+    let out: Vec<str> = []
+    for f in found { out.push(f.1.clone()) }
+    out
+}
+
+/// The Jaro similarity of two words, from 0 to 1.
+fn jaro(a: str, b: str) -> f64 {
+    if a.len() == 0 || b.len() == 0 { return if a.len() == b.len() { 1.0 } else { 0.0 } }
+    let half = std.num.max(a.len(), b.len()) / 2
+    let range = if half > 0 { half - 1 } else { 0 }
+    let taken: Vec<bool> = []
+    for _i in 0..b.len() { taken.push(false) }
+    let matched: Vec<u8> = []
+    for i in 0..a.len() {
+        let from = if i > range { i - range } else { 0 }
+        for j in from..std.num.min(b.len(), i + range + 1) {
+            if !taken[j] && a.byte(i) == b.byte(j) {
+                taken[j] = true
+                matched.push(a.byte(i))
+                break
+            }
+        }
+    }
+    if matched.len() == 0 { return 0.0 }
+    let swapped: u64 = 0
+    let at: u64 = 0
+    for j in 0..b.len() {
+        if taken[j] {
+            if matched[at] != b.byte(j) { swapped += 1 }
+            at += 1
+        }
+    }
+    let m = matched.len().to_f64()
+    (m / a.len().to_f64() + m / b.len().to_f64() + (m - (swapped / 2).to_f64()) / m) / 3.0
+}
+
+fn similar_tip(kind: str, words: Vec<str>) -> Vec<str> {
+    let quoted: Vec<str> = []
+    for w in words { quoted.push("'$w'") }
+    if words.len() == 0 { return [] }
+    if words.len() == 1 { return ["a similar $kind exists: ${quoted[0]}"] }
+    ["some similar ${kind}s exist: ${std.text.join(quoted, ", ")}"]
+}
+
+fn find_long(args: Vec<Arg>, name: str) -> Option<u64> {
+    for i in 0..args.len() {
+        if !args[i].positional && (args[i].long() == name || (args[i].alias.len() > 0 && args[i].alias == name)) { return .Some(i) }
+    }
+    .None
+}
+
+fn find_short(args: Vec<Arg>, letter: str) -> Option<u64> {
+    for i in 0..args.len() { if args[i].short.len() > 0 && args[i].short == letter { return .Some(i) } }
+    .None
+}
+
+/// An option nobody knows, with a tip.
+fn unexpected(p: Place, args: Vec<Arg>, word: str) -> Stop {
+    let tips: Vec<str> = []
+    if word.starts_with("--") {
+        let known: Vec<str> = []
+        for a in args { if !a.positional { known.push(a.long()) } }
+        known.push("help")
+        known.push("version")
+        let close = similar(word[2..word.len()], known)
+        if close.len() > 0 { tips.push("a similar argument exists: '--${close[close.len() - 1]}'") }
+    }
+    let positional = false
+    for a in args { if a.positional { positional = true } }
+    if tips.len() == 0 && positional { tips.push("to pass '$word' as a value, use '-- $word'") }
+    bad(p, "unexpected argument '$word' found", tips)
+}
+
+fn check_value(p: Place, a: Arg, text: str) fails { Stop } {
+    let what = "invalid value '$text' for '${a.shown()}'"
+    if a.choices.len() > 0 {
+        let names: Vec<str> = []
+        for c in a.choices {
+            if c.name == text { return }
+            names.push(c.name.clone())
+        }
+        let close = similar(text, names)
+        let tips = if close.len() > 0 { similar_tip("value", [close[close.len() - 1].clone()]) } else { [] }
+        fail bad(p, "$what [possible values: ${a.choice_names()}]", tips)
+    }
+    let why = match a.check {
+        .Text => ""
+        .Whole { min, max } => whole_problem(text, min, max)
+        .Duration => refusal(try parse_duration(text))
+        .LooseDuration => refusal(try parse_loose_duration(text))
+        .Timestamp => refusal(try parse_timestamp(text))
+        .Size => match try chibitempo.disk.parse_size(text) {
+            .Ok(_) => ""
+            .Err(e) => e.message()
+        }
+        .Ip => if (try std.sys.IpAddr.parse(text)).is_ok() { "" } else { "invalid IP address syntax" }
+        .Address => if (try std.sys.SocketAddr.parse(text)).is_ok() { "" } else { "invalid socket address syntax" }
+    }
+    if why.len() > 0 { fail bad(p, "$what: $why", []) }
+}
+
+fn refusal(r: Result<i64, Unreadable>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.why.clone()
+    }
+}
+
+fn read_whole(text: str) -> Option<i64> {
+    let v: Option<i64> = try std.text.parse_i64(text)
+    v
+}
+
+fn whole_problem(text: str, min: i64, max: i64) -> str {
+    if text.len() == 0 { return "cannot parse integer from empty string" }
+    let from: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    let digits = text.len() > from
+    for i in from..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { digits = false } }
+    if !digits { return "invalid digit found in string" }
+    match read_whole(text) {
+        .Some(v) => if v < min || v > max { "$text is not in $min..=$max" } else { "" }
+        .None => "number too ${if from == 1 { "small" } else { "large" }} to fit in target type"
+    }
+}
+
+/// Stores an occurrence of `a` on the command line.
+fn put(mut values: Vec<Given>, level: u64, p: Place, a: Arg, text: str) fails { Stop } {
+    let texts: Vec<str> = if a.commas { text.split(",") } else { [text.clone()] }
+    for t in texts {
+        if a.value.len() > 0 { check_value(p, a, t)? }
+    }
+    if index_of(values, a.id) is .Some(i) {
+        // Given again: another value, or an option of an outer command
+        // repeated on the inner one.
+        if a.many {
+            for t in texts { values[i].texts.push(t.clone()) }
+            return
+        }
+        if i >= level { fail bad(p, "the argument '${a.shown()}' cannot be used multiple times", []) }
+        values[i].texts = move texts
+        return
+    }
+    values.push(Given { id: a.id.clone(), texts, typed: true })
+}
+
+/// Whether `word` can be the value of an option before it.
+fn is_value(word: str) -> bool { word == "-" || !word.starts_with("-") }
+
+/// Reads the words after the program's name.
+pub fn parse(words: Vec<str>) -> Parsed needs { std.sys.Env } fails { Stop } {
+    let p = Place.root()
+    let args = p.command.accepted(p.inherited)
+    let values: Vec<Given> = []
+    // Options from here on belong to the current command.
+    let level: u64 = 0
+    let plain: Vec<str> = []
+    let i: u64 = 0
+    let only_plain = false
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if !only_plain && word == "--" {
+            only_plain = true
+            continue
+        }
+        if only_plain || is_value(word) {
+            if p.command.subs.len() == 0 {
+                take_positional(mut values, level, p, args, word, plain.len())?
+                plain.push(word)
+                continue
+            }
+            if only_plain {
+                let tips: Vec<str> = if p.command.sub(word) is .Some(_) { ["subcommand '$word' exists; to use it, remove the '--' before it"] } else { [] }
+                fail bad(p, "unexpected argument '$word' found", tips)
+            }
+            if word == "help" { fail help_for(p, words, i) }
+            let .Some(s) = p.command.sub(word) else { fail unknown_command(p, word) }
+            p.enter(s)
+            args = p.command.accepted(p.inherited)
+            level = values.len()
+            continue
+        }
+        if word.starts_with("--") {
+            let (name, attached) = split_option(word)
+            if name == "--help" { fail .Show { text: p.help(true) } }
+            if name == "--version" { fail .Show { text: version_line(p) } }
+            let .Some(k) = find_long(args, name[2..name.len()]) else { fail unexpected(p, args, name) }
+            take_option(mut values, level, p, args[k], attached, words, mut i)?
+            continue
+        }
+        // A cluster of short options: -fs failed, -ojson.
+        let at: u64 = 1
+        while at < word.len() {
+            let end = at + 1
+            while end < word.len() && !word.is_char_boundary(end) { end += 1 }
+            let letter = word[at..end].clone()
+            at = end
+            if letter == "h" { fail .Show { text: p.help(false) } }
+            if letter == "V" { fail .Show { text: version_line(p) } }
+            let .Some(k) = find_short(args, letter) else { fail unexpected(p, args, "-$letter") }
+            if args[k].value.len() == 0 {
+                put(mut values, level, p, args[k], "true")?
+                continue
+            }
+            let rest = word[at..word.len()].clone()
+            if rest.starts_with("=") { rest = rest[1..rest.len()].clone() }
+            let attached = if at < word.len() { Option<str>.Some(rest) } else { Option<str>.None }
+            take_option(mut values, level, p, args[k], attached, words, mut i)?
+            break
+        }
+    }
+    if p.command.subs.len() > 0 { fail missing_command(p) }
+    fill(mut values, p, args)?
+    demand(values, p, args, plain)?
+    Parsed { path: p.path.clone(), values }
+}
+
+fn version_line(p: Place) -> str { "${p.name().replace(" ", "-")} ${chibitempo.VERSION}\n" }
+
+/// `--limit=5` as `--limit` and `5`.
+fn split_option(word: str) -> (str, Option<str>) {
+    match (try word.find("=")).ok() {
+        .Some(at) => (word[0..at].clone(), .Some(word[at + 1..word.len()].clone()))
+        .None => (word.clone(), .None)
+    }
+}
+
+fn take_option(mut values: Vec<Given>, level: u64, p: Place, a: Arg, attached: Option<str>, words: Vec<str>, mut i: u64) fails { Stop } {
+    if a.value.len() == 0 {
+        if attached is .Some(v) { fail bad(p, "unexpected value '$v' for '${a.shown()}' found; no more were expected", []) }
+        put(mut values, level, p, a, "true")?
+        return
+    }
+    let known = if a.choices.len() > 0 { " [possible values: ${a.choice_names()}]" } else { "" }
+    let missing = "a value is required for '${a.shown()}' but none was supplied$known"
+    if attached is .Some(v) {
+        if v.len() == 0 && a.choices.len() > 0 { fail bad(p, missing, []) }
+        put(mut values, level, p, a, v)?
+        return
+    }
+    if i >= words.len() { fail bad(p, missing, []) }
+    let next = words[i].clone()
+    if !is_value(next) {
+        // `-5` is no option either: say which of the two is meant.
+        let name = split_option(next).0
+        let known_option = next == "--" || (if next.starts_with("--") { find_long(p.command.accepted(p.inherited), name[2..name.len()]) is .Some(_) } else { find_short(p.command.accepted(p.inherited), next[1..2]) is .Some(_) })
+        if known_option { fail bad(p, missing, []) }
+        fail unexpected(p, p.command.accepted(p.inherited), next)
+    }
+    i += 1
+    put(mut values, level, p, a, next)?
+}
+
+/// Gives the plain word number `at` to the positional argument it is for.
+fn take_positional(mut values: Vec<Given>, level: u64, p: Place, args: Vec<Arg>, word: str, at: u64) fails { Stop } {
+    let n: u64 = 0
+    for a in args {
+        if !a.positional { continue }
+        if n == at || (a.many && at > n) {
+            put(mut values, level, p, a, word)?
+            return
+        }
+        n += 1
+    }
+    fail bad(p, "unexpected argument '$word' found", [])
+}
+
+fn unknown_command(p: Place, word: str) -> Stop {
+    let known: Vec<str> = []
+    for s in p.command.subs {
+        known.push(s.name.clone())
+        for a in s.aliases { known.push(a.clone()) }
+        for a in s.hidden { known.push(a.clone()) }
+    }
+    known.push("help")
+    .Bad { problem: Mistake {
+        message: "unrecognized subcommand '$word'"
+        tips: similar_tip("subcommand", similar(word, known))
+        usage: p.usage()
+        name: p.name()
+        path: p.path.clone()
+        unknown: word.clone()
+    } }
+}
+
+fn missing_command(p: Place) -> Stop needs { std.sys.Env } {
+    let names: Vec<str> = []
+    for s in p.command.subs { names.push(s.name.clone()) }
+    .Bad { problem: Mistake {
+        message: "`${p.name()}` needs a command: ${std.text.join(names, ", ")}"
+        tips: []
+        usage: p.usage()
+        name: p.name()
+        path: p.path.clone()
+        help: p.help(false)
+    } }
+}
+
+/// `help run start`: the help of the command named by the words from `i`.
+fn help_for(p: Place, words: Vec<str>, from: u64) -> Stop needs { std.sys.Env } {
+    let at = Place { path: p.path.clone(), command: p.command.clone(), inherited: p.inherited.clone() }
+    for i in from..words.len() {
+        match at.command.sub(words[i]) {
+            .Some(s) => at.enter(s)
+            .None => {
+                let target = std.text.join(at.path, " ")
+                let help = if target.len() > 0 { "`chibitempo help $target` or `chibitempo $target --help`" } else { "`chibitempo help` or `chibitempo --help`" }
+                return .Bad { problem: Mistake {
+                    message: "unrecognized subcommand '${words[i]}'"
+                    tips: ["help takes command names only, no options: $help"]
+                    usage: ""
+                    name: at.name()
+                    path: at.path.clone()
+                } }
+            }
+        }
+    }
+    .Show { text: at.help(true) }
+}
+
+/// Sets what the command line left open from variables and defaults.
+fn fill(mut values: Vec<Given>, p: Place, args: Vec<Arg>) needs { std.sys.Env } fails { Stop } {
+    for a in args {
+        if index_of(values, a.id) is .Some(_) { continue }
+        if a.env.len() > 0 && std.sys.Env.var(a.env) is .Some(v) {
+            if a.value.len() == 0 {
+                if v != "true" && v != "false" { fail bad(p, "invalid value '$v' for '${a.shown()}' [possible values: true, false]", []) }
+                values.push(Given { id: a.id.clone(), texts: [v], typed: false })
+                continue
+            }
+            let texts: Vec<str> = if a.commas { v.split(",") } else { [v] }
+            for t in texts { check_value(p, a, t)? }
+            values.push(Given { id: a.id.clone(), texts, typed: false })
+            continue
+        }
+        if a.preset.len() > 0 { values.push(Given { id: a.id.clone(), texts: [a.preset.clone()], typed: false }) }
+    }
+}
+
+/// Whether an argument has a value other than its default.
+fn is_set(values: Vec<Given>, a: Arg) -> bool needs { std.sys.Env } {
+    let .Some(i) = index_of(values, a.id) else { return false }
+    if values[i].typed { return true }
+    a.env.len() > 0 && std.sys.Env.var(a.env) is .Some(_) && values[i].texts[0] != "false"
+}
+
+/// Checks what must go together and what must not.
+fn demand(values: Vec<Given>, p: Place, args: Vec<Arg>, words: Vec<str>) needs { std.sys.Env } fails { Stop } {
+    // In the order given.
+    for g in values {
+        if !g.typed { continue }
+        let at: u64 = 0
+        for i in 0..args.len() { if args[i].id == g.id { at = i } }
+        let a = args[at].clone()
+        for b in args {
+            if b.id == a.id || !is_set(values, b) { continue }
+            let clash = false
+            for id in a.clashes { if id == b.id { clash = true } }
+            for id in b.clashes { if id == a.id { clash = true } }
+            if both_in(p.command.one_of, a.id, b.id) { clash = true }
+            if clash { fail bad(p, "the argument '${a.shown()}' cannot be used with '${b.shown()}'", []) }
+        }
+    }
+    let missing: Vec<str> = []
+    for a in args { if a.needed && !a.positional && index_of(values, a.id) is .None { missing.push(a.shown()) } }
+    if p.command.one_of.len() > 0 {
+        let any = false
+        for id in p.command.one_of { if index_of(values, id) is .Some(_) { any = true } }
+        if !any { missing.push(group_shown(p.command.one_of)) }
+    }
+    for a in args { if a.needed && a.positional && index_of(values, a.id) is .None { missing.push(a.shown()) } }
+    if missing.len() == 0 { return }
+    fail .Bad { problem: Mistake {
+        message: "the following required arguments were not provided: ${std.text.join(missing, " ")}"
+        tips: []
+        usage: p.usage()
+        name: p.name()
+        path: p.path.clone()
+        words: words.clone()
+    } }
+}
+
+fn both_in(ids: Vec<str>, a: str, b: str) -> bool {
+    let n: u64 = 0
+    for id in ids { if id == a || id == b { n += 1 } }
+    n == 2
+}
