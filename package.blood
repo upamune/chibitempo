@@ -12,7 +12,7 @@ Package {
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["sqlite3_*", "memcpy", "statvfs", "poll", "eventfd", "write", "getrlimit", "setrlimit"]
+        symbols: ["sqlite3_*", "memcpy", "statvfs", "poll", "eventfd", "write", "getrlimit", "setrlimit", "statx", "fchown", "fchmod"]
         common: Link {
             c_sources: ["vendor/sqlite/sqlite3.c"]
             c_flags: [

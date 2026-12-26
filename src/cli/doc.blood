@@ -138,6 +138,30 @@ pub fn Doc.same(a: Doc, b: Doc) -> bool {
     a.raw == b.raw
 }
 
+/// A copy with the member `key` set to `value`.
+pub fn Doc.set(d: Doc, key: str, value: Doc) -> Doc {
+    let o = chibitempo.json.Object.new()
+    let found = false
+    for (k, v) in d.members() {
+        if k == key {
+            o.raw(k, value.raw)
+            found = true
+        } else {
+            o.raw(k, v.raw)
+        }
+    }
+    if !found { o.raw(key, value.raw) }
+    Doc { raw: o.finish() }
+}
+
+/// A copy without the members called `key`.
+pub fn Doc.without(d: Doc, key: str) -> Doc {
+    if !d.is_object() || !d.has(key) { return d.clone() }
+    let o = chibitempo.json.Object.new()
+    for (k, v) in d.members() { if k != key { o.raw(k, v.raw) } }
+    Doc { raw: o.finish() }
+}
+
 /// The list of `items`.
 pub fn list_of(items: Vec<Doc>) -> Doc {
     let out = std.bytes.Bytes.with_capacity(256)

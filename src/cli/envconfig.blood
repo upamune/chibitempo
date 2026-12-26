@@ -1,0 +1,194 @@
+/// Named environments (`--env <name>`, `chibitempo env ...`): a small JSON
+/// file with a server URL and a token file (or, only when explicitly set, a
+/// token) per name:
+///
+///     { "environments": { "prod": { "url": "https://jobs.example.com", "token_file": "/etc/chibitempo/token" } } }
+///
+/// It is `CHIBITEMPO_CONFIG_FILE`, else `$$XDG_CONFIG_HOME/chibitempo/cli.json`,
+/// else `~/.config/chibitempo/cli.json`; written atomically with mode 0600 in
+/// a directory created with mode 0700.
+namespace chibitempo.cli
+
+pub struct Environment {
+    pub name: str
+    pub url: Option<str> = .None
+    pub token_file: Option<str> = .None
+    /// Only when set with `env set --token`.
+    pub token: Option<str> = .None
+}
+
+/// For output: never the token itself.
+pub fn Environment.doc(e: Environment) -> Doc {
+    let o = chibitempo.json.Object.new()
+    o.text("name", e.name)
+    o.opt_text("url", e.url)
+    o.opt_text("token_file", e.token_file)
+    o.bool("has_token", e.token is .Some)
+    Doc { raw: o.finish() }
+}
+
+fn filled(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.len() == 0 { .None } else { .Some(v) }
+}
+
+pub fn config_path() -> str needs { std.sys.Env } fails { CliError } {
+    if filled("CHIBITEMPO_CONFIG_FILE") is .Some(p) { return p }
+    if filled("XDG_CONFIG_HOME") is .Some(d) { return "$d/chibitempo/cli.json" }
+    if filled("HOME") is .Some(h) { return "$h/.config/chibitempo/cli.json" }
+    fail CliError.config("cannot locate the CLI config file: set CHIBITEMPO_CONFIG_FILE or HOME")
+}
+
+/// Checks an environment name (`[A-Za-z0-9._-]{1,64}`).
+pub fn check_name(name: str) fails { CliError } {
+    let ok = name.len() > 0 && name.len() <= 64
+    for b in std.bytes.of_str(name) { if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-') { ok = false } }
+    if !ok { fail CliError.usage("invalid environment name ${quote(name)}: use 1-64 characters of A-Z a-z 0-9 . _ -") }
+}
+
+/// The environments in the file, by name; a missing file has none.
+pub fn load_environments(path: str) -> Vec<Environment> needs { std.sys.Fs } fails { CliError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return [] }
+            fail CliError.config("reading $path: ${io_why(kind)}")
+        }
+        std.Malformed { .. } => fail CliError.config("reading $path: stream did not contain valid UTF-8")
+    }
+    let doc = Doc.parse(text) catch { e => fail CliError.config("$path is not a valid CLI config file: ${e.describe(text)}") }
+    let all = doc.get("environments")
+    if !doc.is_object() || !(all.is_null() || all.is_object()) { fail CliError.config("$path is not a valid CLI config file: expected an object with \"environments\"") }
+    let out: Vec<Environment> = []
+    for (name, e) in all.members() {
+        for key in ["url", "token_file", "token"] {
+            let v = e.get(key)
+            if !e.is_object() || !(v.is_null() || v.is_text()) { fail CliError.config("$path is not a valid CLI config file: environments.$name.$key must be a string") }
+        }
+        out.push(Environment { name: name.clone(), url: e.get("url").as_text(), token_file: e.get("token_file").as_text(), token: e.get("token").as_text() })
+    }
+    out.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    out
+}
+
+pub fn find_environment(all: Vec<Environment>, name: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Writes the file atomically, readable by its owner only.
+pub fn save_environments(path: str, all: Vec<Environment>) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let o = chibitempo.json.Object.new()
+    o.open("environments")
+    for e in all {
+        o.open(e.name)
+        if e.url is .Some(u) { o.text("url", u) }
+        if e.token_file is .Some(f) { o.text("token_file", f) }
+        if e.token is .Some(t) { o.text("token", t) }
+        o.close()
+    }
+    o.close()
+    let text = "${Doc { raw: o.finish() }.pretty()}\n"
+    let cut = std.text.rfind(path, "/") ?? 0
+    if cut > 0 {
+        make_private_dirs(path[0..cut].clone()) catch { e => fail CliError.config("creating ${path[0..cut]}: ${io_why(e.kind)}") }
+    }
+    let temp = "$path.tmp-${std.sys.Process.pid()}"
+    write_private(temp, path, text) catch { e => {
+        let _ = try std.sys.Fs.remove(temp)
+        fail CliError.config("writing $path: ${io_why(e.kind)}")
+    } }
+}
+
+fn make_private_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.len() == 0 || std.sys.Fs.exists(dir)? { return }
+    make_private_dirs(dir[0..std.text.rfind(dir, "/") ?? 0].clone())?
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+}
+
+fn write_private(temp: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(temp)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    written?
+    std.sys.Fs.rename(temp, path)?
+}
+
+/// Looks up an environment by name.
+pub fn lookup_environment(name: str) -> Environment needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CliError } {
+    check_name(name)?
+    let path = config_path()?
+    let all = load_environments(path)?
+    let .Some(i) = find_environment(all, name) else {
+        fail CliError.config("no environment ${quote(name)} in $path; create it with `chibitempo env set $name --url <url>`")
+    }
+    if all[i].token is .Some {
+        let mode: u32 = 0
+        if (try std.sys.Fs.stat(path)).ok() is .Some(s) { mode = s.mode.to_u32() }
+        if mode & 0o077 != 0 {
+            std.sys.Stdio.eprintln("warning: $path holds a token but is readable by other users; run chmod 600 on it")
+        }
+    }
+    all[i].clone()
+}
+
+/// The token in a file, without the white space around it.
+pub fn read_token_file(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let text = read_file(path) catch { e => fail CliError.config("cannot read the token file $path: ${e.why}") }
+    let token = text.trim().clone()
+    if token.len() == 0 { fail CliError.config("the token file $path is empty") }
+    token
+}
+
+/// Resolves where to connect and with which token:
+/// 1. `--address` / `--token` / `--token-file` given on the command line;
+/// 2. else the environment named by `--env` / `CHIBITEMPO_ENV`, if any;
+/// 3. else `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`, `CHIBITEMPO_AUTH_TOKEN_FILE`;
+/// 4. else the default URL without a token.
+///
+/// A token that was not given on the command line belongs to a URL: that of
+/// its environment, or `CHIBITEMPO_URL` (the default URL when unset) for the
+/// variables. With `--address` pointing at another server it is not sent, and
+/// a 401 says why.
+pub fn connect(p: Parsed) -> Client needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    let limit = p.millis("command_timeout")
+    let named: Option<Environment> = .None
+    if p.text("env") is .Some(name) { named = .Some(lookup_environment(name)?) }
+    if p.typed("token") && p.typed("token_file") { fail CliError.usage("use either --token or --token-file, not both") }
+    let elsewhere = p.typed("address")
+    let url = p.text("address") ?? DEFAULT_URL.clone()
+    if !elsewhere && named is .Some(e) { url = (e.url ?? DEFAULT_URL.clone()).clone() }
+    if p.typed("token") { return Client.new(url, p.text("token"), limit)? }
+    if p.typed("token_file") { return Client.new(url, .Some(read_token_file(p.word("token_file"))?), limit)? }
+    // The configured token, where it came from and the URL it belongs to. A
+    // file is read only if its token is sent.
+    let inline: Option<str> = .None
+    let file: Option<str> = .None
+    let source: str = ""
+    let home: str = ""
+    match named {
+        .Some(e) => {
+            inline = e.token.clone()
+            file = e.token_file.clone()
+            source = "the token of environment ${quote(e.name)}"
+            home = e.url ?? DEFAULT_URL.clone()
+        }
+        .None => {
+            if p.text("token") is .Some(t) { inline = .Some(t.trim().clone()) }
+            file = p.text("token_file")
+            source = "the token from ${if inline is .Some { "CHIBITEMPO_AUTH_TOKEN" } else { "CHIBITEMPO_AUTH_TOKEN_FILE" }}"
+            home = std.sys.Env.var("CHIBITEMPO_URL") ?? ""
+            if home.trim().len() == 0 { home = DEFAULT_URL }
+        }
+    }
+    if elsewhere && (inline is .Some || file is .Some) && !same_server(url, home) {
+        let c = Client.new(url, .None, limit)?
+        c.token_note = .Some("$source is sent only to $home (its own server), not to $url given with --address; pass --token-file or --token for that server")
+        return c
+    }
+    if inline is .None && file is .Some(f) { inline = .Some(read_token_file(f)?) }
+    Client.new(url, inline, limit)?
+}

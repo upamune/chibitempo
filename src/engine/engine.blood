@@ -88,7 +88,7 @@ pub struct Engine {
     /// When the engine was opened (monotonic ns).
     started: u64
     /// Keeps other servers away from the database.
-    lock: std.sync.Mutex<std.sys.Fs.Lock>
+    lock: std.sync.Mutex<std.os.Fd>
 }
 
 const NEVER: i64 = 0x7fffffffffffffff
@@ -146,7 +146,7 @@ pub fn Engine.open(config: EngineConfig, log: log.Logger, now: i64 = 0) -> Engin
             e
         }
         .Err(why) => {
-            std.sys.Fs.Lock.release(move lock)
+            std.sys.Fs.close_quiet(move lock)
             fail why
         }
     }
@@ -203,7 +203,7 @@ pub fn Engine.close(move e: Engine) needs { Host } {
     let _ = std.sync.Mutex.into_inner(move topics)
     let _ = std.sync.Mutex.into_inner(move registry)
     let _ = std.sync.Mutex.into_inner(move departures)
-    std.sys.Fs.Lock.release(std.sync.Mutex.into_inner(move lock))
+    std.sys.Fs.close_quiet(std.sync.Mutex.into_inner(move lock))
     log.info("database closed", [])
 }
 

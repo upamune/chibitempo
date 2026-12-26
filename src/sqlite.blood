@@ -10,9 +10,12 @@ const NULL_COLUMN: i32 = 5
 const TRANSIENT: i64 = -1
 const UTF8: u8 = 1
 
+pub const OPEN_READONLY: i32 = 1
 pub const OPEN_READWRITE: i32 = 2
 pub const OPEN_CREATE: i32 = 4
 pub const OPEN_NOMUTEX: i32 = 0x8000
+/// Fails if the path is a symbolic link.
+pub const OPEN_NOFOLLOW: i32 = 0x1000000
 
 /// Statements kept per connection; beyond it, idle ones are finalized.
 const CACHE_CAPACITY: u64 = 192

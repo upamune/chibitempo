@@ -1,0 +1,148 @@
+/// The settings of `serve` and `server start-dev` from their arguments.
+namespace chibitempo
+
+/// The logger for a filter: a level, or directives of which the most detailed
+/// one counts. `--log` must be valid; an invalid `RUST_LOG` only gets a
+/// warning.
+fn make_logger(filter: Option<str>, json: bool) -> log.Logger needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").len() == 0
+    let l = log.Logger { json, color, level: .Info, quiet: false }
+    if filter is .Some(f) {
+        l.level = log.parse_filter(f) ?? fail Error.internal("invalid log filter ${cli.quote(f)}")
+        return l
+    }
+    let ambient = std.sys.Env.var("RUST_LOG") ?? ""
+    if ambient.trim().len() > 0 {
+        match log.parse_filter(ambient) {
+            .Some(level) => l.level = level
+            .None => l.warn("ignoring invalid RUST_LOG ${cli.quote(ambient)}", [])
+        }
+    }
+    l
+}
+
+fn whole(p: cli.Parsed, id: str) -> u64 { std.num.max(p.whole(id) ?? 0, 0).to_u64() }
+
+/// The configuration of `chibitempo serve`.
+pub fn serve_config(p: cli.Parsed) -> ServeConfig needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let engine = EngineConfig.new(p.word("db"))
+    engine.db.full_sync = p.word("synchronous") == "full"
+    engine.db.cache_kib = whole(p, "cache_size_kib")
+    // SQLite maps 2 GiB at most.
+    engine.db.mmap_bytes = std.num.min(whole(p, "mmap_size_mib"), 1048576) * 1048576
+    engine.read_connections = whole(p, "read_connections")
+    engine.default_lease_ms = std.num.max(p.millis("lease_timeout") ?? 0, 1000)
+    let retention = p.millis("retention") ?? 0
+    engine.retention_ms = if retention > 0 { .Some(retention) } else { .None }
+    engine.max_history_bytes = whole(p, "max_history_bytes").to_i64()
+    engine.max_lease_expiries = whole(p, "max_lease_expiries").to_i64()
+    engine.lease_grace = !p.flag("no_lease_grace")
+    engine.fifo = p.word("dispatch_order") == "fifo"
+    engine.min_retry_delay_ms = p.millis("min_retry_delay") ?? 0
+    engine.min_free_disk = disk.parse_size(p.word("min_free_disk"))?
+
+    let http = HttpConfig.new()
+    if p.text("auth_token") is .Some(t) {
+        http.auth_token = .Some(t.trim().clone())
+    } else if p.text("auth_token_file") is .Some(f) {
+        let t = cli.read_file(f) catch { e => fail Error.internal("reading $f: ${e.why}") }
+        http.auth_token = .Some(t.trim().clone())
+    }
+    if http.auth_token is .Some(t) { if t.len() == 0 { fail Error.internal("auth token must not be empty") } }
+    http.ui = !p.flag("no_ui")
+    http.allowed_hosts = p.all("allowed_hosts")
+    http.max_connections = whole(p, "max_connections")
+    http.max_body_bytes = whole(p, "max_body_bytes")
+    http.max_inflight_body_bytes = whole(p, "max_inflight_body_bytes")
+    http.body_deadline_ms = p.millis("body_deadline") ?? 0
+
+    let listen = std.sys.SocketAddr.parse(p.word("listen")) catch { _ => fail Error.internal("invalid address ${p.word("listen")}") }
+    let l = make_logger(p.text("log"), p.word("log_format") == "json")?
+    ServeConfig { listen, insecure_no_auth: p.flag("insecure_no_auth"), engine, http, log: l }
+}
+
+/// `server start-dev`: a server for development with the dashboard, on a
+/// temporary database (deleted on exit) unless `--db` is given. Every other
+/// setting comes from the defaults of `serve` and the `CHIBITEMPO_*`
+/// variables (so `CHIBITEMPO_AUTH_TOKEN` still enables authentication).
+pub fn start_dev(p: cli.Parsed) needs { Site, std.sys.Env } fails { Error } {
+    if p.text("db") is .Some(db) {
+        dev_server(p, db, db)?
+        return
+    }
+    let base = std.sys.Env.var("TMPDIR") ?? ""
+    let random = std.sys.Random.bytes(16) catch { e => fail Error.internal("reading random bytes: $e") }
+    let name: str = ""
+    for b in random { name.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    let dir = "${if base.len() == 0 { "/tmp" } else { base }}/chibitempo-dev-$name"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail Error.internal("creating $dir: ${cli.io_why(e.kind)}") }
+    let db = "$dir/dev.db"
+    let served = try dev_server(p, db, "$db (temporary, deleted on exit; keep data with --db)")
+    let _ = try std.sys.Fs.remove_tree(dir)
+    served?
+}
+
+fn dev_server(p: cli.Parsed, db: str, note: str) needs { Site, std.sys.Env } fails { Error } {
+    let ip = p.word("ip")
+    let host = if ip.contains(":") { "[$ip]" } else { ip }
+    let headless = p.flag("headless")
+    let words: Vec<str> = ["serve", "--listen=$host:${p.word("port")}", "--db=$db", "--log=${p.word("log")}"]
+    if headless { words.push("--no-ui") }
+    let settings = cli.parse(words) catch {
+        cli.Stop.Show { .. } => return
+        cli.Stop.Bad { problem } => fail Error.internal(problem.message)
+    }
+    let c = serve_config(settings)?
+    let has_token = c.http.auth_token is .Some
+    serve(c, { addr => cli.write_stdout(dev_banner(addr, headless, note, has_token), false) })?
+}
+
+/// What `server start-dev` prints once it listens.
+fn dev_banner(addr: std.sys.SocketAddr, headless: bool, db: str, has_token: bool) -> str {
+    let url = "http://${addr.text()}"
+    let auth = if has_token {
+        "token required (CHIBITEMPO_AUTH_TOKEN / CHIBITEMPO_AUTH_TOKEN_FILE)"
+    } else if is_loopback(addr) {
+        "none (loopback only)"
+    } else {
+        "none (NOT loopback: anyone who can reach this port controls the server)"
+    }
+    let s = "chibitempo $VERSION development server\n  API        $url\n"
+    if !headless { s.push("  Dashboard  $url/\n") }
+    s.push("  Database   $db\n  Auth       $auth\n\n")
+    if url != cli.DEFAULT_URL { s.push("  export CHIBITEMPO_URL=$url\n") }
+    s.push("  chibitempo run start -w hello -i '{\"name\":\"world\"}'\n  chibitempo guide\n\nPress Ctrl+C to stop.\n")
+    s
+}
+
+/// `GET /readyz` against a running server.
+pub fn healthcheck(p: cli.Parsed) needs { cli.Caller } fails { Error } {
+    let addr = std.sys.SocketAddr.parse(p.word("addr")) catch { _ => fail Error.internal("invalid address ${p.word("addr")}") }
+    // The unspecified address means every one of this host.
+    if addr == std.sys.SocketAddr.unspecified(addr.port()) { addr = std.sys.SocketAddr.localhost(addr.port()) }
+    if addr == std.sys.SocketAddr.unspecified_v6(addr.port()) { addr = std.sys.SocketAddr.localhost_v6(addr.port()) }
+    let probe = cli.Request.new(.Get, "/readyz")
+    probe.retry = .Never
+    let answer = try {
+        cli.Client.new("http://${addr.text()}", .None, p.millis("timeout"))?.send(probe)?
+    } catch { e => fail Error.internal("connecting to ${addr.text()}: ${e.message}") }
+    if answer.status != 200 { fail Error.internal("server not ready: HTTP ${answer.status} ${std.text.from_utf8_lossy(answer.body).trim()}") }
+}
+
+test "the development banner tells who can reach a server without a token" {
+    let local = std.sys.SocketAddr.parse("127.0.0.1:7777")?
+    let banner = dev_banner(local, false, "x.db", false)
+    assert banner.contains("Dashboard  http://127.0.0.1:7777/") && banner.contains("none (loopback only)")
+    assert !banner.contains("export CHIBITEMPO_URL")
+    let open = dev_banner(std.sys.SocketAddr.parse("0.0.0.0:7778")?, true, "x.db", false)
+    assert open.contains("NOT loopback") && !open.contains("Dashboard") && open.contains("export CHIBITEMPO_URL=http://0.0.0.0:7778")
+    assert dev_banner(local, false, "x.db", true).contains("token required")
+}
+
+test "explicit log filters must be valid" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        assert make_logger(.Some("debug"), false)?.level == .Debug
+        assert !(try make_logger(.Some("no such=level="), false)).is_ok()
+        assert make_logger(.None, true)?.level == .Info
+    }
+}

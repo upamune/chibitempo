@@ -1,2 +1,551 @@
+/// An HTTP client for the chibitempo API.
+///
+/// * Connecting may take 5 s and a request 30 s; a long-poll attempt the time
+///   the server may hold it plus 5 s; `--command-timeout` bounds everything.
+/// * Transient failures are retried with jittered exponential back-off (up to
+///   5 attempts): for `Safe` requests (reads, waits, idempotent writes) on
+///   connection errors, timeouts, 408, 429, 502, 503 and 504; for `Unsafe`
+///   requests (writes that must not happen twice) only when no connection
+///   could be made. A long-poll asks the server on every attempt for the time
+///   left then and never backs off past its own deadline.
+/// * Only 2xx answers are successes. Redirects are not followed (the token
+///   must not follow them) but reported with their target.
+/// * The bearer token goes only to the configured base URL and never appears
+///   in output or errors.
+/// * Proxy variables are ignored: the client connects to the server directly.
 namespace chibitempo.cli
+
+/// Whether the work a client does has been called off.
+pub shareable service Cancel { fn requested() -> bool; }
+
+/// Commands run until they end or are killed.
+pub layer Unstoppable: Cancel { fn requested() -> bool { false } }
+
+/// What talking to a server needs.
+pub bundle Caller = { http.Client, std.sys.Clock, std.sys.Random, Cancel }
+
+/// `localhost` and `*.localhost` are the loopback addresses without a lookup
+/// (RFC 6761); other names go to the resolver below.
+pub layer LoopbackLookup: http.HostLookup needs { http.HostLookup, std.sys.Net } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if is_localhost(host) {
+            // Without IPv6 on this host, only trying ::1 would hide why
+            // 127.0.0.1 could not be reached.
+            return if has_ipv6() { ["127.0.0.1", "::1"] } else { ["127.0.0.1"] }
+        }
+        http.HostLookup.resolve(host)?
+    }
+}
+
+fn has_ipv6() -> bool needs { std.sys.Net } {
+    match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions {})) {
+        .Ok(l) => {
+            std.sys.Net.close_quiet(move l)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Server URL used when neither `--address` nor `CHIBITEMPO_URL` is set.
+pub const DEFAULT_URL: str = "http://127.0.0.1:7777"
+
+const CONNECT_MS: i64 = 5000
+const REQUEST_MS: i64 = 30000
+/// How long a long-poll attempt may take beyond the time the server may hold
+/// it: a stalled server costs a wait at most this much past its deadline.
+const POLL_GRACE_MS: i64 = 5000
+const MAX_ATTEMPTS: u32 = 5
+const FIRST_BACK_OFF_MS: i64 = 250
+const MAX_BACK_OFF_MS: i64 = 2000
+/// Larger answers are refused. The server's largest legitimate ones are a
+/// run's steps, bounded by its step history (32 MiB by default).
 pub const MAX_RESPONSE_BYTES: u64 = 67108864
+
+/// When a failed request may be sent again.
+@derive(Copy, Eq)
+pub enum Retry {
+    /// Repeating it is harmless.
+    Safe
+    /// Only if it cannot have reached the server.
+    Unsafe
+    Never
+}
+
+pub struct Request {
+    pub method: http.Method
+    /// Path and query, percent-encoded, starting with `/`.
+    pub path: str
+    /// JSON.
+    pub body: Option<str>
+    pub retry: Retry
+    /// How long the server may legitimately hold the request.
+    pub hold: i64 = 0
+}
+
+pub fn Request.new(method: http.Method, path: str) -> Request {
+    let retry: Retry = match method { .Get | .Head | .Put => .Safe, _ => .Unsafe }
+    Request { method, path: path.clone(), body: .None, retry }
+}
+
+pub fn Request.post(path: str, body: Option<str>) -> Request {
+    let r = Request.new(.Post, path)
+    r.body = body.clone()
+    r
+}
+
+/// The same request, repeated after any transient failure.
+pub fn Request.safe(move r: Request) -> Request {
+    r.retry = .Safe
+    r
+}
+
+/// Whether it changes something on the server (waiting does not).
+fn Request.is_write(r: Request) -> bool { r.method != .Get && r.method != .Head && !r.path.starts_with("/v1/runs/wait") }
+
+pub struct Response {
+    pub status: u16
+    pub content_type: Option<str>
+    pub location: Option<str>
+    pub body: Vec<u8>
+}
+
+/// Where and how to connect. Copies can have their own deadline.
+pub struct Client {
+    /// Without a trailing slash.
+    pub base: str
+    priv token: Option<str>
+    /// Why no token is sent although one is configured: the hint of a 401.
+    pub token_note: Option<str>
+    /// When everything must be done, on the monotonic clock.
+    pub deadline: Option<i64>
+    /// `--command-timeout`; 0 for none.
+    priv timeout_ms: i64
+    priv attempts: u32
+}
+
+/// Milliseconds on the monotonic clock.
+pub fn mono_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1000000).to_i64() }
+
+pub fn earlier(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match a {
+        .Some(x) => match b { .Some(y) => .Some(std.num.min(x, y)), .None => a }
+        .None => b
+    }
+}
+
+/// `timeout` in milliseconds; none or 0 for no limit.
+pub fn Client.new(url: str, token: Option<str>, timeout: Option<i64>) -> Client needs { std.sys.Clock } fails { CliError } {
+    let base = normalize_url(url)?
+    if token is .Some(t) { check_token(t)? }
+    Client { base, token: token.clone(), token_note: .None, deadline: .None, timeout_ms: 0, attempts: MAX_ATTEMPTS }.with_deadline(timeout)
+}
+
+/// A copy with a fresh deadline.
+pub fn Client.with_deadline(c: Client, timeout: Option<i64>) -> Client needs { std.sys.Clock } {
+    let ms = timeout ?? 0
+    let copy = c.clone()
+    copy.timeout_ms = ms
+    copy.deadline = if ms > 0 { .Some(mono_ms() + ms) } else { .None }
+    copy
+}
+
+/// A copy that never retries (lookups that are skipped when they fail).
+pub fn Client.once(c: Client) -> Client {
+    let copy = c.clone()
+    copy.attempts = 1
+    copy
+}
+
+pub fn Client.has_token(c: Client) -> bool { c.token is .Some }
+
+pub fn Client.dashboard_url(c: Client) -> str { "${c.base}/" }
+
+/// The dashboard page of a run.
+pub fn Client.run_url(c: Client, run_id: str) -> str { "${c.base}/#/runs/${encode(run_id)}" }
+
+/// A warning when the token would cross the network in clear text.
+pub fn Client.plain_http_warning(c: Client) -> Option<str> {
+    if c.token is .None || !c.base.starts_with("http://") { return .None }
+    let host = host_of(c.base[7..c.base.len()].clone())
+    if is_loopback(host) { return .None }
+    .Some("the auth token is sent unencrypted (http://) to $host; use https:// or reach the server over loopback, e.g. an SSH tunnel")
+}
+
+/// Time left before `--command-timeout`, if there is one.
+pub fn Client.remaining(c: Client) -> Option<i64> needs { std.sys.Clock } {
+    match c.deadline {
+        .Some(d) => .Some(std.num.max(d - mono_ms(), 0))
+        .None => .None
+    }
+}
+
+pub fn Client.out_of_time(c: Client) -> bool needs { std.sys.Clock } { (c.remaining() ?? 1) == 0 }
+
+pub fn Client.deadline_error(c: Client) -> CliError {
+    CliError.new(.Timeout, "command_timeout", "--command-timeout ${format_duration(c.timeout_ms)} elapsed")
+}
+
+/// Fails with the code `cancelled` once the work has been called off.
+pub fn check_cancel() needs { Cancel } fails { CliError } {
+    if Cancel.requested() { fail CliError.new(.Timeout, "cancelled", "cancelled before the operation finished") }
+}
+
+/// Sleeps, waking early to fail when the work is called off.
+pub fn pause_for(ms: i64) needs { std.sys.Clock, Cancel } fails { CliError } {
+    let end = mono_ms() + ms
+    loop {
+        check_cancel()?
+        let left = end - mono_ms()
+        if left <= 0 { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(left, 100)))
+    }
+}
+
+/// How long a long-poll sent now may be held: until `until`, at most `max`,
+/// and within `--command-timeout`.
+pub fn Client.poll_hold(c: Client, until: Option<i64>, max: i64) -> i64 needs { std.sys.Clock } {
+    match earlier(until, c.deadline) {
+        .Some(end) => std.num.max(std.num.min(max, end - mono_ms()), 0)
+        .None => max
+    }
+}
+
+/// A `POST /v1/runs/wait` for these runs, rebuilt for the time left before
+/// each attempt.
+struct Poll { run_ids: Vec<str>, until: Option<i64>, max_hold: i64 }
+
+fn Poll.request(p: Poll, c: Client) -> Request needs { std.sys.Clock } {
+    let hold = c.poll_hold(p.until, p.max_hold)
+    let r = Request.post("/v1/runs/wait", .Some("{\"run_ids\":${texts(p.run_ids)},\"timeout_ms\":$hold}")).safe()
+    r.hold = hold
+    r
+}
+
+/// Strings as a JSON list.
+pub fn texts(items: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for i in items { quoted.push(quote(i)) }
+    "[${std.text.join(quoted, ",")}]"
+}
+
+/// Sends a request and returns the answer, whatever its status.
+pub fn Client.send(c: Client, r: Request) -> Response needs { Caller } fails { CliError } {
+    let attempt: u32 = 1
+    loop {
+        match c.step(r, attempt, c.deadline, false)? {
+            .Done { answer } => return answer
+            .Again => attempt += 1
+            .OutOfTime => fail c.deadline_error()
+        }
+    }
+}
+
+/// Waits for runs with one long-poll. Transient failures are retried, but
+/// never past `until` or `--command-timeout`: the answer is then `None`.
+pub fn Client.poll(c: Client, run_ids: Vec<str>, until: Option<i64>, max_hold: i64) -> Option<Doc> needs { Caller } fails { CliError } {
+    let poll = Poll { run_ids: run_ids.clone(), until, max_hold }
+    let attempt: u32 = 1
+    loop {
+        if attempt > 1 && until is .Some(u) { if mono_ms() >= u { return .None } }
+        let r = poll.request(c)
+        match c.step(r, attempt, earlier(until, c.deadline), true)? {
+            .Done { answer } => return .Some(c.body(r, answer)?)
+            .Again => attempt += 1
+            .OutOfTime => return .None
+        }
+    }
+}
+
+enum Step {
+    Done { answer: Response }
+    Again
+    /// The next attempt would come after the limit (long-polls only).
+    OutOfTime
+}
+
+/// One attempt and, if another should follow, the pause before it.
+fn Client.step(c: Client, r: Request, attempt: u32, limit: Option<i64>, poll: bool) -> Step needs { Caller } fails { CliError } {
+    check_cancel()?
+    if c.out_of_time() { fail c.deadline_error() }
+    let timeout = r.hold + (if poll { POLL_GRACE_MS } else { REQUEST_MS })
+    if c.remaining() is .Some(left) { timeout = std.num.min(timeout, left) }
+    let more = attempt < c.attempts
+    let outcome: Result<Response, Failure> = try c.exchange(r, timeout)
+    let again = match outcome {
+        .Ok(answer) => r.retry == .Safe && match answer.status { 408 | 429 | 502 | 503 | 504 => true, _ => false }
+        .Err(f) => f.transient && (r.retry == .Safe || (r.retry == .Unsafe && !f.maybe_sent))
+    }
+    if again && more {
+        if back_off(attempt, limit, poll)? { return .Again }
+        if poll { return .OutOfTime }
+    }
+    match outcome {
+        .Ok(answer) => .Done { answer }
+        .Err(f) => fail c.describe(r, f)
+    }
+}
+
+/// Waits before the next attempt; false when that would pass `limit`. A
+/// long-poll then waits out the time left instead, so that its caller finds
+/// its wait over.
+fn back_off(attempt: u32, limit: Option<i64>, poll: bool) -> bool needs { Caller } fails { CliError } {
+    let base = FIRST_BACK_OFF_MS
+    for _i in 1..attempt { base = std.num.min(base * 2, MAX_BACK_OFF_MS) }
+    let delay = jitter(base)
+    if limit is .Some(end) {
+        let left = std.num.max(end - mono_ms(), 0)
+        if left <= delay {
+            if poll { pause_for(left)? }
+            return false
+        }
+    }
+    pause_for(delay)?
+    true
+}
+
+/// `ms` ± 20 %.
+fn jitter(ms: i64) -> i64 needs { std.sys.Random } {
+    let part: i64 = 128
+    if (try std.sys.Random.bytes(1)).ok() is .Some(b) { part = b[0].to_i64() }
+    ms * (800 + part * 400 / 255) / 1000
+}
+
+/// Why an attempt failed.
+struct Failure {
+    message: str
+    /// The request may have reached the server.
+    maybe_sent: bool
+    transient: bool
+    timeout: bool = false
+    too_large: bool = false
+    unknown_host: bool = false
+}
+
+fn Client.exchange(c: Client, r: Request, timeout: i64) -> Response needs { http.Client } fails { Failure } {
+    let total = std.num.max(timeout, 1).to_u64()
+    let times = http.ClientTimeout { connect_ms: std.num.min(total, CONNECT_MS.to_u64()), headers_ms: total, total_ms: total, idle_ms: total }
+    let q = http.ClientRequest.new(r.method, "${c.base}${r.path}").with_timeout(times).with_max_response_bytes(MAX_RESPONSE_BYTES)
+    if r.body is .Some(b) { q = q.with_json_body(b) }
+    q = c.with_headers(move q) catch { _ => fail Failure { message: "the token cannot be sent in a header", maybe_sent: false, transient: false } }
+    let answer = http.Client.execute(q) catch { e => fail failure_of(e, timeout) }
+    Response {
+        status: answer.status
+        content_type: answer.header("content-type")
+        location: answer.header("location")
+        body: if r.method == .Head { [] } else { answer.body.clone() }
+    }
+}
+
+fn Client.with_headers(c: Client, move q: http.ClientRequest) -> http.ClientRequest fails { http.InvalidHeader } {
+    q = q.with_header("accept", "application/json")?.with_header("user-agent", "chibitempo-cli/${chibitempo.VERSION}")?
+    if c.token is .Some(t) { q = q.with_bearer(t)? }
+    q
+}
+
+fn failure_of(e: http.ClientError, timeout: i64) -> Failure {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Connect { detail } => Failure { message: detail.clone(), maybe_sent: false, transient: true }
+            .Timeout { phase } => if phase == .Connect {
+                Failure { message: "connecting took too long", maybe_sent: false, transient: true, timeout: true }
+            } else {
+                Failure { message: "no answer within ${format_duration(timeout)}", maybe_sent: true, transient: true, timeout: true }
+            }
+            .Dns { detail, .. } => Failure { message: detail.clone(), maybe_sent: false, transient: false, unknown_host: true }
+            .Tls { detail, .. } => Failure { message: "TLS: $detail", maybe_sent: false, transient: false }
+            .Transport { detail } => Failure { message: detail.clone(), maybe_sent: true, transient: true }
+            .BodyRead { detail } => Failure { message: detail.clone(), maybe_sent: true, transient: true }
+            _ => Failure { message: e.describe(), maybe_sent: true, transient: false }
+        }
+        .Response { kind, status, .. } => match kind {
+            .BodyTooLarge { .. } => Failure { message: "the answer (HTTP $status) is larger than ${MAX_RESPONSE_BYTES / 1048576} MiB, the most this client reads", maybe_sent: true, transient: false, too_large: true }
+            _ => Failure { message: e.describe(), maybe_sent: true, transient: true }
+        }
+    }
+}
+
+fn Client.describe(c: Client, r: Request, f: Failure) -> CliError needs { std.sys.Clock } {
+    if f.timeout && c.out_of_time() { return c.deadline_error() }
+    let what = "${http.method_name(r.method)} ${c.base}${r.path}"
+    if f.too_large {
+        return CliError.transport("response_too_large", "$what: ${f.message}; ask for less (e.g. `run describe --summary`, a smaller --limit)")
+    }
+    if f.timeout { return CliError.transport("timeout", "$what: ${f.message}") }
+    if f.unknown_host {
+        return CliError.transport("connection_failed", "cannot resolve the host name of ${c.base} (${f.message}); check the name or use an IP address")
+    }
+    if !f.maybe_sent {
+        return CliError.transport("connection_failed", "cannot connect to ${c.base} (${f.message}); is the server running? Start one with `chibitempo server start-dev` or set --address / CHIBITEMPO_URL")
+    }
+    CliError.transport("transport_error", "$what: ${f.message}")
+}
+
+/// Sends a request and returns its JSON answer (`null` when empty). Error
+/// statuses become errors.
+pub fn Client.call(c: Client, r: Request) -> Doc needs { Caller } fails { CliError } { c.body(r, c.send(r)?)? }
+
+pub fn Client.get(c: Client, path: str) -> Doc needs { Caller } fails { CliError } { c.call(Request.new(.Get, path))? }
+
+/// The JSON of a successful answer to `r`; any other status is an error. A
+/// write whose answer cannot be read did happen: that is reported as
+/// `response_unreadable`, not as a failure to retry.
+pub fn Client.body(c: Client, r: Request, answer: Response) -> Doc fails { CliError } {
+    if c.status_error(r, answer) is .Some(e) { fail e }
+    Doc.parse(answer.body) catch { fault => {
+        let why = fault.describe(std.text.from_utf8_lossy(answer.body))
+        if r.is_write() { fail unreadable_success(r, answer, why) }
+        fail CliError.transport("invalid_response", "the server answered HTTP ${answer.status} with a body this client cannot read as JSON: $why")
+    } }
+}
+
+/// The error for an answer that is not a success (2xx), if it is one.
+pub fn Client.status_error(c: Client, r: Request, answer: Response) -> Option<CliError> {
+    let s = answer.status
+    if s >= 200 && s < 300 { return .None }
+    if s >= 300 && s < 400 { return .Some(c.redirect_error(r, answer)) }
+    let e = CliError.from_response(s, answer.body)
+    if s == 401 && c.token_note is .Some(note) { return .Some(e.with("hint", note)) }
+    .Some(e)
+}
+
+fn Client.redirect_error(c: Client, r: Request, answer: Response) -> CliError {
+    let what = "${http.method_name(r.method)} ${c.base}${r.path}"
+    let e = match answer.location {
+        .Some(location) => {
+            let target = if location.starts_with("/") { "${origin(c.base)}$location" } else { location.clone() }
+            let web = target.starts_with("http://") || target.starts_with("https://")
+            let advice = if web && target.ends_with(r.path) {
+                "use ${target[0..target.len() - r.path.len()]} as --address"
+            } else {
+                "use that server's base URL as --address"
+            }
+            CliError.transport("redirect", "the server redirected $what to $target; $advice").with("location", location)
+        }
+        .None => CliError.transport("redirect", "the server answered $what with a redirect (HTTP ${answer.status}) without a Location")
+    }
+    e.status = .Some(answer.status)
+    e
+}
+
+/// A write that succeeded but whose answer cannot be read: what happened must
+/// not look like a failure worth repeating.
+fn unreadable_success(r: Request, answer: Response, why: str) -> CliError {
+    let id = first_id(std.text.from_utf8_lossy(answer.body))
+    let what = match answer.location {
+        .Some(l) => " (created $l)"
+        .None => match id { .Some(i) => " (id $i)", .None => "" }
+    }
+    let e = CliError.transport("response_unreadable", "${http.method_name(r.method)} ${r.path} succeeded$what, but this client cannot read the answer ($why); do not send it again")
+    e.status = .Some(answer.status)
+    match id { .Some(i) => e.with("id", i), .None => e }
+}
+
+/// The value of the first `"id"` member, if it is a plain identifier.
+fn first_id(body: str) -> Option<str> {
+    let at = body.find("\"id\":\"") catch { _ => return .None }
+    let rest = body[at + 6..body.len()]
+    let end = rest.find("\"") catch { _ => return .None }
+    if end == 0 || end > 128 { return .None }
+    for i in 0..end {
+        let b = rest.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == ':') { return .None }
+    }
+    .Some(rest[0..end].clone())
+}
+
+/// `scheme://authority` of a base URL.
+fn origin(base: str) -> str {
+    let from = (base.find("://") ?? 0) + 3
+    base[0..std.text.find_from(base, "/", from) ?? base.len()].clone()
+}
+
+/// The host of `authority[/path]`, without the brackets of an IPv6 address.
+fn host_of(rest: str) -> str {
+    let authority = rest.split("/")[0].clone()
+    if authority.starts_with("[") { return authority[1..authority.find("]") ?? authority.len()].clone() }
+    authority[0..authority.find(":") ?? authority.len()].clone()
+}
+
+/// `s` without the `c`s at its end.
+fn without_end(s: str, c: u8) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == c { n -= 1 }
+    s[0..n].clone()
+}
+
+/// Loopback names (RFC 6761).
+fn is_localhost(host: str) -> bool {
+    let h = std.text.ascii_lower_str(without_end(host, '.'))
+    h == "localhost" || h.ends_with(".localhost")
+}
+
+fn is_loopback(host: str) -> bool {
+    if is_localhost(host) { return true }
+    match http.parse_ip(host) {
+        .Some(http.Ip.V4 { addr }) => addr >> 24 == 127
+        .Some(http.Ip.V6 { hi, lo }) => hi == 0 && lo == 1
+        .None => false
+    }
+}
+
+/// Checks a base URL and cuts trailing slashes.
+pub fn normalize_url(raw: str) -> str fails { CliError } {
+    let url = without_end(raw.trim(), '/')
+    let skip: u64 = if url.starts_with("http://") { 7 } else if url.starts_with("https://") { 8 } else { 0 }
+    if skip == 0 {
+        fail CliError.usage("invalid server URL ${quote(raw)}: expected http://host:port or https://host[/prefix], e.g. $DEFAULT_URL")
+    }
+    let rest = url[skip..url.len()].clone()
+    let authority = rest.split("/")[0].clone()
+    if authority.len() == 0 { fail CliError.usage("invalid server URL ${quote(raw)}: no host") }
+    if authority.contains("@") {
+        fail CliError.usage("the server URL must not contain credentials; pass the token with --token-file or CHIBITEMPO_AUTH_TOKEN_FILE")
+    }
+    for b in std.bytes.of_str(rest) {
+        if b == '?' || b == '#' || b <= ' ' || b == 0x7F {
+            fail CliError.usage("invalid server URL ${quote(raw)}: no query, fragment, spaces or control characters allowed")
+        }
+    }
+    url.clone()
+}
+
+/// Whether two URLs name the same server; the case of scheme and host does
+/// not count.
+pub fn same_server(a: str, b: str) -> bool {
+    let left: Option<str> = (try normalize_url(a)).ok()
+    let right: Option<str> = (try normalize_url(b)).ok()
+    left is .Some(l) && right is .Some(r) && server_key(l) == server_key(r)
+}
+
+fn server_key(url: str) -> str {
+    let o = origin(url)
+    "${std.text.ascii_lower_str(o)}${url[o.len()..url.len()]}"
+}
+
+fn check_token(token: str) fails { CliError } {
+    if token.len() == 0 { fail CliError.config("the auth token is empty") }
+    for b in std.bytes.of_str(token) {
+        if b <= ' ' || b >= 0x7F { fail CliError.config("the auth token contains spaces, control or non-ASCII characters") }
+    }
+}
+
+/// Percent-encodes a path segment or query value.
+pub fn encode(s: str) -> str {
+    let out: str = ""
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}")
+        }
+    }
+    out
+}
+
+/// `path?k=v&...` with the pairs that have a value.
+pub fn with_query(path: str, pairs: Vec<(str, Option<str>)>) -> str {
+    let query: Vec<str> = []
+    for (k, v) in pairs { if v is .Some(x) { query.push("$k=${encode(x)}") } }
+    if query.len() == 0 { path.clone() } else { "$path?${std.text.join(query, "&")}" }
+}
