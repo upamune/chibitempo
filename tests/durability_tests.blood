@@ -1,0 +1,270 @@
+/// What survives a crash, a restart, a backup and a restore: servers killed
+/// with SIGKILL and started again on the same database.
+///
+/// Leases that ran out while the server was down are given up one lease
+/// period after its start (a live worker can reconnect meanwhile), or at once
+/// with `--no-lease-grace`.
+namespace chibitempo
+
+/// Identifiers of the state created before a crash.
+struct Seeded { pending: str, leased: str, completed: str, suspended: str, wake_at: str, next_fire_at: str }
+
+fn App.seed(a: App) -> Seeded needs { Rig } fails { Broken } {
+    let pending = a.start("{'workflow':'w','input':{'n':1},'idempotency_key':'seed-pending'}")?.s("id")
+    a.post("/v1/runs/$pending/signals", "{'name':'hello','payload':'buffered'}")?.ok(202)?
+    // Leased for 1 s; a step is recorded; then the worker "dies".
+    let leased = a.start_simple("leased")?
+    let t = a.poll(["leased"], "'worker_id':'doomed','lease_ms':1000")?[0].clone()
+    a.complete_step(t, "charge", "{'receipt':'r-1'}")?.ok(200)?
+    let completed = a.start_simple("quick")?
+    a.complete(a.task("quick")?, "{'done':true}")?.ok(200)?
+    let suspended = a.start_simple("sleepy")?
+    t = a.task("sleepy")?
+    a.lease(t, "steps/sleep", "'key':'nap','duration_ms':3600000")?.ok(200)?
+    let wake_at = a.suspend(t)?.json(200)?.s("wake_at")
+    let next_fire_at = a.declare("nightly", "'cron':'0 3 * * *','workflow':'backup'", 201)?.s("next_fire_at")
+    Seeded { pending, leased, completed, suspended, wake_at, next_fire_at }
+}
+
+/// The time of the only event of a type.
+fn App.event_at(a: App, id: str, kind: str) -> cli.Doc needs { Rig } fails { Broken } {
+    let all = a.events(id)?
+    if how_many(all, "type", kind) != 1 { fail Broken { why: "$kind did not happen exactly once" } }
+    item_of(all, "type", kind)
+}
+
+/// Checks the seeded state on a server started at `started` (epoch ms).
+fn check_survivors(a: App, s: Seeded, started: i64) needs { Rig } fails { Broken } {
+    let run = a.run(s.pending)?
+    assert run.s("status") == "pending"
+    assert run.j("input") == js("{'n':1}")
+    run = a.run(s.completed)?
+    assert run.s("status") == "completed"
+    assert run.j("output") == js("{'done':true}")
+    run = a.run(s.suspended)?
+    assert run.s("status") == "suspended"
+    assert run.s("wake_at") == s.wake_at
+    assert a.step(s.suspended, "nap")?.s("status") == "waiting"
+    assert a.schedule("nightly")?.s("next_fire_at") == s.next_fire_at
+    // Idempotency keys are durable.
+    assert a.post("/v1/runs", "{'workflow':'w','idempotency_key':'seed-pending'}")?.json(200)?.s("run.id") == s.pending
+
+    // The run whose lease ran out keeps it for one more lease period (1 s),
+    // then is handed out again and resumes from its checkpoint.
+    run = a.run(s.leased)?
+    if run.s("status") == "running" { assert run.ms("lease_expires_at") >= started + 1000 }
+    let t = a.task_of("leased", s.leased, 10000)?
+    assert t.n("run.attempt") == 2
+    assert t.column("steps", "key") == ["charge"]
+    assert t.j("steps.0.output") == js("{'receipt':'r-1'}")
+    let expired = a.event_at(s.leased, "run.lease_expired")?
+    assert expired.s("data.worker_id") == "doomed"
+    assert expired.n("data.consecutive") == 1
+    assert expired.ms("at") >= started + 1000
+    a.complete(t, "'recovered'")?.ok(200)?
+
+    // The buffered signal is still there.
+    t = a.task_of("w", s.pending, 5000)?
+    let step = a.lease(t, "steps/wait-signal", "'key':'sig','signal':'hello'")?.json(200)?
+    assert step.s("status") == "completed"
+    assert step.s("output") == "buffered"
+    // New work still flows.
+    a.start_simple("fresh")?
+    a.complete(a.task("fresh")?, "1")?.ok(200)?
+    a.check_database()?
+}
+
+fn size_of(path: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.len } else { 0 } }
+
+test "state survives a server killed with SIGKILL" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let first = App.new()?
+        defer { first.drop() }
+        let seeded = first.seed()?
+        first.kill()
+        nap(1200)
+        let started = now_ms()
+        let second = first.again(Setup {})?
+        defer { second.drop() }
+        check_survivors(second, seeded, started)?
+        second.shut_down()?
+        // The server also starts on the recovered file and leaves no log
+        // behind when it is shut down.
+        let third = first.again(Setup {})?
+        defer { third.drop() }
+        assert third.run(seeded.leased)?.s("status") == "completed"
+        third.shut_down()?
+        assert size_of("${first.db}-wal") == 0
+    }
+}
+
+test "without the lease grace expired leases are given up at once" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let first = App.new()?
+        defer { first.drop() }
+        let id = first.start_simple("leased")?
+        assert first.poll(["leased"], "'lease_ms':1000")?.len() == 1
+        first.kill()
+        nap(1200)
+        let started = now_ms()
+        let second = first.again(Setup { args: ["--no-lease-grace"] })?
+        defer { second.drop() }
+        assert second.task_of("leased", id, 10000)?.n("run.attempt") == 2
+        assert second.event_at(id, "run.lease_expired")?.ms("at") < started + 1000
+    }
+}
+
+/// Windows below a minute count as a minute, so that a short outage never
+/// loses an occurrence; longer ones are tested with a manual clock.
+test "occurrences missed while the server was down are caught up" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let first = App.new()?
+        defer { first.drop() }
+        // A daily occurrence about 2 s from now.
+        let target = (now_ms() + 2500) / 1000 * 1000
+        let second_of_day = target / 1000 % 86400
+        let cron = "${second_of_day % 60} ${second_of_day / 60 % 60} ${second_of_day / 3600} * * *"
+        for (id, window) in [("catchup", 60000i64), ("no-catchup", 0)] {
+            assert first.declare(id, "'cron':'$cron','workflow':'$id','catchup_window_ms':$window", 201)?.ms("next_fire_at") == target
+        }
+        first.kill()
+        nap(target + 1600 - now_ms())
+        let next = first.again(Setup {})?
+        defer { next.drop() }
+        // A worker that declares the schedule again must not skip it.
+        next.declare("catchup", "'cron':'$cron','workflow':'catchup','catchup_window_ms':60000", 200)?
+        for id in ["catchup", "no-catchup"] {
+            let runs = next.await_fired(id, 1)?
+            assert next.run(runs[0].s("id"))?.s("idempotency_key") == "schedule:$id:$target"
+            let s = next.schedule(id)?
+            assert s.ms("last_fire_at") == target
+            assert s.ms("next_fire_at") == target + 86400000
+            assert next.fired(id)?.len() == 1
+        }
+        assert next.metric("schedule_skips_total")? == 0
+    }
+}
+
+test "retention deletes old finished runs" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let first = App.with(Setup { args: ["--retention", "500ms"] })?
+        defer { first.drop() }
+        let active = first.start_simple("keep")?
+        let finished: Vec<str> = []
+        for i in 0u64..5 {
+            first.start_simple("done")?
+            let t = first.task("done")?
+            first.complete_step(t, "s", "$i")?.ok(200)?
+            first.complete(t, "$i")?.ok(200)?
+            finished.push(t.s("run.id"))
+        }
+        first.shut_down()?
+        nap(700)
+        // The first pass of the timers after the start sweeps.
+        let next = first.again(Setup { args: ["--retention", "500ms"] })?
+        defer { next.drop() }
+        let until = cli.mono_ms() + 5000
+        while next.metric("runs_purged_total")? < 5 {
+            assert cli.mono_ms() < until
+            nap(20)
+        }
+        for id in finished {
+            next.get("/v1/runs/$id")?.problem(404, "not_found")?
+            next.get("/v1/runs/$id/events")?.problem(404, "not_found")?
+        }
+        assert next.run(active)?.s("status") == "pending"
+        // Steps and events went with their runs.
+        assert query(next.db, "SELECT (SELECT COUNT(*) FROM steps) + (SELECT COUNT(*) FROM events WHERE run_id NOT IN (SELECT id FROM runs))")? == "0"
+        next.check_database()?
+    }
+}
+
+/// The first column of the first row of a query, on a connection of its own.
+fn query(path: str, sql: str) -> str needs { sqlite.Sqlite, std.sys.Clock } fails { Error } {
+    let c = sqlite.Conn.open(path, sqlite.OPEN_READWRITE | sqlite.OPEN_NOMUTEX)?
+    let found = try first_text(mut c, sql)
+    (move c).close()
+    found?
+}
+
+fn first_text(mut c: sqlite.Conn, sql: str) -> str needs { sqlite.Sqlite, std.sys.Clock } fails { Error } {
+    let q = c.prepare(sql)?
+    if q.step()? { q.get_text(0)? } else { "" }
+}
+
+test "the check of the database finds a damaged run" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        app.shut_down()?
+        assert violations(app.db)? == ""
+        query(app.db, "UPDATE runs SET wake_at = NULL WHERE id = '$id'")?
+        assert violations(app.db)?.contains("pending runs are claimable and not leased: $id")
+    }
+}
+
+test "a graceful restart and a backup keep everything" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let first = App.new()?
+        defer { first.drop() }
+        let ids: Vec<str> = []
+        for i in 0u64..20 { ids.push(first.start("{'workflow':'w','input':$i}")?.s("id")) }
+        let backup = "${first.dir}/backup.db"
+        let c = Console.at(first.dir)
+        c.run("backup --db ${first.db} $backup")?.must(0)?
+        // It never overwrites.
+        assert c.run("backup --db ${first.db} $backup")?.code != 0
+        first.shut_down()?
+        for path in [first.db.clone(), backup.clone()] {
+            let next = App.with(Setup { db: path.clone() })?
+            defer { next.drop() }
+            let listed = next.get("/v1/runs?limit=500")?.json(200)?.column("items", "id")
+            assert reversed(listed) == ids
+            assert next.run(ids[7])?.n("input") == 7
+            next.shut_down()?
+        }
+    }
+}
+
+/// Copying a backup over the database by hand would let SQLite replay the
+/// stale log onto it; `restore` removes the log, and refuses to run while a
+/// server uses the database.
+test "restoring after a crash ignores the stale log" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let first = App.new()?
+        defer { first.drop() }
+        let c = Console.at(first.dir)
+        let backup = "${first.dir}/r-backup.db"
+        first.start_many("w", 30)?
+        c.run("backup --db ${first.db} $backup")?.must(0)?
+        first.start_many("w", 30)?
+        // A restore and a second server refuse a database in use.
+        let restore = "restore --db ${first.db} $backup"
+        let o = c.run(restore)?
+        assert o.code != 0
+        o.notes(["in use"])?
+        o = c.run("serve --listen 127.0.0.1:${free_port()?} --db ${first.db}")?
+        assert o.code != 0
+
+        first.kill()
+        let wal = "${first.db}-wal"
+        assert size_of(wal) > 0
+        c.run(restore)?.must(0)?
+        assert !std.sys.Fs.exists(wal)?
+        let next = first.again(Setup {})?
+        defer { next.drop() }
+        assert next.get("/v1/stats")?.json(200)?.n("runs.pending") == 30
+        next.start_simple("w")?
+        next.kill()
+        next.check_database()?
+        assert query(first.db, "PRAGMA integrity_check")? == "ok"
+        // The replaced database was kept, complete.
+        assert query("${first.db}.pre-restore", "SELECT COUNT(*) FROM runs")? == "60"
+        // A damaged backup is refused before anything is touched.
+        let garbage = "${first.dir}/garbage.db"
+        write_file(garbage, "not a database")?
+        assert c.run("restore --db ${first.db} $garbage")?.code != 0
+        assert query(first.db, "SELECT COUNT(*) FROM runs")? == "31"
+    }
+}

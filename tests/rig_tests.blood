@@ -164,14 +164,15 @@ fn Pending.is_answered(p: Pending, ms: i64) -> bool needs { std.sys.Net, std.sys
 }
 
 /// Reads until the server closes the connection.
-fn Pending.rest(move p: Pending) -> std.bytes.Bytes needs { std.sys.Net } {
-    let Pending { fd } = move p
+fn Pending.bytes(p: Pending) -> std.bytes.Bytes needs { std.sys.Net } {
     let all = std.bytes.Bytes.with_capacity(4096)
-    loop {
-        let n = std.sys.Net.recv_upto(fd, mut all, 65536) ?? 0
-        if n == 0 { break }
-    }
-    std.sys.Net.close_quiet(move fd)
+    while (std.sys.Net.recv_upto(p.fd, mut all, 65536) ?? 0) > 0 { }
+    all
+}
+
+fn Pending.rest(move p: Pending) -> std.bytes.Bytes needs { std.sys.Net } {
+    let all = p.bytes()
+    (move p).abandon()
     all
 }
 
