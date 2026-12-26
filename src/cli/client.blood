@@ -21,6 +21,9 @@ pub shareable service Cancel { fn requested() -> bool; }
 /// Commands run until they end or are killed.
 pub layer Unstoppable: Cancel { fn requested() -> bool { false } }
 
+/// How the HTTP client of the command line and of the MCP server is set up.
+pub const CLIENT_HTTP: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
 /// What talking to a server needs.
 pub bundle Caller = { http.Client, std.sys.Clock, std.sys.Random, Cancel }
 
