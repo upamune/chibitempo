@@ -1,0 +1,69 @@
+/// Errors as RFC 9457 problem documents.
+namespace chibitempo
+
+pub struct Problem {
+    pub status: u16
+    pub code: ErrorCode
+    pub detail: str
+    /// Extension member of the document.
+    pub run_id: Option<str>
+    /// `Retry-After` in seconds.
+    pub retry_after: Option<i64>
+    /// Close the connection afterwards.
+    pub close: bool
+}
+
+pub fn Problem.new(code: ErrorCode, detail: str) -> Problem {
+    let status: u16 = match code {
+        .InvalidRequest => 400
+        .Unauthorized => 401
+        .Forbidden => 403
+        .NotFound => 404
+        .MethodNotAllowed => 405
+        .LeaseLost => 409
+        .InvalidState => 409
+        .StepConflict => 409
+        .IdempotencyConflict => 409
+        .PayloadTooLarge => 413
+        .RequestTimeout => 408
+        .Internal => 500
+        .Unavailable => 503
+        .InsufficientStorage => 507
+    }
+    // After a 408 the rest of the body may still arrive; it must never be
+    // taken for the next request.
+    Problem { status, code, detail: detail.clone(), run_id: .None, retry_after: .None, close: code == .RequestTimeout }
+}
+
+pub fn Problem.invalid(detail: str) -> Problem { Problem.new(.InvalidRequest, detail) }
+
+pub fn Problem.of(e: Error) -> Problem {
+    // Internals are logged instead.
+    let p = Problem.new(e.code(), if e is .Internal(_) { "internal server error" } else { e.message() })
+    if e is .IdempotencyConflict { run_id, .. } { p.run_id = .Some(run_id.clone()) }
+    // The free space is sampled this often: asking earlier is pointless.
+    if e is .InsufficientStorage { .. } { p.retry_after = .Some(disk.SAMPLE_INTERVAL_MS / 1000) }
+    p
+}
+
+pub fn Problem.reply(p: Problem) -> Reply {
+    let o = json.Object.new()
+    o.text("type", "https://chibitempo.dev/problems/${p.code.name()}")
+    o.text("title", reason(p.status))
+    o.int("status", p.status.to_i64())
+    o.text("detail", p.detail)
+    o.text("code", p.code.name())
+    if p.run_id is .Some(id) { o.text("run_id", id) }
+    let r = Reply.new(p.status, "application/problem+json", o.finish_bytes())
+    if p.code == .Unauthorized { r.with("www-authenticate", "Bearer realm=\"chibitempo\"") }
+    if p.retry_after is .Some(s) { r.with("retry-after", "$s") }
+    r.close = p.close
+    r
+}
+
+test "problems" {
+    let p = Problem.of(Error.IdempotencyConflict { key: "k", run_id: "r1", workflow: "w" })
+    assert p.reply().body.into_str_lossy() == "{\"type\":\"https://chibitempo.dev/problems/idempotency_conflict\",\"title\":\"Conflict\",\"status\":409,\"detail\":\"idempotency key \\\"k\\\" is already used by run r1 of workflow \\\"w\\\"\",\"code\":\"idempotency_conflict\",\"run_id\":\"r1\"}"
+    assert Problem.of(Error.internal("secret")).detail == "internal server error"
+    assert Problem.new(.RequestTimeout, "").reply().close
+}

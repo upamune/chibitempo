@@ -87,7 +87,8 @@ pub struct Engine {
     manual_now: std.sync.Atomic<i64>
     /// When the engine was opened (monotonic ns).
     started: u64
-    lock: std.sys.Fs.Lock
+    /// Keeps other servers away from the database.
+    lock: std.sync.Mutex<std.sys.Fs.Lock>
 }
 
 const NEVER: i64 = 0x7fffffffffffffff
@@ -126,7 +127,7 @@ pub fn Engine.open(config: EngineConfig, log: log.Logger, now: i64 = 0) -> Engin
                 timer_next: std.sync.Atomic.new(NEVER)
                 manual_now: std.sync.Atomic.new(now)
                 started: std.sys.Clock.now()
-                lock
+                lock: std.sync.Mutex.new(move lock)
             }
             // Leases that ran out while the server was down belong to workers
             // that may well be alive (they retry their heartbeats); give them a
@@ -202,7 +203,7 @@ pub fn Engine.close(move e: Engine) needs { Host } {
     let _ = std.sync.Mutex.into_inner(move topics)
     let _ = std.sync.Mutex.into_inner(move registry)
     let _ = std.sync.Mutex.into_inner(move departures)
-    std.sys.Fs.Lock.release(move lock)
+    std.sys.Fs.Lock.release(std.sync.Mutex.into_inner(move lock))
     log.info("database closed", [])
 }
 
@@ -245,3 +246,6 @@ pub fn Engine.give_back(e: Engine, bytes: i64) {
     e.budget.release(bytes, mut held)
     e.hub.notify(BUDGET_TOPIC)
 }
+
+/// Makes every long-poll ask again whether its caller still wants to wait.
+pub fn Engine.nudge(e: Engine) { e.hub.notify_all() }

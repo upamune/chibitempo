@@ -1,0 +1,250 @@
+/// Request bodies and query strings as the engine's requests. Unknown fields of
+/// a body are refused; unknown query parameters are ignored.
+namespace chibitempo
+
+fn decode_start_run(b: [u8]) -> StartRun fails { json.Fault } {
+    let f = json.document(b, ["workflow", "queue", "input", "idempotency_key", "start_at", "delay_ms", "timeout_ms", "metadata"], "struct StartRunRequest")?
+    StartRun {
+        workflow: f.text(b, "workflow")?
+        queue: f.opt_text(b, "queue")?
+        input: f.raw(b, "input")?
+        idempotency_key: f.opt_text(b, "idempotency_key")?
+        start_at: f.opt_time(b, "start_at")?
+        delay_ms: f.opt_i64(b, "delay_ms")?
+        timeout_ms: f.opt_i64(b, "timeout_ms")?
+        metadata: f.raw(b, "metadata")?
+    }
+}
+
+struct Signal { name: str, payload: Option<str>, key: Option<str> }
+
+fn decode_signal(b: [u8]) -> Signal fails { json.Fault } {
+    let f = json.document(b, ["name", "payload", "idempotency_key"], "struct SendSignalRequest")?
+    Signal { name: f.text(b, "name")?, payload: f.raw(b, "payload")?, key: f.opt_text(b, "idempotency_key")? }
+}
+
+/// The only field of an optional body, `.None` without one.
+fn decode_reason(b: [u8], what: str) -> Option<str> fails { json.Fault } {
+    let at: u64 = 0
+    json.skip_space(b, mut at)
+    if at == b.len() { return .None }
+    if b[at] == 'n' {
+        json.skip_value(b, mut at)?
+        json.finish(b, at)?
+        return .None
+    }
+    json.document(b, ["reason"], what)?.opt_text(b, "reason")?
+}
+
+struct WaitRuns { run_ids: Vec<str>, timeout_ms: Option<i64> }
+
+fn decode_wait_runs(b: [u8]) -> WaitRuns fails { json.Fault } {
+    let f = json.document(b, ["run_ids", "timeout_ms"], "struct WaitRunsRequest")?
+    let run_ids: Vec<str> = []
+    let i: u64 = 0
+    for at in f.elements(b, "run_ids", true)? {
+        run_ids.push(json.element_text(b, at) catch { e => fail e.within("run_ids[$i]") })
+        i += 1
+    }
+    WaitRuns { run_ids, timeout_ms: f.opt_u64(b, "timeout_ms")? }
+}
+
+fn decode_polled(b: [u8], from: u64) -> PollWorkflow fails { json.Fault } {
+    let at = from
+    let f = json.read_object(b, mut at, ["name", "max_tasks", "default_timeout_ms"], false, "struct PollWorkflow")?
+    PollWorkflow { name: f.text(b, "name")?, max_tasks: f.opt_u32(b, "max_tasks")?, default_timeout_ms: f.opt_i64(b, "default_timeout_ms")? }
+}
+
+fn decode_poll(b: [u8]) -> Poll fails { json.Fault } {
+    let f = json.document(b, ["worker_id", "queue", "workflows", "max_tasks", "wait_ms", "lease_ms"], "struct PollRequest")?
+    let workflows: Vec<PollWorkflow> = []
+    let i: u64 = 0
+    for at in f.elements(b, "workflows", true)? {
+        workflows.push(decode_polled(b, at) catch { e => fail e.within("workflows[$i]") })
+        i += 1
+    }
+    Poll {
+        worker_id: f.text(b, "worker_id")?
+        queue: f.opt_text(b, "queue")?
+        workflows
+        max_tasks: f.opt_u32(b, "max_tasks")?
+        wait_ms: f.opt_u64(b, "wait_ms")?
+        lease_ms: f.opt_u64(b, "lease_ms")?
+    }
+}
+
+fn decode_lease(b: [u8], from: u64) -> Lease fails { json.Fault } {
+    let at = from
+    let f = json.read_object(b, mut at, ["run_id", "lease_id"], false, "struct LeaseRef")?
+    Lease { run_id: f.text(b, "run_id")?, lease_id: f.text(b, "lease_id")? }
+}
+
+struct Heartbeat { worker_id: str, leases: Vec<Lease> }
+
+fn decode_heartbeat(b: [u8]) -> Heartbeat fails { json.Fault } {
+    let f = json.document(b, ["worker_id", "leases"], "struct HeartbeatRequest")?
+    let leases: Vec<Lease> = []
+    let i: u64 = 0
+    for at in f.elements(b, "leases", false)? {
+        leases.push(decode_lease(b, at) catch { e => fail e.within("leases[$i]") })
+        i += 1
+    }
+    Heartbeat { worker_id: f.text(b, "worker_id")?, leases }
+}
+
+/// The `error` field of a body. Its unknown fields are ignored.
+fn decode_error(f: json.Fields, b: [u8]) -> ErrorInfo fails { json.Fault } {
+    let at = f.position(b, "error", "struct ErrorInfo")?
+    read_error(b, at) catch { e => fail e.within("error") }
+}
+
+fn read_error(b: [u8], from: u64) -> ErrorInfo fails { json.Fault } {
+    let at = from
+    let f = json.read_object(b, mut at, ["name", "message", "stack", "data"], true, "struct ErrorInfo")?
+    ErrorInfo { name: f.text(b, "name")?, message: f.text(b, "message")?, stack: f.opt_text(b, "stack")?, data: f.raw(b, "data")? }
+}
+
+fn decode_invoke(b: [u8]) -> InvokeStep fails { json.Fault } {
+    let f = json.document(b, ["lease_id", "key", "workflow", "queue", "input", "timeout_ms", "metadata"], "struct InvokeStepRequest")?
+    InvokeStep {
+        lease_id: f.text(b, "lease_id")?
+        key: f.text(b, "key")?
+        workflow: f.text(b, "workflow")?
+        queue: f.opt_text(b, "queue")?
+        input: f.raw(b, "input")?
+        timeout_ms: f.opt_i64(b, "timeout_ms")?
+        metadata: f.raw(b, "metadata")?
+    }
+}
+
+fn decode_schedule(b: [u8]) -> UpsertSchedule fails { json.Fault } {
+    let f = json.document(b, ["cron", "timezone", "workflow", "queue", "input", "timeout_ms", "metadata", "overlap_policy", "catchup_window_ms", "paused"], "struct UpsertScheduleRequest")?
+    UpsertSchedule {
+        cron: f.text(b, "cron")?
+        timezone: f.opt_text(b, "timezone")?
+        workflow: f.text(b, "workflow")?
+        queue: f.opt_text(b, "queue")?
+        input: f.raw(b, "input")?
+        timeout_ms: f.opt_i64(b, "timeout_ms")?
+        metadata: f.raw(b, "metadata")?
+        overlap_policy: f.opt_choice(b, "overlap_policy", ["skip", "allow"])?
+        catchup_window_ms: f.opt_i64(b, "catchup_window_ms")?
+        paused: f.opt_bool(b, "paused")?
+    }
+}
+
+/// The parameters of a query string.
+struct Query { pairs: Vec<Header> }
+
+fn parse_query(text: str) -> Query {
+    let q = Query { pairs: [] }
+    for part in text.split("&") {
+        if part.len() == 0 { continue }
+        let at = part.find("=") ?? part.len()
+        let name: str = ""
+        std.enc.push_percent_decode_form_lossy(mut name, part[..at])
+        let value: str = ""
+        if at < part.len() { std.enc.push_percent_decode_form_lossy(mut value, part[at + 1..]) }
+        q.pairs.push(Header { name, value })
+    }
+    q
+}
+
+fn bad_query(why: str) -> Problem { Problem.invalid("Failed to deserialize query string: $why") }
+
+fn Query.text(q: Query, name: str) -> Option<str> fails { Problem } {
+    let found: Option<str> = .None
+    for p in q.pairs {
+        if p.name != name { continue }
+        if found is .Some(_) { fail bad_query("duplicate field `$name`") }
+        found = .Some(p.value.clone())
+    }
+    found
+}
+
+/// An integer of at least `min` and at most `max`.
+fn Query.int(q: Query, name: str, min: i64, max: i64) -> Option<i64> fails { Problem } {
+    let .Some(text) = q.text(name)? else { return .None }
+    if text.len() == 0 { fail bad_query("$name: cannot parse integer from empty string") }
+    let sign: u64 = if text.starts_with("+") || (min < 0 && text.starts_with("-")) { 1 } else { 0 }
+    if sign == text.len() { fail bad_query("$name: invalid digit found in string") }
+    for i in sign..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { fail bad_query("$name: invalid digit found in string") }
+    }
+    let digits = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    let v = std.text.parse_i64(digits) catch { _ => max }
+    if text.starts_with("-") { return .Some(std.text.parse_i64(digits) catch { _ => fail bad_query("$name: number too small to fit in target type") }) }
+    if v > max || (v == max && digits.len() > 19) { fail bad_query("$name: number too large to fit in target type") }
+    .Some(v)
+}
+
+/// A comma-separated list of statuses among `known`; empty without one.
+fn Query.statuses(q: Query, known: [str], kind: str) -> Vec<str> fails { Problem } {
+    let .Some(list) = q.text("status")? else { return [] }
+    let out: Vec<str> = []
+    for part in list.split(",") {
+        let status = part.trim().clone()
+        let ok = false
+        for k in known { if k == status { ok = true } }
+        if !ok {
+            let names = if kind == "status" { "pending, running, suspended, completed, failed or cancelled" } else { "completed, failed, retrying, waiting or timed_out" }
+            fail bad_query("status: unknown $kind ${quoted(part)}: expected $names (several separated by commas)")
+        }
+        out.push(status)
+    }
+    out
+}
+
+fn Query.run_filter(q: Query) -> RunFilter fails { Problem } {
+    RunFilter {
+        statuses: q.statuses(RUN_STATUSES, "status")?
+        workflow: q.text("workflow")?
+        queue: q.text("queue")?
+        schedule_id: q.text("schedule_id")?
+        parent_run_id: q.text("parent_run_id")?
+        cursor: q.text("cursor")?
+        limit: q.int("limit", 0, 4294967295)?
+    }
+}
+
+fn why_not(b: str) -> str {
+    match try decode_poll(b) {
+        .Ok(_) => "ok"
+        .Err(f) => "${f.path}: ${f.message}"
+    }
+}
+
+test "bodies" {
+    let r = decode_start_run("{\"workflow\":\"w\",\"input\":{\"a\": 1},\"delay_ms\":5}")?
+    assert r.input == .Some("{\"a\": 1}")
+    assert r.delay_ms == .Some(5)
+    assert why_not("{\"worker_id\":\"a\",\"workflows\":[{\"name\":\"a\"},{\"nam\":\"b\"}]}") == "workflows[1].nam: unknown field `nam`, expected one of `name`, `max_tasks`, `default_timeout_ms`"
+    assert why_not("{\"worker_id\":\"a\",\"workflows\":[1]}") == "workflows[0]: invalid type: integer `1`, expected struct PollWorkflow"
+    assert why_not("{\"workflows\":[]}") == ": missing field `worker_id`"
+    assert decode_reason("", "")? is .None
+    assert decode_reason(" null ", "")? is .None
+    assert decode_reason("{\"reason\":\"x\"}", "")? == .Some("x")
+    assert decode_wait_runs("{\"run_ids\":[\"a\", \"b\"]}")?.run_ids == ["a", "b"]
+}
+
+fn query_error(text: str) -> str {
+    match try parse_query(text).run_filter() {
+        .Ok(_) => "ok"
+        .Err(p) => p.detail[36..].clone()
+    }
+}
+
+test "queries" {
+    let f = parse_query("status=pending,%20running&workflow=a+b%2Bc&limit=5&x=1").run_filter()?
+    assert f.statuses == ["pending", "running"]
+    assert f.workflow == .Some("a b+c")
+    assert f.limit == .Some(5)
+    assert query_error("limit=x") == "limit: invalid digit found in string"
+    assert query_error("limit=-1") == "limit: invalid digit found in string"
+    assert query_error("limit=") == "limit: cannot parse integer from empty string"
+    assert query_error("limit=4294967296") == "limit: number too large to fit in target type"
+    assert query_error("limit=99999999999999999999") == "limit: number too large to fit in target type"
+    assert query_error("limit=1&limit=2") == "duplicate field `limit`"
+    assert query_error("status=") == "status: unknown status \"\": expected pending, running, suspended, completed, failed or cancelled (several separated by commas)"
+    assert parse_query("after=-3").int("after", std.i64.MIN, std.i64.MAX)? == .Some(-3)
+}

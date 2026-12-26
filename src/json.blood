@@ -4,10 +4,23 @@ namespace chibitempo.json
 
 /// Why a document was refused. `data` tells a well-formed document of the
 /// wrong shape from malformed JSON.
-pub struct Fault { pub data: bool, pub message: str, pub at: u64 }
+pub struct Fault {
+    pub data: bool
+    /// The field the message is about, such as `workflows[1].name`, if any.
+    pub path: str
+    pub message: str
+    pub at: u64
+}
 
-fn syntax(message: str, at: u64) -> Fault { Fault { data: false, message: message.clone(), at } }
-fn shape(message: str, at: u64) -> Fault { Fault { data: true, message: message.clone(), at } }
+fn syntax(message: str, at: u64) -> Fault { Fault { data: false, path: "", message: message.clone(), at } }
+fn shape(message: str, at: u64) -> Fault { Fault { data: true, path: "", message: message.clone(), at } }
+fn misfit(path: str, message: str, at: u64) -> Fault { Fault { data: true, path: path.clone(), message: message.clone(), at } }
+
+/// The fault as seen from outside of the value at `path`.
+pub fn Fault.within(f: Fault, path: str) -> Fault {
+    let inner = if f.path.len() > 0 { "$path.${f.path}" } else { path.clone() }
+    Fault { data: f.data, path: inner, message: f.message.clone(), at: f.at }
+}
 
 /// `message at line L column C`.
 pub fn Fault.describe(f: Fault, src: [u8]) -> str {
@@ -293,7 +306,7 @@ pub fn read_object(src: [u8], mut at: u64, names: [str], lenient: bool, what: st
         if index is .Some(i) {
             if slots[i] is .Some(_) { fail shape("duplicate field `$key`", key_end) }
         } else if !lenient {
-            fail shape(unknown_field(key, known), key_end)
+            fail misfit(key, unknown_field(key, known), key_end)
         }
         skip_space(src, mut at)
         if at >= src.len() { fail syntax("EOF while parsing an object", at) }
@@ -348,14 +361,14 @@ fn Fields.required(f: Fields, src: [u8], name: str, what: str) -> Slot fails { F
     if f.present(src, name) is .Some(s) { return Slot { at: s.at, end: s.end } }
     for i in 0..f.names.len() {
         if f.names[i] == name && f.slots[i] is .Some(s) {
-            fail shape("$name: invalid type: null, expected $what", s.end - 1)
+            fail misfit(name, "invalid type: null, expected $what", s.end - 1)
         }
     }
     fail shape("missing field `$name`", f.end - 1)
 }
 
 fn wrong(src: [u8], name: str, s: Slot, what: str) -> Fault {
-    shape("$name: invalid type: ${describe_value(src, s.at)}, expected $what", s.end - 1)
+    misfit(name, "invalid type: ${describe_value(src, s.at)}, expected $what", s.end - 1)
 }
 
 pub fn Fields.text(f: Fields, src: [u8], name: str) -> str fails { Fault } {
@@ -384,8 +397,8 @@ fn integer(src: [u8], name: str, s: Slot, min: i64, max: i64, what: str) -> i64 
     if !(c == '-' || digit(c)) { fail wrong(src, name, s, what) }
     let text = std.bytes.to_str(src[s.at..s.end]) ?? ""
     if text.contains(".") || text.contains("e") || text.contains("E") { fail wrong(src, name, s, what) }
-    let v = std.text.parse_i64(text) catch { _ => fail shape("$name: invalid value: ${describe_value(src, s.at)}, expected $what", s.end - 1) }
-    if v < min || v > max { fail shape("$name: invalid value: integer `$text`, expected $what", s.end - 1) }
+    let v = std.text.parse_i64(text) catch { _ => fail misfit(name, "invalid value: ${describe_value(src, s.at)}, expected $what", s.end - 1) }
+    if v < min || v > max { fail misfit(name, "invalid value: integer `$text`, expected $what", s.end - 1) }
     v
 }
 
@@ -427,6 +440,30 @@ pub fn Fields.opt_bool(f: Fields, src: [u8], name: str) -> Option<bool> fails { 
     fail wrong(src, name, s, "a boolean")
 }
 
+/// One of the strings `known`.
+pub fn Fields.opt_choice(f: Fields, src: [u8], name: str, known: [str]) -> Option<str> fails { Fault } {
+    let .Some(s) = f.present(src, name) else { return .None }
+    let value = f.text(src, name)?
+    for k in known { if k == value { return .Some(value) } }
+    let list: str = ""
+    for i in 0..known.len() {
+        if i > 0 { list.push(if known.len() == 2 { " or " } else { ", " }) }
+        list.push("`${known[i]}`")
+    }
+    fail misfit(name, "unknown variant `$value`, expected $list", s.end - 1)
+}
+
+/// Where the value of a required field starts.
+pub fn Fields.position(f: Fields, src: [u8], name: str, what: str) -> u64 fails { Fault } { f.required(src, name, what)?.at }
+
+/// The string at `at`, an element of an array.
+pub fn element_text(src: [u8], at: u64) -> str fails { Fault } {
+    let end = at
+    if src[at] == '"' { return read_string(src, mut end)? }
+    skip_value(src, mut end)?
+    fail shape("invalid type: ${describe_value(src, at)}, expected a string", end - 1)
+}
+
 /// A point in time as epoch milliseconds.
 pub fn Fields.opt_time(f: Fields, src: [u8], name: str) -> Option<i64> fails { Fault } {
     let .Some(s) = f.present(src, name) else { return .None }
@@ -434,7 +471,7 @@ pub fn Fields.opt_time(f: Fields, src: [u8], name: str) -> Option<i64> fails { F
     let text = f.text(src, name)?
     match (try parse_time(text)).ok() {
         .Some(ms) => .Some(ms)
-        .None => fail shape("$name: input contains invalid characters", s.end - 1)
+        .None => fail misfit(name, "input contains invalid characters", s.end - 1)
     }
 }
 
@@ -582,8 +619,11 @@ pub struct Object {
     priv fresh: bool
 }
 
-pub fn Object.new() -> Object {
-    let buf = std.bytes.Bytes.with_capacity(128)
+pub fn Object.new() -> Object { Object.sized(128) }
+
+/// One whose encoding takes about `bytes`.
+pub fn Object.sized(bytes: u64) -> Object {
+    let buf = std.bytes.Bytes.with_capacity(bytes)
     buf.push_byte('{')
     Object { buf, fresh: true }
 }
@@ -753,7 +793,7 @@ test "fields decode with serde's rules" {
     assert unknown == "unknown field `z`, expected `a` or `b` at line 1 column 4"
     let wrong_type = match try document("{\"a\":5}", ["a"], "a map")?.text("{\"a\":5}", "a") {
         .Ok(_) => "accepted"
-        .Err(e) => e.message.clone()
+        .Err(e) => "${e.path}: ${e.message}"
     }
     assert wrong_type == "a: invalid type: integer `5`, expected a string"
     assert parse_time("9999-12-31T23:59:59.999Z")? == 253402300799999

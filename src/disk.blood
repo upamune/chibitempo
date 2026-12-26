@@ -64,6 +64,14 @@ pub fn Watermark.check(w: Watermark) fails { chibitempo.Error } {
     }
 }
 
+/// Why new work is refused, if it is.
+pub fn Watermark.degraded_reason(w: Watermark) -> Option<str> {
+    match try w.check() {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.message())
+    }
+}
+
 /// Samples the free space.
 pub fn Watermark.sample(w: Watermark, log: chibitempo.log.Logger) needs { Statvfs, std.sys.Clock, std.sys.Stdio } {
     let free = available(w.dir)

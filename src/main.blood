@@ -1,0 +1,19 @@
+namespace chibitempo
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Threads.Live } {
+        let listen = std.sys.SocketAddr.parse(std.sys.Env.arg(0) ?? "127.0.0.1:7777") ?? std.sys.SocketAddr.localhost(7777)
+        let path = std.sys.Env.arg(1) ?? "chibitempo.db"
+        let http = HttpConfig.new()
+        http.auth_token = std.sys.Env.var("CHIBITEMPO_AUTH_TOKEN")
+        let log = log.Logger { json: false, color: false, level: .Info, quiet: false }
+        let c = ServeConfig { listen, insecure_no_auth: false, engine: EngineConfig.new(path), http, log }
+        serve(c, { _ => }) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message()}")
+                return 1
+            }
+        }
+        0
+    }
+}

@@ -1,5 +1,8 @@
 namespace chibitempo
 
+/// The version of the server, the command line and the MCP server.
+pub const VERSION: str = "0.1.0"
+
 /// Engine level errors. The HTTP layer maps these onto RFC 9457 problems.
 pub enum Error {
     InvalidRequest { message: str }
