@@ -1,0 +1,716 @@
+/// The client-facing endpoints of runs (DESIGN §4.1).
+namespace chibitempo
+
+const NO_RUN: str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+
+/// The ids of the runs a listing returns, separated by spaces.
+fn App.ids(a: App, uri: str) -> str needs { Rig } fails { Broken } { std.text.join(a.get(uri)?.json(200)?.column("items", "id"), " ") }
+
+fn reversed(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        out.push(all[i].clone())
+    }
+    out
+}
+
+test "start_run creates a pending run" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let before = now_ms()
+        let r = app.post("/v1/runs", "{'workflow':'send-report','input':{'to':'a@b.c','n':[1, 2.5, null]},'metadata':{'team':'ops'}}")?
+        let after = now_ms()
+        assert r.header("content-type").starts_with("application/json")
+        let body = r.json(201)?
+        assert body.j("created") == "true"
+        let run = body.get("run")
+        let id = run.s("id")
+        assert id.len() == 36
+        assert id == std.text.ascii_lower_str(id)
+        assert id.byte(14) == '7'
+        assert run.s("workflow") == "send-report"
+        assert run.s("queue") == "default"
+        assert run.s("status") == "pending"
+        assert run.n("attempt") == 0
+        assert run.j("input") == js("{'to':'a@b.c','n':[1,2.5,null]}")
+        assert run.j("metadata") == js("{'team':'ops'}")
+        for field in ["output", "error", "idempotency_key", "parent_run_id", "parent_step_key", "schedule_id", "timeout_ms", "deadline_at", "worker_id", "lease_expires_at", "started_at", "completed_at"] {
+            assert run.has(field)
+            assert run.j(field) == "null"
+        }
+        for field in ["wake_at", "created_at", "updated_at"] { assert between(run.ms(field), before, after) }
+        assert run.has("lease_expiries")
+        assert app.run(id)?.raw == run.raw
+
+        let events = app.events(id)?
+        assert events.len() == 1
+        let e = events[0].clone()
+        assert e.s("type") == "run.created"
+        assert e.s("run_id") == id
+        assert e.j("step_key") == "null"
+        assert e.s("data.workflow") == "send-report"
+        assert e.s("data.queue") == "default"
+        assert e.ms("data.wake_at") > 0
+        assert e.n("id") > 0
+        assert between(e.ms("at"), before, after)
+        assert app.metric("runs_created_total")? == 1
+    }
+}
+
+test "payloads are passed through verbatim" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        for input in ["null", "\"text with \\\"quotes\\\" and unicode \u{3042}\"", "12345678901234567", "123456789012345678901234567890", "-0.5", "1.50", "true", "[]", "{\"nested\":{\"deep\":[1,{\"x\":\"y\"}]}}"] {
+            let run = app.start("{'workflow':'w','input':$input}")?
+            assert run.j("input") == input
+            assert app.run(run.s("id"))?.j("input") == input
+        }
+        assert app.start("{'workflow':'w'}")?.j("input") == "null"
+    }
+}
+
+test "an idempotency key returns the existing run" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let first = app.post("/v1/runs", "{'workflow':'w','idempotency_key':'order-42','input':1}")?.json(201)?
+        assert first.j("created") == "true"
+        assert first.s("run.idempotency_key") == "order-42"
+        let id = first.s("run.id")
+        // Another payload: the original run is returned untouched.
+        let second = app.post("/v1/runs", "{'workflow':'w','idempotency_key':'order-42','input':2}")?.json(200)?
+        assert second.j("created") == "false"
+        assert second.j("run") == first.j("run")
+        assert app.event_types(id)? == "run.created"
+        // Another workflow: refused rather than answered with a run of it.
+        let conflict = app.post("/v1/runs", "{'workflow':'other','idempotency_key':'order-42'}")?.problem(409, "idempotency_conflict")?
+        assert conflict.s("run_id") == id
+        assert app.metric("runs_created_total")? == 1
+        // The key still counts once the run is final.
+        app.post("/v1/runs/$id/cancel", "{}")?.json(200)?
+        let third = app.post("/v1/runs", "{'workflow':'w','idempotency_key':'order-42'}")?.json(200)?
+        assert third.s("run.status") == "cancelled"
+        let _ = app.start("{'workflow':'w','idempotency_key':'order-43'}")?
+    }
+}
+
+test "concurrent starts with one idempotency key create one run" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let sent: Vec<Pending> = Vec.new_linear<Pending>()
+        let failure: Result<(), Broken> = try {
+            for i in 0u64..64 { sent.push_linear(app.begin("POST", "/v1/runs", .Some("{'workflow':'w','idempotency_key':'same','input':$i}"))?) }
+        }
+        let created: u64 = 0
+        let wrong: u64 = 0
+        let ids: Vec<str> = []
+        sent.drain_with({ move p =>
+            let a: Result<Answer, Broken> = try (move p).answer()
+            if a is .Ok(r) {
+                if r.status == 201 { created += 1 }
+                if r.status != 201 && r.status != 200 { wrong += 1 }
+                ids.push(doc(r.body).s("run.id"))
+            } else {
+                wrong += 1
+            }
+        })
+        failure?
+        assert wrong == 0
+        assert created == 1
+        assert ids.len() == 64
+        assert cli.distinct(ids).len() == 1
+        assert app.get("/v1/runs")?.json(200)?.list("items").len() == 1
+    }
+}
+
+test "start_run honours delay, start_at and timeout" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let before = now_ms()
+        let run = app.start("{'workflow':'w','delay_ms':60000,'timeout_ms':5000,'queue':'q1'}")?
+        assert run.s("queue") == "q1"
+        let wake = run.ms("wake_at")
+        assert between(wake, before + 60000, now_ms() + 60000)
+        assert run.n("timeout_ms") == 5000
+        assert run.ms("deadline_at") == wake + 5000
+
+        // A time to come is used as it is.
+        let at = now_ms() + 7200000
+        let later = app.start("{'workflow':'w','start_at':'${json.format_time(at)}'}")?
+        assert later.ms("wake_at") == at
+        assert later.j("deadline_at") == "null"
+
+        // A time in the past means now.
+        let start = now_ms()
+        let past = app.start("{'workflow':'w','start_at':'2001-01-01T00:00:00Z','timeout_ms':1000}")?
+        assert between(past.ms("wake_at"), start, now_ms())
+        assert past.ms("deadline_at") == past.ms("wake_at") + 1000
+
+        // Other offsets are normalised to UTC.
+        assert app.start("{'workflow':'w','start_at':'2999-01-01T09:00:00+09:00'}")?.s("wake_at") == "2999-01-01T00:00:00.000Z"
+        app.post("/v1/runs", "{'workflow':'w','delay_ms':0}")?.ok(201)?
+    }
+}
+
+test "start_run refuses invalid requests" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let long = "x".repeat(257)
+        for body in [
+            "{'workflow':''}",
+            "{'workflow':'$long'}",
+            "{'workflow':'a\\nb'}",
+            "{'workflow':'a\\tb'}",
+            "{'workflow':'a\u{7f}b'}",
+            "{'workflow':'w','queue':''}",
+            "{'workflow':'w','queue':'$long'}",
+            "{'workflow':'w','queue':'q\\u0000'}",
+            "{'workflow':'w','idempotency_key':''}",
+            "{'workflow':'w','idempotency_key':'${"x".repeat(513)}'}",
+            "{'workflow':'w','delay_ms':-1}",
+            "{'workflow':'w','timeout_ms':0}",
+            "{'workflow':'w','timeout_ms':-5}",
+            "{'workflow':'w','delay_ms':10,'start_at':'2030-01-01T00:00:00Z'}",
+            "{'workflow':'w','priority':1}",
+            "{'input':1}",
+            "{'workflow':5}",
+            "{'workflow':'w','start_at':'tomorrow'}",
+            "{'workflow':'w','delay_ms':1.5}",
+            "[1,2]",
+            "{'workflow': ",
+        ] { app.post("/v1/runs", body)?.problem(400, "invalid_request")? }
+        let most = "x".repeat(256)
+        app.start("{'workflow':'$most','queue':'$most','idempotency_key':'${"x".repeat(512)}'}")?
+        app.start("{'workflow':'unicode \u{3042}\u{1F600}'}")?
+        // JSON needs its content type.
+        let r = app.send("POST", "/v1/runs", "Content-Type: text/plain\r\n", .Some("{\"workflow\":\"w\"}"))?
+        assert r.status >= 400 && r.status < 500
+        assert r.header("content-type") == "application/problem+json"
+        assert app.get("/v1/runs")?.json(200)?.list("items").len() == 2
+    }
+}
+
+test "an unknown run is a 404 problem everywhere" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        for uri in [NO_RUN, "not-a-uuid", "$NO_RUN/steps", "$NO_RUN/events", "$NO_RUN/summary", "$NO_RUN/wait?timeout_ms=0", "$NO_RUN/steps?after_seq=0", "$NO_RUN/steps?status=waiting"] { app.get("/v1/runs/$uri")?.problem(404, "not_found")? }
+        for op in ["cancel", "retry"] { app.post_empty("/v1/runs/nope/$op")?.problem(404, "not_found")? }
+        app.delete("/v1/runs/nope")?.problem(404, "not_found")?
+        app.post("/v1/runs/nope/signals", "{'name':'s'}")?.problem(404, "not_found")?
+        app.check_database()?
+    }
+}
+
+test "list_runs returns the newest first, in pages" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let started: Vec<str> = []
+        for i in 0u64..7 { started.push(app.start_simple(if i % 2 == 0 { "even" } else { "odd" })?) }
+        let ids = reversed(started)
+        let all = app.get("/v1/runs")?.json(200)?
+        assert all.column("items", "id") == ids
+        assert all.j("next_cursor") == "null"
+        // Summaries do not carry payloads.
+        assert !all.at("items.0").has("input") && !all.at("items.0").has("output")
+        assert all.at("items.0").has("metadata")
+
+        let seen: Vec<str> = []
+        let pages: u64 = 0
+        let cursor = ""
+        loop {
+            let page = app.get("/v1/runs?limit=3$cursor")?.json(200)?
+            pages += 1
+            assert page.list("items").len() <= 3
+            for id in page.column("items", "id") { seen.push(id.clone()) }
+            if page.at("next_cursor").is_null() { break }
+            cursor = "&cursor=${page.s("next_cursor")}"
+        }
+        assert pages == 3
+        assert seen == ids
+        // Exactly `limit` runs left: no cursor.
+        let whole = app.get("/v1/runs?limit=7")?.json(200)?
+        assert whole.list("items").len() == 7
+        assert whole.j("next_cursor") == "null"
+
+        let first = app.get("/v1/runs?workflow=even&limit=2")?.json(200)?
+        assert first.column("items", "id") == [ids[0].clone(), ids[2].clone()]
+        let second = app.get("/v1/runs?workflow=even&limit=2&cursor=${first.s("next_cursor")}")?.json(200)?
+        assert second.column("items", "id") == [ids[4].clone(), ids[6].clone()]
+        assert second.j("next_cursor") == "null"
+    }
+}
+
+test "list_runs filters" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let a = app.start("{'workflow':'a','queue':'q1'}")?.s("id")
+        let b = app.start("{'workflow':'b','queue':'q2'}")?.s("id")
+        let c = app.start("{'workflow':'a','queue':'q2'}")?.s("id")
+        app.post("/v1/runs/$b/cancel", "{}")?.json(200)?
+        assert app.ids("/v1/runs?workflow=a")? == "$c $a"
+        assert app.ids("/v1/runs?queue=q2")? == "$c $b"
+        assert app.ids("/v1/runs?status=cancelled")? == b
+        assert app.ids("/v1/runs?status=pending")? == "$c $a"
+        assert app.ids("/v1/runs?status=pending&queue=q1")? == a
+        assert app.ids("/v1/runs?workflow=a&queue=q2&status=pending")? == c
+        // Several statuses, separated by commas (also percent-encoded);
+        // repeating one is harmless.
+        for list in ["pending,cancelled", "cancelled%2Cpending", "pending,running,cancelled,pending"] { assert app.ids("/v1/runs?status=$list")? == "$c $b $a" }
+        assert app.ids("/v1/runs?status=pending,running,suspended&queue=q2")? == c
+        for none in ["workflow=zzz", "status=running", "schedule_id=nope", "parent_run_id=$a"] { assert app.ids("/v1/runs?$none")? == "" }
+        let spaced = app.start_simple("with space/slash")?
+        assert app.ids("/v1/runs?workflow=with%20space%2Fslash")? == spaced
+    }
+}
+
+test "list_runs refuses invalid queries" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        app.start_simple("w")?
+        for q in ["limit=0", "limit=501", "limit=-1", "limit=abc", "status=bogus", "status=pending,bogus", "status=", "status=pending,", "status=pending&status=running", "cursor=garbage", "cursor=", "cursor=%00%01"] { app.get("/v1/runs?$q")?.problem(400, "invalid_request")? }
+        app.get("/v1/runs?limit=1")?.json(200)?
+        app.get("/v1/runs?limit=500")?.json(200)?
+
+        // A cursor stays usable after its run is deleted.
+        let older = app.start_simple("w")?
+        let newest = app.start_simple("w")?
+        let page = app.get("/v1/runs?limit=1")?.json(200)?
+        assert page.s("items.0.id") == newest
+        app.post_empty("/v1/runs/$newest/cancel")?.json(200)?
+        assert app.delete("/v1/runs/$newest")?.status == 204
+        assert app.get("/v1/runs?limit=1&cursor=${page.s("next_cursor")}")?.json(200)?.s("items.0.id") == older
+    }
+}
+
+test "a run summary leaves out the payloads" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start("{'workflow':'w','input':{'big':'x'},'metadata':{'m':1}}")?.s("id")
+        let summary = app.get("/v1/runs/$id/summary")?.json(200)?
+        assert summary.s("status") == "pending"
+        assert summary.j("metadata") == js("{'m':1}")
+        assert !summary.has("input") && !summary.has("output")
+        // Everything else is what the full run says.
+        let full = app.run(id)?
+        assert full.j("input") == js("{'big':'x'}")
+        assert full.without("input").without("output").same(summary)
+    }
+}
+
+/// `key:seq` of the steps a listing returns.
+fn App.keys(a: App, id: str, query: str) -> str needs { Rig } fails { Broken } {
+    let out: Vec<str> = []
+    for s in a.get("/v1/runs/$id/steps?$query")?.json(200)?.list("items") { out.push("${s.s("key")}:${s.j("seq")}") }
+    std.text.join(out, " ")
+}
+
+test "list_steps after a seq returns later resolutions in seq order" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        let t = app.task("w")?
+        // Created first, resolved last.
+        app.lease(t, "steps/wait-signal", "'key':'sig','signal':'go'")?.json(200)?
+        for key in ["a", "b"] { app.complete_step(t, key, "'$key'")?.json(200)? }
+        // Open steps have no seq and are left out.
+        assert app.keys(id, "after_seq=0")? == "a:1 b:2"
+        assert app.post("/v1/runs/$id/signals", "{'name':'go'}")?.status == 202
+        assert app.keys(id, "after_seq=1")? == "b:2 sig:3"
+        assert app.keys(id, "after_seq=3")? == ""
+        // Without the parameter: every step in creation order.
+        assert app.keys(id, "")? == "sig:3 a:1 b:2"
+        for bad in ["-1", "x", "1.5"] { app.get("/v1/runs/$id/steps?after_seq=$bad")?.problem(400, "invalid_request")? }
+    }
+}
+
+test "list_steps by status" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        let t = app.task("w")?
+        app.complete_step(t, "a", "'big output'")?.json(200)?
+        app.lease(t, "steps/wait-signal", "'key':'sig','signal':'go'")?.json(200)?
+        app.lease(t, "steps/fail", "'key':'call','attempt':1,'retry_delay_ms':60000,'error':{'name':'Error','message':'boom'}")?.json(200)?
+        app.complete_step(t, "b", "2")?.json(200)?
+        assert app.keys(id, "status=waiting,retrying")? == "sig:null call:null"
+        assert app.keys(id, "status=retrying%2Cwaiting")? == "sig:null call:null"
+        assert app.keys(id, "status=waiting")? == "sig:null"
+        assert app.keys(id, "status=completed")? == "a:1 b:2"
+        assert app.keys(id, "status=completed,failed,retrying,waiting,timed_out")? == "a:1 sig:null call:null b:2"
+        // With after_seq: resolved after it, in seq order; open steps never.
+        assert app.keys(id, "status=completed&after_seq=1")? == "b:2"
+        assert app.keys(id, "status=waiting,retrying&after_seq=0")? == ""
+        for bad in ["status=bogus", "status=waiting,bogus", "status=", "status=waiting,", "status=pending", "status=waiting&status=retrying"] { app.get("/v1/runs/$id/steps?$bad")?.problem(400, "invalid_request")? }
+        let fresh = app.start_simple("other")?
+        assert app.get("/v1/runs/$fresh/steps")?.body == js("{'items':[]}")
+    }
+}
+
+test "list_events goes forward in pages" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        let t = app.task("w")?
+        for i in 0u64..10 { app.complete_step(t, "s$i", "$i")?.ok(200)? }
+        app.complete(t, "'done'")?.ok(200)?
+        // run.created, run.started, 10 times step.completed, run.completed
+        let all = app.events(id)?
+        assert all.len() == 13
+        let ids: Vec<i64> = []
+        for e in all { ids.push(e.n("id")) }
+        for i in 1..13 { assert ids[i - 1] < ids[i] }
+        for i in 0u64..10 {
+            assert all[i + 2].s("type") == "step.completed"
+            assert all[i + 2].s("step_key") == "s$i"
+        }
+        let url = "/v1/runs/$id/events"
+        let first = app.get("$url?limit=5")?.json(200)?
+        assert first.list("items").len() == 5
+        assert first.n("next_after") == ids[4]
+        let second = app.get("$url?limit=5&after=${ids[4]}")?.json(200)?
+        assert second.n("items.0.id") == ids[5]
+        assert second.n("next_after") == ids[9]
+        // The last page, also with exactly `limit` events left.
+        for limit in ["5", "3"] {
+            let last = app.get("$url?limit=$limit&after=${ids[9]}")?.json(200)?
+            assert last.list("items").len() == 3
+            assert last.j("next_after") == "null"
+        }
+        assert app.get("$url?after=${ids[12]}")?.body == js("{'items':[],'next_after':null}")
+        // Events of another run are not included.
+        assert app.events(app.start_simple("w")?)?.len() == 1
+        for bad in ["limit=0", "limit=1001", "after=x", "limit=-3"] { app.get("$url?$bad")?.problem(400, "invalid_request")? }
+        app.get("$url?limit=1000")?.ok(200)?
+        app.check_database()?
+    }
+}
+
+test "cancelling a pending run" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start("{'workflow':'w','timeout_ms':60000}")?.s("id")
+        let before = now_ms()
+        let run = app.post("/v1/runs/$id/cancel", "{'reason':'user request'}")?.json(200)?
+        assert run.s("status") == "cancelled"
+        assert run.j("error") == js("{'name':'RunCancelled','message':'user request'}")
+        assert run.ms("completed_at") >= before
+        for field in ["wake_at", "deadline_at", "lease_expires_at"] { assert run.j(field) == "null" }
+        assert run.n("timeout_ms") == 60000
+        assert run.has("input")
+        // Again: the same run comes back unchanged.
+        assert app.post("/v1/runs/$id/cancel", "{'reason':'other'}")?.json(200)?.raw == run.raw
+        let events = app.events(id)?
+        assert how_many(events, "type", "run.cancelled") == 1
+        assert item_of(events, "type", "run.cancelled").s("data.reason") == "user request"
+        assert app.metric("runs_finished_total{status=\"cancelled\"}")? == 1
+        assert app.is_idle("w")?
+        app.check_database()?
+    }
+}
+
+test "the reason and the body of a cancellation are optional" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        assert app.post_empty("/v1/runs/$id/cancel")?.json(200)?.j("error") == js("{'name':'RunCancelled','message':'cancelled'}")
+        // Generated clients send `null` for an absent body.
+        for body in ["{}", "{'reason':null}", "null"] {
+            let next = app.start_simple("w")?
+            assert app.post("/v1/runs/$next/cancel", body)?.json(200)?.s("error.message") == "cancelled"
+        }
+        let kept = app.start_simple("w")?
+        for body in ["{'why':'x'}", "not json"] { app.post("/v1/runs/$kept/cancel", body)?.problem(400, "invalid_request")? }
+        assert app.run(kept)?.s("status") == "pending"
+    }
+}
+
+test "finished runs cannot be cancelled" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let done = app.start_simple("w")?
+        app.complete(app.task("w")?, "1")?.ok(200)?
+        app.post("/v1/runs/$done/cancel", "{}")?.problem(409, "invalid_state")?
+        let failed = app.start_simple("w")?
+        app.lease(app.task("w")?, "fail", "'error':{'name':'E','message':'m'}")?.ok(200)?
+        let _ = app.post("/v1/runs/$failed/cancel", "{}")?.problem(409, "invalid_state")?
+    }
+}
+
+/// The answer to a heartbeat of worker `w1` for one lease.
+fn App.beat(a: App, task: cli.Doc) -> cli.Doc needs { Rig } fails { Broken } {
+    a.post("/v1/worker/heartbeat", "{'worker_id':'w1','leases':[{'run_id':'${task.s("run.id")}','lease_id':'${task.s("lease_id")}'}]}")?.json(200)?.at("leases.0")
+}
+
+test "cancelling a running run revokes its lease" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        let t = app.task("w")?
+        let run = app.post("/v1/runs/$id/cancel", "{}")?.json(200)?
+        assert run.s("status") == "cancelled"
+        assert run.j("lease_expires_at") == "null"
+        // The last worker is kept.
+        assert run.s("worker_id") == "w1"
+        let lost = app.beat(t)?
+        assert lost.j("ok") == "false"
+        assert lost.s("run_status") == "cancelled"
+        assert lost.j("lease_expires_at") == "null"
+        app.complete_step(t, "s", "1")?.problem(409, "lease_lost")?
+        app.complete(t, "1")?.problem(409, "lease_lost")?
+        app.check_database()?
+    }
+}
+
+test "retrying a failed run queues it again without its failed steps" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start("{'workflow':'w','timeout_ms':600000}")?.s("id")
+        let t = app.task("w")?
+        app.complete_step(t, "ok", "'kept'")?.ok(200)?
+        app.lease(t, "steps/fail", "'key':'bad','attempt':1,'error':{'name':'E','message':'boom'}")?.ok(200)?
+        app.lease(t, "fail", "'error':{'name':'StepFailedError','message':'boom'}")?.ok(200)?
+        // Only failed and cancelled runs can be retried.
+        app.post_empty("/v1/runs/${app.start_simple("w2")?}/retry")?.problem(409, "invalid_state")?
+
+        let before = now_ms()
+        let run = app.post_empty("/v1/runs/$id/retry")?.json(200)?
+        let after = now_ms()
+        assert run.s("status") == "pending"
+        for field in ["output", "error", "completed_at", "lease_expires_at"] { assert run.j(field) == "null" }
+        assert between(run.ms("wake_at"), before, after)
+        assert between(run.ms("deadline_at"), before + 600000, after + 600000)
+        // The attempt counter is kept.
+        assert run.n("attempt") == 1
+        assert column(app.steps(id)?, "key") == ["ok"]
+        assert how_many(app.events(id)?, "type", "run.retried") == 1
+        app.post_empty("/v1/runs/$id/retry")?.problem(409, "invalid_state")?
+
+        // It is handed out again with its completed step.
+        let again = app.task("w")?
+        assert again.s("run.id") == id
+        assert again.n("run.attempt") == 2
+        assert again.list("steps").len() == 1
+        assert again.s("steps.0.output") == "kept"
+        app.complete(again, "'second time'")?.ok(200)?
+        app.post_empty("/v1/runs/$id/retry")?.problem(409, "invalid_state")?
+
+        let cancelled = app.start_simple("c")?
+        app.post_empty("/v1/runs/$cancelled/cancel")?.ok(200)?
+        let retried = app.post_empty("/v1/runs/$cancelled/retry")?.json(200)?
+        assert retried.s("status") == "pending"
+        assert retried.j("deadline_at") == "null"
+        assert !app.is_idle("c")?
+        app.check_database()?
+    }
+}
+
+test "only finished runs can be deleted" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        app.delete("/v1/runs/$id")?.problem(409, "invalid_state")?
+        let t = app.task("w")?
+        app.delete("/v1/runs/$id")?.problem(409, "invalid_state")?
+        app.complete_step(t, "a", "1")?.ok(200)?
+        app.lease(t, "steps/wait-signal", "'key':'sig','signal':'go'")?.ok(200)?
+        app.post("/v1/runs/$id/signals", "{'name':'buffered'}")?.ok(202)?
+        app.complete(t, "null")?.ok(200)?
+
+        let r = app.delete("/v1/runs/$id")?
+        r.ok(204)?
+        assert r.body == ""
+        for uri in ["", "/steps", "/events"] { app.get("/v1/runs/$id$uri")?.problem(404, "not_found")? }
+        app.delete("/v1/runs/$id")?.problem(404, "not_found")?
+        assert app.beat(t)?.raw == js("{'run_id':'$id','ok':false,'lease_expires_at':null,'run_status':null}")
+        app.check_database()?
+    }
+}
+
+test "signals are buffered and deduplicated" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        let url = "/v1/runs/$id/signals"
+        let first = app.post(url, "{'name':'approve','payload':{'by':'me'},'idempotency_key':'k1'}")?.json(202)?
+        assert first.n("signal_id") > 0
+        assert first.j("delivered_to_step") == "null"
+        assert first.j("duplicate") == "false"
+        let dup = app.post(url, "{'name':'approve','payload':'different','idempotency_key':'k1'}")?.json(200)?
+        assert dup.n("signal_id") == first.n("signal_id")
+        assert dup.j("duplicate") == "true"
+        assert dup.j("delivered_to_step") == "null"
+        // The key identifies the signal: another name under it is a conflict
+        // that names the key, and nothing is stored.
+        let detail = app.post(url, "{'name':'reject','idempotency_key':'k1'}")?.problem(409, "idempotency_conflict")?.s("detail")
+        for word in ["\"k1\"", "\"approve\"", "\"reject\""] { assert detail.contains(word) }
+        // The same key on another run is independent.
+        let other = app.start_simple("w")?
+        assert app.post("/v1/runs/$other/signals", "{'name':'approve','idempotency_key':'k1'}")?.json(202)?.j("duplicate") == "false"
+        let events = app.events(id)?
+        assert how_many(events, "type", "signal.received") == 1
+        assert item_of(events, "type", "signal.received").s("data.name") == "approve"
+        assert app.metric("signals_received_total")? == 2
+
+        // A later wait consumes the buffered signal (the first payload).
+        let t = app.task("w")?
+        assert t.s("run.id") == id
+        let step = app.lease(t, "steps/wait-signal", "'key':'wait','signal':'approve'")?.json(200)?
+        assert step.s("status") == "completed"
+        assert step.j("output") == js("{'by':'me'}")
+        app.check_database()?
+    }
+}
+
+test "invalid signals and signals to finished runs are refused" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        let url = "/v1/runs/$id/signals"
+        for body in ["{'name':''}", "{'name':'${"x".repeat(257)}'}", "{'name':'a\\u0001'}", "{'name':'s','idempotency_key':''}", "{'name':'s','idempotency_key':'${"k".repeat(513)}'}", "{'name':'s','extra':1}", "{'payload':1}"] { app.post(url, body)?.problem(400, "invalid_request")? }
+        app.post_empty("/v1/runs/$id/cancel")?.ok(200)?
+        let _ = app.post(url, "{'name':'s'}")?.problem(409, "invalid_state")?
+    }
+}
+
+test "repeating a signal after it finished the run returns the delivery" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        let url = "/v1/runs/$id/signals"
+        let t = app.task("w")?
+        app.lease(t, "steps/wait-signal", "'key':'approval','signal':'decision'")?.ok(200)?
+        app.suspend(t)?.ok(200)?
+        let body = "{'name':'decision','payload':{'approved':true},'idempotency_key':'decision:1'}"
+        let first = app.post(url, body)?.json(202)?
+        assert first.s("delivered_to_step") == "approval"
+        assert first.j("duplicate") == "false"
+        // The signal lets the run finish before the client repeats it.
+        app.complete(app.task_of("w", id, 5000)?, "'done'")?.ok(200)?
+        assert app.post(url, body)?.json(200)?.raw == js("{'signal_id':${first.n("signal_id")},'delivered_to_step':'approval','duplicate':true}")
+        assert app.metric("signals_received_total")? == 1
+        // Anything but the delivered key is refused by the finished run.
+        for other in ["{'name':'decision'}", "{'name':'decision','idempotency_key':'decision:2'}"] { app.post(url, other)?.problem(409, "invalid_state")? }
+        app.check_database()?
+    }
+}
+
+test "wait_run returns when the run finishes" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        assert app.get("/v1/runs/$id/wait?timeout_ms=0")?.json(200)?.s("status") == "pending"
+        // A short timeout returns the unfinished run after about that time.
+        let start = cli.mono_ms()
+        assert app.get("/v1/runs/$id/wait?timeout_ms=150")?.json(200)?.s("status") == "pending"
+        assert between(cli.mono_ms() - start, 140, 3000)
+
+        // A waiter is woken by the completion.
+        let waiter = app.begin("GET", "/v1/runs/$id/wait?timeout_ms=10000", .None)?
+        defer { waiter.abandon() }
+        assert !waiter.is_answered(100)
+        app.complete(app.task("w")?, "{'answer':42}")?.ok(200)?
+        assert waiter.is_answered(5000)
+
+        // Finished runs are answered at once, even with a long timeout.
+        let again = cli.mono_ms()
+        let run = app.get("/v1/runs/$id/wait?timeout_ms=60000")?.json(200)?
+        assert run.s("status") == "completed"
+        assert run.j("output") == js("{'answer':42}")
+        assert cli.mono_ms() - again < 1000
+
+        // A cancellation wakes a waiter too.
+        let id2 = app.start_simple("w")?
+        let waiter2 = app.begin("GET", "/v1/runs/$id2/wait", .None)?
+        defer { waiter2.abandon() }
+        assert !waiter2.is_answered(50)
+        app.post_empty("/v1/runs/$id2/cancel")?.ok(200)?
+        assert waiter2.is_answered(5000)
+        for bad in ["timeout_ms=abc", "timeout_ms=-1"] { app.get("/v1/runs/$id/wait?$bad")?.problem(400, "invalid_request")? }
+    }
+}
+
+test "many waiters are all woken" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        let waiters: Vec<Pending> = Vec.new_linear<Pending>()
+        let failure: Result<(), Broken> = try {
+            for _ in 0u64..50 { waiters.push_linear(app.begin("GET", "/v1/runs/$id/wait?timeout_ms=20000", .None)?) }
+            nap(100)
+            app.complete(app.task("w")?, "7")?.ok(200)?
+        }
+        let start = cli.mono_ms()
+        let woken: u64 = 0
+        waiters.drain_with({ move p =>
+            let a: Result<Answer, Broken> = try (move p).answer()
+            if a is .Ok(r) && doc(r.body).n("output") == 7 { woken += 1 }
+        })
+        failure?
+        assert woken == 50
+        assert cli.mono_ms() - start < 5000
+    }
+}
+
+test "wait_runs waits for any of several runs" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let a = app.start_simple("w")?
+        let b = app.start_simple("w")?
+        let nothing = js("{'runs':[],'missing':[]}")
+        assert app.post("/v1/runs/wait", "{'run_ids':['$a','$b','$a'],'timeout_ms':0}")?.body == nothing
+        // Missing ids are reported at once.
+        let start = cli.mono_ms()
+        assert app.post("/v1/runs/wait", "{'run_ids':['$a','$NO_RUN']}")?.body == js("{'runs':[],'missing':['$NO_RUN']}")
+        assert cli.mono_ms() - start < 2000
+
+        // One request waits for both; the first to finish wakes it.
+        let waiter = app.begin("POST", "/v1/runs/wait", .Some("{'run_ids':['$a','$b'],'timeout_ms':10000}"))?
+        defer { waiter.abandon() }
+        assert !waiter.is_answered(100)
+        let t = app.task("w")?
+        app.complete(t, "{'answer':42}")?.ok(200)?
+        assert waiter.is_answered(5000)
+        let found = app.post("/v1/runs/wait", "{'run_ids':['$a','$b']}")?.json(200)?
+        assert found.column("runs", "id") == [t.s("run.id")]
+        assert found.s("runs.0.status") == "completed"
+        assert found.j("runs.0.output") == js("{'answer':42}")
+        assert found.j("missing") == "[]"
+
+        // A timeout returns empty lists after about that long.
+        let rest = if t.s("run.id") == a { b } else { a }
+        let again = cli.mono_ms()
+        assert app.post("/v1/runs/wait", "{'run_ids':['$rest'],'timeout_ms':150}")?.body == nothing
+        assert cli.mono_ms() - again >= 140
+
+        let many: Vec<str> = []
+        for i in 0u64..1001 { many.push("'r$i'") }
+        for bad in ["{'run_ids':[]}", "{'run_ids':[${std.text.join(many, ",")}]}", "{'run_ids':['']}", "{'run_ids':['a'],'timeout_ms':60001}", "{'run_ids':['a'],'timeout_ms':-1}", "{'run_ids':['a'],'unknown':1}", "{'timeout_ms':5}"] { app.post("/v1/runs/wait", bad)?.problem(400, "invalid_request")? }
+    }
+}
