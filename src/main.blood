@@ -5,6 +5,8 @@ bundle Process = { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Thr
 
 pub fn main() -> u8 needs { std.sys.Env } {
     provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Threads.Live } {
+        // A closed pipe is an error to handle, not the end of the program.
+        std.sys.Process.ignore_sigpipe()
         let words: Vec<str> = []
         let i: u64 = 0
         while std.sys.Env.arg(i) is .Some(w) {

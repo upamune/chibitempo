@@ -8,13 +8,13 @@ fn make_logger(filter: Option<str>, json: bool) -> log.Logger needs { std.sys.En
     let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").len() == 0
     let l = log.Logger { json, color, level: .Info, quiet: false }
     if filter is .Some(f) {
-        l.level = log.parse_filter(f) ?? fail Error.internal("invalid log filter ${cli.quote(f)}")
+        l.apply(log.parse_filter(f) ?? fail Error.internal("invalid log filter ${cli.quote(f)}"))
         return l
     }
     let ambient = std.sys.Env.var("RUST_LOG") ?? ""
     if ambient.trim().len() > 0 {
         match log.parse_filter(ambient) {
-            .Some(level) => l.level = level
+            .Some(f) => l.apply(f)
             .None => l.warn("ignoring invalid RUST_LOG ${cli.quote(ambient)}", [])
         }
     }

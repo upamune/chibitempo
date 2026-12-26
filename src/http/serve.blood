@@ -219,10 +219,13 @@ fn Server.perform(s: Server, op: Op, param: str, r: Request, mut p: Peer, since:
 fn Server.record(s: Server, r: Request, status: u16, since: i64) needs { Host } {
     s.engine.metrics.http_requests.add(1)
     if status >= 400 && status < 500 { s.engine.metrics.http_errors_4xx.add(1) }
+    let log = s.engine.log
+    if status < 500 && !log.requests { return }
+    let fields: [std.log.Field; 4] = [.Str("method", r.method), .Str("path", r.path), .Uint("status", status.to_u64()), .Int("latency_ms", mono_ms() - since)]
+    if log.requests { log.request(fields) }
     if status < 500 { return }
     s.engine.metrics.http_errors_5xx.add(1)
-    let fields: [std.log.Field; 4] = [.Str("method", r.method), .Str("path", r.path), .Uint("status", status.to_u64()), .Int("latency_ms", mono_ms() - since)]
-    if status == 503 || status == 507 { s.engine.log.debug("response failed", fields) } else { s.engine.log.error("response failed", fields) }
+    if status == 503 || status == 507 { log.debug("response failed", fields) } else { log.error("response failed", fields) }
 }
 
 /// Serves the requests of one connection until it ends.
