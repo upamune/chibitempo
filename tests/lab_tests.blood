@@ -35,7 +35,10 @@ fn Engine.advance(e: Engine, ms: i64) { let _ = e.manual_now.fetch_add(ms, .SeqC
 fn Engine.time(e: Engine) -> i64 { e.manual_now.load(.SeqCst) }
 
 /// Answers a request such as `POST /v1/runs`, with `'` for `"` in the body.
-fn Engine.ask(e: Engine, line: str, body: str) -> Answer needs { Host } fails { Broken } {
+fn Engine.ask(e: Engine, line: str, body: str) -> Answer needs { Host } fails { Broken } { e.ask_until(line, body, { => false })? }
+
+/// The same, given up once `gone` is true.
+fn Engine.ask_until(e: Engine, line: str, body: str, gone: () -> bool from { gone }) -> Answer needs { Host } fails { Broken } {
     let space = line.find(" ") ?? 0
     let target = line[space + 1..].clone()
     let mark = target.find("?") ?? target.len()
@@ -44,13 +47,27 @@ fn Engine.ask(e: Engine, line: str, body: str) -> Answer needs { Host } fails { 
     let .Op { op, param } = find_route(r.method, r.path) else { fail Broken { why: "no endpoint $line" } }
     let content = std.bytes.Bytes.new()
     content.push_str(js(body))
-    let reply = e.run_op(op, param, r, content, { => false }, { => false }) catch {
+    let reply = e.run_op(op, param, r, content, { => gone() }, { => false }) catch {
         json.Fault { data, path, message, at } => bad_body(json.Fault { data, path, message, at }, content, true).reply()
         Problem { status, code, detail, run_id, retry_after, close } => (Problem { status, code, detail, run_id, retry_after, close }).reply()
         why => Problem.of(why).reply()
     }
     let head: Vec<(str, str)> = [("content-type", reply.header("content-type"))]
     Answer { status: reply.status, head, body: std.text.from_utf8_lossy(reply.body.view_of()) }
+}
+
+/// Sends a request that waits, and runs `act` while it does.
+fn Engine.while_waiting(e: Engine, line: str, body: str, act: () -> Result<(), Broken> from {}) -> cli.Doc needs { Host } fails { Broken } {
+    let looks = 0u64
+    let result: Result<(), Broken> = .Ok(())
+    let a = e.ask_until(line, body, { =>
+        looks += 1
+        if looks == 2 { result = act() }
+        false
+    })?
+    result?
+    if looks < 2 { fail Broken { why: "$line did not wait: ${a.body}" } }
+    a.json(200)?
 }
 
 fn Reply.header(r: Reply, name: str) -> str {
@@ -146,6 +163,11 @@ fn Engine.pass(e: Engine, mut t: Timers) -> i64 needs { Host } fails { Broken } 
 fn Engine.tick(e: Engine) needs { Host } fails { Broken } {
     let t = Timers.new(e.time())
     let _ = e.pass(mut t)?
+}
+
+/// Runs statements in the database of the engine.
+fn Engine.batch(e: Engine, sql: str) needs { Host } fails { Broken } {
+    e.write({ mut tx => try tx.conn.batch(sql) }) catch { why => fail lab_error(why) }
 }
 
 /// The first column of the first row of a query.

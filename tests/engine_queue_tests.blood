@@ -1,0 +1,398 @@
+/// Handing out runs, long polls and the memory that responses may take.
+namespace chibitempo
+
+/// Starts a run and lets a millisecond pass, so that runs are told apart by
+/// when they became claimable.
+fn Engine.start_next(e: Engine, workflow: str) -> str needs { Host } fails { Broken } {
+    let id = e.start(workflow)?
+    e.advance(1)
+    id
+}
+
+/// A backlog of one workflow does not hold up another one on the same queue:
+/// the workflow with the fewest running (and already picked) runs goes first,
+/// the oldest first within a workflow; `fifo` restores the global order.
+test "the least busy workflow is served first" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        for fifo in [false, true] {
+            in_lab({ mut c => c.fifo = fifo }, { e => try {
+                let bulk: Vec<str> = []
+                for _ in 0u64..6 { bulk.push(e.start_next("bulk")?) }
+                let urgent = e.start_next("urgent")?
+                let later = e.start_next("urgent")?
+                assert e.claims("bulk", "'max_tasks':3")? == std.text.join([bulk[0].clone(), bulk[1].clone(), bulk[2].clone()], " ")
+                // urgent: none running, then one picked; bulk: three running.
+                let next = e.claims("bulk urgent", "'max_tasks':3")?
+                assert next == (if fifo { "${bulk[3]} ${bulk[4]} ${bulk[5]}" } else { "$urgent $later ${bulk[3]}" })
+                // A workflow that is ready alone gets every slot.
+                let rest = e.claims("bulk urgent", "")?
+                assert rest == (if fifo { "$urgent $later" } else { "${bulk[4]} ${bulk[5]}" })
+            } })?
+        }
+        // Equal loads: the older run first, and the loads grow as runs are
+        // picked.
+        in_lab({ mut _ => }, { e => try {
+            let a: Vec<str> = []
+            let b: Vec<str> = []
+            for _ in 0u64..3 { a.push(e.start_next("a")?) }
+            for _ in 0u64..3 { b.push(e.start_next("b")?) }
+            assert e.claims("b a", "'max_tasks':5")? == "${a[0]} ${b[0]} ${a[1]} ${b[1]} ${a[2]}"
+        } })?
+    }
+}
+
+test "limits per workflow, and the time a run became claimable" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            for w in ["a", "a", "b"] { let _ = e.start(w)? }
+            assert e.tasks("a b", "")?.len() == 3
+            assert e.metrics.runs_leased.get() == 3
+            let a = e.start("a")?
+            let _ = e.start("a")?
+            let b = e.start("b")?
+            // `b` goes first: one running run against two of `a`.
+            assert e.claims("", "'workflows':[{'name':'a','max_tasks':1},{'name':'b'}]")? == "$b $a"
+            let later = e.begin("{'workflow':'d','delay_ms':100}")?.s("id")
+            e.advance(1)
+            let sooner = e.start("d")?
+            e.advance(200)
+            assert e.claims("d", "")? == "$sooner $later"
+        } })?
+    }
+}
+
+/// A poll that carries the timeout of a workflow gives it to the runs without
+/// one, counted from when they became claimable.
+test "the default timeout of a poll" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let limited = "'workflows':[{'name':'wf','default_timeout_ms':10000}]"
+            let plain = e.start("wf")?
+            let own = e.begin("{'workflow':'wf','timeout_ms':60000}")?.s("id")
+            let delayed = e.begin("{'workflow':'wf','delay_ms':5000}")?.s("id")
+            let waiting = e.begin("{'workflow':'wf','queue':'other'}")?.s("id")
+            e.advance(1000)
+            let tasks = e.tasks("", limited)?
+            assert column(tasks, "run.id") == [plain.clone(), own.clone()]
+            assert tasks[0].n("run.timeout_ms") == 10000
+            assert tasks[0].ms("run.deadline_at") == T0 + 10000
+            assert tasks[1].n("run.timeout_ms") == 60000
+            assert tasks[1].ms("run.deadline_at") == T0 + 60000
+            // A delayed start: from its start time.
+            e.advance(4000)
+            let due = e.tasks("", limited)?
+            assert column(due, "run.id") == [delayed.clone()]
+            assert due[0].ms("run.deadline_at") == T0 + 15000
+            e.advance(5000)
+            e.tick()?
+            assert e.run(plain)?.s("error.name") == "RunTimedOut"
+            assert e.run(plain)?.s("error.message") == "run exceeded its timeout of 10000 ms"
+            // A run that waited longer than that is timed out, not leased.
+            assert e.tasks("", "$limited,'queue':'other'")?.len() == 0
+            let run = e.run(waiting)?
+            assert run.s("status") == "failed"
+            assert run.n("timeout_ms") == 10000
+            assert run.s("error.name") == "RunTimedOut"
+            assert e.kinds(waiting)? == "run.created run.timed_out"
+            assert e.metrics.runs_timed_out.get() == 2
+            for bad in ["0", "-1"] {
+                let _ = e.no("POST /v1/worker/poll", poll_body("", "'workflows':[{'name':'wf','default_timeout_ms':$bad}]"), "invalid_request")?
+            }
+            e.check()?
+        } })?
+    }
+}
+
+/// A payload of `n` characters.
+fn blob(n: u64) -> str { "'${"x".repeat(n)}'" }
+
+test "step results beyond the history limit are rejected" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut c => c.max_history_bytes = 10000 }, { e => try {
+            let id = e.start("wf")?
+            let task = e.claim("wf")?
+            let _ = e.record(task, "first", blob(6000))?
+            let p = e.holds_not(task, "steps/complete", "'key':'second','output':${blob(6000)}", "payload_too_large")?
+            assert p.s("detail").contains("--max-history-bytes")
+            // Nothing was stored; the run carries on (the SDK fails the step).
+            assert e.ok("GET /v1/runs/$id/steps", "")?.list("items").len() == 1
+            let _ = e.hold(task, "steps/fail", "'key':'second','attempt':1,$BOOM")?
+            // Repeating a stored result is still fine.
+            let _ = e.record(task, "first", blob(6000))?
+            let _ = e.hold(task, "complete", "'output':1")?
+        } })?
+    }
+}
+
+test "a run over the history limit fails instead of being claimed" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut c => c.max_history_bytes = 10000 }, { e => try {
+            let id = e.start("wf")?
+            let task = e.claim("wf")?
+            let _ = e.hold(task, "steps/wait-signal", "'key':'s','signal':'blob'")?
+            let _ = e.hold(task, "suspend", "")?
+            // Signals are not rejected.
+            let _ = e.signal(id, "'name':'blob','payload':${blob(20000)}")?
+            let other = e.start("wf")?
+            assert e.claims("wf", "")? == other
+            assert e.run(id)?.s("error.name") == "HistoryLimitExceeded"
+            assert e.kinds(id)?.contains("run.failed")
+        } })?
+    }
+}
+
+/// Failing an oversized parent cancels its ready child, which must then be
+/// neither leased nor break the poll, whichever of the two comes first.
+test "an oversized parent and its ready child in one poll" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        for child_first in [false, true] {
+            in_lab({ mut c => c.max_history_bytes = 10000 }, { e => try {
+                let pid = e.start("p")?
+                let task = e.claim("p")?
+                let cid = e.child(task, "child", "c")?
+                let _ = e.hold(task, "steps/wait-signal", "'key':'s','signal':'blob'")?
+                let _ = e.hold(task, "suspend", "")?
+                let child = e.claim("c")?
+                for turn in [true, false] {
+                    if turn == child_first {
+                        let _ = e.hold(child, "release", "")?
+                    } else {
+                        let _ = e.signal(pid, "'name':'blob','payload':${blob(20000)}")?
+                    }
+                    if turn { e.advance(5) }
+                }
+                let other = e.start("c")?
+                assert e.claims("p c", "")? == other
+                assert e.status(pid)? == "failed"
+                assert e.status(cid)? == "cancelled"
+                assert occurrences(e.kinds(cid)?, "run.started") == 1
+                e.check()?
+            } })?
+        }
+    }
+}
+
+test "a poll stops leasing once its response is large" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            for _ in 0u64..5 { let _ = e.begin("{'workflow':'big','input':${blob(4194304)}}")? }
+            assert MAX_POLL_BYTES == 4 * 4194304
+            assert e.tasks("big", "'max_tasks':5")?.len() == 4
+            assert e.tasks("big", "'max_tasks':5")?.len() == 1
+        } })?
+    }
+}
+
+/// Takes the whole budget and gives it back during a request, which has to
+/// wait for it.
+fn Engine.needs_room(e: Engine, line: str, body: str) -> cli.Doc needs { Host } fails { Broken } {
+    let held = 0i64
+    assert e.budget.reserve(e.budget.limit, mut held)
+    let d = try e.while_waiting(line, body, { =>
+        e.give_back(held)
+        .Ok(())
+    })
+    // The response was encoded: nothing stays reserved.
+    assert e.budget.used() == 0
+    d?
+}
+
+/// Responses share a budget: one that finds no room waits until another one
+/// that holds it has been encoded.
+test "large responses wait for room in the budget" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut c => c.task_budget_bytes = 10000 }, { e => try {
+            for _ in 0u64..3 { let _ = e.begin("{'workflow':'wf','input':${blob(6000)}}")? }
+            assert e.needs_room("POST /v1/worker/poll", poll_body("wf", "'max_tasks':1,'wait_ms':30000"))?.list("tasks").len() == 1
+            // One poll takes only what fits, but at least one task.
+            let _ = e.begin("{'workflow':'wf','input':${blob(20000)}}")?
+            for _ in 0u64..3 { assert e.tasks("wf", "'max_tasks':5")?.len() == 1 }
+            assert e.claims("wf", "")? == ""
+        } })?
+    }
+}
+
+/// Whether the steps of a run can be listed now; they stay reserved if so.
+fn Engine.has_room_for_steps(e: Engine, id: str, after: Option<i64>, status: str) -> bool needs { Host } fails { Broken } {
+    let set: Vec<str> = if status == "" { [] } else { [status.clone()] }
+    let page = e.read({ mut c => try list_steps(mut c, id, after, set, e.budget) }) catch { why => fail lab_error(why) }
+    page is .Some(_)
+}
+
+test "listing steps and waiting for runs count against the budget" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut c => c.task_budget_bytes = 1048576 }, { e => try {
+            let id = e.start("wf")?
+            let task = e.claim("wf")?
+            let _ = e.record(task, "big", blob(200000))?
+            let _ = e.hold(task, "steps/fail", "'key':'call','attempt':1,'retry_delay_ms':60000,$BOOM")?
+            let _ = e.hold(task, "steps/wait-signal", "'key':'approval','signal':'decision'")?
+            let held = 0i64
+            assert e.budget.reserve(e.budget.limit, mut held)
+            for (after, statuses) in [(-1i64, ""), (0i64, ""), (-1i64, "completed")] {
+                assert !e.has_room_for_steps(id, if after < 0 { .None } else { .Some(after) }, statuses)?
+            }
+            // Listings without steps never wait.
+            assert e.ok("GET /v1/runs/$id/steps?after_seq=1", "")?.list("items").len() == 0
+            let _ = e.no("GET /v1/runs/no-such-run/steps", "", "not_found")?
+            e.give_back(held)
+            // Room for the open steps only: they are listed at once.
+            held = 0
+            assert e.budget.reserve(e.budget.limit - 100000, mut held)
+            assert e.ok("GET /v1/runs/$id/steps?status=waiting,retrying", "")?.column("items", "key") == ["call", "approval"]
+            e.give_back(held)
+
+            let _ = e.hold(task, "complete", "'output':${blob(300000)}")?
+            assert e.needs_room("POST /v1/runs/wait", "{'run_ids':['$id'],'timeout_ms':10000}")?.column("runs", "id") == [id.clone()]
+        } })?
+    }
+}
+
+/// While the budget has no room for a finished run, it is not even loaded,
+/// and missing ids in later read chunks are still reported at once.
+test "waiting for runs without room in the budget" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut c => c.task_budget_bytes = 1048576 }, { e => try {
+            let id = e.start("done")?
+            let _ = e.hold(e.claim("done")?, "complete", "'output':1")?
+            let ids = "'$id'"
+            for _ in 0..2 * WAIT_READ_CHUNK { ids = "$ids,'${e.start("wf")?}'" }
+            let held = 0i64
+            assert e.budget.reserve(e.budget.limit, mut held)
+            let started = mono_ms()
+            let d = e.ok("POST /v1/runs/wait", "{'run_ids':[$ids,'zzzz-not-a-run'],'timeout_ms':5000}")?
+            assert mono_ms() - started < 3000
+            assert d.list("runs").len() == 0
+            assert d.j("missing") == js("['zzzz-not-a-run']")
+            let none = e.ok("POST /v1/runs/wait", "{'run_ids':['$id'],'timeout_ms':100}")?
+            assert none.list("runs").len() == 0
+            assert e.budget.used() == e.budget.limit
+            e.give_back(held)
+        } })?
+    }
+}
+
+test "the answer to waiting for runs is bounded" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let left: Vec<str> = []
+            for _ in 0u64..3 {
+                left.push(e.start("big")?)
+                let _ = e.hold(e.claim("big")?, "complete", "'output':${blob((MAX_WAIT_RESPONSE_BYTES / 2).to_u64())}")?
+            }
+            // One run fits; the next one would exceed the limit.
+            while left.len() > 0 {
+                let ids = ""
+                for id in left { ids = if ids == "" { "'$id'" } else { "$ids,'$id'" } }
+                let done = e.ok("POST /v1/runs/wait", "{'run_ids':[$ids],'timeout_ms':1000}")?.column("runs", "id")
+                assert done.len() == 1
+                assert left.contains(done[0])
+                let rest: Vec<str> = []
+                for id in left { if id != done[0] { rest.push(id.clone()) } }
+                left = rest
+            }
+        } })?
+    }
+}
+
+test "waiting ends with the first run that finishes, not with another one" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let mine = e.start("mine")?
+            let other = e.start("other")?
+            let none = e.while_waiting("POST /v1/runs/wait", "{'run_ids':['$mine'],'timeout_ms':1200}", { => try {
+                let _ = e.hold(e.claim("other")?, "complete", "'output':1")?
+            } })?
+            assert none.list("runs").len() == 0
+            let d = e.while_waiting("POST /v1/runs/wait", "{'run_ids':['$mine'],'timeout_ms':30000}", { => try {
+                let _ = e.hold(e.claim("mine")?, "complete", "'output':{'n':7}")?
+            } })?
+            assert d.column("runs", "id") == [mine.clone()]
+            assert d.at("runs.0").j("output") == js("{'n':7}")
+            assert e.hub.len() == 0
+            // Shutting down ends every wait, also those that start later.
+            let third = e.start("mine")?
+            let stopped = e.while_waiting("GET /v1/runs/$third/wait?timeout_ms=30000", "", { =>
+                e.stop_waiting()
+                .Ok(())
+            })?
+            assert stopped.s("status") == "pending"
+            let now = e.ok("POST /v1/runs/wait", "{'run_ids':['$third','${other}x'],'timeout_ms':30000}")?
+            assert now.list("runs").len() == 0
+            assert now.list("missing").len() == 1
+            assert e.tasks("mine", "'wait_ms':30000")?.len() == 0
+            assert e.metrics.runs_leased.get() == 2
+        } })?
+    }
+}
+
+/// Runs of another workflow on the same queue wake a poll, but only a read
+/// tells it that there is nothing for it.
+test "idle long polls do not occupy the writer" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let jobs = e.metrics.db_write_jobs.get()
+            let d = e.while_waiting("POST /v1/worker/poll", poll_body("a", "'wait_ms':1200"), { => try {
+                assert e.poll_waiters.load(.SeqCst) == 1
+                for _ in 0u64..5 { let _ = e.start("b")? }
+            } })?
+            assert d.list("tasks").len() == 0
+            assert e.metrics.db_write_jobs.get() - jobs == 5
+            assert e.poll_waiters.load(.SeqCst) == 0
+        } })?
+    }
+}
+
+/// A long poll of a worker that deregisters ends and takes nothing more; a
+/// later poll under the same id works.
+test "polls of a deregistered worker lease nothing" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let leaving = "'worker_id':'leaving'"
+            let run = ""
+            let d = e.while_waiting("POST /v1/worker/poll", poll_body("wf", "$leaving,'wait_ms':10000"), { => try {
+                assert e.ok("POST /v1/worker/deregister", "{$leaving}")?.list("released").len() == 0
+                run = e.start("wf")?
+            } })?
+            assert d.list("tasks").len() == 0
+            assert e.status(run)? == "pending"
+            // A claim that raced with it is decided inside the write job.
+            let since = std.sync.Mutex.with(e.departures, { mut all => all.seq })
+            let _ = e.ok("POST /v1/worker/deregister", "{'worker_id':'racing'}")?
+            assert e.departed("racing", since)
+            assert !e.departed("leaving", since)
+            assert e.claims("wf", leaving)? == run
+        } })?
+    }
+}
+
+test "deregistering releases only what the worker leases" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            for _ in 0u64..4 { let _ = e.start("wf")? }
+            let mine = e.tasks("wf", "'worker_id':'leaving','max_tasks':3")?
+            let theirs = e.claims("wf", "'worker_id':'staying'")?
+            let _ = e.hold(mine[2], "steps/sleep", "'key':'nap','duration_ms':60000")?
+            let _ = e.hold(mine[2], "suspend", "")?
+            e.advance(5)
+            let released = e.ok("POST /v1/worker/deregister", "{'worker_id':'leaving'}")?.list("released")
+            assert released.len() == 2
+            for task in [mine[0].clone(), mine[1].clone()] {
+                let id = task.s("run.id")
+                let run = e.run(id)?
+                assert run.s("status") == "pending"
+                assert run.ms("wake_at") == e.time()
+                assert run.j("lease_expires_at") == "null"
+                assert run.s("worker_id") == "leaving"
+                assert e.last_event(id, "run.released")?.s("reason") == "worker deregistered"
+                let _ = e.holds_not(task, "steps/complete", "'key':'k','output':1", "lease_lost")?
+            }
+            assert e.status(mine[2].s("run.id"))? == "suspended"
+            assert e.status(theirs)? == "running"
+            assert column(e.ok("GET /v1/workers", "")?.list("items"), "worker_id") == ["staying"]
+            assert e.tasks("wf", "'worker_id':'staying'")?.len() == 2
+            assert e.ok("POST /v1/worker/deregister", "{'worker_id':'never-seen'}")?.list("released").len() == 0
+            let _ = e.no("POST /v1/worker/deregister", "{'worker_id':''}", "invalid_request")?
+        } })?
+    }
+}
