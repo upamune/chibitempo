@@ -69,8 +69,8 @@ another server no token is sent unless `--token` or `--token-file` is on the com
 line; a 401 then says why (`hint`). To use another server with the exported
 variables, set `CHIBITEMPO_URL` instead of passing `--address`.
 
-`https://` URLs need a build with `--features tls` (the release binaries have it;
-`cargo build` and the Docker image do not). Over plain `http://` to a host that is
+`https://` URLs are checked against the certificate store of the operating system
+(the Docker image has none). Over plain `http://` to a host that is
 not loopback, a token travels unencrypted: the CLI prints one `warning:` line on
 stderr; prefer an SSH tunnel to the loopback address.
 

@@ -20,7 +20,7 @@
 ///   long-polls holding every slot;
 /// * request bodies share a budget (`max_inflight_body_bytes`): a body is
 ///   buffered whole, and with the write job and the response a large request
-///   costs about four times its body in memory. A request whose body may be
+///   costs four to six times its body in memory. A request whose body may be
 ///   large first reserves that many bytes until it has been handled. One that
 ///   finds no room within `BODY_WAIT_MS` is answered `503`; its body is read and
 ///   dropped first, so that a client that writes its whole body before it reads

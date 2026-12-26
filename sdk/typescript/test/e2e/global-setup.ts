@@ -5,7 +5,7 @@ export default function setup(): void {
   if (!serverAvailable) {
     process.stderr.write(
       `\n[e2e] SKIPPING end-to-end tests: server binary not found at ${SERVER_BIN}\n` +
-        '[e2e] run `cargo build` in the repository root or set CHIBITEMPO_BIN\n\n',
+        '[e2e] run `make build` in the repository root or set CHIBITEMPO_BIN\n\n',
     );
   }
 }

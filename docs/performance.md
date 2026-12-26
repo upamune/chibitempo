@@ -8,13 +8,13 @@
 
 | 項目 | 結果 |
 |---|---|
-| サーバー単体のスループット(HTTP ルーター経由、5 ステップの run を開始 → リース → ステップ記録 → 完了) | 約 1,700 runs/s・8,500 steps/s(`--synchronous normal` では約 2,000 runs/s・10,000 steps/s) |
-| 実際の HTTP + TypeScript SDK のワーカー 1 プロセス(3 ステップの run × 2,000、同時実行 64) | 約 530〜640 runs/s・1,600〜1,900 steps/s(ボトルネックは Node.js 側) |
-| 同上(20 ステップの run × 500) | 約 2,500 steps/s |
-| グループコミット | 1 トランザクション(fsync 1 回)あたり平均 約 28 操作 |
-| メモリ(RSS) | アイドル時 約 12 MB、上記の負荷中のピーク 約 22 MB |
-| Docker イメージ | 圧縮 約 5.1 MB。コンテナのメモリ使用量はアイドル時 約 4 MiB |
-| バイナリ | 約 11 MB(依存ライブラリ無しの静的バイナリは約 12 MB。CLI と MCP サーバーを含む。`--features tls` はそれぞれ約 1.4 MB 増) |
+| サーバー単体のスループット(HTTP 経由、クライアント 8 並列。5 ステップの run を開始 → リース → ステップ記録 → 完了) | 約 280 runs/s・1,400 steps/s(`--synchronous normal` では約 300 runs/s・1,500 steps/s) |
+| HTTP + TypeScript SDK のワーカー 1 プロセス(3 ステップの run × 2,000、同時実行 64) | 約 590〜640 runs/s・1,800〜1,900 steps/s(静的リンク版は約 540 runs/s・1,600 steps/s) |
+| 同上(20 ステップの run × 500) | 約 3,200 steps/s |
+| グループコミット | サーバー単体の計測で、1 トランザクション(fsync 1 回)あたり平均 約 7 操作 |
+| メモリ(RSS) | アイドル時 約 8 MB(静的リンク版は約 5 MB)、上記の負荷中のピーク 約 41 MB。接続 1 本あたり約 80 KiB |
+| Docker イメージ | 圧縮 約 2.7 MB。コンテナのメモリ使用量はアイドル時 約 2 MiB |
+| バイナリ | 約 5.5 MB(依存ライブラリの無い静的リンク版も同程度。CLI、MCP サーバー、HTTPS を含む) |
 
 ホビー用途では、ボトルネックになるのはほぼ確実にジョブ自身の処理時間です。1 台のマシンで 1 日に数百万ステップを
 記録しても、サーバーの CPU とメモリはわずかしか使いません。
@@ -23,10 +23,12 @@
 
 ## 再現方法
 
-サーバー単体は [tests/bench.rs](../tests/bench.rs)、HTTP + SDK は [sdk/typescript/bench/throughput.ts](../sdk/typescript/bench/throughput.ts) で計測します。
+サーバー単体は [tests/stress_tests.blood](../tests/stress_tests.blood)、HTTP + SDK は [sdk/typescript/bench/throughput.ts](../sdk/typescript/bench/throughput.ts) で計測します。
 
 ```sh
-cargo test --release --test bench -- --ignored --nocapture          # サーバー単体
-./target/release/chibitempo serve --db /tmp/bench.db &
+make build
+# サーバー単体
+BENCH_RUNS=2000 CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/stress_tests.blood -k benchmark --show-output
+./build/chibitempo serve --db /tmp/bench.db &
 cd sdk/typescript && npm run bench                                   # HTTP + SDK(RUNS / STEPS / CONCURRENCY で調整)
 ```

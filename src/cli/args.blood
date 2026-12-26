@@ -206,7 +206,7 @@ fn push_section(mut out: str, heading: str, entries: Vec<Entry>, long: bool) nee
     out.push("\n$heading:\n")
     let widest: u64 = 0
     for e in entries { widest = std.num.max(widest, e.spec.len()) }
-    // As clap decides it for a terminal of 100 columns: when the options take
+    // Decided for a terminal of 100 columns: when the options take
     // over 40 of them and a help text does not fit into the rest, every help
     // text goes on a line of its own.
     let below = long
@@ -384,7 +384,7 @@ pub fn Parsed.millis(p: Parsed, id: str) -> Option<i64> {
     }
 }
 
-/// Words that look alike, best last (the order clap lists them in).
+/// Words that look alike, best last (the order they are listed in).
 fn similar(word: str, known: Vec<str>) -> Vec<str> {
     let found: Vec<(f64, str)> = []
     for k in known {

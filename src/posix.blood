@@ -12,6 +12,12 @@ pub shareable extern service Posix {
     fn setrlimit(resource: i32, @ptr limit: [u64]) -> i32 = "setrlimit";
     fn fchown(fd: i32, user: u32, group: u32) -> i32 = "fchown";
     fn fchmod(fd: i32, mode: u32) -> i32 = "fchmod";
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+}
+
+/// Calls glibc's `mallopt`, found at the address `f`: musl has none.
+pub extern service Mallopt {
+    @indirect fn set(f: u64, option: i32, value: i32) -> i32;
 }
 
 const POLL_IN: u64 = 1
@@ -62,6 +68,21 @@ pub fn raise_fd_limit() -> Option<u64> needs { Posix } {
         if Posix.setrlimit(RLIMIT_NOFILE, raised) == 0 { return .Some(limit[1]) }
     }
     .Some(limit[0])
+}
+
+/// Has glibc return the memory of large request bodies to the system when they
+/// are freed. Blood sets thresholds of 32 MiB and more, below which each of the many
+/// threads keeps what it once used. To be called while there is one thread.
+pub fn return_large_blocks() needs { Posix, Mallopt } {
+    // Blood sets its thresholds at the first large allocation: have that behind us.
+    let large: Vec<u8> = Vec.with_capacity(1048576)
+    large.push(0)
+    let f = Posix.dlsym(0, c"mallopt")
+    if f == 0 { return }
+    let mmap_threshold: i32 = -3
+    let _ = Mallopt.set(f, mmap_threshold, 262144)
+    let trim_threshold: i32 = -1
+    let _ = Mallopt.set(f, trim_threshold, 131072)
 }
 
 @derive(Copy, Eq)

@@ -2,7 +2,7 @@ import { defineConfig } from '@hey-api/openapi-ts';
 
 /**
  * Generates the low-level HTTP client in `src/gen/` from the server's OpenAPI
- * document. Run `npm run generate` after changing the Rust API; never edit the
+ * document. Run `npm run generate` after changing openapi.json; never edit the
  * generated files by hand.
  */
 export default defineConfig({

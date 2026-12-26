@@ -2,6 +2,8 @@ Package {
     name: "chibitempo"
     version: "0.1.0"
     entry: "chibitempo.main"
+    // A new release: change this, put its checksums into scripts/blood.sha256
+    // and run `blood pkg update` (make lint-versions checks them).
     toolchain: "0.0.23"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -13,7 +15,7 @@ Package {
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["sqlite3_*", "memcpy", "statvfs", "poll", "eventfd", "write", "getrlimit", "setrlimit", "fchown", "fchmod"]
+        symbols: ["sqlite3_*", "memcpy", "statvfs", "poll", "eventfd", "write", "getrlimit", "setrlimit", "fchown", "fchmod", "dlsym", "@indirect"]
         common: Link {
             c_sources: ["vendor/sqlite/sqlite3.c"]
             c_flags: [

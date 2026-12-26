@@ -1,4 +1,6 @@
-# Rust build output.
+# Build output (`make build`), generated notices, logs of failed e2e tests.
+/build
+# Left over from versions written in Rust.
 /target
 
 # TypeScript SDK (sdk/typescript): dependencies, build and coverage output,

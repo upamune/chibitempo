@@ -3,7 +3,7 @@
 # (`make lint-versions`; CI runs it in its lint job). Run it from the
 # repository root.
 #
-# The Makefile's variables (CARGO_DENY_VERSION, ...) are what `make lint-all`
+# The Makefile's variables (TYPOS_VERSION, ...) are what `make lint-all`
 # expects locally. CI cannot read them: the workflows name the same versions
 # themselves, in action inputs or in the release that Dependabot pins an
 # action to (crate-ci/typos@<sha> # v1.2.3 runs typos 1.2.3). When Dependabot
@@ -12,7 +12,6 @@ set -eu
 
 workflows=.github/workflows
 ci=$workflows/ci.yml
-release=$workflows/release.yml
 
 failed=0
 
@@ -39,22 +38,6 @@ expect() {
 }
 
 # ---- The linters of `make lint-all` / the CI jobs ----
-
-make_var CARGO_DENY_VERSION
-expect "cargo-deny in $ci (install-action tool:)" \
-  "$(sed -n 's/.*tool: .*cargo-deny@\([0-9.]*\).*/\1/p' "$ci")" "$v" \
-  "set the same version there and as CARGO_DENY_VERSION in the Makefile"
-
-make_var CARGO_ABOUT_VERSION
-expect "cargo-about in $ci (install-action tool:)" \
-  "$(sed -n 's/.*tool: .*cargo-about@\([0-9.]*\).*/\1/p' "$ci")" "$v" \
-  "set the same version there and as CARGO_ABOUT_VERSION in the Makefile"
-expect "cargo-about in $release (cargo install)" \
-  "$(sed -n 's/.*cargo install .*cargo-about --version \([0-9.]*\).*/\1/p' "$release")" "$v" \
-  "set the same version there and as CARGO_ABOUT_VERSION in the Makefile"
-expect "cargo-about in Dockerfile (ARG CARGO_ABOUT_VERSION)" \
-  "$(sed -n 's/^ARG CARGO_ABOUT_VERSION=//p' Dockerfile)" "$v" \
-  "set the same version there and as CARGO_ABOUT_VERSION in the Makefile"
 
 make_var ACTIONLINT_VERSION
 expect "actionlint in $ci (ACTIONLINT_VERSION)" \
@@ -87,31 +70,24 @@ expect "hadolint in $ci (the comment above hadolint-action)" \
   "$(sed -n 's/.*hadolint-action v[0-9.]* runs hadolint \([0-9.]*\).*/\1/p' "$ci")" "$v" \
   "set HADOLINT_VERSION in the Makefile to the hadolint that the action runs"
 
-# ---- Build tools ----
+# ---- Blood ----
 
-# The builder image runs the Rust release of rust-toolchain.toml. The image
-# tag names major.minor or the full release, and so does the channel: a tag
-# X.Y matches the channel X.Y and every X.Y.Z, a tag X.Y.Z only X.Y.Z.
-channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
-image=$(sed -n 's/^ARG RUST_IMAGE=.*rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
-case "$image" in
-  *.*.*) want=$channel ;;
-  *)
-    case "$channel" in
-      *.*.*) want=${channel%.*} ;;
-      *) want=$channel ;;
-    esac
-    ;;
-esac
-expect "the Rust image in Dockerfile (ARG RUST_IMAGE)" "$image" "$want" \
-  "use the same release as channel in rust-toolchain.toml ($channel): bump the image tag and its digest"
-
-v=$(sed -n 's/^ARG CARGO_AUDITABLE_VERSION=//p' Dockerfile)
-expect "cargo-auditable in $release (cargo install)" \
-  "$(sed -n 's/.*cargo install .*cargo-auditable --version \([0-9.]*\).*/\1/p' "$release")" "$v" \
-  "set the same version there and as CARGO_AUDITABLE_VERSION in the Dockerfile"
+# package.blood names the compiler. scripts/install-blood.sh, which installs
+# it, needs the checksums of that release, and package.lock takes Blood's own
+# packages from its tag.
+blood=$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' package.blood)
+if [ -z "$blood" ]; then
+  echo "package.blood: no line like toolchain: \"1.2.3\"" >&2
+  failed=1
+fi
+expect "the archives in scripts/blood.sha256 (blood-X.Y.Z-...)" \
+  "$(sed -n 's/^[0-9a-f]*  blood-\([0-9.]*\)-.*/\1/p' scripts/blood.sha256 | sort -u)" "$blood" \
+  "copy the checksums from SHA256SUMS.txt of the release in package.blood (toolchain)"
+expect "the tag of Blood's packages in package.lock" \
+  "$(sed -n 's|^ *ref: "refs/tags/v\([0-9.]*\)".*|\1|p' package.lock | sort -u)" "$blood" \
+  "run blood pkg update after changing toolchain in package.blood"
 
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "tool versions agree (Makefile, Dockerfile, rust-toolchain.toml, $ci, $release)"
+echo "tool versions agree (Makefile, $ci, package.blood, package.lock, scripts/blood.sha256)"

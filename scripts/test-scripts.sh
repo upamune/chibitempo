@@ -1,11 +1,10 @@
 #!/bin/sh
-# Tests of scripts/check-tool-versions.sh and scripts/third-party-licenses.sh
-# (`make test-scripts`). Each case runs a script in a temporary directory, on
-# fixture files, with fake tools on PATH (cargo, rustc, getconf, dpkg-query),
-# so it needs nothing but a POSIX shell and the usual text tools. Run it from
-# the repository root. The last cases check the settings of deploy/ and the
-# Dockerfile that the documentation relies on (stop timeouts, OOM policy,
-# weights, malloc arenas).
+# Tests of the shell scripts in scripts/ (`make test-scripts`). Each case runs
+# a script in a temporary directory, on fixture files, with fake tools on PATH
+# (blood, curl, uname, dpkg-query), so it needs nothing but a POSIX shell and
+# the usual text tools. Run it from the repository root. The last cases check
+# the settings of deploy/ that the documentation relies on (stop timeouts, OOM
+# policy, weights, thread limits).
 set -eu
 
 repo=$(pwd)
@@ -70,31 +69,22 @@ versions_fixture() {
   rm -rf "$1"
   mkdir -p "$1/.github/workflows"
   cat >"$1/Makefile" <<'EOF'
-CARGO_DENY_VERSION := 0.20.2
 ACTIONLINT_VERSION := 1.7.12
 ZIZMOR_VERSION := 1.30.1
 HADOLINT_VERSION := 2.15.1
 TYPOS_VERSION := 1.50.2
 EDITORCONFIG_CHECKER_VERSION := 4.0.1
-CARGO_ABOUT_VERSION := 0.9.2
 EOF
-  cat >"$1/Dockerfile" <<'EOF'
-ARG RUST_IMAGE=docker.io/library/rust:1.94-slim-trixie@sha256:0000
-FROM ${RUST_IMAGE} AS licenses
-ARG CARGO_ABOUT_VERSION=0.9.2
-FROM ${RUST_IMAGE} AS build
-ARG CARGO_AUDITABLE_VERSION=0.7.6
-EOF
-  printf '[toolchain]\nchannel = "1.94.1"\n' >"$1/rust-toolchain.toml"
+  mkdir "$1/scripts"
+  printf 'Package {\n    name: "x"\n    version: "0.1.0"\n    toolchain: "1.2.3"\n}\n' >"$1/package.blood"
+  printf '      ref: "refs/tags/v1.2.3"\n      ref: "refs/tags/v1.2.3"\n' >"$1/package.lock"
+  printf '0a1b  blood-1.2.3-linux-x86_64.tar.gz\n2c3d  blood-1.2.3-linux-arm64.tar.gz\n' >"$1/scripts/blood.sha256"
   cat >"$1/.github/workflows/ci.yml" <<'EOF'
 env:
   ACTIONLINT_VERSION: 1.7.12
 jobs:
   lint:
     steps:
-      - uses: taiki-e/install-action@0000000000000000000000000000000000000000 # v2
-        with:
-          tool: cargo-deny@0.20.2,cargo-about@0.9.2
       - uses: zizmorcore/zizmor-action@0000000000000000000000000000000000000000 # v0.3.0
         with:
           version: 1.30.1
@@ -104,13 +94,6 @@ jobs:
       - uses: crate-ci/typos@0000000000000000000000000000000000000000 # v1.50.2
       # hadolint-action v3.3.0 runs hadolint 2.15.1 (FROM in its Dockerfile).
       - uses: hadolint/hadolint-action@0000000000000000000000000000000000000000 # v3.3.0
-EOF
-  cat >"$1/.github/workflows/release.yml" <<'EOF'
-jobs:
-  release:
-    steps:
-      - run: cargo install --locked cargo-auditable --version 0.7.6
-      - run: cargo install --locked cargo-about --version 0.9.2 --features cli
 EOF
 }
 
@@ -122,27 +105,16 @@ versions_fixture "$work/v"
 run versions
 expect_status "versions: agreeing files" 0 && pass
 
-# rust-toolchain.toml's channel X.Y against the image tag X.Y.
-sed -i.bak 's/^channel = .*/channel = "1.94"/' "$work/v/rust-toolchain.toml"
+# Another release of Blood than the checksums and the lock file have.
+sed -i.bak 's/toolchain: "1.2.3"/toolchain: "1.2.4"/' "$work/v/package.blood"
 run versions
-expect_status "versions: channel X.Y, image X.Y" 0 && pass
-sed -i.bak 's/rust:1\.94-/rust:1.95-/' "$work/v/Dockerfile"
-run versions
-expect_status "versions: channel 1.94, image 1.95" nonzero &&
-  expect_output "versions: channel 1.94, image 1.95" "the Rust image in Dockerfile (ARG RUST_IMAGE) is 1.95, but 1.94 is expected" && pass
-
-versions_fixture "$work/v"
-sed -i.bak 's/rust:1\.94-/rust:1.94.1-/' "$work/v/Dockerfile"
-run versions
-expect_status "versions: channel X.Y.Z, image X.Y.Z" 0 && pass
-sed -i.bak 's/^channel = .*/channel = "1.94.2"/' "$work/v/rust-toolchain.toml"
-run versions
-expect_status "versions: channel 1.94.2, image 1.94.1" nonzero &&
-  expect_output "versions: channel 1.94.2, image 1.94.1" "is 1.94.1, but 1.94.2 is expected" && pass
+expect_status "versions: new Blood release" nonzero &&
+  expect_output "versions: new Blood release" "(blood-X.Y.Z-...) is 1.2.3, but 1.2.4 is expected" &&
+  expect_output "versions: new Blood release" "the tag of Blood's packages in package.lock is 1.2.3, but 1.2.4 is expected" && pass
 
 # Makefile variables assigned with =, ?= and ::= (and trailing comments).
 versions_fixture "$work/v"
-sed -i.bak -e 's/^CARGO_DENY_VERSION := /CARGO_DENY_VERSION = /' \
+sed -i.bak -e 's/^ACTIONLINT_VERSION := /ACTIONLINT_VERSION = /' \
   -e 's/^TYPOS_VERSION := \(.*\)/TYPOS_VERSION ?= \1  # comment/' \
   -e 's/^ZIZMOR_VERSION := /ZIZMOR_VERSION::=/' "$work/v/Makefile"
 run versions
@@ -150,164 +122,112 @@ expect_status "versions: =, ?= and ::= in the Makefile" 0 && pass
 
 # A Makefile variable that is missing: named as such.
 versions_fixture "$work/v"
-sed -i.bak '/^CARGO_DENY_VERSION/d' "$work/v/Makefile"
+sed -i.bak '/^HADOLINT_VERSION/d' "$work/v/Makefile"
 run versions
 expect_status "versions: missing Makefile variable" nonzero &&
-  expect_output "versions: missing Makefile variable" "Makefile: variable CARGO_DENY_VERSION not found" &&
+  expect_output "versions: missing Makefile variable" "Makefile: variable HADOLINT_VERSION not found" &&
   expect_no_output "versions: missing Makefile variable" "but  is expected" && pass
 
 # A version that differs.
 versions_fixture "$work/v"
-sed -i.bak 's/cargo-about@0.9.2/cargo-about@0.9.3/' "$work/v/.github/workflows/ci.yml"
+sed -i.bak 's/version: 1.30.1/version: 1.31.0/' "$work/v/.github/workflows/ci.yml"
 run versions
-expect_status "versions: cargo-about differs" nonzero &&
-  expect_output "versions: cargo-about differs" "cargo-about in .github/workflows/ci.yml (install-action tool:) is 0.9.3, but 0.9.2 is expected" && pass
+expect_status "versions: zizmor differs" nonzero &&
+  expect_output "versions: zizmor differs" "zizmor in .github/workflows/ci.yml (zizmor-action's version:) is 1.31.0, but 1.30.1 is expected" && pass
+
+# ---- install-blood.sh ----
+
+bin=$work/bin
+mkdir -p "$bin" "$work/release"
+# A release: an archive whose blood prints its version, and a curl that
+# downloads it.
+printf '#!/bin/sh\necho "blood 1.2.3 (#abc)"\n' >"$work/release/blood"
+chmod +x "$work/release/blood"
+tar -czf "$work/archive" -C "$work/release" blood
+cat >"$bin/curl" <<'EOF'
+#!/bin/sh
+echo "curl $*"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then cp "$FAKE_ARCHIVE" "$2"; fi
+  shift
+done
+EOF
+printf '#!/bin/sh\necho "Linux x86_64"\n' >"$bin/uname"
+chmod +x "$bin/curl" "$bin/uname"
+versions_fixture "$work/i"
+if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$work/archive"); else sum=$(shasum -a 256 "$work/archive"); fi
+echo "${sum%% *}  blood-1.2.3-linux-x86_64.tar.gz" >"$work/i/scripts/blood.sha256"
+
+install() {
+  (cd "$work/i" && env PATH="$bin:$PATH" FAKE_ARCHIVE="$work/archive" BLOOD_HOME="$work/home" sh "$repo/scripts/install-blood.sh")
+}
+
+run install
+expect_status "install: first time" 0 &&
+  expect_output "install: first time" "/releases/download/v1.2.3/blood-1.2.3-linux-x86_64.tar.gz" &&
+  expect_output "install: first time" "blood 1.2.3" && pass
+run install
+expect_status "install: installed already" 0 &&
+  expect_output "install: installed already" "blood 1.2.3" &&
+  expect_no_output "install: installed already" "curl" && pass
+rm -rf "$work/home"
+echo >>"$work/archive"
+run install
+expect_status "install: another archive" nonzero &&
+  expect_output "install: another archive" "does not match scripts/blood.sha256" &&
+  expect_no_output "install: another archive" "blood 1.2.3 (" && pass
+: >"$work/i/scripts/blood.sha256"
+run install
+expect_status "install: no checksum" nonzero &&
+  expect_output "install: no checksum" "has no checksum of blood-1.2.3-linux-x86_64.tar.gz" &&
+  expect_no_output "install: no checksum" "curl" && pass
 
 # ---- third-party-licenses.sh ----
 
-bin=$work/bin
-mkdir -p "$bin"
-# cargo about generate ... --output-file FILE about.hbs: writes $FAKE_ABOUT
-# to FILE and $FAKE_ABOUT_STDERR to stderr, exits with $FAKE_ABOUT_STATUS.
-cat >"$bin/cargo" <<'EOF'
-#!/bin/sh
-out=
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = --output-file ]; then out=$2; fi
-  shift
-done
-cat "$FAKE_ABOUT_STDERR" >&2
-cp "$FAKE_ABOUT" "$out"
-exit "${FAKE_ABOUT_STATUS:-0}"
-EOF
-printf '#!/bin/sh\necho "rustc 9.8.7 (a|b&c 2099-01-01)"\n' >"$bin/rustc"
-cat >"$bin/getconf" <<'EOF'
-#!/bin/sh
-[ "$1" = GNU_LIBC_VERSION ] && [ -z "${FAKE_NO_GLIBC:-}" ] && echo "glibc 9.99"
-EOF
-printf '#!/bin/sh\necho "9.99-1+test1"\n' >"$bin/dpkg-query"
-chmod +x "$bin/cargo" "$bin/rustc" "$bin/getconf" "$bin/dpkg-query"
-
 lic=$work/lic
-mkdir -p "$lic/out"
-echo "LGPL text" >"$lic/LGPL-2.1"
-echo "glibc copyright" >"$lic/glibc-copyright"
-: >"$lic/stderr"
-cat >"$lic/good" <<'EOF'
-Third-party software in chibitempo
-MIT
-Copyright (c) 2014, Someone.
-Rust standard library of @RUSTC_VERSION@.
-glibc @GLIBC_VERSION@ (@GLIBC_BUILD@)
-EOF
+mkdir -p "$lic/out" "$lic/toolchain" "$lic/vendor/sqlite" "$lic/src/embedded"
+cp "$work/release/blood" "$lic/toolchain/blood"
+echo "Blood license" >"$lic/toolchain/LICENSE"
+echo "Blood notices" >"$lic/toolchain/THIRD-PARTY-NOTICES.md"
+echo "Unicode license" >"$lic/toolchain/UNICODE-LICENSE.txt"
+echo "musl copyright" >"$lic/musl"
+echo '#define SQLITE_VERSION        "3.99.1"' >"$lic/vendor/sqlite/sqlite3.h"
+echo '/// Generated from the IANA time zone database 2099z; do not edit.' >"$lic/src/embedded/tz.blood"
+printf '#!/bin/sh\necho "9.8-1+test1"\n' >"$bin/dpkg-query"
+chmod +x "$bin/dpkg-query"
+# The compiler on PATH is a link into the toolchain.
+ln -s "$lic/toolchain/blood" "$bin/blood"
 
-# licenses [VAR=VALUE...]: runs third-party-licenses.sh in $lic with the fake
-# tools (and these variables: FAKE_ABOUT is the file cargo-about "writes",
-# FAKE_ABOUT_STDERR what it prints).
 licenses() {
-  (cd "$lic" &&
-    env PATH="$bin:$PATH" FAKE_ABOUT="$lic/good" FAKE_ABOUT_STDERR="$lic/stderr" \
-      LGPL_2_1_FILE="$lic/LGPL-2.1" GLIBC_COPYRIGHT_FILE="$lic/glibc-copyright" "$@" \
-      sh "$repo/scripts/third-party-licenses.sh" "$lic/out/THIRD_PARTY_LICENSES" --features tls)
-}
-
-# no_output NAME: fails the case if the script left files in $lic/out.
-no_output() {
-  if [ -n "$(ls "$lic/out")" ]; then
-    fail_case "$1: files left behind: $(ls "$lic/out")"
-    return 1
-  fi
-  return 0
+  (cd "$lic" && env PATH="$bin:$PATH" MUSL_COPYRIGHT_FILE="$lic/musl" \
+    sh "$repo/scripts/third-party-licenses.sh" "$lic/out/THIRD_PARTY_LICENSES")
 }
 
 run licenses
 if expect_status "licenses: complete notices" 0; then
   cp "$lic/out/THIRD_PARTY_LICENSES" "$work/out"
-  if expect_output "licenses: complete notices" "Rust standard library of rustc 9.8.7 (a|b&c 2099-01-01)." &&
-    expect_output "licenses: complete notices" "glibc 9.99 (" &&
-    expect_output "licenses: complete notices" "package libc6-dev 9.99-1+test1)" &&
-    expect_no_output "licenses: complete notices" "@"; then
-    if cmp -s "$lic/out/LGPL-2.1" "$lic/LGPL-2.1" && cmp -s "$lic/out/glibc-copyright" "$lic/glibc-copyright"; then
-      pass
-    else
-      fail_case "licenses: complete notices: LGPL-2.1 and glibc-copyright not copied next to the output"
-    fi
-  fi
+  expect_output "licenses: complete notices" "Blood 1.2.3 (MIT)" &&
+    expect_output "licenses: complete notices" "Blood license" &&
+    expect_output "licenses: complete notices" "Blood notices" &&
+    expect_output "licenses: complete notices" "Unicode license" &&
+    expect_output "licenses: complete notices" "musl C library 9.8-1+test1 (MIT)" &&
+    expect_output "licenses: complete notices" "musl copyright" &&
+    expect_output "licenses: complete notices" "SQLite 3.99.1 (public domain)" &&
+    expect_output "licenses: complete notices" "IANA time zone database 2099z (public domain)" && pass
 fi
-
-# A crate that fell back to a license template: the script fails and removes
-# what it wrote (from this run and the previous one).
-sed 's/Copyright (c) 2014, Someone./Copyright (c) <year> <copyright holders>/' "$lic/good" >"$lic/template"
-run licenses FAKE_ABOUT="$lic/template"
-expect_status "licenses: placeholder" nonzero &&
-  expect_output "licenses: placeholder" "license template with placeholders" &&
-  no_output "licenses: placeholder" && pass
-
-# The ISC copyright lines of ring were checked for another version.
-cat "$lic/good" >"$lic/ring"
-echo '@RING_ISC_COPYRIGHTS_UNCHECKED_FOR_THIS_VERSION@' >>"$lic/ring"
-run licenses FAKE_ABOUT="$lic/ring"
-expect_status "licenses: new ring version" nonzero &&
-  expect_output "licenses: new ring version" "ring has a new version" &&
-  no_output "licenses: new ring version" && pass
-
-# A field of the template that the script does not fill in.
-cat "$lic/good" >"$lic/field"
-echo 'built on @BUILD_HOST@' >>"$lic/field"
-run licenses FAKE_ABOUT="$lic/field"
-expect_status "licenses: unknown field" nonzero &&
-  expect_output "licenses: unknown field" "@BUILD_HOST@" && no_output "licenses: unknown field" && pass
-
-# A clarification that no longer matches its crate.
-echo 'warning: failed to validate all files specified in clarification for crate ring 0.17.15: checksum mismatch' >"$lic/stderr.mismatch"
-run licenses FAKE_ABOUT_STDERR="$lic/stderr.mismatch"
-expect_status "licenses: stale clarification" nonzero &&
-  expect_output "licenses: stale clarification" "no longer matches its crate" &&
-  no_output "licenses: stale clarification" && pass
-
-# The unused ring clarification of the default build is not reported; other
-# warnings are.
-cat >"$lic/stderr.unused" <<'EOF'
-warning: config found for a crate not present in the graph
-   ┌─ about.toml:78:1
-   │
-78 │ ╭ [ring.clarify]
-79 │ │ license = "Apache-2.0 AND ISC"
-   │ ╰──────────────────────────────^
-
-warning: config found for a crate not present in the graph
-   ┌─ about.toml:12:1
-   │
-12 │ ╭ [gone.clarify]
-   │ ╰──────────────^
-
-warning: something else
-EOF
-run licenses FAKE_ABOUT_STDERR="$lic/stderr.unused"
-expect_status "licenses: unused clarification warnings" 0 &&
-  expect_no_output "licenses: unused clarification warnings" "[ring.clarify]" &&
-  expect_output "licenses: unused clarification warnings" "[gone.clarify]" &&
-  expect_output "licenses: unused clarification warnings" "warning: something else" && pass
 rm -f "$lic/out/"*
 
-# cargo-about fails: its exit status, no output.
-run licenses FAKE_ABOUT_STATUS=3
-if [ "$status" -eq 3 ]; then
-  no_output "licenses: cargo-about fails" && pass
-else
-  fail_case "licenses: cargo-about fails: exit $status, expected 3"
-fi
+# Anything missing: no notices at all.
+for file in toolchain/THIRD-PARTY-NOTICES.md musl; do
+  mv "$lic/$file" "$lic/away"
+  run licenses
+  if expect_status "licenses: no $file" nonzero && expect_output "licenses: no $file" "$lic/$file not found"; then
+    if [ -z "$(ls "$lic/out")" ]; then pass; else fail_case "licenses: no $file: files left behind"; fi
+  fi
+  mv "$lic/away" "$lic/$file"
+done
 
-# No glibc on the build system, or no LGPL text: the notices would be
-# incomplete.
-run licenses FAKE_NO_GLIBC=1
-expect_status "licenses: no glibc" nonzero &&
-  expect_output "licenses: no glibc" "no GNU C Library here" && no_output "licenses: no glibc" && pass
-run licenses LGPL_2_1_FILE="$lic/missing"
-expect_status "licenses: no LGPL text" nonzero &&
-  expect_output "licenses: no LGPL text" "$lic/missing not found" && no_output "licenses: no LGPL text" && pass
-
-# ---- deploy/ and the Dockerfile ----
+# ---- deploy/ ----
 
 # setting NAME FILE KEY: prints the value of KEY= in FILE (the last one).
 setting() {
@@ -364,13 +284,11 @@ deploy_case "chibitempo.service: Wants=time-sync.target" \
   grep -q '^Wants=.*time-sync\.target' "$server_unit"
 deploy_case "chibitempo.service: After=time-sync.target" \
   grep -q '^After=.*time-sync\.target' "$server_unit"
-# Few malloc arenas wherever the server runs.
-deploy_case "chibitempo.service: MALLOC_ARENA_MAX=2" \
-  grep -q '^Environment=MALLOC_ARENA_MAX=2$' "$server_unit"
-deploy_case "Dockerfile: ENV MALLOC_ARENA_MAX=2" \
-  grep -q '^ *MALLOC_ARENA_MAX=2$' "$repo/Dockerfile"
-deploy_case "compose.yaml: MALLOC_ARENA_MAX" \
-  grep -q '^ *MALLOC_ARENA_MAX: "2"$' "$repo/deploy/docker/compose.yaml"
+# The server runs a thread for each of up to 256 connections (the default of
+# --max-connections).
+deploy_case "chibitempo.service: TasksMax > 256" test "$(setting "$server_unit" TasksMax)" -gt 256
+deploy_case "compose.yaml: pids_limit > 256" \
+  test "$(sed -n 's/^ *pids_limit: //p' "$repo/deploy/docker/compose.yaml")" -gt 256
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures of $cases script tests failed" >&2

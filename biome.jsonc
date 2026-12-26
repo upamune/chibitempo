@@ -2,7 +2,7 @@
   "$schema": "./sdk/typescript/node_modules/@biomejs/biome/configuration_schema.json",
   // Biome (installed with the SDK's devDependencies) checks the TypeScript SDK
   // (sdk/typescript), the Web UI (ui/index.html) and the JSON files: `make lint`.
-  // It skips what .gitignore lists (target/, node_modules/, dist/, ...).
+  // It skips what .gitignore lists (build/, node_modules/, dist/, ...).
   "vcs": {
     "enabled": true,
     "clientKind": "git",
@@ -12,7 +12,8 @@
     "ignoreUnknown": true,
     "includes": [
       "**",
-      // Generated, never reformatted: CI regenerates them and fails on a diff.
+      // Kept as they are: the server embeds openapi.json byte for byte, and CI
+      // regenerates src/gen and fails on a diff.
       "!openapi.json",
       "!sdk/typescript/src/gen"
     ]
@@ -54,7 +55,7 @@
   "overrides": [
     {
       // The Web UI is linted (its inline <script> and <style> too) but not
-      // formatted: its layout is hand-tuned, and the tests in src/http/ui.rs
+      // formatted: its layout is hand-tuned, and the tests in tests/dashboard_tests.blood
       // match its source text.
       "includes": ["ui/**"],
       "formatter": {

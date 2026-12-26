@@ -45,7 +45,14 @@ def text_module(name: str, source: str) -> str:
 def ui_module() -> str:
     source = "ui/index.html"
     html = (ROOT / source).read_bytes()
-    packed = base64.b64encode(gzip.compress(html, 9, mtime=0)).decode()
+    packed = ""
+    if (OUT / "ui.blood").exists():
+        # Releases of zlib compress differently: keep what unpacks to the page.
+        m = re.search(r'^pub const GZIP: str = "([^"]*)"$', (OUT / "ui.blood").read_text(encoding="utf-8"), re.M)
+        if m and gzip.decompress(base64.b64decode(m.group(1))) == html:
+            packed = m.group(1)
+    if not packed:
+        packed = base64.b64encode(gzip.compress(html, 9, mtime=0)).decode()
     tag = f"{fnv1a_128(html):032x}"
     return (
         f"{NOTE.format(source)}namespace chibitempo.embedded.ui\n\n"
@@ -100,7 +107,7 @@ def main() -> int:
         if path.exists() and path.read_text(encoding="utf-8") == text:
             continue
         if "--check" in sys.argv:
-            print(f"{path.relative_to(ROOT)} is out of date: run scripts/embed.py", file=sys.stderr)
+            print(f"{path.relative_to(ROOT)} is out of date: run make embed", file=sys.stderr)
             stale = 1
         else:
             path.write_text(text, encoding="utf-8")

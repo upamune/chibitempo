@@ -778,7 +778,7 @@ test "the scanner accepts JSON and nothing else" {
     }
 }
 
-test "fields decode with serde's rules" {
+test "fields decode strictly" {
     let src = "{\"a\": \"x\\u00e9\\n\\ud83d\\ude00\", \"b\": [1,  2], \"c\": null, \"t\": \"2026-01-02T03:04:05.678+09:00\"}"
     let f = document(src, ["a", "b", "c", "t", "d"], "a map")?
     assert f.text(src, "a")? == "xé\n😀"
