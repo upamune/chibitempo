@@ -25,6 +25,8 @@
   display: inline;
 }
 .ct-chibi .c-eyes {
+  color: var(--ct-chibi-eye, #f4ede3);
+  fill: currentColor;
   transform-box: fill-box;
   transform-origin: center;
 }

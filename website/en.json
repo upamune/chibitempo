@@ -10,6 +10,7 @@
   "alt": "Chibi walks between checkpoints on a red thread through the moonlit woods.",
   "first": "Pick up where",
   "last": "you left off",
+  "punctuation": ".",
   "try": "Try a restart",
   "docs": "Read the guide",
   "demoTitle": "One backup. Two workers.",
