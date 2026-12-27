@@ -26,7 +26,7 @@ function resetBlink() {
   }
   if (!inView || canvas.hidden || document.hidden || reduced.matches || drag || motion) return;
   if (Math.cos(angle) <= 0) return;
-  blinkTimer = setTimeout(blink, 4000 + Math.random() * 5000);
+  blinkTimer = setTimeout(blink, 3000 + Math.random() * 3000);
 }
 
 function blink() {
