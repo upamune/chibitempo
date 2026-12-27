@@ -31,6 +31,7 @@ function figure() {
 // Soft studio lights in view space. The color and contact shading travel with
 // the figure, while the highlights move across the enamel and the velvet.
 const vertexShader = `
+  uniform float blink;
   attribute vec4 surface;
   attribute vec4 paint;
   varying vec3 axis;
@@ -42,7 +43,11 @@ const vertexShader = `
     pigment = paint;
     finish = surface.w;
     height = position.z / 4096.0;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    // On the unlit eyes, surface.xyz holds the lid offset at 1/256 scale.
+    // Packed positions use 1/4096, so each step spans 16 position units.
+    vec3 pose = position;
+    if (finish == 4.0) pose += surface.xyz * (16.0 * blink);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(pose, 1.0);
   }
 `;
 const fragmentShader = `
@@ -51,6 +56,10 @@ const fragmentShader = `
   varying float finish;
   varying float height;
   void main() {
+    if (abs(finish - 4.0) < 0.5) {
+      gl_FragColor = vec4(0.92, 0.87, 0.83, 1.0);
+      return;
+    }
     vec3 n = normalize(axis);
     float key = max(0.0, dot(n, vec3(-0.72, 0.60, 0.35)));
     float fill = max(0.0, dot(n, vec3(0.40, 0.26, 0.88)));
@@ -58,7 +67,6 @@ const fragmentShader = `
     float gold = max(0.0, dot(n, vec3(-0.82, 0.26, -0.50)));
     // Material numbers come from the named surfaces in chibi.blend.
     float gloss = abs(finish - 5.0) < 0.5 ? 1.0 : 0.0;
-    float glow = abs(finish - 4.0) < 0.5 ? 1.0 : 0.0;
     vec3 light = vec3(0.47, 0.44, 0.52)
       + vec3(0.39, 0.35, 0.29) * key + vec3(0.29, 0.29, 0.37) * fill;
     vec3 color = pigment.rgb * light;
@@ -79,7 +87,7 @@ const fragmentShader = `
     }
     color += gloss * vec3(0.09, 0.11, 0.05);
     color *= 0.32 + 0.68 * pigment.a;
-    gl_FragColor = vec4(mix(color, vec3(0.92, 0.87, 0.83), glow), 1.0);
+    gl_FragColor = vec4(color, 1.0);
   }
 `;
 
@@ -88,7 +96,8 @@ export function createViewer(canvas) {
   if (!context) return null;
   const renderer = new WebGLRenderer({ canvas, context, alpha: true });
   const scene = new Scene();
-  const model = new Mesh(figure(), new ShaderMaterial({ vertexShader, fragmentShader }));
+  const uniforms = { blink: { value: 0 } };
+  const model = new Mesh(figure(), new ShaderMaterial({ vertexShader, fragmentShader, uniforms }));
   model.scale.setScalar(1 / 4096);
   scene.add(model);
 
@@ -98,9 +107,10 @@ export function createViewer(canvas) {
   camera.position.set(4.68, -14, 4.29);
   camera.lookAt(0.13, 0, 2.42);
 
-  return (angle, width) => {
+  return (angle, width, blink = 0) => {
     const size = Math.min(1024, Math.round(width * Math.max(1.5, Math.min(devicePixelRatio, 2))));
     if (canvas.width !== size) renderer.setSize(size, size, false);
+    uniforms.blink.value = blink;
     model.rotation.z = angle;
     renderer.render(scene, camera);
   };

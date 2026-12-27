@@ -57,7 +57,19 @@ for part in root.children_recursive:
         if modifier.type == "SUBSURF":
             modifier.levels = 0 if part.name.startswith("Cowl") else 1
 
+
+# Fold each bright eye into the shallow arc of Chibi's sleeping expression.
+# Work in eye-local space so the lids follow the tilt of the head.
+def closed_eye_offset(transform, point):
+    x, y, z = transform.inverted() @ point
+    lid_x = x * (1.68 - 0.23 * (z / 0.24) ** 2)
+    lid_z = 0.1 * z - 0.06 + 0.04 * (lid_x / 0.125) ** 2
+    closed = Vector((lid_x, y, lid_z))
+    return transform @ closed - point
+
+
 graph = bpy.context.evaluated_depsgraph_get()
+eye_offsets = {}
 positions, normals, colors, surfaces, faces = [], [], [], [], []
 for part in root.children_recursive:
     if part.type not in {"MESH", "CURVE"}:
@@ -79,14 +91,20 @@ for part in root.children_recursive:
                 positions.append(mesh.vertices[vertex].co.copy())
                 normals.append(n.copy())
                 colors.append(Color(material.diffuse_color[:3]).from_scene_linear_to_srgb()[:])
-                surfaces.append(int(material.name[:2]))
+                surface = int(material.name[:2])
+                surfaces.append(surface)
+                if surface == 4:
+                    eye_offsets[seen[key]] = closed_eye_offset(obj.matrix_world, positions[-1])
             face.append(seen[key])
         faces.append(face)
     obj.to_mesh_clear()
 
 # Bake short-range contact shadows once. Sample a Fibonacci sphere and
 # weight the visible hemisphere by the cosine to the surface normal.
-tree = BVHTree.FromPolygons(positions, faces, all_triangles=True)
+# The glowing eyes move. Baking their open silhouettes would leave dark
+# streaks on the cheeks when the eyes close.
+occluders = [face for face in faces if face[0] not in eye_offsets]
+tree = BVHTree.FromPolygons(positions, occluders, all_triangles=True)
 rays = []
 for i in range(128):
     z = (2 * i + 1) / 128 - 1
@@ -115,11 +133,17 @@ def write_stream(out, values):
 
 
 ambient = [occlusion(p, n) for p, n in zip(positions, normals)]
+# Emissive eyes need no lighting normals. Reuse those three signed bytes for
+# the displacement to the closed pose, with 1/256 scene-unit precision.
+vectors = np.rint(np.array(normals) * 127)
+for index, offset in eye_offsets.items():
+    vectors[index] = np.rint(np.array(offset) * 256)
+assert np.abs(vectors).max() <= 127
 assert len(positions) < 65536 and np.abs(positions).max() < 8
 with (dest / "chibi.bin").open("wb") as out:
     out.write(struct.pack("<I", len(positions)))
     write_stream(out, np.rint(np.array(positions) * 4096).astype("<i2"))
-    write_stream(out, np.column_stack((np.rint(np.array(normals) * 127), surfaces)).astype("i1"))
+    write_stream(out, np.column_stack((vectors, surfaces)).astype("i1"))
     write_stream(out, np.rint(np.column_stack((colors, ambient)) * 255).clip(0, 255).astype("u1"))
     write_stream(out, np.array(faces, dtype="<u2").ravel())
 print(f"Chibi: {len(positions)} vertices, {len(faces)} triangles")
