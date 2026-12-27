@@ -112,3 +112,13 @@ SDK 側の手順とテストは [生成クライアントの再生成](../sdk/ty
 ## ベンチマーク
 
 計測結果と再現方法は [パフォーマンス](performance.md#再現方法) にあります。
+
+## TypeScript SDK の npm 公開
+
+`sdk/typescript` で `npm version patch --no-git-tag-version` などを実行し、`package.json` と `package-lock.json` を一緒にコミットします。
+`package.json` の変更が `main` に入ると、[Publish SDK to npm](../.github/workflows/npm.yml) がテストとパッケージ作成を実行します。
+安定版のバージョンが npm の `latest` より新しい場合だけ、その配布物を公開します。サーバーのリリースタグとは独立しています。
+再試行するときは Actions から同じワークフローを `main` で実行します。未公開の新しいバージョンがあれば実際に公開されます。
+
+npm の Trusted Publisher は `upamune/chibitempo` の `npm.yml` と GitHub 環境 `npm` に限定します。
+公開ジョブだけが OIDC トークンを取得し、来歴証明を付けて公開します。npm トークンを GitHub Secrets に保存する必要はありません。

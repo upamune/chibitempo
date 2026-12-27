@@ -250,13 +250,11 @@ fn Engine.secure(e: Engine, number: u64) needs { Host } fails { Error } {
     if !e.journal.sync(number, e.log) { fail Error.internal("syncing the write-ahead log failed") }
 }
 
-/// The number of the last commit, for `is_durable` and `make_durable`.
+/// The number of the last commit, for `make_durable`.
 pub fn Engine.last_commit(e: Engine) -> u64 { e.journal.last() }
 
-/// Whether the commits up to `number` survive a power loss.
-pub fn Engine.is_durable(e: Engine, number: u64) -> bool { e.journal.is_safe(number) }
-
-/// Sees to that; whether it worked.
+/// Sees to it that the commits up to `number` survive a power loss; whether it
+/// worked.
 pub fn Engine.make_durable(e: Engine, number: u64) -> bool needs { Host } { e.journal.sync(number, e.log) }
 
 /// Whether the caller is inside `together`.

@@ -119,7 +119,7 @@ mv "$out.tmp" "$out"               # 完成したものだけが $out になる
 `/etc/chibitempo/jobs.json` のジョブを実行します。
 
 ```sh
-sudo npm install --prefix /opt/chibitempo-shell chibitempo   # npm 公開前は chibitempo の代わりに npm pack で作った .tgz のパス
+sudo npm install --prefix /opt/chibitempo-shell chibitempo
 sudo install -D -m 0644 jobs.json /etc/chibitempo/jobs.json
 /opt/chibitempo-shell/node_modules/.bin/chibitempo-shell validate --config /etc/chibitempo/jobs.json
 sudo install -m 0644 deploy/systemd/chibitempo-shell.service /etc/systemd/system/

@@ -2,8 +2,8 @@
 /// and answers the short ones itself: everything that has arrived by the time
 /// it looks is one round, whose writes share one commit (group commit), before
 /// any of the round's responses is sent. If there are several, another thread
-/// syncs that commit and sends them (post.blood) while the next round begins. So a request costs neither a thread
-/// of its own nor a switch between threads, and the busier the server is, the
+/// syncs that commit and sends them (post.blood) while the next round begins.
+/// So a request costs no thread of its own, and the busier the server is, the
 /// larger the rounds and the fewer the commits per request get.
 ///
 /// Whatever may have to wait goes to a thread (crew.blood) with its connection,

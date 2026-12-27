@@ -29,7 +29,7 @@ export const nightlyBackup = defineWorkflow({
 - **HTTP API + OpenAPI 3.1。** SDK の低レベルの HTTP クライアントはそこから自動生成([HTTP API](docs/http-api.md))
 - **Web UI 組み込み。** run の一覧・詳細・履歴、キャンセル / リトライ / シグナル送信、スケジュール管理、マスコット「Chibi」([Web UI](docs/web-ui.md))
 - **運用しやすい。** Prometheus メトリクス、ヘルスチェック、オンラインバックアップ、保持期間での自動削除、systemd ユニット、Docker イメージ([運用ガイド](docs/operations.md))
-- **軽い。** [Blood](https://github.com/anomalyco/blood) で書いた単一バイナリ(静的リンク版で約 5.5 MB)。SQLite WAL とグループコミットで、SDK のワーカー 1 つでも毎秒 500 本以上の run を処理([パフォーマンス](docs/performance.md))
+- **軽い。** [Blood](https://github.com/anomalyco/blood) で書いた単一バイナリ(静的リンク版で約 5.5 MB)。SQLite WAL とグループコミットで、SDK のワーカー 1 つでも毎秒 1,000 本前後の run を処理([パフォーマンス](docs/performance.md))
 
 > 複数ノードのクラスタリングはしません(意図的に 1 台用です)。1 台の中なら、ワーカーはいくつ動かしても構いません。
 
@@ -69,14 +69,12 @@ Docker Compose で立てる作業を AI エージェントに任せるなら、[
 
 ### 2. ワークフローとワーカーを書く
 
-SDK は npm に公開されるまで、このリポジトリから作ったパッケージを入れます(公開後は `npm install chibitempo`)。
+[TypeScript SDK](https://www.npmjs.com/package/chibitempo) をインストールします。
 
 ```sh
 mkdir ../my-jobs
-(cd sdk/typescript && npm ci)
-npm pack ./sdk/typescript --pack-destination ../my-jobs   # => ../my-jobs/chibitempo-<バージョン>.tgz
 cd ../my-jobs
-npm init -y && npm pkg set type=module && npm install ./chibitempo-*.tgz
+npm init -y && npm pkg set type=module && npm install chibitempo
 ```
 
 ```ts

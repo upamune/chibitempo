@@ -184,3 +184,82 @@ test "a failed commit takes back everything done together" {
         } })?
     }
 }
+
+/// Inserts a row unless it is told to refuse, without a savepoint; `broken`: it
+/// fails after that, as if the disk were full.
+fn Engine.insert_checked(e: Engine, n: i64, refused: bool, broken: bool) -> Result<(), Error> needs { Host } {
+    try e.write_checked({ mut tx => try {
+        if refused { fail Error.invalid("no") }
+        tx.conn.run("INSERT INTO t (v) VALUES ($n)")?
+        tx.count(.RunsCreated)
+        if broken { fail Error.internal("disk full") }
+    } })
+}
+
+test "checked jobs that refuse leave the others of their transaction alone" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ _ => () }, { e => try {
+            e.batch("CREATE TABLE t (v INTEGER NOT NULL)")?
+            let refused = false
+            let kept = e.together({ =>
+                let _ = e.insert(1, false)
+                refused = e.insert_checked(2, true, false) is .Err(_)
+                let _ = e.insert_checked(3, false, false)
+            })
+            assert kept && refused
+            assert e.sql("SELECT group_concat(v, ' ') FROM t")? == "1 3"
+        } })?
+    }
+}
+
+test "a checked job that fails after a write undoes its whole transaction" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ _ => () }, { e => try {
+            e.batch("CREATE TABLE t (v INTEGER NOT NULL)")?
+            let created = e.metrics.runs_created.get()
+            let kept = e.together({ =>
+                let _ = e.insert_checked(1, false, false)
+                let _ = e.insert(2, false)
+                let _ = e.insert_checked(3, false, true)
+                let _ = e.insert_checked(4, false, false)
+            })
+            // None of them may be reported as done.
+            assert !kept
+            assert e.metrics.runs_created.get() == created
+            assert e.sql("SELECT COUNT(*) FROM t WHERE v < 4")? == "0"
+            // The next ones are not affected.
+            assert e.insert_checked(5, false, false) is .Ok(_)
+            assert e.sql("SELECT COUNT(*) FROM t WHERE v = 5")? == "1"
+        } })?
+    }
+}
+
+test "a commit is durable once the log has been synced" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut c => c.db.full_sync = true }, { e => try {
+            e.batch("CREATE TABLE t (v INTEGER NOT NULL)")?
+            let _ = e.together({ => let _ = e.insert(1, false) })
+            let n = e.last_commit()
+            assert !e.journal.is_safe(n)
+            assert e.make_durable(n)
+            assert e.journal.is_safe(n)
+            // Jobs of their own are when they return.
+            assert e.insert(2, false) is .Ok(_)
+            assert e.last_commit() == n + 1 && e.journal.is_safe(n + 1)
+        } })?
+    }
+}
+
+test "a log that cannot be synced fails those who wait for it" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        let null = std.sys.Fs.open("/dev/null", .Read)?
+        let file: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        file.push_linear(move null)
+        let j = Journal { file: std.sync.Mutex.new(move file), active: true, made: std.sync.Atomic.new(0u64), safe: std.sync.Atomic.new(0u64) }
+        assert j.sync(0, log.Logger.silent())
+        j.commit()
+        assert !j.sync(1, log.Logger.silent())
+        assert !j.is_safe(1)
+        j.close()
+    }
+}

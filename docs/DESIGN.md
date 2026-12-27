@@ -31,7 +31,7 @@ holds the wire types; this document is normative for behaviour.
   server is synchronous: one thread owns all connections and answers the short
   requests (see "HTTP server"), a pool of threads that grows and shrinks with
   the need does what may have to wait (with a 512 KiB stack each, of which
-  only what is touched takes memory), and one runs the timer loop. A failed assertion of the language (an index out of bounds, an
+  only what is touched takes memory), one syncs and sends, and one runs the timer loop. A failed assertion of the language (an index out of bounds, an
   integer overflow) ends the process, not just the request; the service
   manager restarts it, and nothing acknowledged is lost.
 * **Single writer, group commit.** All mutations go through the only read-write
@@ -43,10 +43,21 @@ holds the wire types; this document is normative for behaviour.
   `BEGIN IMMEDIATE … COMMIT`, each job but the first inside its own
   `SAVEPOINT` so one failing job cannot poison the others (the first is undone
   by rolling the transaction back: a savepoint copies every page changed
-  within it). Every caller gets
-  its result **only after COMMIT succeeded** (if COMMIT fails,
-  every job in the batch receives the error). Under load this amortises
-  `fsync` over many operations; idle latency is a single transaction.
+  within it). The most frequent jobs (claims, step results, the end of a run)
+  check everything before their first write and go without a savepoint; should
+  one fail after all once it has written (a full disk), the whole
+  transaction is undone and every job in it receives the error. Every caller
+  gets its result **only after COMMIT succeeded** and, with `--synchronous
+  full`, the log has been synced (if either fails, every job in the batch
+  receives the error). Under load this amortises `fsync` over many
+  operations; idle latency is a single transaction.
+* **Syncing next to the work** (`src/engine/journal.blood`). With
+  `--synchronous full` SQLite would sync the write-ahead log within `COMMIT`,
+  while nobody else can write. Instead the write connection runs with
+  `synchronous = NORMAL`, and whoever is about to tell a client about a commit
+  (its own, or one it may have read) first syncs the log itself. So the next
+  transaction is under way meanwhile, and one sync covers all commits before
+  it. If the log cannot be opened for that, `synchronous = FULL` stays.
 * **Readers.** A small pool of read-only connections (`query_only=ON`) serves
   GET endpoints. WAL gives readers snapshot isolation and
   they never block the writer.
@@ -64,14 +75,14 @@ holds the wire types; this document is normative for behaviour.
 
 ```
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = FULL | NORMAL;     -- --synchronous, default FULL
+PRAGMA synchronous = FULL | NORMAL;     -- --synchronous, default FULL (then NORMAL, with syncs of our own: see above)
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 PRAGMA temp_store = MEMORY;
 PRAGMA cache_size = -<cache_size_kib>;
 PRAGMA mmap_size = <mmap_size_bytes>;
 PRAGMA journal_size_limit = 67108864;   -- keep the WAL file bounded (64 MiB)
-PRAGMA wal_autocheckpoint = 1000;
+PRAGMA wal_autocheckpoint = 4000;       -- 16 MiB: fewer writes of the same pages than at 1000
 PRAGMA auto_vacuum = INCREMENTAL;       -- only effective on a new DB, set before creating tables
 ```
 
@@ -183,8 +194,9 @@ CREATE TABLE steps (
 );
 CREATE INDEX steps_seq ON steps(run_id, seq) WHERE seq IS NOT NULL;  -- list_steps after_seq
 -- runs.history_bytes = SUM(256 + len(key) + len(output) + len(error)) over the
--- run's steps, maintained by triggers on insert and on updates of output /
--- error; retry_run recomputes it after deleting steps.
+-- run's steps: added by whoever inserts a step (in the update of the run that
+-- also extends the lease and advances step_seq), maintained by a trigger on
+-- updates of output / error; retry_run recomputes it after deleting steps.
 
 CREATE TABLE signals (
   id               INTEGER PRIMARY KEY,
@@ -1156,7 +1168,9 @@ operations that can answer it.
 * One thread, the reactor (`src/http/reactor.blood`, epoll), accepts and
   owns the connections. Whatever has arrived when it looks is one round: it
   answers the short requests (writes with bodies below 64 KiB, and polls that
-  find something at once) within one transaction, then sends the responses. So a
+  find something at once) within one transaction, then sends the responses. If
+  there are several, another thread (`src/http/post.blood`) syncs the
+  transaction and sends them while the reactor is at the next round. So a
   request costs no switch between threads, and the busier the server is, the
   fewer commits each request takes. Requests that may take a while (long-polls
   that have to wait, reads, larger bodies, responses that the client does not
