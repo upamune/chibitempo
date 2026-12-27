@@ -20,8 +20,8 @@
     <link rel="icon" href="{{base}}assets/icons/favicon.svg" />
     <link rel="stylesheet" href="{{base}}assets/system/tokens.css" />
     <link rel="stylesheet" href="{{base}}assets/system/chibi.css?v=2" />
-    <link rel="stylesheet" href="{{base}}site.css?v=3" />
-    <script src="{{base}}site.js?v=3" defer></script>
+    <link rel="stylesheet" href="{{base}}site.css?v=4" />
+    <script src="{{base}}site.js?v=4" defer></script>
   </head>
   <body>
     <a class="skip" href="#main">{{skip}}</a>
@@ -98,10 +98,18 @@
           </div>
           <details>
             <summary>{{codeTitle}}</summary>
-            <pre dir="ltr"><code><span data-line="archive"><em>const</em> file = <em>await</em> ctx.step(<strong>'archive'</strong>, buildArchive);</span>
-<span data-line="upload"><em>await</em> ctx.step(<strong>'upload'</strong>, ({ idempotencyKey }) =&gt; upload(file, idempotencyKey));</span>
-<span data-line="settle"><em>await</em> ctx.sleep(<strong>'settle'</strong>, <strong>'10m'</strong>);</span>
-<span data-line="verify"><em>await</em> ctx.step(<strong>'verify'</strong>, () =&gt; verify(file));</span></code></pre>
+            <pre dir="ltr"><code><em>import</em> { defineWorkflow } <em>from</em> <strong>'chibitempo'</strong>;
+<em>import</em> { buildArchive, upload, verify } <em>from</em> <strong>'./backup.ts'</strong>;
+
+<em>export</em> <em>const</em> nightlyBackup = defineWorkflow({
+  name: <strong>'nightly-backup'</strong>,
+  <em>async</em> run(ctx) {
+<span data-line="archive">    <em>const</em> file = <em>await</em> ctx.step(<strong>'archive'</strong>, () =&gt; buildArchive());</span>
+<span data-line="upload">    <em>await</em> ctx.step(<strong>'upload'</strong>, ({ idempotencyKey }) =&gt; upload(file, idempotencyKey));</span>
+<span data-line="settle">    <em>await</em> ctx.sleep(<strong>'settle'</strong>, <strong>'10m'</strong>);</span>
+<span data-line="verify">    <em>await</em> ctx.step(<strong>'verify'</strong>, () =&gt; verify(file));</span>
+  },
+});</code></pre>
             <p>{{codeNote}}</p>
           </details>
         </div>
@@ -136,14 +144,61 @@
           <div class="commands">
             <div class="code" data-copied="{{copied}}" data-manual="{{manual}}">
               <div class="command-head"><small>{{server}}</small><button hidden type="button" aria-live="polite">{{copy}}</button></div>
-              <pre><code>git clone https://github.com/upamune/chibitempo
-cd chibitempo
-make blood &amp;&amp; make run</code></pre>
+              <pre dir="ltr"><code>VERSION=v{{version}}
+NAME="chibitempo-$VERSION-x86_64-linux-static"
+curl -fsSL "{{repo}}/releases/download/$VERSION/$NAME.tar.gz" | tar -xz
+"./$NAME/chibitempo" serve</code></pre>
               <div class="command-head"><small>{{sdk}}</small><button hidden type="button" aria-live="polite">{{copy}}</button></div>
-              <pre><code>make sdk-build
-node sdk/typescript/examples/basic.ts</code></pre>
+              <pre dir="ltr"><code>mkdir my-jobs &amp;&amp; cd my-jobs
+npm init -y
+npm pkg set type=module
+npm install chibitempo</code></pre>
             </div>
             <p>{{needs}}</p>
+          </div>
+          <div class="commands sample">
+            <div class="code" data-copied="{{copied}}" data-manual="{{manual}}">
+              <div class="command-head"><small class="file">welcome.ts</small><button hidden type="button" aria-live="polite">{{copy}}</button></div>
+              <pre dir="ltr"><code><em>import</em> { Client, defineWorkflow, Worker } <em>from</em> <strong>'chibitempo'</strong>;
+
+<em>const</em> welcome = defineWorkflow({
+  name: <strong>'welcome'</strong>,
+  <em>async</em> run(ctx, input: { email: string }) {
+    <em>const</em> user = <em>await</em> ctx.step(<strong>'create-user'</strong>, () =&gt; {
+      console.log(<strong>'{{logCreate}}'</strong>);
+      <em>return</em> { id: crypto.randomUUID(), email: input.email };
+    });
+
+    <em>await</em> ctx.sleep(<strong>'wait'</strong>, <strong>'10s'</strong>);
+
+    <em>await</em> ctx.step(<strong>'send-mail'</strong>, ({ idempotencyKey }) =&gt; {
+      // {{noteMail}}
+      console.log(<strong>'{{logMail}}'</strong>, user.email, idempotencyKey);
+    });
+
+    <em>return</em> { userId: user.id };
+  },
+});
+
+<em>const</em> client = <em>new</em> Client();
+// {{noteSignals}}
+<em>const</em> worker = <em>new</em> Worker({ client, workflows: [welcome], handleSignals: false });
+<em>const</em> running = worker.run();
+
+// {{noteKey}}
+<em>const</em> handle = <em>await</em> client.start(
+  welcome,
+  { email: <strong>'ada@example.com'</strong> },
+  { idempotencyKey: <strong>'welcome:ada'</strong> },
+);
+console.log(<strong>'{{logResult}}'</strong>, <em>await</em> handle.result());
+
+<em>await</em> worker.shutdown();
+<em>await</em> running;</code></pre>
+              <div class="command-head"><small>{{run}}</small><button hidden type="button" aria-live="polite">{{copy}}</button></div>
+              <pre dir="ltr"><code>node welcome.ts</code></pre>
+            </div>
+            <p>{{retry}}</p>
           </div>
         </section>
       </div>

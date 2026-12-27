@@ -128,6 +128,9 @@ footer .name {
   letter-spacing: 0.075em;
   text-transform: uppercase;
 }
+.code .file {
+  text-transform: none;
+}
 .kicker {
   gap: 10px;
 }
@@ -348,6 +351,9 @@ h3 {
   grid-template-columns: 1fr 1.1fr;
   gap: 64px;
 }
+.sample {
+  grid-column: 1 / -1;
+}
 .split .intro {
   color: #d9cfe2;
   margin-bottom: 28px;
@@ -489,11 +495,13 @@ details pre {
   background: var(--forest);
   color: var(--cream);
 }
-details em {
+details em,
+.code em {
   color: #d3c2fc;
   font-style: normal;
 }
-details strong {
+details strong,
+.code strong {
   color: #ffc696;
   font-weight: 500;
 }

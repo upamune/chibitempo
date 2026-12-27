@@ -42,8 +42,8 @@ render(0);
 moments.hidden = false;
 next.hidden = false;
 
-const commands = document.querySelector('.code');
-for (const button of commands.querySelectorAll('button')) {
+for (const button of document.querySelectorAll('.code button')) {
+  const commands = button.closest('.code');
   const label = button.textContent;
   const code = button.parentElement.nextElementSibling.querySelector('code');
   let reset;
