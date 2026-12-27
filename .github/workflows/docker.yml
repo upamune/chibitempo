@@ -117,7 +117,8 @@ jobs:
             REVISION=${{ github.sha }}
             CREATED=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Pull requests build on what main saved; saving takes a while.
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
 
       # 2. Run it the way it is meant to be run: read-only root, no
       #    capabilities, no privilege escalation, non-root user.

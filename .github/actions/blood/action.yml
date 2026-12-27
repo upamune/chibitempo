@@ -1,9 +1,10 @@
 name: Blood
 description: Installs Blood and restores what earlier runs compiled.
 
-# Blood compiles only what changed since the state in ~/.cache/blood, and
-# scripts/cc.sh keeps the objects of SQLite in build/cc-cache. Both compare
-# contents, not times, so they hold on another machine.
+# Blood compiles only the objects that are not in ~/.cache/blood yet, and
+# scripts/cc.sh keeps those of SQLite in build/cc-cache. Both go by contents,
+# not times, so they hold on another machine. When nothing changed that goes
+# into them, the binaries of the earlier run are used as they are.
 inputs:
   cache:
     description: Which cache to restore. Jobs that build different things need different ones.
@@ -15,21 +16,27 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+    - id: saved
+      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
       if: inputs.save == 'true'
       with:
         path: |
           ~/.cache/blood
           build/cc-cache
-        key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'vendor/**') }}
+          build/chibitempo
+          build/static/chibitempo
+        key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'vendor/**', 'Makefile', 'scripts/*cc.sh') }}
         restore-keys: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-
-    - uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+    - id: restored
+      uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
       if: inputs.save != 'true'
       with:
         path: |
           ~/.cache/blood
           build/cc-cache
-        key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'vendor/**') }}
+          build/chibitempo
+          build/static/chibitempo
+        key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'vendor/**', 'Makefile', 'scripts/*cc.sh') }}
         restore-keys: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-
     # Clang and lld build SQLite and link. The runner has them, but not on
     # PATH under these names. The Makefile finds Blood in ~/.blood; its release
@@ -45,3 +52,8 @@ runs:
           sudo apt-get install -y --no-install-recommends clang libc6-dev lld
         fi
         sh scripts/install-blood.sh
+    # `make` goes by times: those of the checkout are newer.
+    - name: Keep the binaries if they are of this source
+      if: steps.saved.outputs.cache-hit == 'true' || steps.restored.outputs.cache-hit == 'true'
+      shell: bash
+      run: find build -name chibitempo -type f -exec touch {} +

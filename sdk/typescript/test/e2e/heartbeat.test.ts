@@ -1,13 +1,36 @@
 import { describe, expect } from 'vitest';
 import { createConsoleLogger, defineWorkflow } from '../../src/index.js';
 import { blockedNeighbour, busy } from './blocking.js';
-import { serverAvailable } from './harness.js';
+import { delay, serverAvailable } from './harness.js';
 import { isolated } from './suite.js';
 
 const it = isolated({ shutdownGraceMs: 5_000, logger: createConsoleLogger({ level: 'error' }) });
 
 // One after another: the steps block the event loop of this process.
 describe.skipIf(!serverAvailable)('heartbeats (real server)', () => {
+  it('keeps the lease of a step that runs longer than the lease with heartbeats', async ({ client, startWorker }) => {
+    let starts = 0;
+    const wf = defineWorkflow({
+      name: 'e2e-long-step',
+      async run(ctx) {
+        return ctx.step('slow', async () => {
+          starts += 1;
+          await delay(3_500);
+          return 'finished';
+        });
+      },
+    });
+    startWorker([wf], { leaseMs: 2_000 });
+    const handle = await client.start(wf);
+    await expect(handle.result({ timeout: '30s' })).resolves.toBe('finished');
+    // Leased once (2 s lease, 3.5 s step): no expiry, no second execution.
+    expect(starts).toBe(1);
+    const run = await handle.describe();
+    expect(run.attempt).toBe(1);
+    const events = await client.runs.events(handle.id);
+    expect(events.items.map((e) => e.type)).not.toContain('run.lease_expired');
+  });
+
   it('keeps the leases of all runs while a step blocks the event loop past the lease', async ({
     client,
     startWorker,

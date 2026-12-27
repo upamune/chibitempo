@@ -69,33 +69,6 @@ describe.skipIf(!serverAvailable)('durability (real server)', { concurrent: true
     expect(readLines(channel).filter((l) => l === 'one')).toHaveLength(1);
   });
 
-  it('keeps the lease of a step that runs longer than the lease with heartbeats', async ({
-    client,
-    startWorker,
-    note,
-    lines,
-  }) => {
-    const wf = defineWorkflow({
-      name: 'e2e-long-step',
-      async run(ctx) {
-        return ctx.step('slow', async () => {
-          note('long-step', 'start');
-          await delay(3_500);
-          return 'finished';
-        });
-      },
-    });
-    startWorker([wf]);
-    const handle = await client.start(wf);
-    await expect(handle.result({ timeout: '30s' })).resolves.toBe('finished');
-    // Leased once (2 s lease, 3.5 s step): no expiry, no second execution.
-    expect(lines('long-step')).toEqual(['start']);
-    const run = await handle.describe();
-    expect(run.attempt).toBe(1);
-    const events = await client.runs.events(handle.id);
-    expect(events.items.map((e) => e.type)).not.toContain('run.lease_expired');
-  });
-
   it('lets executing runs finish during a graceful shutdown', async ({ client, startWorker, note, lines }) => {
     let release: () => void = () => {};
     const gate = new Promise<void>((resolve) => {

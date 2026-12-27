@@ -35,19 +35,24 @@ jobs:
         run: make embed-check
 
   blood:
-    name: Blood (test)
+    name: Blood (test ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - uses: ./.github/actions/blood # zizmor: ignore[self-repository] actionlint does not know $/ yet
         with:
-          cache: test
+          cache: test-${{ matrix.shard }}
           save: "true"
       - run: make build
       - run: make test
         env:
+          TEST_SHARD: ${{ matrix.shard }}/2
           # Runs every test, also those that passed before on the same code.
           BLOOD_NO_VERDICT_CACHE: "1"
       - run: sh scripts/trim-cache.sh
