@@ -32,7 +32,9 @@ on:
       - "vendor/**"
       - LICENSE
       - scripts/blood.sha256
+      - scripts/cc.sh
       - scripts/install-blood.sh
+      - scripts/static-cc.sh
       - scripts/third-party-licenses.sh
       - deploy/docker/compose.yaml
       - ".github/workflows/docker.yml"

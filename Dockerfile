@@ -53,11 +53,21 @@ COPY scripts/blood.sha256 scripts/install-blood.sh scripts/
 ENV PATH="/root/.blood/bin:${PATH}"
 RUN sh scripts/install-blood.sh
 
-COPY vendor ./vendor
-COPY src ./src
-COPY scripts/static-cc.sh scripts/
 # BLOOD_CPU: Blood's default needs a CPU with AVX2.
-RUN BLOOD_CPU=generic BLOOD_CC=/src/scripts/static-cc.sh blood build -o /chibitempo \
+ENV BLOOD_CPU=generic BLOOD_CC=/src/scripts/static-cc.sh
+
+# SQLite takes longer to compile than all the rest. An empty program with the
+# same package.blood leaves it in the cache of scripts/cc.sh, in a layer that
+# changes of src/ do not touch.
+COPY vendor ./vendor
+COPY scripts/cc.sh scripts/static-cc.sh scripts/
+RUN mkdir src \
+ && printf 'namespace chibitempo\n\nfn main() {}\n' > src/main.blood \
+ && blood build -o /tmp/empty \
+ && rm -r src /tmp/empty
+
+COPY src ./src
+RUN blood build -o /chibitempo \
  # Refuse to ship a binary that needs a dynamic loader or shared libraries.
  && if readelf --program-headers /chibitempo | grep -q INTERP \
        || readelf --dynamic /chibitempo | grep -q NEEDED; then \

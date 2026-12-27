@@ -162,7 +162,7 @@ test "deregistering a dead worker releases its runs" {
     }
 }
 
-test "unreachable servers and command timeouts" {
+test "unreachable servers" {
     provide { std.sys.Host, sqlite.Sqlite } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -173,12 +173,35 @@ test "unreachable servers and command timeouts" {
         assert e.s("message").contains("server start-dev")
         c.with(["CHIBITEMPO_URL=http://127.0.0.1:1"]).run("server status -o text")?.must(6)?.shows(["unreachable"])?
         assert c.refused("run list --url 127.0.0.1:7777", 2)?.s("message").contains("http://")
-        // --command-timeout bounds the retries too.
+    }
+}
+
+test "command timeouts bound the retries too" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let dir = temp_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let c = Console.at(dir)
         let started = cli.mono_ms()
         let code = c.run("run list --address http://127.0.0.1:1 --command-timeout 300ms")?.code
         assert code == 6 || code == 124
         assert cli.mono_ms() - started < 3000
+    }
+}
+
+test "nothing is printed about an unreachable server with -o none" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let dir = temp_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let c = Console.at(dir)
         assert c.run("run list --address http://127.0.0.1:1 -o none")?.must(6)?.stdout == ""
+    }
+}
+
+test "a token sent in clear text beyond loopback is warned about" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let dir = temp_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let c = Console.at(dir)
         // A token sent in clear text beyond loopback is warned about, once.
         let plain = c.run("server status --address http://192.0.2.1:9 --token x --command-timeout 300ms")?
         assert occurrences(plain.stderr, "unencrypted") == 1

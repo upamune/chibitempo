@@ -57,8 +57,10 @@ describe.skipIf(!serverAvailable)('waiting for many runs (real server)', () => {
     startWorker([wf], { concurrency: 16 });
     const started = Date.now();
     const handles = [];
-    for (let i = 0; i < RUNS; i += 100) {
-      const batch = Array.from({ length: Math.min(100, RUNS - i) }, (_, j) => client.start(wf, { i: i + j }));
+    // A few at once: the server closes no idle connection to let another one
+    // in, so with more than it has slots for, the rest would wait for that.
+    for (let i = 0; i < RUNS; i += 10) {
+      const batch = Array.from({ length: Math.min(10, RUNS - i) }, (_, j) => client.start(wf, { i: i + j }));
       handles.push(...(await Promise.all(batch)));
     }
     // Every result is awaited at once while the worker executes the runs.

@@ -1,9 +1,6 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect } from 'vitest';
 import {
-  type AnyWorkflow,
   ChildRunFailedError,
-  type Client,
-  createConsoleLogger,
   defineWorkflow,
   IdempotencyConflictError,
   NonRetryableError,
@@ -11,46 +8,14 @@ import {
   RunFailedError,
   SignalTimeoutError,
   type StepFailedError,
-  Worker,
-  type WorkerOptions,
 } from '../../src/index.js';
-import { delay, serverAvailable, TestServer, waitFor } from './harness.js';
+import { delay, serverAvailable, waitFor } from './harness.js';
+import { isolated } from './suite.js';
 
-describe.skipIf(!serverAvailable)('features (real server)', () => {
-  let server: TestServer;
-  let client: Client;
-  const workers: Worker[] = [];
+const it = isolated({ leaseMs: 5_000, shutdownGraceMs: 2_000 });
 
-  function startWorker(workflows: AnyWorkflow[], options: Partial<WorkerOptions> = {}): Worker {
-    const worker = new Worker({
-      client,
-      workflows,
-      handleSignals: false,
-      leaseMs: 5_000,
-      pollWaitMs: 1_000,
-      shutdownGraceMs: 2_000,
-      logger: createConsoleLogger({ level: 'warn' }),
-      ...options,
-    });
-    workers.push(worker);
-    void worker.run();
-    return worker;
-  }
-
-  beforeAll(async () => {
-    server = await TestServer.start();
-    client = server.client();
-  });
-
-  afterEach(async () => {
-    await Promise.all(workers.splice(0).map((w) => w.shutdown()));
-  });
-
-  afterAll(async () => {
-    await server?.dispose();
-  });
-
-  it('runs a basic workflow and records its history', async () => {
+describe.skipIf(!serverAvailable)('features (real server)', { concurrent: true }, () => {
+  it('runs a basic workflow and records its history', async ({ client, startWorker }) => {
     const wf = defineWorkflow({
       name: 'e2e-basic',
       async run(ctx, input: { a: number; b: number }) {
@@ -88,7 +53,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
     expect(unfinished.items).toEqual([]);
   });
 
-  it('runs parallel branches with Promise.all while one branch sleeps durably', async () => {
+  it('runs parallel branches with Promise.all while one branch sleeps durably', async ({ client, startWorker }) => {
     const executions: string[] = [];
     const wf = defineWorkflow({
       name: 'e2e-parallel',
@@ -102,7 +67,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
               }),
             ),
           ),
-          ctx.sleep('cool-down', '1s').then(() => 'slept'),
+          ctx.sleep('cool-down', '2s').then(() => 'slept'),
           ctx.step('label', async () => {
             executions.push('label');
             await delay(50);
@@ -133,7 +98,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
     expect(steps.every((s) => s.status === 'completed')).toBe(true);
   });
 
-  it('de-duplicates starts with an idempotency key', async () => {
+  it('de-duplicates starts with an idempotency key', async ({ client }) => {
     const first = await client.start('e2e-idempotent', { n: 1 }, { idempotencyKey: 'e2e:order-42' });
     const second = await client.start('e2e-idempotent', { n: 2 }, { idempotencyKey: 'e2e:order-42' });
     expect(second.id).toBe(first.id);
@@ -142,7 +107,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
     await first.cancel();
   });
 
-  it("refuses to return another workflow's run for a reused idempotency key", async () => {
+  it("refuses to return another workflow's run for a reused idempotency key", async ({ client }) => {
     const a = defineWorkflow({ name: 'e2e-idem-a', run: () => ({ invoice: 1 }) });
     const b = defineWorkflow({ name: 'e2e-idem-b', run: () => ({ receipt: 'r' }) });
     const first = await client.start(a, undefined, { idempotencyKey: 'e2e-order-42', delay: '1h' });
@@ -153,7 +118,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
   });
 
   describe('replay determinism', () => {
-    it('does not crash the worker when a step fails before it is awaited', async () => {
+    it('does not crash the worker when a step fails before it is awaited', async ({ client, startWorker }) => {
       const unhandled: unknown[] = [];
       const onUnhandled = (reason: unknown): void => {
         unhandled.push(reason);
@@ -190,7 +155,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       }
     });
 
-    it('records an in-flight step before failing the run', async () => {
+    it('records an in-flight step before failing the run', async ({ client, startWorker }) => {
       let charges = 0;
       const wf = defineWorkflow({
         name: 'e2e-charge-then-fail',
@@ -220,7 +185,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       expect(charges).toBe(1);
     });
 
-    it('gives the results of concurrent branches to the same items on replay', async () => {
+    it('gives the results of concurrent branches to the same items on replay', async ({ client, startWorker }) => {
       const wf = defineWorkflow({
         name: 'e2e-per-item',
         async run(ctx, input: { ids: number[] }) {
@@ -247,7 +212,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       expect((await handle.describe()).attempt).toBe(2);
     });
 
-    it('takes the same Promise.race branch on replay', async () => {
+    it('takes the same Promise.race branch on replay', async ({ client, startWorker }) => {
       const wf = defineWorkflow({
         name: 'e2e-signal-race',
         async run(ctx) {
@@ -285,7 +250,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       },
     });
 
-    it('delivers a signal sent before the workflow waits', async () => {
+    it('delivers a signal sent before the workflow waits', async ({ client, startWorker }) => {
       const handle = await client.start(approval, {}, { delay: '500ms' });
       const sent = await handle.signal('decision', { approved: true });
       expect(sent.delivered_to_step).toBeNull();
@@ -293,7 +258,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       await expect(handle.result({ timeout: '30s' })).resolves.toBe('approved');
     });
 
-    it('wakes a suspended run when the signal arrives', async () => {
+    it('wakes a suspended run when the signal arrives', async ({ client, startWorker }) => {
       startWorker([approval]);
       const handle = await client.start(approval, {});
       await waitFor(async () => (await handle.describe()).status === 'suspended', 20_000, 'suspension');
@@ -305,7 +270,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       expect(again).toEqual({ ...sent, duplicate: true });
     });
 
-    it('throws SignalTimeoutError when the wait times out', async () => {
+    it('throws SignalTimeoutError when the wait times out', async ({ client, startWorker }) => {
       startWorker([approval]);
       const handle = await client.start(approval, { timeoutMs: 500 });
       const err = await handle.result({ timeout: '30s' }).catch((e: unknown) => e);
@@ -318,7 +283,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       expect(step?.status).toBe('timed_out');
     });
 
-    it('tells a signal without payload apart from a timeout', async () => {
+    it('tells a signal without payload apart from a timeout', async ({ client, startWorker }) => {
       const wf = defineWorkflow({
         name: 'e2e-payloadless-signal',
         async run(ctx) {
@@ -363,7 +328,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       },
     });
 
-    it('returns the child output', async () => {
+    it('returns the child output', async ({ client, startWorker }) => {
       startWorker([parent, child], { concurrency: 2 });
       const handle = await client.start(parent, { n: 7 });
       await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ ok: 49 });
@@ -372,7 +337,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       expect(children.items[0]).toMatchObject({ workflow: 'e2e-child', status: 'completed', parent_step_key: 'child' });
     });
 
-    it('surfaces child failures as ChildRunFailedError', async () => {
+    it('surfaces child failures as ChildRunFailedError', async ({ client, startWorker }) => {
       startWorker([parent, child], { concurrency: 2 });
       const handle = await client.start(parent, { n: -1 });
       await expect(handle.result({ timeout: '30s' })).resolves.toEqual({ failed: 'n must not be negative' });
@@ -380,7 +345,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
       expect(children.items[0]).toMatchObject({ workflow: 'e2e-child', status: 'failed' });
     });
 
-    it('cancels the child when the waiting parent is cancelled', async () => {
+    it('cancels the child when the waiting parent is cancelled', async ({ client, startWorker }) => {
       // Only the parent's workflow is served, so the child stays pending.
       startWorker([parent]);
       const handle = await client.start(parent, { n: 3 });
@@ -396,7 +361,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
     });
   });
 
-  it('fires, pauses, resumes and triggers a schedule managed with the client', async () => {
+  it('fires, pauses, resumes and triggers a schedule managed with the client', async ({ client, startWorker }) => {
     const fired: string[] = [];
     const report = defineWorkflow({
       name: 'e2e-report',
@@ -448,7 +413,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
     await expect(client.schedules.get(id)).rejects.toMatchObject({ status: 404, code: 'not_found' });
   });
 
-  it('fires cron schedules declared on a workflow', async () => {
+  it('fires cron schedules declared on a workflow', async ({ client, startWorker }) => {
     const ticks: number[] = [];
     const tick = defineWorkflow({
       name: 'e2e-tick',
@@ -470,7 +435,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
     }
   });
 
-  it('enforces worker and per-workflow concurrency limits', async () => {
+  it('enforces worker and per-workflow concurrency limits', async ({ client, startWorker }) => {
     const probe = { limited: 0, limitedMax: 0, all: 0, allMax: 0 };
     const busy = async (limited: boolean): Promise<void> => {
       probe.all++;
@@ -506,7 +471,7 @@ describe.skipIf(!serverAvailable)('features (real server)', () => {
     expect(probe.allMax).toBeGreaterThan(1);
   });
 
-  it('lists the worker and reports stats', async () => {
+  it('lists the worker and reports stats', async ({ client, startWorker }) => {
     const wf = defineWorkflow({ name: 'e2e-stats', run: () => 'ok' });
     const worker = startWorker([wf]);
     await expect((await client.start(wf)).result({ timeout: '30s' })).resolves.toBe('ok');
