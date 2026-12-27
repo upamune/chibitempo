@@ -287,19 +287,31 @@ fn Engine.check_poll(e: Engine, r: Poll) -> PollSpec fails { Error } {
 }
 
 /// Leased runs, with the bytes reserved for them.
-pub struct Tasks { pub items: Vec<Task>, held: i64 }
+pub struct Tasks {
+    pub items: Vec<Task>
+    held: i64
+    /// There are none yet, and the caller must not be kept waiting: poll again
+    /// outside of `together`.
+    pub later: bool
+}
 
 /// Waits for tasks (§4.2). Answers without any as soon as `interrupted` is
 /// true. The caller hands the tasks out and calls `release_tasks` or, if they
 /// could not be delivered, `abandon_tasks`.
 pub fn Engine.poll(e: Engine, r: Poll, interrupted: () -> bool from { interrupted }) -> Tasks needs { Host } fails { Error } {
     e.ensure_open()?
-    e.metrics.polls.add(1)
     let spec = e.check_poll(r)?
     let now = e.now()
     std.sync.Mutex.with(e.registry, { mut w => w.record_poll(spec, now) })
     // A deregistration of this worker from now on ends the poll.
     let since = std.sync.Mutex.with(e.departures, { mut d => d.seq })
+    if e.is_together() && !e.is_stopping() {
+        let (tasks, _) = e.take_tasks(spec, since)?
+        if tasks.items.len() == 0 { return Tasks { items: [], held: 0, later: true } }
+        e.metrics.polls.add(1)
+        return tasks
+    }
+    e.metrics.polls.add(1)
     let deadline = mono_ms() + (r.wait_ms ?? DEFAULT_POLL_WAIT_MS)
     let topics: Vec<str> = ["q:${spec.queue}", BUDGET_TOPIC]
     let slot = e.hub.subscribe(topics)
@@ -312,7 +324,7 @@ fn Engine.departed(e: Engine, worker_id: str, since: i64) -> bool {
     std.sync.Mutex.with(e.departures, { mut d => d.departed_since(worker_id, since) })
 }
 
-fn Tasks.none() -> Tasks { Tasks { items: [], held: 0 } }
+fn Tasks.none() -> Tasks { Tasks { items: [], held: 0, later: false } }
 
 fn Engine.await_tasks(e: Engine, spec: PollSpec, since: i64, deadline: i64, slot: Option<u64>, interrupted: () -> bool from { interrupted }) -> Tasks needs { Host } fails { Error } {
     loop {
@@ -354,7 +366,7 @@ fn Engine.take_tasks(e: Engine, spec: PollSpec, since: i64) -> (Tasks, Option<i6
     match move claimed {
         .Ok(c) => {
             let Claim { tasks, ready: _, next_wake_at } = move c
-            (Tasks { items: tasks, held }, next_wake_at)
+            (Tasks { items: tasks, held, later: false }, next_wake_at)
         }
         .Err(why) => {
             e.give_back(held)

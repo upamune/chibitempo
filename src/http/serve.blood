@@ -1,23 +1,10 @@
-/// Accepting HTTP/1.1 connections, each served by a thread of its own, with
-/// limits that keep clients from holding the server's resources:
+/// Answering HTTP/1.1 requests. The reactor (reactor.blood) owns the
+/// connections; whatever may take a while is done on a thread. Limits keep
+/// clients from holding the server's resources:
 ///
-/// * a connection must deliver each request head within `head_timeout_ms`,
-///   counted from the moment it is ready for one. That covers the first request
-///   and the idle time between keep-alive requests (not the time a handler
-///   takes, so long-polls are unaffected);
 /// * a connection whose peer stops reading is closed: otherwise a client that
 ///   sends requests (even unauthenticated ones, answered with `401`) and never
 ///   reads the responses would hold its slot forever;
-/// * at most `max_connections` connections are served at once. One accepted
-///   beyond that waits for a slot (further ones wait in the listen backlog).
-///   While one waits, every response is sent with `Connection: close`, so slots
-///   are handed over as requests finish: otherwise keep-alive connections would
-///   keep them until they idle out while the clients' new connections queue.
-///   (Closing idle keep-alive connections instead would race with clients
-///   reusing them, failing requests that are not safe to retry.) A long-poll
-///   would only finish at its timeout, so one of them is asked to answer at once
-///   for each connection that has to wait: a heartbeat must not queue behind
-///   long-polls holding every slot;
 /// * request bodies share a budget (`max_inflight_body_bytes`): a body is
 ///   buffered whole, and with the write job and the response a large request
 ///   costs four to six times its body in memory. A request whose body may be
@@ -26,9 +13,7 @@
 ///   dropped first, so that a client that writes its whole body before it reads
 ///   gets to see the answer. Small requests (heartbeats, polls, most step
 ///   results) never wait. A body larger than the whole budget reserves all of
-///   it, so it proceeds alone;
-/// * shutdown stops accepting, lets requests in flight finish (closing idle
-///   connections) and gives up after `drain_timeout_ms`.
+///   it, so it proceeds alone.
 namespace chibitempo
 
 pub struct HttpConfig {
@@ -76,16 +61,10 @@ const BODY_WAIT_MS: i64 = 10000
 const BODY_DRAIN_MS: i64 = 5000
 /// Unread bodies up to this size are skipped to keep the connection.
 const SKIPPED_BODY: u64 = 65536
-/// The stack of a connection's thread. Only what is touched takes memory.
-const STACK_BYTES: u64 = 524288
-/// Pause after a failed `accept` (out of file descriptors, say).
-const ACCEPT_BACKOFF_MS: i64 = 100
 
 pub struct Server {
     pub engine: Engine
     config: HttpConfig
-    /// Connections that may still be served.
-    slots: std.sync.Semaphore
     /// KiB of request bodies that may still be received.
     room: std.sync.Semaphore
     room_total: u64
@@ -94,8 +73,7 @@ pub struct Server {
     /// How many long-polls should answer at once (one per waiting connection,
     /// withdrawn once that got its slot).
     tickets: std.sync.Atomic<i64>
-    /// Raised when idle connections should be closed.
-    alarm: Alarm
+    crew: Crew
 }
 
 fn kib(bytes: u64) -> u64 { bytes / 1024 + (if bytes % 1024 > 0 { 1 } else { 0 }) }
@@ -105,18 +83,18 @@ pub fn Server.new(move engine: Engine, config: HttpConfig) -> Server needs { Pos
     Server {
         engine: move engine
         config: config.clone()
-        slots: std.sync.Semaphore.new(if config.max_connections == 0 { 1 } else { config.max_connections })
         room: std.sync.Semaphore.new(total)
         room_total: total
         waiting: std.sync.Atomic.new(0i64)
         tickets: std.sync.Atomic.new(0i64)
-        alarm: Alarm.new()
+        crew: Crew.new()
     }
 }
 
 /// Closes the engine.
-pub fn Server.close(move s: Server) needs { Host } {
-    let Server { engine, config: _, slots: _, room: _, room_total: _, waiting: _, tickets: _, alarm: _ } = move s
+pub fn Server.close(move s: Server) needs { Host, Wire } {
+    let Server { engine, config: _, room: _, room_total: _, waiting: _, tickets: _, crew } = move s
+    crew.close()
     engine.close()
 }
 
@@ -158,14 +136,14 @@ fn busy() -> Problem {
 }
 
 /// Answers one request.
-fn Server.answer(s: Server, r: Request, mut p: Peer, since: i64) -> Reply needs { Host, Wire } fails { Problem } {
+fn Server.answer(s: Server, r: Request, found: Found, mut p: Peer, since: i64) -> Reply needs { Host, Wire } fails { Problem } {
     if s.config.auth_token is .None {
         if refusal(s.config.allowed_hosts, r) is .Some(why) {
             s.engine.log.warn("request refused", [.Str("method", r.method), .Str("path", r.path), .Str("reason", why)])
             fail Problem.new(.Forbidden, why)
         }
     }
-    let (op, param) = match find_route(r.method, r.path) {
+    let (op, param) = match found {
         .Op { op, param } => (op, param.clone())
         .Nothing => fail Problem.new(.NotFound, "no such endpoint")
         .Not { allow } => {
@@ -194,13 +172,17 @@ fn Server.answer(s: Server, r: Request, mut p: Peer, since: i64) -> Reply needs 
     result?
 }
 
+fn Server.limits(s: Server, since: i64) -> BodyLimits {
+    BodyLimits { max_bytes: s.config.max_body_bytes, stall_ms: s.config.body_stall_ms, deadline_ms: s.config.body_deadline_ms, since }
+}
+
 fn Server.perform(s: Server, op: Op, param: str, r: Request, mut p: Peer, since: i64) -> Reply needs { Host, Wire } fails { Problem } {
     let id = decode_param(param, if r.path.starts_with("/v1/schedules") { "schedule_id" } else { "run_id" })?
     let kind = takes(op)
     if kind == .Json && !is_json(r.header("content-type") ?? "") {
         fail Problem.invalid("Expected request with `Content-Type: application/json`")
     }
-    let limits = BodyLimits { max_bytes: s.config.max_body_bytes, stall_ms: s.config.body_stall_ms, deadline_ms: s.config.body_deadline_ms, since }
+    let limits = s.limits(since)
     let body = if kind == .Nothing { std.bytes.Bytes.new() } else { p.read_body(limits)? }
     s.engine.run_op(op, id, r, body, { => p.is_gone() }, { => s.take_ticket() }) catch {
         json.Fault { data, path, message, at } => fail bad_body(json.Fault { data, path, message, at }, body, kind == .Json)
@@ -228,136 +210,24 @@ fn Server.record(s: Server, r: Request, status: u16, since: i64) needs { Host } 
     if status == 503 || status == 507 { log.debug("response failed", fields) } else { log.error("response failed", fields) }
 }
 
-/// Serves the requests of one connection until it ends.
-fn Server.attend(s: Server, mut p: Peer) needs { Host, Wire } {
-    loop {
-        match p.next_request(mono_ms() + s.config.head_timeout_ms, s.alarm.fd) {
-            .Done => return
-            .Bad(status) => {
-                let out = Reply { status, headers: [], body: std.bytes.Bytes.new(), close: true }
-                let _ = p.reply(out, false, false, false, s.config.write_timeout_ms)
-                p.hang_up()
-                return
-            }
-            .Request(r) => {
-                let since = mono_ms()
-                let out = s.answer(r, mut p, since) catch { why => why.reply() }
-                s.record(r, out.status, since)
-                // Read on to the next request, unless too much is left.
-                if !p.is_drained() && !out.close && !p.expects { p.discard(SKIPPED_BODY, mono_ms() + 1000) }
-                // Checked when the response is ready: a long-poll that started
-                // before a connection had to wait hands its slot over too.
-                let keep = r.keep_alive && !out.close && p.is_drained() && s.waiting.load(.SeqCst) == 0 && !s.engine.is_stopping()
-                let sent = p.reply(out, r.old, keep, r.method == "HEAD", s.config.write_timeout_ms)
-                if !sent { return }
-                if !keep {
-                    p.hang_up()
-                    return
-                }
-            }
-        }
-    }
+/// Whether the connection may stay open after `out`. Checked when the response
+/// is ready: a long-poll that started before a connection had to wait hands its
+/// slot over too.
+fn Server.keeps(s: Server, r: Request, out: Reply, p: Peer) -> bool {
+    r.keep_alive && !out.close && p.is_drained() && s.waiting.load(.SeqCst) == 0 && !s.engine.is_stopping()
 }
 
-/// What a connection's thread gets.
-linear struct Visit { server: Shared<Server>, fd: std.os.Fd }
-
-fn Visit.run(move v: Visit) needs { Host, Wire } {
-    let Visit { server, fd } = move v
-    let p = Peer.new(move fd)
-    Shared.with(server, { s =>
-        s.attend(mut p)
-        s.slots.release(1)
-    })
-    p.close()
-    Shared.release_with(move server, { move s => s.close() })
-}
-
-/// Waits for a slot; `.None` once `stop` is readable.
-fn Server.enter(s: Server, stop: i32) -> bool needs { Wire } {
-    if s.slots.try_acquire_one() { return true }
-    let _ = s.waiting.fetch_add(1, .SeqCst)
-    let _ = s.tickets.fetch_add(1, .SeqCst)
-    s.engine.nudge()
-    let entered = false
-    while !entered && wait_ready(stop, POLL_IN, 0, .None) != .Yes {
-        entered = s.slots.acquire_timeout(1, std.time.millis(200))
-    }
-    // Unless a long-poll took it already.
-    let _ = s.take_ticket()
-    let _ = s.waiting.fetch_sub(1, .SeqCst)
-    entered
-}
-
-/// Serves connections of `listener` until the descriptor `stop` is readable,
-/// then drains; `stopped` is called in between. Ends the process if requests in flight do not finish in time.
-pub fn serve_http(server: Shared<Server>, listener: std.os.Fd, stop: i32, stopped: () -> () from { stopped }) needs { Host, Wire, std.sys.Threads, std.sys.Process } {
-    let log = Shared.with(server, { s => s.engine.log })
-    let threads: Vec<std.sys.Thread<u8>> = Vec.new_linear<std.sys.Thread<u8>>()
-    loop {
-        reap(mut threads)
-        if wait_ready(listener.borrow().raw_fd(), POLL_IN, NEVER, .Some(stop)) == .Alarmed { break }
-        if wait_ready(stop, POLL_IN, 0, .None) == .Yes { break }
-        match try std.sys.Net.accept_nonblocking(listener) {
-            .Ok(fd) => {
-                if !Shared.with(server, { s => s.enter(stop) }) {
-                    std.sys.Net.close_quiet(move fd)
-                    break
-                }
-                let visit = Visit { server: Shared.share(server), fd: move fd }
-                let options = std.sys.Thread.Options { name: .Some("http"), stack_bytes: .Some(STACK_BYTES) }
-                match move std.sys.Thread.spawn(move visit, options, { move v => v.run(); 0u8 }) {
-                    .Ok(t) => threads.push_linear(move t)
-                    .Err(e) => {
-                        let std.sys.Thread.SpawnError { arg, error } = move e
-                        let Visit { server: back, fd: unused } = move arg
-                        std.sys.Net.close_quiet(move unused)
-                        Shared.with(back, { s => s.slots.release(1) })
-                        Shared.release_with(move back, { move s => s.close() })
-                        let why = "$error"
-                        log.warn("starting a thread for a connection failed", [.Str("error", why)])
-                        std.sys.Clock.sleep(std.time.millis(ACCEPT_BACKOFF_MS))
-                    }
-                }
-            }
-            .Err(e) => {
-                if e.kind is .WouldBlock || e.is_interrupted() { continue }
-                let why = "$e"
-                log.warn("accepting a connection failed", [.Str("error", why)])
-                std.sys.Clock.sleep(std.time.millis(ACCEPT_BACKOFF_MS))
-            }
-        }
-    }
-    stopped()
-    // Long-polls answer at once, idle connections close.
-    let limit = Shared.with(server, { s =>
-        s.engine.stop_waiting()
-        s.alarm.raise()
-        mono_ms() + s.config.drain_timeout_ms
-    })
-    while threads.len_linear() > 0 && mono_ms() < limit {
-        reap(mut threads)
-        if threads.len_linear() > 0 { std.sys.Clock.sleep(std.time.millis(5)) }
-    }
-    if threads.len_linear() > 0 {
-        // Their threads still use the engine, so it cannot be closed; the
-        // database is consistent at any moment.
-        log.warn("in-flight requests did not finish in time; closing anyway", [])
-        std.sys.Process.exit(0)
-    }
-    threads.drain_with({ move t => let _ = std.sys.Thread.join(move t) })
-}
-
-/// Joins the threads that have ended.
-fn reap(mut threads: Vec<std.sys.Thread<u8>>) {
-    let i: u64 = 0
-    while i < threads.len_linear() {
-        if threads.view_linear()[i].is_finished() {
-            if move (try threads.swap_remove(i)) is .Ok(t) { let _ = std.sys.Thread.join(move t) }
-        } else {
-            i += 1
-        }
-    }
+/// Answers a request on a thread, waiting where needed. Whether the connection
+/// can be used for another one.
+fn Server.serve(s: Server, r: Request, mut p: Peer, since: i64) -> bool needs { Host, Wire } {
+    let out = s.answer(r, find_route(r.method, r.path), mut p, since) catch { why => why.reply() }
+    s.record(r, out.status, since)
+    // Read on to the next request, unless too much is left.
+    if !p.is_drained() && !out.close && !p.expects { p.discard(SKIPPED_BODY, mono_ms() + 1000) }
+    let keep = s.keeps(r, out, p)
+    if !p.reply(out, r.old, keep, r.method == "HEAD", s.config.write_timeout_ms) { return false }
+    if !keep { p.hang_up() }
+    keep
 }
 
 test "bearer tokens" {

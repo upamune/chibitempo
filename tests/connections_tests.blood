@@ -6,7 +6,7 @@ linear struct Hosting { server: Shared<Server>, listener: std.os.Fd, stop: i32 }
 
 fn Hosting.run(move h: Hosting) needs { Host, Wire, std.sys.Threads, std.sys.Process } {
     let Hosting { server, listener, stop } = move h
-    serve_http(server, listener, stop, { => () })
+    let _ = try serve_http(server, listener, stop, { => () })
     std.sys.Net.close_quiet(move listener)
     Shared.release_with(move server, { move s => s.close() })
 }
@@ -182,6 +182,38 @@ test "shutting down drains the requests in flight" {
             read_answer(busy.bytes())?.ok(200)?
             assert idle.bytes().len() == 0
             nap(100)
+        } })?
+    }
+}
+
+fn post_text(uri: str, body: str) -> str { "POST $uri HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+test "requests may arrive in pieces or many at once" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Threads.Live } {
+        with_http(limited(2), { s => try {
+            let c = send_raw(s.port, [])?
+            defer { (move c).abandon() }
+            // A write whose head and body both come in two pieces.
+            let text = post_text("/v1/runs", "{\"workflow\":\"pieces\"}")
+            for (from, to) in [(0u64, 20u64), (20, text.len() - 12), (text.len() - 12, text.len())] {
+                assert !c.is_answered(0)
+                assert c.send(std.bytes.of_str(text[from..to]))
+                nap(30)
+            }
+            let a = c.next()?
+            assert a.status == 201
+            assert a.body.contains("pieces")
+            // Several at once: writes, a read, a poll that waits and one that
+            // fails, answered in their order. Each sees the ones before it.
+            let poll = "{\"worker_id\":\"w\",\"workflows\":[{\"name\":\"none\"}],\"wait_ms\":100}"
+            let last = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            let all = std.text.join([post_text("/v1/runs/${s.run}/cancel", "{}"), get_text("/v1/runs/${s.run}/summary"), post_text("/v1/worker/poll", poll), post_text("/v1/runs/nobody/cancel", "{}"), last], "")
+            assert c.send(std.bytes.of_str(all))
+            let seen = std.text.from_utf8_lossy(c.bytes().view_of())
+            let statuses: Vec<str> = []
+            for part in seen.split("HTTP/1.1 ") { if part.len() > 3 { statuses.push(part[..3].clone()) } }
+            assert std.text.join(statuses, " ") == "200 200 200 404 200"
+            assert seen.split("\"status\":\"cancelled\"").len() == 3
         } })?
     }
 }

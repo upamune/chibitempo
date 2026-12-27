@@ -16,7 +16,6 @@ SDK_DIR := sdk/typescript
 # that needs them depends on it, so `make -j` installs once, before them.
 NODE_MODULES := $(SDK_DIR)/node_modules/.make-stamp
 BIOME := $(SDK_DIR)/node_modules/.bin/biome
-STATIC_TARGET := x86_64-unknown-linux-musl
 STATIC_BIN := $(BUILD)/static/chibitempo
 IMAGE ?= chibitempo:dev
 VERSION := $(shell sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -n 1)
@@ -57,13 +56,13 @@ $(BIN): $(SOURCES)
 	@mkdir -p $(@D)
 	$(BLOOD) build -o $@
 
-static: $(STATIC_BIN) ## Fully static binary (musl; runs on any x86_64 Linux) -> build/static/chibitempo
+static: $(STATIC_BIN) ## Fully static binary (glibc; runs on any Linux with this CPU architecture) -> build/static/chibitempo
 	@ls -l $(STATIC_BIN)
 
 # BLOOD_CPU: Blood's default needs a CPU with AVX2.
-$(STATIC_BIN): $(SOURCES)
+$(STATIC_BIN): $(SOURCES) scripts/static-cc.sh
 	@mkdir -p $(@D)
-	BLOOD_CPU=generic $(BLOOD) build --target $(STATIC_TARGET) -o $@
+	BLOOD_CPU=generic BLOOD_CC=$(CURDIR)/scripts/static-cc.sh $(BLOOD) build -o $@
 
 docker: ## Build the Docker image (IMAGE=chibitempo:dev)
 	docker build \
@@ -128,7 +127,7 @@ lint-versions: ## The tool versions in the Makefile, workflows, package.blood an
 
 lint-all: lint lint-actions lint-docker lint-text lint-versions ## lint, lint-actions, lint-docker, lint-text, lint-versions
 
-licenses: ## License notices of the static binary (on Debian or Ubuntu with musl-dev) -> build/licenses/
+licenses: ## License notices of the static binary (on Debian or Ubuntu) -> build/licenses/
 	@mkdir -p $(BUILD)/licenses
 	BLOOD='$(BLOOD)' sh scripts/third-party-licenses.sh $(BUILD)/licenses/THIRD_PARTY_LICENSES
 

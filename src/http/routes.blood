@@ -129,6 +129,39 @@ fn find_route(method: str, path: str) -> Found {
 /// Whether anyone may use the endpoint without a token.
 fn is_open(op: Op) -> bool { op == .Healthz || op == .Readyz || op == .OpenApi || op == .Docs || op == .Dashboard }
 
+/// Whether the operation is a short write, asks for nothing, or needs no
+/// thread of its own if it finds something to do at once. Reads have
+/// connections of their own, so on threads they run in parallel and never
+/// delay a commit.
+fn is_short(op: Op) -> bool {
+    match op {
+        .StartRun => true
+        .CancelRun => true
+        .SendSignal => true
+        .PollTasks => true
+        .Heartbeat => true
+        .CompleteStep => true
+        .FailStep => true
+        .SleepStep => true
+        .WaitSignalStep => true
+        .InvokeStep => true
+        .SuspendRun => true
+        .CompleteRun => true
+        .FailRun => true
+        .ReleaseRun => true
+        .Healthz => true
+        _ => false
+    }
+}
+
+/// Whether the reactor may answer such a request.
+fn Found.is_short(f: Found) -> bool {
+    match f {
+        .Op { op, param: _ } => is_short(op)
+        _ => true
+    }
+}
+
 /// The body an operation takes.
 @derive(Copy, Eq)
 enum Takes { Nothing, Json, Maybe }
@@ -418,6 +451,7 @@ fn Engine.run_op(e: Engine, op: Op, id: str, r: Request, body: std.bytes.Bytes, 
         .TriggerSchedule => started_reply(201, e.trigger_schedule(id)?)
         .PollTasks => {
             let tasks = e.poll(decode_poll(b)?, { => gone() || needed() })?
+            if tasks.later { return Reply.later() }
             let out = tasks_reply(tasks)
             // Nobody would execute them until their leases expired.
             if tasks.items.len() > 0 && gone() { e.abandon_tasks(tasks) } else { e.release_tasks(tasks) }

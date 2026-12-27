@@ -65,7 +65,7 @@ fn insert_run(mut tx: Tx, new: NewRun) -> Run needs { Host } fails { Error } {
         .None => .None
     }
     let id = tx.new_id()?
-    let q = tx.conn.prepare("INSERT INTO runs (id, workflow, queue, status, metadata, idempotency_key, parent_run_id, parent_step_key, schedule_id, wake_at, timeout_ms, deadline_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12) RETURNING ${SUMMARY_COLS}")?
+    let q = tx.conn.prepare("INSERT INTO runs (id, workflow, queue, status, metadata, idempotency_key, parent_run_id, parent_step_key, schedule_id, wake_at, timeout_ms, deadline_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)")?
     q.text(1, id)?
     q.text(2, new.workflow)?
     q.text(3, new.queue)?
@@ -78,9 +78,8 @@ fn insert_run(mut tx: Tx, new: NewRun) -> Run needs { Host } fails { Error } {
     q.opt_int(10, new.timeout_ms)?
     q.opt_int(11, deadline)?
     q.int(12, now)?
-    let _ = q.step()?
-    let summary = RunSummary.read(q)?
-    q.done()
+    let _ = q.exec()?
+    let .Some(summary) = load_summary(mut tx.conn, id)? else { fail missing_run(id) }
     if new.input is .Some(input) {
         let q = tx.conn.prepare("INSERT INTO run_inputs (run_id, input) VALUES (?1, ?2)")?
         q.text(1, id)?
@@ -102,7 +101,10 @@ fn insert_run(mut tx: Tx, new: NewRun) -> Run needs { Host } fails { Error } {
 /// §2): called once for every step that becomes `completed`, `failed` or
 /// `timed_out`, in the transaction that resolves it.
 fn next_step_seq(mut tx: Tx, run_id: str) -> i64 needs { Host } fails { Error } {
-    let q = tx.conn.prepare("UPDATE runs SET step_seq = step_seq + 1 WHERE id = ?1 RETURNING step_seq")?
+    let q = tx.conn.prepare("UPDATE runs SET step_seq = step_seq + 1 WHERE id = ?1")?
+    q.text(1, run_id)?
+    let _ = q.exec()?
+    let q = tx.conn.prepare("SELECT step_seq FROM runs WHERE id = ?1")?
     q.text(1, run_id)?
     if !q.step()? { fail Error.internal("run $run_id is gone") }
     let seq = q.get_int(0)
@@ -133,14 +135,13 @@ fn Finish.failed(error: str) -> Finish {
 /// the parent (§4.4) and, with `cascade`, cancels all non-terminal descendants
 /// for that reason. `.None` if the run is missing or already terminal.
 fn finish_run(mut tx: Tx, run_id: str, how: Finish, cascade: Option<str>) -> Option<RunSummary> needs { Host } fails { Error } {
-    let q = tx.conn.prepare("UPDATE runs SET status = ?2, error = ?3, completed_at = ?4, updated_at = ?4, wake_at = NULL, wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, deadline_at = NULL WHERE id = ?1 AND status IN ('pending', 'running', 'suspended') RETURNING ${SUMMARY_COLS}")?
+    let q = tx.conn.prepare("UPDATE runs SET status = ?2, error = ?3, completed_at = ?4, updated_at = ?4, wake_at = NULL, wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, deadline_at = NULL WHERE id = ?1 AND status IN ('pending', 'running', 'suspended')")?
     q.text(1, run_id)?
     q.text(2, how.status)?
     q.opt_text(3, how.error)?
     q.int(4, tx.now)?
-    if !q.step()? { return .None }
-    let summary = RunSummary.read(q)?
-    q.done()
+    if q.exec()? == 0 { return .None }
+    let .Some(summary) = load_summary(mut tx.conn, run_id)? else { fail missing_run(run_id) }
     if how.output is .Some(output) {
         // A run that is not terminal has no output (`retry_run` removes it).
         let q = tx.conn.prepare("INSERT INTO run_outputs (run_id, output) VALUES (?1, ?2)")?
@@ -195,6 +196,10 @@ pub const CASCADE_INLINE: i64 = 256
 pub const CASCADE_BATCH: i64 = 500
 
 fn active_descendants(mut tx: Tx, root: str, limit: i64) -> Vec<str> needs { Host } fails { Error } {
+    // Most runs have no children: the recursive query costs far more to start.
+    let q = tx.conn.prepare("SELECT 1 FROM runs WHERE parent_run_id = ?1 LIMIT 1")?
+    q.text(1, root)?
+    if !q.exists()? { return [] }
     let q = tx.conn.prepare(ACTIVE_DESCENDANTS)?
     q.text(1, root)?
     q.int(2, limit)?

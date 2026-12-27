@@ -190,16 +190,18 @@ cp "$work/release/blood" "$lic/toolchain/blood"
 echo "Blood license" >"$lic/toolchain/LICENSE"
 echo "Blood notices" >"$lic/toolchain/THIRD-PARTY-NOTICES.md"
 echo "Unicode license" >"$lic/toolchain/UNICODE-LICENSE.txt"
-echo "musl copyright" >"$lic/musl"
+echo "LGPL text" >"$lic/LGPL-2.1"
+echo "glibc copyright" >"$lic/glibc-copyright"
 echo '#define SQLITE_VERSION        "3.99.1"' >"$lic/vendor/sqlite/sqlite3.h"
 echo '/// Generated from the IANA time zone database 2099z; do not edit.' >"$lic/src/embedded/tz.blood"
 printf '#!/bin/sh\necho "9.8-1+test1"\n' >"$bin/dpkg-query"
-chmod +x "$bin/dpkg-query"
+printf '#!/bin/sh\n[ "$1" = GNU_LIBC_VERSION ] && echo "glibc 9.99"\n' >"$bin/getconf"
+chmod +x "$bin/dpkg-query" "$bin/getconf"
 # The compiler on PATH is a link into the toolchain.
 ln -s "$lic/toolchain/blood" "$bin/blood"
 
 licenses() {
-  (cd "$lic" && env PATH="$bin:$PATH" MUSL_COPYRIGHT_FILE="$lic/musl" \
+  (cd "$lic" && env PATH="$bin:$PATH" LGPL_2_1_FILE="$lic/LGPL-2.1" GLIBC_COPYRIGHT_FILE="$lic/glibc-copyright" \
     sh "$repo/scripts/third-party-licenses.sh" "$lic/out/THIRD_PARTY_LICENSES")
 }
 
@@ -210,15 +212,17 @@ if expect_status "licenses: complete notices" 0; then
     expect_output "licenses: complete notices" "Blood license" &&
     expect_output "licenses: complete notices" "Blood notices" &&
     expect_output "licenses: complete notices" "Unicode license" &&
-    expect_output "licenses: complete notices" "musl C library 9.8-1+test1 (MIT)" &&
-    expect_output "licenses: complete notices" "musl copyright" &&
+    expect_output "licenses: complete notices" "  glibc 9.99 (" &&
+    expect_output "licenses: complete notices" "package libc6-dev 9.8-1+test1)" &&
+    expect_output "licenses: complete notices" "glibc-9.99 at" &&
+    cmp "$lic/out/LGPL-2.1" "$lic/LGPL-2.1" && cmp "$lic/out/glibc-copyright" "$lic/glibc-copyright" &&
     expect_output "licenses: complete notices" "SQLite 3.99.1 (public domain)" &&
     expect_output "licenses: complete notices" "IANA time zone database 2099z (public domain)" && pass
 fi
 rm -f "$lic/out/"*
 
 # Anything missing: no notices at all.
-for file in toolchain/THIRD-PARTY-NOTICES.md musl; do
+for file in toolchain/THIRD-PARTY-NOTICES.md LGPL-2.1 glibc-copyright; do
   mv "$lic/$file" "$lic/away"
   run licenses
   if expect_status "licenses: no $file" nonzero && expect_output "licenses: no $file" "$lic/$file not found"; then

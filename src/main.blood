@@ -25,7 +25,7 @@ pub fn main() -> u8 {
             }
         }
         if parsed.path[0] == "serve" || std.text.join(parsed.path, " ") == "server start-dev" {
-            provide { std.Unsafe } { provide { Mallopt } { return_large_blocks() } }
+            return_large_blocks()
         }
         run_words(parsed)
     }

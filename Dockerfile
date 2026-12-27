@@ -10,8 +10,8 @@
 # Runtime contents: /usr/local/bin/chibitempo, /etc/passwd + /etc/group (for
 # the unprivileged user 65532), an empty /data volume, and in
 # /usr/share/doc/chibitempo LICENSE and THIRD_PARTY_LICENSES (the notices of
-# what is compiled into the binary: Blood's runtime and packages, musl, SQLite
-# and the time zone database). No shell, no libc files, no package manager.
+# what is compiled into the binary: Blood's runtime and packages, glibc, SQLite
+# and the time zone database) with the text of the LGPL. No shell, no libc files, no package manager.
 # The time zone database used by cron schedules is compiled into the binary.
 # The only writable path is /data, so the container runs fine with
 # --read-only.
@@ -37,11 +37,11 @@ ARG BUILD_IMAGE=docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff3
 FROM ${BUILD_IMAGE} AS build
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
-# clang and lld link what Blood compiles and build SQLite; musl-dev is the C
-# library of static binaries; git fetches the packages of package.lock.
+# clang and lld link what Blood compiles and build SQLite; libc6-dev has the
+# static glibc (see scripts/static-cc.sh); git fetches the packages of package.lock.
 # hadolint ignore=DL3008
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates clang curl git lld musl-dev \
+ && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -56,14 +56,9 @@ RUN sh scripts/install-blood.sh \
 
 COPY vendor ./vendor
 COPY src ./src
+COPY scripts/static-cc.sh scripts/
 # BLOOD_CPU: Blood's default needs a CPU with AVX2.
-ARG TARGETARCH
-RUN case "${TARGETARCH:-amd64}" in \
-      amd64) target=x86_64-unknown-linux-musl ;; \
-      arm64) target=aarch64-unknown-linux-musl ;; \
-      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac \
- && BLOOD_CPU=generic blood build --target "${target}" -o /chibitempo \
+RUN BLOOD_CPU=generic BLOOD_CC=/src/scripts/static-cc.sh blood build -o /chibitempo \
  # Refuse to ship a binary that needs a dynamic loader or shared libraries.
  && if readelf --program-headers /chibitempo | grep -q INTERP \
        || readelf --dynamic /chibitempo | grep -q NEEDED; then \

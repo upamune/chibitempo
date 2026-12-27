@@ -134,6 +134,9 @@ pub fn Reply.json(status: u16, move body: std.bytes.Bytes) -> Reply { Reply.new(
 
 pub fn Reply.text(status: u16, body: str) -> Reply { Reply.new(status, "text/plain; charset=utf-8", std.bytes.Bytes.from_vec(std.bytes.of_str(body))) }
 
+/// Not a response: the request has to wait, on a thread of its own.
+pub fn Reply.later() -> Reply { Reply { status: 0, headers: [], body: std.bytes.Bytes.new(), close: false } }
+
 pub fn Reply.with(mut r: Reply, name: str, value: str) { r.headers.push(Header { name: name.clone(), value: value.clone() }) }
 
 /// The reason phrase of a status.

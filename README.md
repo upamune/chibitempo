@@ -48,7 +48,7 @@ Blood のバージョンは `package.blood` の `toolchain` で固定してい�
 # Blood を入れてビルド
 make blood
 make build    # => build/chibitempo
-# あるいは完全静的リンク版(どの x86_64 Linux でも動く単一バイナリ。musl-dev が必要)
+# あるいは完全静的リンク版(どの x86_64 Linux でも動く単一バイナリ)
 make static   # => build/static/chibitempo
 
 ./build/chibitempo serve --db ./chibitempo.db
@@ -197,5 +197,5 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
 © Hey API(MIT License)です。ライセンス全文は [sdk/typescript/THIRD_PARTY_NOTICES.md](sdk/typescript/THIRD_PARTY_NOTICES.md) にあり、npm パッケージにも含まれます。
 
 バイナリには Blood のランタイムとパッケージ(MIT)、SQLite とタイムゾーンデータベース(パブリックドメイン)が含まれ、リリースのバイナリと Docker イメージには
-C ライブラリの musl(MIT)も静的リンクしています。それらのライセンス表示は、リリースのアーカイブには `THIRD_PARTY_LICENSES` として、
-Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として同梱しています(詳しくは [開発](docs/development.md#サードパーティのライセンス表示))。
+GNU C Library(glibc、LGPL-2.1-or-later)も静的リンクしています。それらのライセンス表示は、リリースのアーカイブには `THIRD_PARTY_LICENSES` として、
+Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として、LGPL の全文と glibc の著作権ファイルと一緒に同梱しています(詳しくは [開発](docs/development.md#サードパーティのライセンス表示))。

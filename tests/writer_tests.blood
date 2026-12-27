@@ -127,3 +127,60 @@ test "a closed engine is unavailable" {
         } })?
     }
 }
+
+fn Engine.insert(e: Engine, n: i64, failing: bool) -> Result<(), Error> needs { Host } {
+    try e.write({ mut tx => try {
+        tx.conn.run("INSERT INTO t (v) VALUES ($n)")?
+        tx.count(.RunsCreated)
+        if failing { fail Error.invalid("boom") }
+    } })
+}
+
+test "jobs done together share one commit, whichever of them fail" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ _ => () }, { e => try {
+            e.batch("CREATE TABLE t (v INTEGER NOT NULL UNIQUE)")?
+            for failing in [[false, false, false], [true, false, true], [false, true, false], [true, true, false]] {
+                let batches = e.metrics.db_write_batches.get()
+                let counted = e.metrics.runs_created.get()
+                let wrong: u64 = 0
+                let kept = e.together({ =>
+                    for i in 0..3u64 { if e.insert(i.to_i64(), failing[i]).is_ok() == failing[i] { wrong += 1 } }
+                    // Neither visible to others nor counted before the commit.
+                    if e.metrics.runs_created.get() != counted { wrong += 1 }
+                })
+                assert kept
+                assert wrong == 0
+                let good: Vec<str> = []
+                for i in 0..3u64 { if !failing[i] { good.push("$i") } }
+                assert e.sql("SELECT group_concat(v, ' ') FROM (SELECT v FROM t ORDER BY v)")? == std.text.join(good, " ")
+                assert e.metrics.runs_created.get() - counted == good.len()
+                assert e.metrics.db_write_batches.get() - batches == 1
+                e.batch("DELETE FROM t")?
+            }
+        } })?
+    }
+}
+
+test "a failed commit takes back everything done together" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ _ => () }, { e => try {
+            e.batch("CREATE TABLE t (v INTEGER NOT NULL UNIQUE)")?
+            let counted = e.metrics.runs_created.get()
+            let kept = e.together({ =>
+                let _ = e.insert(1, false)
+                // Violates a foreign key, which is checked by the commit.
+                let _ = try e.write({ mut tx => try {
+                    tx.conn.run("PRAGMA defer_foreign_keys = ON")?
+                    tx.conn.run("INSERT INTO run_inputs (run_id, input) VALUES ('nobody', '1')")?
+                } })
+            })
+            assert !kept
+            assert e.metrics.runs_created.get() == counted
+            assert e.sql("SELECT COUNT(*) FROM t")? == "0"
+            // The next ones are not affected.
+            assert e.together({ => let _ = e.insert(2, false) })
+            assert e.sql("SELECT v FROM t")? == "2"
+        } })?
+    }
+}

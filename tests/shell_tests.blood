@@ -224,7 +224,7 @@ fn header_in(request: str, name: str) -> str {
 /// line, or `.None` to leave the connection open without ever answering.
 fn Fake.serve(mut f: Fake, ms: i64, answer: (str) -> Option<str> from { answer }) needs { Rig, Posix } {
     let until = cli.mono_ms() + ms
-    while wait_ready(f.fd.borrow().raw_fd(), POLL_IN, until, .None) == .Yes {
+    while wait_ready(f.fd.borrow().raw_fd(), POLL_IN, until) {
         match try std.sys.Net.accept(f.fd) {
             .Ok(fd) => {
                 let bytes = std.bytes.Bytes.with_capacity(1024)

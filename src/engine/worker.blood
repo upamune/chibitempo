@@ -293,7 +293,7 @@ fn claim_one(mut tx: Tx, run_id: str, spec: PollSpec, default_timeout: Option<i6
     let now = tx.now
     let lease_id = (std.Uuid.v4() catch { e => fail Error.internal("generating a lease id: $e") }).text()
     let expires = now + spec.lease_ms
-    let q = tx.conn.prepare("UPDATE runs SET status = 'running', wake_at = NULL, wake_pending = 0, attempt = attempt + 1, lease_id = ?2, lease_ms = ?3, lease_expires_at = ?4, worker_id = ?5, started_at = COALESCE(started_at, ?6), updated_at = ?6, timeout_ms = COALESCE(timeout_ms, ?7), deadline_at = CASE WHEN timeout_ms IS NULL AND ?7 IS NOT NULL THEN MIN(wake_at + ?7, ?8) ELSE deadline_at END WHERE id = ?1 AND wake_at IS NOT NULL AND status IN ('pending', 'suspended') RETURNING ${SUMMARY_COLS}")?
+    let q = tx.conn.prepare("UPDATE runs SET status = 'running', wake_at = NULL, wake_pending = 0, attempt = attempt + 1, lease_id = ?2, lease_ms = ?3, lease_expires_at = ?4, worker_id = ?5, started_at = COALESCE(started_at, ?6), updated_at = ?6, timeout_ms = COALESCE(timeout_ms, ?7), deadline_at = CASE WHEN timeout_ms IS NULL AND ?7 IS NOT NULL THEN MIN(wake_at + ?7, ?8) ELSE deadline_at END WHERE id = ?1 AND wake_at IS NOT NULL AND status IN ('pending', 'suspended')")?
     q.text(1, run_id)?
     q.text(2, lease_id)?
     q.int(3, spec.lease_ms)?
@@ -302,9 +302,8 @@ fn claim_one(mut tx: Tx, run_id: str, spec: PollSpec, default_timeout: Option<i6
     q.int(6, now)?
     q.opt_int(7, default_timeout)?
     q.int(8, MAX_TIMESTAMP_MS)?
-    if !q.step()? { return .None }
-    let summary = RunSummary.read(q)?
-    q.done()
+    if q.exec()? == 0 { return .None }
+    let .Some(summary) = load_summary(mut tx.conn, run_id)? else { fail missing_run(run_id) }
     if summary.deadline_at is .Some(at) { tx.timer_at(at) }
     let input = load_input(mut tx.conn, run_id)?
     let data = json.Object.new()
@@ -313,12 +312,17 @@ fn claim_one(mut tx: Tx, run_id: str, spec: PollSpec, default_timeout: Option<i6
     tx.event(run_id, "run.started", "", data.finish())?
 
     // Timers of this run that are due resolve now, in the order they fell due.
-    let q = tx.conn.prepare(DUE_TIMERS)?
+    let q = tx.conn.prepare("SELECT 1 FROM steps WHERE run_id = ?1 AND status = 'waiting' AND kind IN ('sleep', 'signal') AND wake_at <= ?2 LIMIT 1")?
     q.text(1, run_id)?
     q.int(2, now)?
     let resolved: Vec<Resolved> = []
-    while q.step()? { resolved.push(Resolved { seq: q.get_int(0), key: q.get_text(1)?, sleep: q.get_text(2)? == "sleep" }) }
-    q.done()
+    if q.exists()? {
+        let q = tx.conn.prepare(DUE_TIMERS)?
+        q.text(1, run_id)?
+        q.int(2, now)?
+        while q.step()? { resolved.push(Resolved { seq: q.get_int(0), key: q.get_text(1)?, sleep: q.get_text(2)? == "sleep" }) }
+        q.done()
+    }
     if resolved.len() > 0 {
         let q = tx.conn.prepare("UPDATE runs SET step_seq = step_seq + ?2 WHERE id = ?1")?
         q.text(1, run_id)?
@@ -394,27 +398,42 @@ enum LeaseCheck {
     Missing
 }
 
-/// Checks a lease and, if it is valid, extends it to
+/// What a lease is checked for.
+@derive(Copy)
+enum LeaseUse {
+    Heartbeat
+    Progress
+    /// Progress that ends the lease in the same job, so extending it first
+    /// would only be a wasted write.
+    Finish
+}
+
+/// Checks a lease and, if it is valid and not about to end, extends it to
 /// `max(lease_expires_at, now + lease_ms)`. An expired lease that has not been
-/// reaped yet is still valid. With `progress` (every call with a lease but a
-/// heartbeat) the run's consecutive lease expiries start over, which also
+/// reaped yet is still valid. For every use but a heartbeat the run's consecutive lease expiries start over, which also
 /// wakes the queue's long-polls: a worker that held a suspect may take the
 /// next one now.
-fn check_lease(mut tx: Tx, run_id: str, lease_id: str, progress: bool) -> LeaseCheck needs { Host } fails { Error } {
-    let q = tx.conn.prepare("UPDATE runs SET lease_expires_at = MAX(lease_expires_at, ?3 + lease_ms), updated_at = ?3 WHERE id = ?1 AND status = 'running' AND lease_id = ?2 RETURNING queue, wake_pending, lease_expires_at, history_bytes, lease_expiries")?
+fn check_lease(mut tx: Tx, run_id: str, lease_id: str, use: LeaseUse) -> LeaseCheck needs { Host } fails { Error } {
+    let q = tx.conn.prepare("SELECT status, lease_id = ?2, queue, wake_pending, lease_expires_at, history_bytes, lease_expiries, lease_ms, rowid FROM runs WHERE id = ?1")?
     q.text(1, run_id)?
     q.text(2, lease_id)?
-    q.int(3, tx.now)?
-    if !q.step()? {
-        return match run_status(mut tx.conn, run_id)? {
-            .Some(s) => .Lost(s.clone())
-            .None => .Missing
-        }
-    }
-    let held = Held { queue: q.get_text(0)?, wake_pending: q.get_bool(1), lease_expires_at: q.get_int(2), history_bytes: q.get_int(3) }
-    let expiries = q.get_int(4)
+    if !q.step()? { return .Missing }
+    let status = q.get_text(0)?
+    if status != "running" || !q.get_bool(1) { return .Lost(status) }
+    let held = Held { queue: q.get_text(2)?, wake_pending: q.get_bool(3), lease_expires_at: q.get_int(4), history_bytes: q.get_int(5) }
+    let expiries = q.get_int(6)
+    let extended = tx.now + q.get_int(7)
+    let row = q.get_int(8)
     q.done()
-    if progress && expiries > 0 {
+    if !(use is .Finish) {
+        if extended > held.lease_expires_at { held.lease_expires_at = extended }
+        let q = tx.conn.prepare("UPDATE runs SET lease_expires_at = ?2, updated_at = ?3 WHERE rowid = ?1")?
+        q.int(1, row)?
+        q.int(2, held.lease_expires_at)?
+        q.int(3, tx.now)?
+        let _ = q.exec()?
+    }
+    if !(use is .Heartbeat) && expiries > 0 {
         let q = tx.conn.prepare("UPDATE runs SET lease_expiries = 0 WHERE id = ?1")?
         q.text(1, run_id)?
         let _ = q.exec()?
@@ -426,7 +445,15 @@ fn check_lease(mut tx: Tx, run_id: str, lease_id: str, progress: bool) -> LeaseC
 /// `check_lease` with progress, as an error: 404 for a missing run, 409
 /// `lease_lost` otherwise.
 fn lease(mut tx: Tx, run_id: str, lease_id: str) -> Held needs { Host } fails { Error } {
-    let check = check_lease(mut tx, run_id, lease_id, true)?
+    held(check_lease(mut tx, run_id, lease_id, .Progress)?, run_id)?
+}
+
+/// `lease` for a job that ends the lease.
+fn last_lease(mut tx: Tx, run_id: str, lease_id: str) -> Held needs { Host } fails { Error } {
+    held(check_lease(mut tx, run_id, lease_id, .Finish)?, run_id)?
+}
+
+fn held(move check: LeaseCheck, run_id: str) -> Held fails { Error } {
     match move check {
         .Held(h) => h
         .Lost(status) => fail Error.LeaseLost(if status == "running" { "run $run_id is leased by another worker" } else { "run $run_id is $status" })
@@ -448,7 +475,7 @@ pub struct LeaseStatus {
 fn heartbeat(mut tx: Tx, leases: Vec<Lease>) -> Vec<LeaseStatus> needs { Host } fails { Error } {
     let out: Vec<LeaseStatus> = []
     for l in leases {
-        let check = check_lease(mut tx, l.run_id, l.lease_id, false)?
+        let check = check_lease(mut tx, l.run_id, l.lease_id, .Heartbeat)?
         let s = LeaseStatus { run_id: l.run_id.clone(), ok: false, lease_expires_at: .None, run_status: .None }
         match move check {
             .Held(h) => {
@@ -498,19 +525,23 @@ fn NewStep.waiting(key: str, kind: str) -> NewStep {
     NewStep { key: key.clone(), kind: kind.clone(), status: "waiting", attempts: 0, output: .None, wake_at: .None, signal: .None, child_run_id: .None }
 }
 
-fn read_step(q: sqlite.Stmt) -> Step needs { Host } fails { Error } {
-    if !q.step()? { fail Error.internal("the step was not stored") }
-    let step = Step.read(q)?
-    q.done()
-    step
+/// Runs `write`, which stores a step, and reads the step back. (`RETURNING`
+/// would do both, but SQLite builds a temporary table for it every time.)
+fn stored_step(mut tx: Tx, write: sqlite.Stmt, run_id: str, key: str) -> Step needs { Host } fails { Error } {
+    let _ = write.exec()?
+    let step = find_step(mut tx, run_id, key)?
+    match move step {
+        .Some(s) => s
+        .None => fail Error.internal("the step was not stored")
+    }
 }
 
 /// Inserts a waiting or completed step; a completed one gets the run's next
 /// `seq`.
-fn insert_step(mut tx: Tx, run_id: str, s: NewStep) -> Step needs { Host } fails { Error } {
+fn insert_step(mut tx: Tx, run_id: str, move s: NewStep) -> Step needs { Host } fails { Error } {
     let done = s.status == "completed"
     let seq = if done { next_step_seq(mut tx, run_id)? } else { 0 }
-    let q = tx.conn.prepare("INSERT INTO steps (run_id, key, kind, status, attempts, output, wake_at, signal, child_run_id, created_at, updated_at, completed_at, seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12) RETURNING ${STEP_COLS}")?
+    let q = tx.conn.prepare("INSERT INTO steps (run_id, key, kind, status, attempts, output, wake_at, signal, child_run_id, created_at, updated_at, completed_at, seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)")?
     q.text(1, run_id)?
     q.text(2, s.key)?
     q.text(3, s.kind)?
@@ -525,7 +556,22 @@ fn insert_step(mut tx: Tx, run_id: str, s: NewStep) -> Step needs { Host } fails
         q.int(11, tx.now)?
         q.int(12, seq)?
     }
-    read_step(q)?
+    let _ = q.exec()?
+    Step {
+        key: s.key
+        kind: s.kind
+        status: s.status
+        attempts: s.attempts
+        output: s.output
+        error: .None
+        wake_at: s.wake_at
+        signal: s.signal
+        child_run_id: s.child_run_id
+        created_at: tx.now
+        updated_at: tx.now
+        completed_at: if done { .Some(tx.now) } else { .None }
+        seq: if done { .Some(seq) } else { .None }
+    }
 }
 
 /// `complete_step`: records the result of a `run` step (the first write wins).
@@ -548,7 +594,7 @@ fn complete_step(mut tx: Tx, run_id: str, lease_id: str, key: str, output: Optio
             new.status = "completed"
             new.attempts = 1
             new.output = output.clone()
-            insert_step(mut tx, run_id, new)?
+            insert_step(mut tx, run_id, move new)?
         }
         .Some(s) => {
             expect_kind(s, "run")?
@@ -557,13 +603,13 @@ fn complete_step(mut tx: Tx, run_id: str, lease_id: str, key: str, output: Optio
                 fail Error.InvalidState("step ${quoted(key)} is ${s.status}")
             }
             let seq = next_step_seq(mut tx, run_id)?
-            let q = tx.conn.prepare("UPDATE steps SET status = 'completed', attempts = attempts + 1, output = ?3, error = NULL, wake_at = NULL, completed_at = ?4, updated_at = ?4, seq = ?5 WHERE run_id = ?1 AND key = ?2 RETURNING ${STEP_COLS}")?
+            let q = tx.conn.prepare("UPDATE steps SET status = 'completed', attempts = attempts + 1, output = ?3, error = NULL, wake_at = NULL, completed_at = ?4, updated_at = ?4, seq = ?5 WHERE run_id = ?1 AND key = ?2")?
             q.text(1, run_id)?
             q.text(2, key)?
             q.opt_text(3, output)?
             q.int(4, tx.now)?
             q.int(5, seq)?
-            read_step(q)?
+            stored_step(mut tx, q, run_id, key)?
         }
     }
     let data = json.Object.new()
@@ -610,7 +656,7 @@ fn fail_step(mut tx: Tx, run_id: str, lease_id: str, key: str, attempt: i64, err
     }
     let retry = retry_delay is .Some(_)
     let seq = if retry { 0 } else { next_step_seq(mut tx, run_id)? }
-    let q = tx.conn.prepare("INSERT INTO steps (run_id, key, kind, status, attempts, error, wake_at, created_at, updated_at, completed_at, seq) VALUES (?1, ?2, 'run', ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9) ON CONFLICT (run_id, key) DO UPDATE SET status = excluded.status, attempts = excluded.attempts, error = excluded.error, wake_at = excluded.wake_at, updated_at = excluded.updated_at, completed_at = excluded.completed_at, seq = excluded.seq RETURNING ${STEP_COLS}")?
+    let q = tx.conn.prepare("INSERT INTO steps (run_id, key, kind, status, attempts, error, wake_at, created_at, updated_at, completed_at, seq) VALUES (?1, ?2, 'run', ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9) ON CONFLICT (run_id, key) DO UPDATE SET status = excluded.status, attempts = excluded.attempts, error = excluded.error, wake_at = excluded.wake_at, updated_at = excluded.updated_at, completed_at = excluded.completed_at, seq = excluded.seq")?
     q.text(1, run_id)?
     q.text(2, key)?
     q.text(3, if retry { "retrying" } else { "failed" })?
@@ -622,7 +668,7 @@ fn fail_step(mut tx: Tx, run_id: str, lease_id: str, key: str, attempt: i64, err
         q.int(8, now)?
         q.int(9, seq)?
     }
-    let step = read_step(q)?
+    let step = stored_step(mut tx, q, run_id, key)?
     let data = json.Object.new()
     data.int("attempt", attempt)
     if retry {
@@ -659,11 +705,11 @@ fn sleep_step(mut tx: Tx, run_id: str, lease_id: str, key: str, duration: Option
     new.wake_at = .Some(wake_at)
     if wake_at <= tx.now {
         new.status = "completed"
-        let step = insert_step(mut tx, run_id, new)?
+        let step = insert_step(mut tx, run_id, move new)?
         tx.event(run_id, "step.completed", key, "")?
         return step
     }
-    let step = insert_step(mut tx, run_id, new)?
+    let step = insert_step(mut tx, run_id, move new)?
     tx.event(run_id, "step.sleeping", key, wake_data(.Some(wake_at)))?
     step
 }
@@ -700,13 +746,13 @@ fn wait_signal_step(mut tx: Tx, run_id: str, lease_id: str, key: str, signal: st
         q.text(2, key)?
         q.int(3, tx.now)?
         let _ = q.exec()?
-        let step = insert_step(mut tx, run_id, new)?
+        let step = insert_step(mut tx, run_id, move new)?
         tx.event(run_id, "step.completed", key, data.finish())?
         return step
     }
     if timeout is .Some(t) { new.wake_at = .Some(add_ms(tx.now, t, "the signal timeout")?) }
-    let step = insert_step(mut tx, run_id, new)?
-    data.time("timeout_at", new.wake_at)
+    let step = insert_step(mut tx, run_id, move new)?
+    data.time("timeout_at", step.wake_at)
     tx.event(run_id, "step.waiting_signal", key, data.finish())?
     step
 }
@@ -722,7 +768,7 @@ fn invoke_step(mut tx: Tx, run_id: str, lease_id: str, key: str, child: NewRun) 
     let started = insert_run(mut tx, child)?
     let new = NewStep.waiting(key, "invoke")
     new.child_run_id = .Some(started.summary.id.clone())
-    let step = insert_step(mut tx, run_id, new)?
+    let step = insert_step(mut tx, run_id, move new)?
     let data = json.Object.new()
     data.text("child_run_id", started.summary.id)
     data.text("workflow", child.workflow)
@@ -730,17 +776,20 @@ fn invoke_step(mut tx: Tx, run_id: str, lease_id: str, key: str, child: NewRun) 
     step
 }
 
-fn read_summary(q: sqlite.Stmt) -> RunSummary needs { Host } fails { Error } {
-    if !q.step()? { fail Error.internal("the leased run is gone") }
-    let summary = RunSummary.read(q)?
-    q.done()
-    summary
+/// Runs `write`, which changes a run, and reads the run back.
+fn changed_run(mut tx: Tx, write: sqlite.Stmt, run_id: str) -> RunSummary needs { Host } fails { Error } {
+    let _ = write.exec()?
+    let run = load_summary(mut tx.conn, run_id)?
+    match move run {
+        .Some(r) => r
+        .None => fail Error.internal("run $run_id is gone")
+    }
 }
 
 /// `suspend_run`: parks the run until its earliest timer, or until a signal or
 /// a child run wakes it.
 fn suspend_run(mut tx: Tx, run_id: str, lease_id: str) -> RunSummary needs { Host } fails { Error } {
-    let held = lease(mut tx, run_id, lease_id)?
+    let held = last_lease(mut tx, run_id, lease_id)?
     let wake_at: Option<i64> = .Some(tx.now)
     if !held.wake_pending {
         let q = tx.conn.prepare("SELECT MIN(wake_at), COALESCE(SUM(status = 'waiting' AND wake_at IS NULL), 0) FROM steps WHERE run_id = ?1 AND status IN ('waiting', 'retrying')")?
@@ -753,11 +802,11 @@ fn suspend_run(mut tx: Tx, run_id: str, lease_id: str) -> RunSummary needs { Hos
             fail Error.InvalidState("run $run_id has nothing to wait for (no waiting or retrying steps)")
         }
     }
-    let q = tx.conn.prepare("UPDATE runs SET status = 'suspended', wake_at = ?2, wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, updated_at = ?3 WHERE id = ?1 RETURNING ${SUMMARY_COLS}")?
+    let q = tx.conn.prepare("UPDATE runs SET status = 'suspended', wake_at = ?2, wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, updated_at = ?3 WHERE id = ?1")?
     q.text(1, run_id)?
     q.opt_int(2, wake_at)?
     q.int(3, tx.now)?
-    let summary = read_summary(q)?
+    let summary = changed_run(mut tx, q, run_id)?
     tx.event(run_id, "run.suspended", "", wake_data(wake_at))?
     if wake_at is .Some(_) { tx.notify_queue(held.queue) }
     summary
@@ -766,7 +815,7 @@ fn suspend_run(mut tx: Tx, run_id: str, lease_id: str) -> RunSummary needs { Hos
 /// `complete_run` / `fail_run`: finishes a leased run, cancelling its
 /// non-terminal children.
 fn finish_leased(mut tx: Tx, run_id: str, lease_id: str, how: Finish) -> RunSummary needs { Host } fails { Error } {
-    let _ = lease(mut tx, run_id, lease_id)?
+    let _ = last_lease(mut tx, run_id, lease_id)?
     let done = finish_run(mut tx, run_id, how, .Some("parent run finished"))?
     match move done {
         .Some(s) => s
@@ -776,13 +825,13 @@ fn finish_leased(mut tx: Tx, run_id: str, lease_id: str, how: Finish) -> RunSumm
 
 /// `release_run`: gives the run back without finishing it.
 fn release_run(mut tx: Tx, run_id: str, lease_id: str, delay: i64) -> RunSummary needs { Host } fails { Error } {
-    let held = lease(mut tx, run_id, lease_id)?
+    let held = last_lease(mut tx, run_id, lease_id)?
     let wake_at = add_ms(tx.now, delay, "the wake-up time")?
-    let q = tx.conn.prepare("UPDATE runs SET status = 'pending', wake_at = ?2, wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, updated_at = ?3 WHERE id = ?1 RETURNING ${SUMMARY_COLS}")?
+    let q = tx.conn.prepare("UPDATE runs SET status = 'pending', wake_at = ?2, wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, updated_at = ?3 WHERE id = ?1")?
     q.text(1, run_id)?
     q.int(2, wake_at)?
     q.int(3, tx.now)?
-    let summary = read_summary(q)?
+    let summary = changed_run(mut tx, q, run_id)?
     tx.event(run_id, "run.released", "", wake_data(.Some(wake_at)))?
     tx.notify_queue(held.queue)
     summary

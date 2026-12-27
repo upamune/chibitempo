@@ -12,12 +12,8 @@ pub shareable extern service Posix {
     fn setrlimit(resource: i32, @ptr limit: [u64]) -> i32 = "setrlimit";
     fn fchown(fd: i32, user: u32, group: u32) -> i32 = "fchown";
     fn fchmod(fd: i32, mode: u32) -> i32 = "fchmod";
-    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
-}
-
-/// Calls glibc's `mallopt`, found at the address `f`: musl has none.
-pub extern service Mallopt {
-    @indirect fn set(f: u64, option: i32, value: i32) -> i32;
+    /// Of glibc; musl has none.
+    fn mallopt(option: i32, value: i32) -> i32 = "mallopt";
 }
 
 const POLL_IN: u64 = 1
@@ -25,7 +21,8 @@ const POLL_OUT: u64 = 4
 const EFD_NONBLOCK_CLOEXEC: i32 = 0x80800
 const RLIMIT_NOFILE: i32 = 7
 
-/// A flag that waits on file descriptors can watch: raised once, for good.
+/// A flag that waits on file descriptors can watch. It stays raised; a watcher
+/// for edges (epoll) sees every time it is raised.
 @derive(Copy)
 pub struct Alarm { fd: i32 }
 
@@ -36,24 +33,18 @@ pub fn Alarm.raise(a: Alarm) needs { Posix } {
     let _ = Posix.write(a.fd, one, 8)
 }
 
-@derive(Copy, Eq)
-pub enum Readiness { Yes, Elapsed, Alarmed }
-
-/// Waits until `fd` is ready for `events`, `until` (monotonic ms) has passed or
-/// `alarm` is raised. A closed or broken connection counts as ready.
-fn wait_ready(fd: i32, events: u64, until: i64, alarm: Option<i32>) -> Readiness needs { Posix, std.sys.Clock } {
+/// Waits until `fd` is ready for `events` or `until` (monotonic ms) has passed;
+/// whether it is ready. A closed or broken connection counts as ready.
+fn wait_ready(fd: i32, events: u64, until: i64) -> bool needs { Posix, std.sys.Clock } {
     loop {
         let left = until - mono_ms()
         if left <= 0 { left = 0 }
         if left > 60000 { left = 60000 }
-        let fds: [u64; 2] = [fd.to_u64() | events << 32, (alarm ?? 0).to_u64() | POLL_IN << 32]
-        let n = Posix.poll(mut fds, if alarm is .Some(_) { 2 } else { 1 }, left.to_i32())
-        if n > 0 {
-            if fds[0] >> 48 != 0 { return .Yes }
-            return .Alarmed
-        }
+        let fds: [u64; 1] = [fd.to_u64() | events << 32]
+        let n = Posix.poll(mut fds, 1, left.to_i32())
+        if n > 0 { return true }
         if n < 0 || mono_ms() < until { continue }
-        return .Elapsed
+        return false
     }
 }
 
@@ -73,16 +64,14 @@ pub fn raise_fd_limit() -> Option<u64> needs { Posix } {
 /// Has glibc return the memory of large request bodies to the system when they
 /// are freed. Blood sets thresholds of 32 MiB and more, below which each of the many
 /// threads keeps what it once used. To be called while there is one thread.
-pub fn return_large_blocks() needs { Posix, Mallopt } {
+pub fn return_large_blocks() needs { Posix } {
     // Blood sets its thresholds at the first large allocation: have that behind us.
     let large: Vec<u8> = Vec.with_capacity(1048576)
     large.push(0)
-    let f = Posix.dlsym(0, c"mallopt")
-    if f == 0 { return }
     let mmap_threshold: i32 = -3
-    let _ = Mallopt.set(f, mmap_threshold, 262144)
+    let _ = Posix.mallopt(mmap_threshold, 262144)
     let trim_threshold: i32 = -1
-    let _ = Mallopt.set(f, trim_threshold, 131072)
+    let _ = Posix.mallopt(trim_threshold, 131072)
 }
 
 @derive(Copy, Eq)

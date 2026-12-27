@@ -28,12 +28,12 @@
 | `--auth-token-file` | `CHIBITEMPO_AUTH_TOKEN_FILE` | なし | トークンをファイルから読む(systemd credential 向け) |
 | `--insecure-no-auth` | `CHIBITEMPO_INSECURE_NO_AUTH` | | トークン無しでループバック以外のアドレスで待ち受けることを明示的に許可する |
 | `--allowed-hosts` | `CHIBITEMPO_ALLOWED_HOSTS` | なし | トークン無しのとき、`localhost` 以外に受け付ける `Host` 名(カンマ区切り) |
-| `--max-connections` | `CHIBITEMPO_MAX_CONNECTIONS` | `256` | 同時接続数の上限(1 接続あたり 1 スレッド、約 80 KiB。起動時に open file 上限を引き上げ、それに合わせて自動で下げる) |
+| `--max-connections` | `CHIBITEMPO_MAX_CONNECTIONS` | `256` | 同時接続数の上限(ロングポーリング中の接続は 1 本あたり 1 スレッド、約 90 KiB。起動時に open file 上限を引き上げ、それに合わせて自動で下げる) |
 | `--synchronous` | `CHIBITEMPO_SYNCHRONOUS` | `full` | `full` は電源断に耐える / `normal` は速い |
 | `--cache-size-kib` | `CHIBITEMPO_CACHE_SIZE_KIB` | `4096` | SQLite のページキャッシュ(接続ごと) |
 | `--mmap-size-mib` | `CHIBITEMPO_MMAP_SIZE_MIB` | `0` | SQLite の mmap サイズ |
 | `--read-connections` | `CHIBITEMPO_READ_CONNECTIONS` | `2` | 読み取り専用接続の数 |
-| `--threads` | `CHIBITEMPO_THREADS` | `2` | 互換性のために受け付けるだけで、使われない(接続ごとに 1 スレッドで動く) |
+| `--threads` | `CHIBITEMPO_THREADS` | `2` | 互換性のために受け付けるだけで、使われない(スレッドは必要な数だけ自動で増減する) |
 | `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | ワーカーがリース期間を指定しない場合の既定値(TypeScript SDK は常に `leaseMs`(既定 30 秒)を指定する) |
 | `--retention` | `CHIBITEMPO_RETENTION` | `30d` | 終了した run を削除するまでの期間(`0` で無期限) |
 | `--max-body-bytes` | `CHIBITEMPO_MAX_BODY_BYTES` | `4194304` | リクエストボディの上限 |
@@ -160,15 +160,15 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](../deploy/docker/com
 | | |
 |---|---|
 | ベース | `scratch`(シェル、libc、パッケージマネージャー無し) |
-| サイズ | 圧縮 約 2.7 MB / 展開 約 5.6 MB |
-| メモリ | アイドル時 約 2 MiB |
+| サイズ | 圧縮 約 3.2 MB / 展開 約 7 MB |
+| メモリ | アイドル時 約 6 MB(RSS) |
 | ユーザー | 非 root(UID/GID 65532)。書き込めるのは `/data` だけなので `--read-only` で動く |
 | ヘルスチェック | `HEALTHCHECK`(`chibitempo healthcheck` が `/readyz` を確認) |
 | 脆弱性スキャン | Trivy で設定の問題と秘密情報の混入を検査する。Blood のパッケージを知るスキャナはまだ無いので、バイナリの中身の脆弱性は検査できない(更新は Blood と SQLite のリリースを追う) |
 | 再現性 | ビルド用イメージはダイジェスト、Blood はチェックサム、依存パッケージは `package.lock` のハッシュで固定 |
 
-- バイナリは musl の静的リンクです。AVX2 の無い CPU でも動くようにビルドしています。
-- 接続ごとに 1 スレッドを使うので、PID の上限(`--pids-limit`)は `--max-connections`(既定 256)より大きくしてください。
+- バイナリは musl ではなく glibc の静的リンクです(musl より 3〜5 割ほど高いスループットが出ます)。AVX2 の無い CPU でも動くようにビルドしています。
+- ロングポーリング中の接続は 1 本ごとに 1 スレッドを使うので、PID の上限(`--pids-limit`)は `--max-connections`(既定 256)より大きくしてください。
   足りないと、上限を超えた接続は順番を待つことになります(サーバーは動き続け、警告をログに出します)。
 - コンテナ内では `0.0.0.0` で待ち受けるため、トークン(`CHIBITEMPO_AUTH_TOKEN` または `CHIBITEMPO_AUTH_TOKEN_FILE`)の指定が必須です。
   指定しないと起動を拒否します(意図的に認証無しで動かす場合は `CHIBITEMPO_INSECURE_NO_AUTH=true`)。

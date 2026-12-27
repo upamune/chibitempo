@@ -3,10 +3,14 @@
 /// All mutations go through the only read-write connection, one job at a time.
 /// Jobs that arrive while another one runs share its transaction: whoever
 /// holds the connection leaves the transaction open for the callers already
-/// waiting, and the last of them commits for all. Each job is wrapped in its
-/// own savepoint, so that a failing job is rolled back without affecting the
-/// others, and every caller gets its result only after the commit. Under load
+/// waiting, and the last of them commits for all. Each job but the first is
+/// wrapped in its own savepoint, so that a failing job is rolled back without
+/// affecting the others, and every caller gets its result only after the commit. Under load
 /// this spreads the cost of an `fsync` over many operations.
+///
+/// The thread that serves the short requests (`src/http/reactor.blood`) does
+/// not wait for each commit: within `Engine.together` its jobs only join the
+/// transaction, which is committed once at the end.
 namespace chibitempo
 
 /// The most jobs committed in one transaction.
@@ -24,17 +28,30 @@ struct Writer {
     /// When it was opened (monotonic ns).
     began: u64
     batch: Shared<Batch>
+    desk: Desk
 }
+
+/// The jobs of `Engine.together` that no commit has been reported for yet.
+struct Desk {
+    /// Whether some are in the open transaction.
+    open: bool
+    /// Whether a commit with some of them failed.
+    failed: bool
+    /// Their effects.
+    fx: Vec<Effects>
+}
+
+fn Desk.new() -> Desk { Desk { open: false, failed: false, fx: [] } }
 
 fn new_batch() -> Shared<Batch> { Shared.new(Batch { done: std.sync.WaitFlag.new(), failed: std.sync.Atomic.new(false) }) }
 
-fn Writer.new(move tx: Tx) -> Writer { Writer { tx, jobs: 0, kept: 0, began: 0, batch: new_batch() } }
+fn Writer.new(move tx: Tx) -> Writer { Writer { tx, jobs: 0, kept: 0, began: 0, batch: new_batch(), desk: Desk.new() } }
 
 /// Commits the open transaction, if any, and tells its other callers.
 fn Writer.commit(mut w: Writer, metrics: Metrics) -> Option<str> needs { Host } {
     if w.jobs == 0 { return .None }
     let problem: Option<str> = .None
-    let result = try w.tx.conn.batch("COMMIT")
+    let result = try w.tx.conn.control("COMMIT")
     if result is .Err(e) {
         problem = .Some("committing write transaction: ${e.message()}")
         if !w.tx.conn.autocommit() { let _ = try w.tx.conn.batch("ROLLBACK") }
@@ -45,6 +62,10 @@ fn Writer.commit(mut w: Writer, metrics: Metrics) -> Option<str> needs { Host } 
     if !failed { metrics.db_write_jobs.add(w.kept) }
     w.jobs = 0
     w.kept = 0
+    if w.desk.open {
+        w.desk.open = false
+        if failed { w.desk.failed = true }
+    }
     let batch = std.mem.replace(mut w.batch, new_batch())
     Shared.with(batch, { b =>
         b.failed.store(failed, .SeqCst)
@@ -58,13 +79,16 @@ fn Writer.commit(mut w: Writer, metrics: Metrics) -> Option<str> needs { Host } 
 /// needed); what went wrong, if anything did.
 fn Writer.start(mut w: Writer, now: i64) -> Option<Error> needs { Host } {
     if w.jobs == 0 {
-        let opened = try w.tx.conn.batch("BEGIN IMMEDIATE")
+        let opened = try w.tx.conn.control("BEGIN IMMEDIATE")
         if opened is .Err(why) { return .Some(why.clone()) }
         w.began = std.sys.Clock.now()
     }
     w.jobs += 1
     w.tx.begin(now)
-    let saved = try w.tx.conn.batch("SAVEPOINT job")
+    // The first job has the transaction to itself, so undoing the job is
+    // rolling that back; copying every page it changes would be a waste.
+    if w.jobs == 1 { return .None }
+    let saved = try w.tx.conn.control("SAVEPOINT job")
     if saved is .Err(why) { return .Some(why.clone()) }
     .None
 }
@@ -72,15 +96,26 @@ fn Writer.start(mut w: Writer, now: i64) -> Option<Error> needs { Host } {
 /// Ends the job, keeping or undoing what it wrote.
 fn Writer.end(mut w: Writer, keep: bool) -> Option<Error> needs { Host } {
     w.tx.conn.finish()
-    let ended = try w.tx.conn.batch(if keep { "RELEASE job" } else { "ROLLBACK TO job; RELEASE job" })
+    if w.jobs == 1 {
+        if keep { return .None }
+        w.jobs = 0
+        let undone = try w.tx.conn.control("ROLLBACK")
+        if undone is .Err(why) { return .Some(why.clone()) }
+        return .None
+    }
+    if !keep {
+        let undone = try w.tx.conn.control("ROLLBACK TO job")
+        if undone is .Err(why) { return .Some(why.clone()) }
+    }
+    let ended = try w.tx.conn.control("RELEASE job")
     if ended is .Err(why) { return .Some(why.clone()) }
     .None
 }
 
-/// Leaves the transaction to the callers waiting for the connection, or
-/// commits it.
+/// Leaves the transaction to the callers waiting for the connection or to
+/// `together`, or commits it.
 fn Engine.settle(e: Engine, mut w: Writer) -> Option<Error> needs { Host } {
-    if w.jobs < MAX_BATCH && e.waiting.load(.SeqCst) > 0 { return .None }
+    if w.desk.open || (w.jobs < MAX_BATCH && e.waiting.load(.SeqCst) > 0) { return .None }
     match w.commit(e.metrics) {
         .Some(why) => .Some(Error.internal(why))
         .None => .None
@@ -111,6 +146,7 @@ fn Engine.write<T>(e: Engine, job: (mut Tx) -> Result<T, Error> from {}) -> T ne
 /// (wake-ups, metrics) are applied once the transaction has been committed.
 fn Engine.transact(e: Engine, job: (mut Tx) -> Option<Error>) needs { Host } fails { Error } {
     if e.is_closed() { fail Error.Unavailable }
+    let desk = e.is_together()
     let _ = e.waiting.fetch_add(1, .SeqCst)
     let (problem, fx, batch) = std.sync.Mutex.with(e.writer, { mut w =>
         let _ = e.waiting.fetch_sub(1, .SeqCst)
@@ -122,6 +158,11 @@ fn Engine.transact(e: Engine, job: (mut Tx) -> Option<Error>) needs { Host } fai
             if problem is .None { w.kept += 1 }
         }
         let fx = std.mem.replace(mut w.tx.fx, Effects.none())
+        if desk {
+            if w.jobs > 0 { w.desk.open = true }
+            if problem is .None { w.desk.fx.push(fx) }
+            return (problem, Effects.none(), Option<Shared<Batch>>.None)
+        }
         let mine = w.batch.share()
         let failed = e.settle(mut w)
         if problem is .None { problem = failed }
@@ -147,6 +188,23 @@ fn Engine.transact(e: Engine, job: (mut Tx) -> Option<Error>) needs { Host } fai
     }
     if problem is .Some(why) { fail why.clone() }
     e.apply(fx)
+}
+
+/// Whether the caller is inside `together`.
+fn Engine.is_together(e: Engine) -> bool { e.desk.is_held_by_current_task() }
+
+/// Runs `work`, whose write jobs on this thread share one commit at the end:
+/// none of their results may leave the server before. Whether that commit
+/// succeeded.
+pub fn Engine.together(e: Engine, work: () -> () from { work }) -> bool needs { Host } {
+    std.sync.Mutex.with(e.desk, { mut _held => work() })
+    let desk = std.sync.Mutex.with(e.writer, { mut w =>
+        if w.desk.open { let _ = w.commit(e.metrics) }
+        std.mem.replace(mut w.desk, Desk.new())
+    })
+    if desk.failed { return false }
+    for fx in desk.fx { e.apply(fx) }
+    true
 }
 
 /// Applies what a committed job causes in memory.

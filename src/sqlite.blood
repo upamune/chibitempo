@@ -115,6 +115,14 @@ pub fn Conn.batch(c: Conn, sql: str) needs { Sqlite } fails { chibitempo.Error }
     if code != OK { fail failure(c.db) }
 }
 
+/// Runs one statement that returns no rows and controls the transaction, such
+/// as `COMMIT`. Unlike with `batch`, it is parsed only once.
+pub fn Conn.control(mut c: Conn, sql: str) needs { Sqlite } fails { chibitempo.Error } {
+    let q = c.prepare(sql)?
+    let _ = q.step()?
+    q.done()
+}
+
 fn compile(db: Db, sql: str) -> Raw needs { Sqlite } fails { chibitempo.Error } {
     let raw: u64 = 0
     // SQLITE_PREPARE_PERSISTENT: the statement is kept for reuse.

@@ -19,7 +19,7 @@ make test-scripts   # scripts/ のシェルスクリプトと、deploy/ の設�
 make openapi        # openapi.json を編集した後に、埋め込みと TypeScript クライアント(src/gen)を更新
 make openapi-check  # 埋め込みの openapi.json と src/gen が最新か(build/ に生成して比較)
 make check          # Blood、Python 3、npm だけで動く一式: lint、test、test-scripts、openapi-check、sdk、sdk-test、e2e
-make check-all      # check に加えて lint-all、static、licenses(別途インストールするツールと musl-dev を使う。下記)
+make check-all      # check に加えて lint-all、static、licenses(別途インストールするツールを使う。下記)
 ```
 
 1 つのテストだけを動かすには `CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/api_runs_tests.blood -k 名前の一部` を使います。
@@ -79,14 +79,15 @@ Dependabot が Action を更新してツールのバージョンが変わった�
 | `lint-docker` | [hadolint](https://github.com/hadolint/hadolint) | Dockerfile |
 | `lint-text` | [typos](https://github.com/crate-ci/typos)、[editorconfig-checker](https://github.com/editorconfig-checker/editorconfig-checker) | スペルミス(意図した綴りは `.typos.toml`)、`.editorconfig` の規則、`sdk/typescript/LICENSE` がルートの `LICENSE` と同じこと |
 | `lint-versions` | POSIX sh | Makefile とワークフローに書いたツールのバージョン、`package.blood`、`package.lock`、`scripts/blood.sha256` の Blood のバージョンが一致すること(`scripts/check-tool-versions.sh`) |
-| `licenses` | POSIX sh | 静的バイナリのライセンス表示を `build/licenses/` に生成(下記。musl-dev を入れた Debian か Ubuntu で実行する) |
+| `licenses` | POSIX sh | 静的バイナリのライセンス表示を `build/licenses/` に生成(下記。Debian か Ubuntu で実行する) |
 
 ## サードパーティのライセンス表示
 
 バイナリには Blood のランタイム、標準ライブラリ、パッケージ(`http`、`html`、`schedule`、`tls`)と、SQLite、IANA のタイムゾーンデータベースが含まれます。
-リリースのバイナリと Docker イメージのバイナリには、C ライブラリの musl も静的リンクされています。それらのライセンス表示は
-`scripts/third-party-licenses.sh` がビルドした環境から集めて(Blood のライセンスファイルはコンパイラの隣、musl は Debian / Ubuntu のパッケージ)、
+リリースのバイナリと Docker イメージのバイナリには、GNU C Library(glibc、LGPL-2.1-or-later)も静的リンクされています。それらのライセンス表示は
+`scripts/third-party-licenses.sh` がビルドした環境から集めて(Blood のライセンスファイルはコンパイラの隣、glibc の著作権ファイルと LGPL は Debian / Ubuntu のパッケージ)、
 リリースのアーカイブには `THIRD_PARTY_LICENSES` として、Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として同梱しています。
+その隣に LGPL-2.1 の全文(`LGPL-2.1`)と glibc の著作権ファイル(`glibc-copyright`)も置きます。glibc の節には、ソースの入手先と、変更した glibc で再リンクする方法もあります。
 どれかが見つからなければ、不完全な表示を作らずに失敗します。手元では `make licenses` で `build/licenses/` に生成できます。
 
 SDK の `src/gen/client/` と `src/gen/core/` は @hey-api/openapi-ts からコピーされるコード(© Hey API、MIT License)で、

@@ -28,17 +28,22 @@ holds the wire types; this document is normative for behaviour.
 
 * **Language / runtime**: [Blood](https://github.com/anomalyco/blood), with
   SQLite's C amalgamation (`vendor/sqlite/`) called through its FFI. The
-  server is synchronous: one thread per connection (with a 512 KiB stack, of
-  which only what is touched takes memory), one that accepts, and one for the
-  timer loop. A failed assertion of the language (an index out of bounds, an
+  server is synchronous: one thread owns all connections and answers the short
+  requests (see "HTTP server"), a pool of threads that grows and shrinks with
+  the need does what may have to wait (with a 512 KiB stack each, of which
+  only what is touched takes memory), and one runs the timer loop. A failed assertion of the language (an index out of bounds, an
   integer overflow) ends the process, not just the request; the service
   manager restarts it, and nothing acknowledged is lost.
 * **Single writer, group commit.** All mutations go through the only read-write
-  connection, one job at a time, on the thread of the request. A job that is
-  done leaves the transaction open for the callers already waiting for the
+  connection, one job at a time. The thread that owns the connections runs the
+  jobs of all requests that have arrived in one transaction, commits it, and
+  only then sends their responses (`Engine.together`); a job of another
+  thread leaves the transaction open for the callers already waiting for the
   connection, and the last of them (at most 256 jobs) commits for all: one
-  `BEGIN IMMEDIATE … COMMIT`, each job inside its own
-  `SAVEPOINT` so one failing job cannot poison the others. Every caller gets
+  `BEGIN IMMEDIATE … COMMIT`, each job but the first inside its own
+  `SAVEPOINT` so one failing job cannot poison the others (the first is undone
+  by rolling the transaction back: a savepoint copies every page changed
+  within it). Every caller gets
   its result **only after COMMIT succeeded** (if COMMIT fails,
   every job in the batch receives the error). Under load this amortises
   `fsync` over many operations; idle latency is a single transaction.
@@ -48,6 +53,12 @@ holds the wire types; this document is normative for behaviour.
 * **Notifications are in-memory**, state is not. After a commit, the engine
   wakes long-polls of the affected queue and `wait_run` waiters of the affected
   run. On restart nothing is lost because pollers always re-query the DB.
+
+* **Cheap statements.** Statements are prepared once per connection. Hot
+  paths avoid what makes SQLite set up a temporary table for each execution
+  (`RETURNING`, recursive queries), and SQLite is built with
+  `SQLITE_ENABLE_QPSG`: otherwise binding a new value for the column of a
+  partial index parses the statement again.
 
 ### SQLite configuration (write connection; readers the same where applicable)
 
@@ -741,8 +752,8 @@ costs server memory and counts against `--max-connections`).
 3. **Lost responses**: if the HTTP request is dropped (client disconnected)
    after runs were claimed but before the response is produced, those runs
    must be released again (status `pending`, `wake_at=now`, event
-   `run.released` `{reason:"poll aborted"}`), which the thread of the
-   connection does when it finds the client gone or cannot write the
+   `run.released` `{reason:"poll aborted"}`), which the thread that serves
+   the poll does when it finds the client gone or cannot write the
    response.
 4. During shutdown: return an empty task list immediately.
 5. A poll that was in flight when its worker deregistered (see
@@ -1142,9 +1153,17 @@ operations that can answer it.
 
 ### HTTP server
 
-* Connections are served by `src/http/serve.blood`, each on its own thread:
-  a request head must
-  arrive within 15 s of the connection becoming ready for one (this also
+* One thread, the reactor (`src/http/reactor.blood`, epoll), accepts and
+  owns the connections. Whatever has arrived when it looks is one round: it
+  answers the short requests (writes with bodies below 64 KiB, and polls that
+  find something at once) within one transaction, then sends the responses. So a
+  request costs no switch between threads, and the busier the server is, the
+  fewer commits each request takes. Requests that may take a while (long-polls
+  that have to wait, reads, larger bodies, responses that the client does not
+  read at once) are handed, with their connection, to a pool of threads
+  (`src/http/crew.blood`), which grows as needed and whose threads end after
+  10 s without work.
+* Limits (`src/http/serve.blood`): a request head must arrive within 15 s of the connection becoming ready for one (this also
   closes idle keep-alive connections; handler time, e.g. long-polls, does not
   count), a request body may not stall for more than 30 s between chunks
   and must be complete within `--body-deadline` (default 60 s, `0`: no
@@ -1200,11 +1219,12 @@ operations that can answer it.
   still possible for a body beyond those bounds; the request was not
   processed either way. With the default 4 MiB bodies, about eight are handled at once.
 * **Connections and file descriptors** (operator notes). An open connection
-  costs a thread, buffers and a file descriptor — measured about 80 KiB of
-  server RSS per connection, idle or long-polling — plus kernel socket
-  buffers. A limit on the number of threads (`TasksMax=`, `pids_limit`) must
-  leave room for `--max-connections`; a connection whose thread cannot be
-  started is closed with a warning in the log. Clients should therefore not hold one long-poll per
+  costs a file descriptor and kernel socket buffers, and hardly any memory of
+  the server while it is idle; one that long-polls also costs a thread, measured
+  about 90 KiB of server RSS. A limit on the number of threads (`TasksMax=`,
+  `pids_limit`) must leave room for `--max-connections`; a connection whose
+  request needs a thread that cannot be started is closed with a warning in
+  the log. Clients should therefore not hold one long-poll per
   awaited run: the SDK multiplexes all awaited runs of a `Client` onto a
   few `wait_runs` requests, and a worker needs roughly one connection per
   concurrently executing run plus its polls and heartbeats. The default of

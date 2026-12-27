@@ -1,0 +1,114 @@
+/// The threads that do what the reactor must not wait for: long-polls, large
+/// bodies, reads, and clients that are slow to read a response. There are as
+/// many as are needed at once; one that has nothing to do for a while ends.
+namespace chibitempo
+
+/// The stack of such a thread. Only what is touched takes memory.
+const STACK_BYTES: u64 = 524288
+/// How long a thread waits for something to do.
+const CREW_IDLE_NS: u64 = 10000000000
+
+/// Something to do for a connection.
+enum Chore {
+    /// Answer this request, whose head was received at `since`.
+    Answer { request: Request, since: i64 }
+    /// Send `bytes` from `at` on, and close the connection unless `keep`.
+    Send { bytes: std.bytes.Bytes, at: u64, keep: bool }
+}
+
+linear struct Errand { peer: Peer, chore: Chore }
+
+pub struct Crew {
+    errands: std.sync.Channel<Errand>
+    /// Connections ready for their next request.
+    back: std.sync.Channel<Peer>
+    /// Threads waiting for an errand that nobody counts on yet.
+    idle: std.sync.Atomic<i64>
+    /// Connections that threads have closed.
+    closed: std.sync.Atomic<u64>
+    /// Tells the reactor that `back` or `closed` changed.
+    bell: Alarm
+    rung: std.sync.Atomic<bool>
+}
+
+fn Crew.new() -> Crew needs { Posix } {
+    Crew {
+        errands: std.sync.Channel.new<Errand>(0)
+        back: std.sync.Channel.new<Peer>(0)
+        idle: std.sync.Atomic.new(0i64)
+        closed: std.sync.Atomic.new(0u64)
+        bell: Alarm.new()
+        rung: std.sync.Atomic.new(false)
+    }
+}
+
+/// Once its threads have ended.
+fn Crew.close(move c: Crew) needs { Wire } {
+    let Crew { errands, back, idle: _, closed: _, bell: _, rung: _ } = move c
+    std.sync.Channel.close_drain(move errands, { move e =>
+        let Errand { peer, chore: _ } = move e
+        peer.close()
+    })
+    std.sync.Channel.close_drain(move back, { move p => p.close() })
+}
+
+fn Crew.ring(c: Crew) needs { Posix } {
+    if !c.rung.swap(true, .SeqCst) { c.bell.raise() }
+}
+
+/// Counts on an idle thread; false if there is none.
+fn Crew.claim(c: Crew) -> bool {
+    let n = c.idle.load(.SeqCst)
+    while n > 0 {
+        let (seen, done) = c.idle.compare_exchange(n, n - 1, .SeqCst, .SeqCst)
+        if done { return true }
+        n = seen
+    }
+    false
+}
+
+/// Runs errands until there are none for a while or no more will come.
+fn Server.work(s: Server) needs { Host, Wire } {
+    let back = s.crew.back.sink()
+    defer { std.sync.Sink.release(move back) }
+    loop {
+        match move s.crew.errands.recv_timeout(CREW_IDLE_NS) {
+            .Ok(e) => {
+                let Errand { peer, chore } = move e
+                let keep = match chore {
+                    .Answer { request, since } => s.serve(request, mut peer, since)
+                    .Send { bytes, at, keep } => {
+                        let sent = peer.send_rest(bytes, at, s.config.write_timeout_ms)
+                        if sent && !keep { peer.hang_up() }
+                        sent && keep
+                    }
+                }
+                // Before the reactor hears of it and has more to do.
+                let _ = s.crew.idle.fetch_add(1, .SeqCst)
+                if keep {
+                    pass_on(back, move peer, { move p => p.close() })
+                } else {
+                    peer.close()
+                    let _ = s.crew.closed.fetch_add(1, .SeqCst)
+                }
+                s.crew.ring()
+            }
+            .Err(why) => {
+                if why is .Closed { return }
+                // Unless the reactor has just counted on this thread.
+                if s.crew.claim() { return }
+            }
+        }
+    }
+}
+
+/// Sends `item`; if nobody will receive it any more, `unwanted` gets it.
+fn pass_on<T: ?Discard + std.Portable>(to: std.sync.Sink<T>, move item: T, unwanted: (move T) -> () from { unwanted }) {
+    match move to.send(move item) {
+        .Ok(_) => {}
+        .Err(refused) => match move refused {
+            .Closed { item: rest } => unwanted(move rest)
+            .Full { item: rest } => unwanted(move rest)
+        }
+    }
+}

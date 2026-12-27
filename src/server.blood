@@ -81,15 +81,16 @@ fn serve_until(c: ServeConfig, signals: std.sys.SignalWatcher, has_token: bool, 
 
     let server = Shared.new(Server.new(move engine, http))
     let timers = start_timers(server)
-    serve_http(server, listener, stop, { => c.log.info("shutting down: draining in-flight requests", []) })
+    let served = try serve_http(server, listener, stop, { => c.log.info("shutting down: draining in-flight requests", []) })
     std.sys.Net.close_quiet(move listener)
     Shared.with(server, { s => s.engine.stop_timers() })
     if move timers is .Some(t) { let _ = std.sys.Thread.join(move t) }
     Shared.release_with(move server, { move s => s.close() })
+    served?
     c.log.info("shutdown complete", [])
 }
 
-fn start_timers(server: Shared<Server>) -> Option<std.sys.Thread<u8>> needs { Host, std.sys.Threads } {
+fn start_timers(server: Shared<Server>) -> Option<std.sys.Thread<u8>> needs { Host, Wire, std.sys.Threads } {
     let options = std.sys.Thread.Options { name: .Some("timers"), stack_bytes: .Some(1048576) }
     match move std.sys.Thread.spawn(Shared.share(server), options, { move s =>
         Shared.with(s, { x => x.engine.run_timer_loop() })

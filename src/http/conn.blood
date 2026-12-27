@@ -8,6 +8,9 @@ const MAX_HEAD_BYTES: u64 = 32768
 /// How much is read from a socket at once while a body is received.
 const READ_BYTES: u64 = 65536
 
+/// How much is read at once while a request head may be what comes.
+const HEAD_READ_BYTES: u64 = 16384
+
 /// The services of a connection.
 pub bundle Wire = { std.sys.Net, Posix, std.sys.Clock }
 
@@ -34,15 +37,15 @@ fn Peer.raw(p: Peer) -> i32 { p.fd.borrow().raw_fd() }
 
 /// How reading ended.
 @derive(Copy, Eq)
-enum Got { Some, Closed, Late, Alarmed }
+enum Got { Some, Closed, Late }
 
 /// Reads more input, waiting until `until` (monotonic ms) at most.
-fn Peer.fill(mut p: Peer, until: i64, alarm: Option<i32>) -> Got needs { Wire } {
-    receive(p.fd, mut p.input, READ_BYTES, until, alarm)
+fn Peer.fill(mut p: Peer, until: i64) -> Got needs { Wire } {
+    receive(p.fd, mut p.input, READ_BYTES, until)
 }
 
 /// Appends at most `max` bytes from the socket to `into`.
-fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64, until: i64, alarm: Option<i32>) -> Got needs { Wire } {
+fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64, until: i64) -> Got needs { Wire } {
     loop {
         match try std.sys.Net.recv_upto(fd, mut into, max) {
             .Ok(n) => return if n == 0 { .Closed } else { .Some }
@@ -50,34 +53,39 @@ fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64, until: i64, alarm
                 if !(e.kind is .WouldBlock) && !e.is_interrupted() { return .Closed }
             }
         }
-        match wait_ready(fd.borrow().raw_fd(), POLL_IN, until, alarm) {
-            .Yes => {}
-            .Elapsed => return .Late
-            .Alarmed => return .Alarmed
-        }
+        if !wait_ready(fd.borrow().raw_fd(), POLL_IN, until) { return .Late }
     }
 }
 
 /// Whether the client has closed the connection (what it sent in advance for
 /// its next request does not count).
 pub fn Peer.is_gone(p: Peer) -> bool needs { Wire } {
-    if wait_ready(p.raw(), POLL_IN, 0, .None) != .Yes { return false }
+    if !wait_ready(p.raw(), POLL_IN, 0) { return false }
     let n = std.sys.Net.readable(p.fd) catch { _ => return true }
     n == 0
 }
 
+/// Reads what has arrived without waiting; `.Late` if there is nothing.
+fn Peer.take_in(mut p: Peer) -> Got needs { Wire } {
+    let r = try std.sys.Net.recv_upto(p.fd, mut p.input, HEAD_READ_BYTES)
+    match r {
+        .Ok(n) => if n == 0 { .Closed } else { .Some }
+        .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { .Late } else { .Closed }
+    }
+}
+
 pub enum NextRequest {
     Request(Request)
-    /// The client is gone, too slow, or was idle when the server stopped.
-    Done
+    /// Its head has not arrived completely.
+    Partial
     /// Not understood; to be answered with this status.
     Bad(u16)
 }
 
 /// The length of the request head at the start of `input` with its empty line,
-/// if it is complete. `from` is how much of it was searched before.
-fn head_end(input: std.bytes.Bytes, from: u64) -> Option<u64> {
-    let i = if from > 3 { from - 3 } else { 0 }
+/// if it is complete.
+fn head_end(input: std.bytes.Bytes) -> Option<u64> {
+    let i: u64 = 0
     while i < input.len() {
         if input.byte(i) == '\n' {
             if i + 1 < input.len() && input.byte(i + 1) == '\n' { return .Some(i + 2) }
@@ -88,31 +96,31 @@ fn head_end(input: std.bytes.Bytes, from: u64) -> Option<u64> {
     .None
 }
 
-/// The next request's head, which must arrive before `until`. `alarm` ends the
-/// wait for one that has not begun to arrive.
-pub fn Peer.next_request(mut p: Peer, until: i64, alarm: i32) -> NextRequest needs { Wire } {
-    let searched: u64 = 0
-    loop {
-        // Empty lines before a request are ignored (RFC 9112 §2.2).
-        if searched == 0 {
-            let blank: u64 = 0
-            while blank < p.input.len() && (p.input.byte(blank) == '\r' || p.input.byte(blank) == '\n') { blank += 1 }
-            p.input.consume(blank)
-        }
-        if head_end(p.input, searched) is .Some(end) {
-            if end > MAX_HEAD_BYTES { return .Bad(431) }
-            let text = std.bytes.Bytes.with_capacity(end)
-            text.push_bytes(p.input.view_range(0, end))
-            p.input.consume(end)
-            let r = parse_head(text.into_str_lossy()) catch { _ => return .Bad(400) }
-            p.body = r.framing
-            p.expects = !r.old && std.text.eq_ignore_ascii_case(r.header("expect") ?? "", "100-continue")
-            return .Request(r)
-        }
-        searched = p.input.len()
-        if searched > MAX_HEAD_BYTES { return .Bad(431) }
-        let idle: Option<i32> = if searched == 0 { .Some(alarm) } else { .None }
-        if p.fill(until, idle) != .Some { return .Done }
+/// Takes the next request's head from what has arrived.
+fn Peer.next_request(mut p: Peer) -> NextRequest {
+    // Empty lines before a request are ignored (RFC 9112 §2.2).
+    let blank: u64 = 0
+    while blank < p.input.len() && (p.input.byte(blank) == '\r' || p.input.byte(blank) == '\n') { blank += 1 }
+    if blank > 0 { p.input.consume(blank) }
+    let .Some(end) = head_end(p.input) else {
+        return if p.input.len() > MAX_HEAD_BYTES { .Bad(431) } else { .Partial }
+    }
+    if end > MAX_HEAD_BYTES { return .Bad(431) }
+    let text = std.bytes.Bytes.with_capacity(end)
+    text.push_bytes(p.input.view_range(0, end))
+    p.input.consume(end)
+    let r = parse_head(text.into_str_lossy()) catch { _ => return .Bad(400) }
+    p.body = r.framing
+    p.expects = !r.old && std.text.eq_ignore_ascii_case(r.header("expect") ?? "", "100-continue")
+    .Request(r)
+}
+
+/// How much of the body of the current request is still to arrive, if that is
+/// known.
+fn Peer.missing(p: Peer) -> Option<u64> {
+    match p.body {
+        .Length(n) => .Some(if n > p.input.len() { n - p.input.len() } else { 0 })
+        .Chunked => .None
     }
 }
 
@@ -173,7 +181,7 @@ pub fn Peer.read_body(mut p: Peer, l: BodyLimits) -> std.bytes.Bytes needs { Wir
             p.input.consume(have)
             while out.len() < n {
                 p.body = .Length(n - out.len())
-                l.check(receive(p.fd, mut out, n - out.len(), l.until(), .None))?
+                l.check(receive(p.fd, mut out, n - out.len(), l.until()))?
             }
             p.body = .Length(0)
             out
@@ -187,7 +195,7 @@ pub fn Peer.read_body(mut p: Peer, l: BodyLimits) -> std.bytes.Bytes needs { Wir
                 if out.len() + size > l.max_bytes { fail too_large() }
                 let end = out.len() + size
                 while out.len() < end {
-                    if p.input.len() == 0 { l.check(p.fill(l.until(), .None))? }
+                    if p.input.len() == 0 { l.check(p.fill(l.until()))? }
                     let left = end - out.len()
                     let n = if p.input.len() < left { p.input.len() } else { left }
                     out.push_bytes(p.input.view_range(0, n))
@@ -225,7 +233,7 @@ fn Peer.line(mut p: Peer, l: BodyLimits) -> str needs { Wire } fails { Problem }
             searched += 1
         }
         if searched > MAX_HEAD_BYTES { fail bad_chunk() }
-        l.check(p.fill(l.until(), .None))?
+        l.check(p.fill(l.until()))?
     }
 }
 
@@ -265,40 +273,50 @@ pub fn Peer.discard(mut p: Peer, limit: u64, until: i64) needs { Wire } {
         }
         dropped += n
         p.input.clear()
-        if dropped > limit || p.fill(until, .None) != .Some { return }
+        if dropped > limit || p.fill(until) != .Some { return }
     }
 }
 
 /// Writes all of `bytes`, unless the client reads nothing for `timeout_ms`.
-fn Peer.send(p: Peer, bytes: std.bytes.Bytes, timeout_ms: i64) -> bool needs { Wire } {
-    let at: u64 = 0
+fn Peer.send(p: Peer, bytes: std.bytes.Bytes, timeout_ms: i64) -> bool needs { Wire } { p.send_rest(bytes, 0, timeout_ms) }
+
+/// Writes `bytes` from `at` on in the same way.
+fn Peer.send_rest(p: Peer, bytes: std.bytes.Bytes, from: u64, timeout_ms: i64) -> bool needs { Wire } {
+    let at = from
     while at < bytes.len() {
-        match try std.sys.Net.send_from(p.fd, bytes, at) {
-            .Ok(n) => {
-                at += n
-                continue
+        match p.send_some(bytes, at) {
+            .Some(0) => {
+                if !wait_ready(p.raw(), POLL_OUT, mono_ms() + timeout_ms) { return false }
             }
-            .Err(e) => {
-                if !(e.kind is .WouldBlock) && !e.is_interrupted() { return false }
-            }
+            .Some(n) => at += n
+            .None => return false
         }
-        if wait_ready(p.raw(), POLL_OUT, mono_ms() + timeout_ms, .None) != .Yes { return false }
     }
     true
+}
+
+/// Writes what the socket takes at once of `bytes` from `at` on (0: nothing at
+/// the moment); `.None` if the connection is broken.
+fn Peer.send_some(p: Peer, bytes: std.bytes.Bytes, at: u64) -> Option<u64> needs { Wire } {
+    match try std.sys.Net.send_from(p.fd, bytes, at) {
+        .Ok(n) => .Some(n)
+        .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { .Some(0) } else { .None }
+    }
 }
 
 /// Sends a response, without its body for a `HEAD` request. A client that does
 /// not read for `timeout_ms` is given up. Whether it was sent.
 pub fn Peer.reply(p: Peer, r: Reply, old: bool, keep_alive: bool, bare: bool, timeout_ms: i64) -> bool needs { Wire } {
-    let out = r.head(old, keep_alive, std.sys.Clock.wall().ns / 1000000)
-    let body = if bare { 0 } else { r.body.len() }
     // One packet for a small response.
-    if body > 0 && body <= 16384 {
-        out.push_bytes(r.body.view_of())
-        return p.send(out, timeout_ms)
-    }
-    if !p.send(out, timeout_ms) { return false }
-    body == 0 || p.send(r.body, timeout_ms)
+    if bare || r.body.len() <= 16384 { return p.send(r.packed(old, keep_alive, bare), timeout_ms) }
+    p.send(r.packed(old, keep_alive, true), timeout_ms) && p.send(r.body, timeout_ms)
+}
+
+/// A response as it is sent.
+fn Reply.packed(r: Reply, old: bool, keep_alive: bool, bare: bool) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out = r.head(old, keep_alive, std.sys.Clock.wall().ns / 1000000)
+    if !bare { out.push_bytes(r.body.view_of()) }
+    out
 }
 
 /// Ends the connection so that the client gets to read the last response:
