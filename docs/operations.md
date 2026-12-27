@@ -105,7 +105,7 @@ CHIBITEMPO_AUTH_TOKEN_FILE=~/.config/chibitempo/token chibitempo server status
 TypeScript のワーカーを systemd で動かすためのテンプレートは
 [deploy/systemd/chibitempo-worker@.service](../deploy/systemd/chibitempo-worker@.service) です。
 インスタンスごとに `/opt/<インスタンス名>` のプロジェクトを動かし、既定では JavaScript にコンパイルした `worker.js` を実行します。
-[クイックスタート](../README.md#2-ワークフローとワーカーを書く)の `worker.ts` は、Node.js 22.18 以上なら drop-in で `ExecStart` を置き換えてそのまま動かせます。
+[TypeScript の実行例](quickstart.md#ワークフローとワーカーを書く)の `worker.ts` は、Node.js 22.18 以上なら drop-in で `ExecStart` を置き換えてそのまま動かせます。
 
 ```sh
 sudo cp -r ../my-jobs /opt/jobs      # node_modules ごと。インスタンス名 jobs → /opt/jobs

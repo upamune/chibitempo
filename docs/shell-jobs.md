@@ -13,7 +13,7 @@ SDK の README にあります([リファレンス](#リファレンス))。
 ## インストール
 
 `chibitempo-shell` は npm パッケージ `chibitempo`(TypeScript SDK)に含まれるコマンドで、Node.js 22 以上で動きます。
-SDK を入れたディレクトリでは `npx chibitempo-shell` で実行できます(SDK の入れ方は README の [クイックスタート](../README.md#2-ワークフローとワーカーを書く))。
+`npm install chibitempo` を実行したディレクトリで `npx chibitempo-shell` を使えます。
 サーバーの常駐用には `/opt/chibitempo-shell` に入れます([systemd で常駐させる](#systemd-で常駐させる))。
 
 ## ジョブを定義する
