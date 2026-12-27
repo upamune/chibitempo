@@ -1,3 +1,4 @@
+import diagnosticsChannel from 'node:diagnostics_channel';
 import http from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -241,11 +242,13 @@ describe('the default transport on Node.js (node:http)', () => {
     }
 
     /**
-     * Opens a keep-alive connection, then (in one tick, before the client can
-     * read anything) lets the server send `response` on it and reset it, and
-     * starts a run with `input`: the client picks the idle connection, and
-     * writing the request fails (ECONNRESET) before the client has read what
-     * the server sent. This is the order in which a real server's early 413
+     * Opens a keep-alive connection and starts a run with `input`. Once the
+     * client has picked the idle connection for it, but before it has written
+     * the request (and before it can read anything), the server sends
+     * `response` on that connection and resets it: writing the request fails
+     * (ECONNRESET) before the client has read what the server sent. (Node.js
+     * looks for unread input when it picks an idle connection, and does not
+     * use one that has any, so an earlier reset would not test this.) This is the order in which a real server's early 413
      * sometimes arrives: it answers once it has the headers and closes the
      * connection while the client is still writing a large body.
      */
@@ -256,8 +259,15 @@ describe('the default transport on Node.js (node:http)', () => {
         await client.stats();
         expect(raw.sockets).toHaveLength(1);
         const socket = raw.sockets[0] as net.Socket;
-        socket.write(response);
-        socket.resetAndDestroy();
+        const channel = 'http.client.request.created';
+        const onRequest = (message: unknown): void => {
+          diagnosticsChannel.unsubscribe(channel, onRequest);
+          (message as { request: http.ClientRequest }).request.once('socket', () => {
+            socket.write(response);
+            socket.resetAndDestroy();
+          });
+        };
+        diagnosticsChannel.subscribe(channel, onRequest);
         const outcome = await client.start('w', input).catch((e: unknown) => e);
         // The request went out on the connection that was reset.
         expect(raw.sockets).toHaveLength(1);
