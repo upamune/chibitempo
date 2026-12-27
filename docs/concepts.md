@@ -1,118 +1,109 @@
-# 仕組みと概念
+# How workflows resume
 
-← [README](../README.md)
+**English** · [日本語](concepts.ja.md) · [Documentation](README.md)
 
-chibitempo の内部の動き、用語と run の状態、保証とセマンティクス、制限事項をまとめます。
-実装の規範となる仕様は [DESIGN.md](DESIGN.md)(英語)です。
+If a worker crashes while uploading a backup, the next worker can reuse the archive it already built.
+The workflow function starts at the top. Each completed step returns its saved result without calling the step function again.
 
-## 仕組み
+## How a run moves through the system
 
-```
-                    ┌──────────────────────────── chibitempo (Blood, 1 プロセス) ────────────────────────────┐
- クライアント ────▶ │  HTTP /v1/*       ──▶  Engine ──▶ 書き込み(接続 1 本、グループコミット)         ──▶ │  SQLite
- ワーカー     ────▶ │  Web UI, /metrics            └──▶ 読み取りプール(read-only 接続 N 本)       ──▶ │  (WAL)
- ブラウザ     ────▶ │           ロングポーリング通知 / タイマーループ / ワーカー登録簿(メモリ)              │
-                    └──────────────────────────────────────────────────────────────────────────────────────┘
-```
+1. A client starts a **run**, one execution of a named workflow.
+2. A **worker** long-polls the queue. It claims a time-limited **lease** and runs the workflow function.
+3. Each `ctx.step()` records a result on the server. On replay the SDK looks up that result by step key.
+4. A sleep, a signal wait, retry backoff, or a pending child run suspends the run and frees the worker.
+   The server queues the run again when the timer fires or the event arrives.
+5. If heartbeats stop and the server reclaims the lease, a restarted worker or another worker can pick up the run.
 
-1. クライアントが **run**(ワークフローの実行インスタンス)を開始します。
-2. **ワーカー**(TypeScript SDK)がサーバーをロングポーリングして run を**リース**し、ワークフロー関数を実行します。
-3. `ctx.step()` が終わるたびに結果をサーバーへ記録します。ワーカーは run を受け取るたびに関数を先頭から実行し直しますが、
-   記録済みのステップは実行せずに結果を返すので、実際に動くのは新しい仕事だけです(**メモ化リプレイ**)。
-4. `sleep` / シグナル待ち / リトライのバックオフ / 子 run 待ちでは run を **suspend** してワーカーを解放します。
-   時刻が来るか、イベントが届くとサーバーが run を再びキューに載せます。
-5. ワーカーが落ちると heartbeat が止まり、リースが切れた run は別の(あるいは再起動した)ワーカーに渡されて続きから再開します。
+The server runs as one Blood process. A single SQLite write connection groups up to 256 waiting operations in a transaction.
+They share a single `fsync`. Separate threads handle the sync and send replies while the writer prepares the next transaction.
+With the default full durability, replies wait for the sync. Read-only connections use WAL snapshots so reads can proceed during writes.
+See the [architecture diagram](DESIGN.md#1-architecture).
 
-書き込みはすべて 1 本の接続に集約し、その時点で待っている操作(最大 256 件)を 1 トランザクションでまとめてコミットします。
-1 回の fsync で多くの操作を確定できるので、`synchronous=FULL`(電源断でも失われない)のままでも高いスループットが出ます。
-fsync と応答の送信は別のスレッドが受け持ち、その間に次のトランザクションを進めます(応答を返すのは、必ず fsync が終わった後です)。
-読み取りは WAL のスナップショット分離を使う read-only 接続で処理するので、書き込みを妨げません。
+## Terms
 
-設計の詳細は [DESIGN.md](DESIGN.md) の [§1 Architecture](DESIGN.md#1-architecture) を参照してください。
-
-## 概念
-
-| 用語 | 意味 |
+| Term | Meaning |
 |---|---|
-| **workflow** | ジョブの種類。名前で識別し、ワーカーが実装を登録する |
-| **run** | workflow の 1 回の実行。入力、出力 / エラー、状態、ステップ、履歴を持つ |
-| **step** | run の中の durable なチェックポイント。種類は `run`(ユーザーコード)、`sleep`、`signal`、`invoke`(子 run) |
-| **queue** | run を配るキュー(既定 `default`)。ワーカーはキュー単位でポーリングする |
-| **lease** | ワーカーが run を実行する権利。期限付きで heartbeat により延長する。`lease_id` がフェンシングトークンになる |
-| **signal** | 外部から run に送るイベント。待っていなければバッファされる |
-| **schedule** | cron 式で run を開始する定義 |
+| Workflow | A named job type. A worker registers its implementation. |
+| Run | One execution with input, output or error, state, steps, and history. |
+| Step | A durable checkpoint. Its kind is `run` for user code, `sleep`, `signal`, or `invoke` for a child. |
+| Queue | The source of work a worker polls. The default name is `default`. |
+| Lease | The right to work on one run. Heartbeats renew it. The server uses `lease_id` to reject writes by former holders. |
+| Signal | An event sent to a run. The server buffers it until a matching wait. |
+| Schedule | A cron expression and a definition of the run to start. |
 
-run の状態:
-
-| status | 意味 |
+| Run status | Meaning |
 |---|---|
-| `pending` | ワーカー待ち(`wake_at` 以降に実行可能) |
-| `running` | ワーカーがリースして実行中 |
-| `suspended` | sleep / リトライ待ち / シグナル待ち / 子 run 待ちで待機中 |
-| `completed` / `failed` / `cancelled` | 終了。`failed` と `cancelled` は `retry` で途中から再開できる |
+| `pending` | A worker can claim it at or after `wake_at`. |
+| `running` | A worker holds the lease. |
+| `suspended` | The run awaits a timer, signal, retry, or child. |
+| `completed` | The workflow returned a result. |
+| `failed` | The run ended with an error. You can retry it. |
+| `cancelled` | A cancellation stopped the run. You can retry it. |
 
-run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_scheduled`, `signal.received`, ...)は
-[`GET /v1/runs/{id}/events`](http-api.md) と [Web UI](web-ui.md) で確認できます。
+Inspect events such as `run.created`, `run.started`, `step.completed`, `step.retry_scheduled`, and `signal.received`
+in the [dashboard](web-ui.md) or through [`GET /v1/runs/{id}/events`](http-api.md).
 
-## 保証とセマンティクス
+## Guarantees
 
-- **ステップの実行は at-least-once、結果の記録は exactly-once。** ステップの処理が終わってから結果を記録するまでの間にワーカーが落ちると、
-  そのステップは再実行されます。記録は最初の 1 回だけが有効で、以降のリプレイでは常に同じ値が返ります。
-  外部 API には `StepContext.idempotencyKey`(`<runId>:<stepKey>`)を渡してください。
-- **リースとフェンシング。** 1 つの run の有効なリースを持てるワーカーは常に 1 つだけです。リースを失ったワーカー(停止していた、キャンセルされた、
-  タイムアウトした)からの書き込みは `409 lease_lost` で拒否されるので、記録されるのは 1 つの試行の結果だけです。
-  ただしフェンシングが止めるのは書き込みで、動いているコードではありません。ワーカーがリースより長く止まった(SIGSTOP、スワップ、
-  イベントループを長く塞ぐ同期処理。SDK の既定の heartbeat スレッドがあれば 5 分まではリースを保ちます)、サーバーに届かなくなった、
-  systemd の外で SIGKILL や OOM で落ちてプロセスグループの外に出た子プロセスが残った、という場合は、
-  同じステップの本体が別のワーカーの実行と一時的に並走することがあります(古い側は次の heartbeat か API 呼び出しでリースの喪失を知って中止します)。
-  並走させたくない処理はロックで直列化してください([シェルジョブの例](shell-jobs.md#並走させたくないステップ))。
-  クラッシュ時の動きと運用上の注意は[運用ガイド](operations.md#クラッシュとリース)にあります。
-- **耐久性。** 既定の `--synchronous full` では、API が成功を返した操作は電源断でも失われません。`normal` にすると速くなりますが、
-  電源断(プロセスのクラッシュではなく)で直近のコミットが巻き戻ることがあります。巻き戻っても整合性は保たれ、
-  巻き戻ったステップは再実行されるだけです。
-- **決定性。** ワークフロー関数のステップ以外の部分は、同じ記録に対して同じキー・同じ種類のステップを呼ぶ必要があります。
-  キーを別の種類で再利用すると `409 step_conflict`(SDK では `NonDeterminismError`)になります。
-- **キャンセル** は即座に効きます(Temporal の terminate に相当)。子 run も連鎖してキャンセルされます。
-  キャンセルする子孫が 256 件を超える場合は、最初の 256 件(親に近い順)をその場で、残りをタイマーループが数百件ずつ続けてキャンセルします
-  (1 回の書き込みで数万件を処理してサーバー全体の書き込みを何十秒も止めないため。タイムアウトなどで一度に終わる run が複数あるときは、
-  それらの子孫を合わせて 256 件です)。終わるまでの数秒間は一部の子孫がまだ動いて見え、
-  その間の親の `retry` は `409` になります。
-- **タイムアウト**(`timeout_ms`)を超えた run は `RunTimedOut` で失敗し、子 run はキャンセルされます。`timeout_ms` なしで起動した run
-  (CLI・Web UI・API から)も、ワーカーがポーリングでワークフロー定義のタイムアウト(`default_timeout_ms`)を送っていれば、
-  受け取った時点でそれが付きます(起動時刻から数えます。キューで待つ間に過ぎていたら、実行せずに `RunTimedOut`)。
-- **配る順番。** 同じキューの run は、既定では実行中の run が少ないワークフローから順に配ります(同じワークフローの中は古い順)。
-  あるワークフローが大量に溜まっていても、別のワークフローの run は待たされません。`--dispatch-order fifo` でワークフローを問わず古い順になります。
-- **ワーカーを落とす run。** 進捗のないままリースが続けて切れた run は、再実行を遅らせ、5 回目(`--max-lease-expiries`)で
-  `LeaseExpiredRepeatedly` として失敗させます。続けて 2 回切れた run は 1 つのワーカーに一度に 1 つしか渡さないので、
-  同じプロセスで巻き添えになった run は、その後は別に動いて進捗を記録し、一緒に失敗することはありません([運用ガイド](operations.md#ワーカーを落とす-run))。
-- **リトライの間隔** は最短 1 秒です(`--min-retry-delay`)。`step.retry_scheduled` イベントにはエラーの名前とメッセージ(1 KiB まで)だけが入り、
-  スタックやデータを含むエラー全体はステップに残ります。
-- **冪等性。** `idempotency_key` 付きの run 開始とシグナル送信は重複しません(run のキーはサーバー全体で一意。別のワークフローの run が
-  使っているキーで開始しようとすると `409 idempotency_conflict`。シグナルのキーは run ごとで、同じキーで送り直すと、
-  そのシグナルで run が終わった後でも最初の送信結果が `duplicate: true` で返ります。キーは 1 つのシグナルを表すので、
-  ペイロードが違っても同じ名前なら最初のペイロードのまま、別の名前のシグナルに使うと `409 idempotency_conflict` です)。スケジュールの発火は
-  `schedule:<id>:<発火時刻>` をキーにするので、クラッシュしても二重に発火しません。
+### Step execution and external effects
 
-ワークフローのコードが守るべきルール(副作用はステップの中で、ステップの外は決定的に、など)は SDK の
-[実行モデルと決定性のルール](../sdk/typescript/README.md#実行モデルと決定性のルール) にまとめてあります。
-仕様としての定義は DESIGN.md の [§3 Execution model](DESIGN.md#3-execution-model-what-the-sdk-does) と
-[§4 Operations](DESIGN.md#4-operations-engine-methods--http-endpoints) です。
+Step execution is at least once. The first successful result recorded for a step wins.
+If a worker calls an external service and crashes before recording the response, another attempt can repeat the call.
+Pass `StepContext.idempotencyKey` (`<runId>:<stepKey>`) to the service to deduplicate those writes.
 
-## 制限事項
+At most one lease is current for a run. Its deadline makes it eligible for collection.
+Until the server reclaims it, a heartbeat or step request can still renew it.
+After the worker loses the lease, writes with the old ID return `409 lease_lost`.
 
-- 1 台用です。サーバーの複製やフェイルオーバーはありません(SQLite ファイルのバックアップで対処します)。
-- ワークフローのバージョニング(実行中の run があるときにステップ構成を変えるための仕組み)はありません。
-  コードを変えるときは、実行中の run のステップキーの並びと矛盾しないようにしてください。
-- ペイロードは JSON で、リクエストボディの上限(既定 4 MiB)に収まる必要があります。また 1 つの run のステップ履歴の合計は
-  [`--max-history-bytes`](operations.md#設定)(既定 32 MiB)までです。超えるステップ結果は `413` で拒否され、ステップは失敗します。
-  大きなデータはファイルやオブジェクトストレージに置き、パスや URL を渡してください。
-- 1 つの run が無限に長く続くワークフロー(continue-as-new)はサポートしていません。定期的な処理は cron スケジュールで新しい run として起動してください。
-- ワーカーの公式 SDK は TypeScript だけです(プロトコルは HTTP なので、[他の言語](http-api.md#他の言語の-sdk)でも実装できます)。シェルスクリプトは `chibitempo-shell` で動かせます。
-- `chibitempo-shell` のワーカーを `SIGKILL` で止めると(OOM kill も同じ)、実行中のコマンドはプロセスグループ内の見張りが `killGracePeriod` 以内に止めますが、
-  グループの外に出たプロセス(`setsid` で切り離したものなど)は残ります([systemd で動かせば](shell-jobs.md#systemd-で常駐させる)、ワーカーが落ちた時点でそれらも cgroup ごと止まります)。
+A lease cannot stop code already in progress. A long pause, network partition, or surviving subprocess can leave two attempts running briefly.
+The old worker aborts when its next heartbeat or request reports lease loss.
+The SDK's heartbeat thread can keep a lease for up to five minutes while the main event loop stalls.
+Use a [lock](shell-jobs.md#prevent-overlapping-attempts) when commands must never overlap.
+See [Crashes and leases](operations.md#crashes-and-leases).
 
-## 関連ドキュメント
+### Replay and durability
 
-- [TypeScript SDK](../sdk/typescript/README.md) — ワークフローの書き方、リトライ、シグナル、スケジュール、子ワークフロー、エラー型
-- [DESIGN.md](DESIGN.md) — データモデル、実行モデル、ワーカープロトコル、エラーの対応表などの仕様(英語)
-- [パフォーマンス](performance.md) — グループコミットの効果を含む計測結果
+For the same history, code outside steps must choose the same step keys and kinds.
+Reusing a key for a different kind returns `409 step_conflict` and raises `NonDeterminismError` in the SDK.
+See [Replay rules](../sdk/typescript/README.md#replay-and-determinism) and the
+[execution specification](DESIGN.md#3-execution-model-what-the-sdk-does).
+
+The default `--synchronous full` syncs acknowledged writes to disk. With `normal` a power failure can roll back recent commits.
+A process crash alone does not cause this rollback. SQLite remains consistent, and any steps whose results were lost can run again.
+
+### Cancellation, deadlines, and retries
+
+Cancellation ends the run immediately and propagates to its descendants. A write cancels up to 256 descendants,
+nearest first, across all runs that ended in that write. The timer loop handles the rest in batches to keep other writes moving.
+Some descendants can still appear active for a few seconds. Retrying the parent during this interval returns HTTP 409.
+
+When `timeout_ms` elapses, the run fails with `RunTimedOut` and its children are cancelled.
+If a run has no explicit timeout, a worker can supply `default_timeout_ms` when it polls.
+The deadline counts from the original start. A run that spent its entire allowance in the queue can fail before the workflow runs.
+
+The default queue policy favors workflows with fewer running jobs and takes the oldest ready run within each workflow.
+Use `--dispatch-order fifo` to choose the oldest across workflows.
+A step retry waits at least one second by default (`--min-retry-delay`).
+The `step.retry_scheduled` event keeps the error name and up to 1 KiB of the message. The step holds the full error.
+
+Repeated lease losses without progress delay the next attempt. By default, after two losses a worker receives at most one such suspect run at a time.
+The fifth loss fails the run with `LeaseExpiredRepeatedly`. See [Runs that crash workers](operations.md#runs-that-crash-workers).
+
+### Idempotency keys
+
+- Start keys are server-wide. Starting another workflow with an existing key returns `409 idempotency_conflict`.
+- Signal keys are scoped to a run. A repeat with the same signal name returns the original result with `duplicate: true`,
+  even after the run ends. The original payload wins. Using the key for a different name returns `409 idempotency_conflict`.
+- Schedule firings use `schedule:<id>:<fire-time>` so a restart cannot create the same firing twice.
+
+## Limits
+
+- One SQLite database runs on one host. There is no built-in replica or failover. [Back up the database](operations.md#backup-and-restore).
+- There is no workflow versioning or continue-as-new. Keep code compatible with active histories. Use a schedule to start fresh runs.
+- JSON requests default to a 4 MiB limit. A run's step history defaults to 32 MiB (`--max-history-bytes`).
+  Oversize results receive HTTP 413 and the step fails. Put large objects in storage and return a path or URL.
+- The official worker SDK uses TypeScript. You can run [shell jobs](shell-jobs.md) or implement the [HTTP protocol](http-api.md#implement-a-worker).
+- After `SIGKILL` or an out-of-memory kill, the Linux shell guard stops commands in its process group within `killGracePeriod`.
+  A process that called `setsid` can escape. [Run under systemd](shell-jobs.md#run-under-systemd) to cover the whole cgroup.
+
+See the [operation definitions](DESIGN.md#4-operations-engine-methods--http-endpoints) and [benchmarks](performance.md).

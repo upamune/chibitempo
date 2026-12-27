@@ -5,30 +5,48 @@
   </picture>
 </h1>
 
-**1 台で動くワークフローエンジン。TypeScript とシェルに対応。**
+**English** · [日本語](README.ja.md) · [Try the recovery demo](https://upamune.github.io/chibitempo/#workflow)
 
-各ステップの結果を SQLite に保存し、ワーカーが落ちても続きから再開します。
+**A durable workflow engine written in [Blood](https://github.com/anomalyco/blood).**
 
-## クイックスタート
+Run TypeScript workflows and shell jobs on one machine. chibitempo saves each completed step's result in SQLite.
+When a worker restarts, it reuses those results and picks up where it left off.
 
-Linux(x86_64)と Node.js 22.18 以上で動きます。
+## Get started with an AI agent
 
-### 1. サーバーを起動する
+Paste this prompt into a coding agent that can run commands on your Linux host.
 
-[リリース](https://github.com/upamune/chibitempo/releases)のバイナリをダウンロードして起動します。
-
-```sh
-VERSION=v0.1.0
-NAME="chibitempo-$VERSION-x86_64-linux-static"
-curl -fsSL "https://github.com/upamune/chibitempo/releases/download/$VERSION/$NAME.tar.gz" | tar -xz
-"./$NAME/chibitempo" serve
+```text
+Use the guide below to set up chibitempo on this Linux host with Docker Compose.
+Bind only to 127.0.0.1:7777. Enable authentication and keep the token secret.
+Check /readyz and authenticated /v1/stats. Report both status codes and the dashboard URL.
+https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.md
 ```
 
-データはカレントディレクトリの `chibitempo.db` に保存されます。ダッシュボードは <http://127.0.0.1:7777/> で開けます。
+[Review the setup instructions](docs/agent-setup.md)
 
-### 2. SDK をインストールする
+## Manual quickstart
 
-別の端末で、npm から SDK をインストールします。
+This example uses Linux (x86_64), Node.js 22.18 or later, and npm.
+
+### 1. Start the server
+
+Download the [release](https://github.com/upamune/chibitempo/releases), check its SHA-256 checksum, and start the server.
+
+```sh
+VERSION=v0.1.1
+NAME="chibitempo-$VERSION-x86_64-linux-static"
+BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
+curl -fsSLO "$BASE/$NAME.tar.gz"
+curl -fsSLO "$BASE/$NAME.tar.gz.sha256"
+sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/chibitempo" serve
+```
+
+The server stores its data in `chibitempo.db` in the current directory. Open the [dashboard](http://127.0.0.1:7777/) to follow the run.
+
+### 2. Install the SDK
+
+In a second terminal, create a project and install the [TypeScript SDK](sdk/typescript/README.md) from [npm](https://www.npmjs.com/package/chibitempo).
 
 ```sh
 mkdir my-jobs && cd my-jobs
@@ -37,9 +55,9 @@ npm pkg set type=module
 npm install chibitempo
 ```
 
-### 3. ワークフローを書いて実行する
+### 3. Run a workflow and interrupt it
 
-`welcome.ts` を作成します。
+Save the following as `welcome.ts`. It creates a user ID, waits ten seconds, and logs a simulated email.
 
 ```ts
 import { Client, defineWorkflow, Worker } from 'chibitempo';
@@ -48,15 +66,15 @@ const welcome = defineWorkflow({
   name: 'welcome',
   async run(ctx, input: { email: string }) {
     const user = await ctx.step('create-user', () => {
-      console.log('ユーザーを作成');
+      console.log('Creating user');
       return { id: crypto.randomUUID(), email: input.email };
     });
 
     await ctx.sleep('wait', '10s');
 
     await ctx.step('send-mail', ({ idempotencyKey }) => {
-      // 実際の送信では、二重送信を防ぐために idempotencyKey をメールサービスへ渡す
-      console.log('メールを送信', user.email, idempotencyKey);
+      // Pass idempotencyKey to your mail provider to deduplicate retries.
+      console.log('Sending mail', user.email, idempotencyKey);
     });
 
     return { userId: user.id };
@@ -64,17 +82,17 @@ const welcome = defineWorkflow({
 });
 
 const client = new Client();
-// handleSignals: false にすると Ctrl+C で即座に落ちる(再開を試すため)
+// Let Ctrl+C interrupt the worker so we can test recovery.
 const worker = new Worker({ client, workflows: [welcome], handleSignals: false });
 const running = worker.run();
 
-// 同じ idempotencyKey で再実行すると、新しく始めずに同じ実行の続きを待つ
+// Reusing this key after a restart returns a handle to the same run.
 const handle = await client.start(
   welcome,
   { email: 'ada@example.com' },
   { idempotencyKey: 'welcome:ada' },
 );
-console.log('結果', await handle.result());
+console.log('Result', await handle.result());
 
 await worker.shutdown();
 await running;
@@ -84,6 +102,9 @@ await running;
 node welcome.ts
 ```
 
-「ユーザーを作成」が表示されたら、10 秒の待機中に Ctrl+C で止めて、もう一度実行してください。ユーザーは作り直されず、続きからメールの送信に進みます。
+Once the dashboard shows `create-user` completed, press Ctrl+C in the worker terminal during the ten-second wait.
+Run `node welcome.ts` again. The worker reuses the saved user ID and logs the email when the wait ends.
 
-[ドキュメント](docs/README.md)
+A step can run again if the worker stops before its result is saved. Use the step's idempotency key for external writes.
+
+[Documentation](docs/README.md) · [Design](docs/DESIGN.md) · [MIT license](LICENSE)

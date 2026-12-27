@@ -21,7 +21,7 @@ jobs:
       id-token: write # sign the attestation (Sigstore)
       attestations: write # store the attestation
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Verify the release version
@@ -47,18 +47,19 @@ jobs:
         run: |
           name="chibitempo-${GITHUB_REF_NAME}-x86_64-linux-static"
           mkdir -p "dist/$name"
-          cp build/static/chibitempo LICENSE README.md openapi.json "dist/$name/"
+          cp build/static/chibitempo LICENSE README.md README.ja.md openapi.json "dist/$name/"
           # The notices of what is compiled into the binary, as built above;
           # writes LGPL-2.1 and glibc-copyright next to it.
           sh scripts/third-party-licenses.sh "dist/$name/THIRD_PARTY_LICENSES"
           cp -r deploy docs "dist/$name/"
           # Files that README.md and docs/ link to by relative path.
-          install -D -m 0644 sdk/typescript/README.md "dist/$name/sdk/typescript/README.md"
+          install -D -m 0644 -t "dist/$name/assets/brand/logo" assets/brand/logo/lockup-{classic,reverse}.svg
+          install -D -m 0644 -t "dist/$name/sdk/typescript" sdk/typescript/{README.md,README.ja.md,LICENSE,THIRD_PARTY_NOTICES.md}
           install -D -m 0644 src/cli/guide.md "dist/$name/src/cli/guide.md"
           install -D -m 0644 skills/chibitempo/SKILL.md "dist/$name/skills/chibitempo/SKILL.md"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
-      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
       # The runner's gh CLI rather than a third-party action with write access.

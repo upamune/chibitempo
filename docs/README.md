@@ -1,24 +1,24 @@
-# chibitempo ドキュメント
+# chibitempo documentation
 
-[README](../README.md) · [再開デモ](https://upamune.github.io/chibitempo/ja/#workflow)
+**English** · [日本語](README.ja.md) · [Project overview](../README.md) · [Try the recovery demo](https://upamune.github.io/chibitempo/#workflow)
 
-## 使い始める
+## Get started
 
-- [TypeScript で最初のジョブを実行する](quickstart.md)
-- [シェルスクリプトをジョブにする](shell-jobs.md)
-- [Docker Compose でセットアップする手順を AI エージェントに渡す](agent-setup.md)
-- [ダッシュボードで実行履歴を確認する](web-ui.md)
+- [Set up Docker Compose with a coding agent](agent-setup.md)
+- [Run your first TypeScript job](quickstart.md)
+- [Run a shell script as a job](shell-jobs.md)
+- [Inspect a run in the dashboard](web-ui.md)
 
-## 実装する
+## Build a workflow
 
-- [仕組みと実行の保証](concepts.md)
-- [TypeScript SDK](../sdk/typescript/README.md) · [サンプル](../sdk/typescript/examples/)
-- [CLI と MCP](cli.md) · [エージェント向け CLI ガイド](../src/cli/guide.md)
-- [HTTP API](http-api.md) · [OpenAPI](../openapi.json)
+- [Execution model and guarantees](concepts.md)
+- [TypeScript SDK](../sdk/typescript/README.md) · [Examples](../sdk/typescript/examples/)
+- [CLI and MCP server](cli.md) · [CLI guide for agents](../src/cli/guide.md)
+- [HTTP API](http-api.md) · [OpenAPI specification](../openapi.json)
 
-## 運用・開発する
+## Operate and develop chibitempo
 
-- [運用ガイド](operations.md) · [パフォーマンス](performance.md)
-- [開発環境と CI](development.md) · [設計仕様](DESIGN.md)
-- [ロゴとマスコット](../assets/brand/README.md)
-- [MIT ライセンス](../LICENSE) · [サードパーティのライセンス表示](development.md#サードパーティのライセンス表示)
+- [Operations](operations.md) · [Performance](performance.md)
+- [Development and CI](development.md) · [Design specification](DESIGN.md)
+- [Logo and mascot](../assets/brand/README.md)
+- [MIT license](../LICENSE) · [Third-party notices](development.md#third-party-notices)

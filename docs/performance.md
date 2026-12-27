@@ -1,37 +1,43 @@
-# パフォーマンス
+# Performance
 
-← [README](../README.md)
+**English** · [日本語](performance.ja.md) · [Documentation](README.md)
 
-サーバー単体と、TypeScript SDK のワーカーを通した場合のスループット、メモリ、サイズの計測結果と、その再現方法です。
+These measurements used a release build on a Linux x86_64 cloud VM with four vCPUs and a local
+SSD (about 0.25 ms per `fsync`). Clients shared the same CPU as the server. The server-only
+benchmark starts a run over HTTP, leases it, records five steps, and completes it. The SDK
+benchmark uses one TypeScript worker process with concurrency 64.
 
-計測環境: 4 vCPU のクラウド VM(Linux x86_64)、ローカル SSD(`fsync` 約 0.25 ms)、リリースビルド、既定の設定(`--synchronous full`)。
+| Workload | SQLite sync mode | Runs/s | Steps/s |
+|---|---|---:|---:|
+| HTTP, 8 concurrent clients | `full` (default) | 630–750 | 3,100–3,800 |
+| HTTP, 8 concurrent clients | `normal` | 970–1,140 | 4,900–5,700 |
+| HTTP, 64 concurrent clients | `full` | 1,160–1,430 | 5,800–7,100 |
+| HTTP, 64 concurrent clients | `normal` | 1,640–1,770 | 8,200–8,900 |
+| SDK, 2,000 runs of 3 steps | `full` | 1,060–1,170 | 3,200–3,500 |
+| SDK, 500 runs of 20 steps | `full` | — | 5,100–5,600 |
 
-| 項目 | 結果 |
-|---|---|
-| サーバー単体のスループット(HTTP 経由、クライアント 8 並列。5 ステップの run を開始 → リース → ステップ記録 → 完了) | 約 630〜750 runs/s・3,100〜3,800 steps/s(`--synchronous normal` では約 970〜1,140 runs/s・4,900〜5,700 steps/s) |
-| 同上、クライアント 64 並列 | 約 1,160〜1,430 runs/s・5,800〜7,100 steps/s(`--synchronous normal` では約 1,640〜1,770 runs/s・8,200〜8,900 steps/s) |
-| HTTP + TypeScript SDK のワーカー 1 プロセス(3 ステップの run × 2,000、同時実行 64) | 約 1,060〜1,170 runs/s・3,200〜3,500 steps/s |
-| 同上(20 ステップの run × 500) | 約 5,100〜5,600 steps/s |
-| グループコミット | サーバー単体の計測で、1 トランザクション(fsync 1 回)あたり平均 約 4 操作(8 並列)〜 40 操作(64 並列) |
-| メモリ(RSS) | アイドル時 約 6〜8 MB、上記の負荷中のピーク 約 17 MB。ロングポーリング中の接続 1 本あたり約 90 KiB |
-| Docker イメージ | 圧縮 約 3.4 MB |
-| バイナリ | 約 5.5 MB(依存ライブラリの無い静的リンク版は約 6.9 MB。CLI、MCP サーバー、HTTPS を含む) |
+Group commit averaged about four operations per transaction with eight clients and 40 with
+64 clients. Each transaction required one `fsync`. See [how runs work](concepts.md#how-a-run-moves-through-the-system)
+and the [durability settings](operations.md#configuration).
 
-クライアントも同じ VM で動き、CPU を分け合っています。数値の幅は測定ごとの揺れで(VM の混み具合によって、日によってはさらに 3 割ほど動きます)、静的リンク版と `make build` の版の差はその範囲に収まります。
+- Server RSS was about 6–8 MB idle and peaked near 17 MB under this load. Each long-poll
+  connection added about 90 KiB.
+- The compressed Docker image was about 3.4 MB. The binary was about 5.5 MB, or 6.9 MB
+  statically linked, including the CLI, MCP server, and HTTPS support.
 
-ホビー用途では、ボトルネックになるのはほぼ確実にジョブ自身の処理時間です。1 台のマシンで 1 日に数百万ステップを
-記録しても、サーバーの CPU とメモリはわずかしか使いません。
+The ranges reflect repeated measurements. VM contention can shift results by another 30%
+between days. The difference between the static and `make build` binaries fell within that
+variation. For small deployments, the time spent running the job itself usually dominates.
 
-グループコミットで速くなる理由は [仕組み](concepts.md#仕組み)、`--synchronous` の設定は [運用ガイドの設定](operations.md#設定) を参照してください。
+## Reproduce the benchmarks
 
-## 再現方法
-
-サーバー単体は [tests/stress_tests.blood](../tests/stress_tests.blood)、HTTP + SDK は [sdk/typescript/bench/throughput.ts](../sdk/typescript/bench/throughput.ts) で計測します。
+Use [stress_tests.blood](../tests/stress_tests.blood) for HTTP and
+[throughput.ts](../sdk/typescript/bench/throughput.ts) for the SDK. Set `BENCH_WORKERS=64` to
+increase HTTP concurrency. The SDK benchmark accepts `RUNS`, `STEPS`, and `CONCURRENCY`.
 
 ```sh
 make build
-# サーバー単体
-BENCH_RUNS=2000 CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/stress_tests.blood -k benchmark --show-output   # BENCH_WORKERS=64 で並列数を変更
+BENCH_RUNS=2000 CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/stress_tests.blood -k benchmark --show-output
 ./build/chibitempo serve --db /tmp/bench.db &
-cd sdk/typescript && npm run bench                                   # HTTP + SDK(RUNS / STEPS / CONCURRENCY で調整)
+cd sdk/typescript && npm run bench
 ```

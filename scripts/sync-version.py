@@ -27,7 +27,7 @@ if count != 1:
 
 # The download commands of the quick starts
 guides = {}
-for guide in (Path("README.md"), Path("docs/quickstart.md")):
+for guide in (Path("README.md"), Path("README.ja.md"), Path("docs/quickstart.md"), Path("docs/quickstart.ja.md")):
     text = guide.read_text()
     new_text, count = re.subn(r"^VERSION=v\S+$", f"VERSION=v{version}", text, flags=re.M)
     if count != 1:
