@@ -5,8 +5,6 @@
   <img alt="chibitempo" src="logo/lockup-classic.svg" width="360">
 </picture>
 
-[動くガイド](https://upamune.github.io/chibitempo/brand/) · [一括ダウンロード](https://upamune.github.io/chibitempo/chibitempo-brand.zip)
-
 **止まっても、続きから。** ワーカーが落ちても、保存したステップの結果は残る。Chibi はその道を歩く黒うさぎです。耳のおもりが実行のテンポを、森を通る赤い糸と白い点が処理の経路とチェックポイントを表します。文章では動作を先に伝え、失敗時には保存済みの範囲と再開方法を添えます。
 
 <img src="artwork/checkpoints.webp" alt="森のチェックポイントをたどる Chibi" width="840">
@@ -20,7 +18,7 @@
 | タブとアプリアイコン | [favicon](icons/favicon.svg) / [アプリ](icons/app.png) / [アバター](icons/avatar.png) | 16〜23 px は小サイズ専用。favicon はテーマに追従 |
 | 紙、ステッカー | [黒](logo/lockup-black.svg) / [白](logo/lockup-white.svg) | 1色のときは耳のおもりを切れ込みで区切る |
 | キャラクター | [全身 SVG](chibi/chibi-walk.svg) / [透過 PNG](chibi/chibi-walk.png) | 高さ 96 px 以上。生成りの明るい背景で使用 |
-| 3D モデル | [Blender](model/chibi.blend) / [glTF](model/chibi.glb) / [透過 WebP](model/chibi.webp) | [回転プレビュー](https://upamune.github.io/chibitempo/brand/#model) |
+| 3D モデル | [Blender](model/chibi.blend) / [glTF](model/chibi.glb) / [透過 WebP](model/chibi.webp) | [サイト](https://upamune.github.io/chibitempo/ja/)の先頭で回転表示 |
 | OGP、リポジトリのソーシャルプレビュー | [1280 × 640 PNG](artwork/social-1280x640.png) | 背景込みのデータ。上に文字やロゴを重ねない |
 
 ロゴの文字はすべてパスです。小文字表記、画面左の耳の切れ込み、右のおもりを維持します。縦横比の変更、左右反転、書体の置き換え、目の周囲の装飾は避けます。

@@ -20,5 +20,5 @@
 
 - [運用ガイド](operations.md) · [パフォーマンス](performance.md)
 - [開発環境と CI](development.md) · [設計仕様](DESIGN.md)
-- [ブランドガイド](https://upamune.github.io/chibitempo/brand/) · [ロゴとマスコット](../assets/brand/)
+- [ロゴとマスコット](../assets/brand/README.md)
 - [MIT ライセンス](../LICENSE) · [サードパーティのライセンス表示](development.md#サードパーティのライセンス表示)
