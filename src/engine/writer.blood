@@ -5,8 +5,12 @@
 /// holds the connection leaves the transaction open for the callers already
 /// waiting, and the last of them commits for all. Each job but the first is
 /// wrapped in its own savepoint, so that a failing job is rolled back without
-/// affecting the others, and every caller gets its result only after the commit. Under load
-/// this spreads the cost of an `fsync` over many operations.
+/// affecting the others, and every caller gets its result only after the
+/// commit. Under load this spreads the cost of an `fsync` over many operations.
+///
+/// A savepoint costs about as much as a small write. The most frequent jobs do
+/// without: they check everything before their first write (`Guard.Checked`), so
+/// after it only the database itself can fail them.
 ///
 /// The thread that serves the short requests (`src/http/reactor.blood`) does
 /// not wait for each commit: within `Engine.together` its jobs only join the
@@ -17,10 +21,26 @@ namespace chibitempo
 const MAX_BATCH: u64 = 256
 
 /// The outcome of a transaction, awaited by the jobs that did not commit it.
-struct Batch { done: std.sync.WaitFlag, failed: std.sync.Atomic<bool> }
+struct Batch {
+    done: std.sync.WaitFlag
+    failed: std.sync.Atomic<bool>
+    /// The number of its commit.
+    number: std.sync.Atomic<u64>
+}
+
+/// What undoes a job that fails.
+@derive(Copy)
+enum Guard {
+    Savepoint
+    /// Nothing has to: it fails before it writes. Should it fail later (a full
+    /// disk, say), the whole transaction is undone and all its jobs fail.
+    Checked
+}
 
 struct Writer {
     tx: Tx
+    /// The database's count of changed rows when the current job started.
+    changes: i64
     /// The open transaction's jobs so far; 0: none is open.
     jobs: u64
     /// How many of them wrote something to keep.
@@ -43,12 +63,12 @@ struct Desk {
 
 fn Desk.new() -> Desk { Desk { open: false, failed: false, fx: [] } }
 
-fn new_batch() -> Shared<Batch> { Shared.new(Batch { done: std.sync.WaitFlag.new(), failed: std.sync.Atomic.new(false) }) }
+fn new_batch() -> Shared<Batch> { Shared.new(Batch { done: std.sync.WaitFlag.new(), failed: std.sync.Atomic.new(false), number: std.sync.Atomic.new(0u64) }) }
 
-fn Writer.new(move tx: Tx) -> Writer { Writer { tx, jobs: 0, kept: 0, began: 0, batch: new_batch(), desk: Desk.new() } }
+fn Writer.new(move tx: Tx) -> Writer { Writer { tx, changes: 0, jobs: 0, kept: 0, began: 0, batch: new_batch(), desk: Desk.new() } }
 
 /// Commits the open transaction, if any, and tells its other callers.
-fn Writer.commit(mut w: Writer, metrics: Metrics) -> Option<str> needs { Host } {
+fn Writer.commit(mut w: Writer, metrics: Metrics, journal: Journal) -> Option<str> needs { Host } {
     if w.jobs == 0 { return .None }
     let problem: Option<str> = .None
     let result = try w.tx.conn.control("COMMIT")
@@ -56,10 +76,18 @@ fn Writer.commit(mut w: Writer, metrics: Metrics) -> Option<str> needs { Host } 
         problem = .Some("committing write transaction: ${e.message()}")
         if !w.tx.conn.autocommit() { let _ = try w.tx.conn.batch("ROLLBACK") }
     }
+    w.close(metrics, journal, problem is .Some(_))
+    problem
+}
+
+/// Tells the other callers of the transaction that just ended.
+fn Writer.close(mut w: Writer, metrics: Metrics, journal: Journal, failed: bool) needs { Host } {
     metrics.db_write_batches.add(1)
     metrics.db_write_micros.add((std.sys.Clock.now() - w.began) / 1000)
-    let failed = problem is .Some(_)
-    if !failed { metrics.db_write_jobs.add(w.kept) }
+    if !failed {
+        metrics.db_write_jobs.add(w.kept)
+        journal.commit()
+    }
     w.jobs = 0
     w.kept = 0
     if w.desk.open {
@@ -69,15 +97,15 @@ fn Writer.commit(mut w: Writer, metrics: Metrics) -> Option<str> needs { Host } 
     let batch = std.mem.replace(mut w.batch, new_batch())
     Shared.with(batch, { b =>
         b.failed.store(failed, .SeqCst)
+        b.number.store(journal.last(), .SeqCst)
         b.done.notify_all()
     })
     Shared.release(move batch)
-    problem
 }
 
-/// Starts a job in a savepoint of the open transaction (opening one if
-/// needed); what went wrong, if anything did.
-fn Writer.start(mut w: Writer, now: i64) -> Option<Error> needs { Host } {
+/// Starts a job in the open transaction (opening one if needed); what went
+/// wrong, if anything did.
+fn Writer.start(mut w: Writer, now: i64, guard: Guard) -> Option<Error> needs { Host } {
     if w.jobs == 0 {
         let opened = try w.tx.conn.control("BEGIN IMMEDIATE")
         if opened is .Err(why) { return .Some(why.clone()) }
@@ -88,19 +116,34 @@ fn Writer.start(mut w: Writer, now: i64) -> Option<Error> needs { Host } {
     // The first job has the transaction to itself, so undoing the job is
     // rolling that back; copying every page it changes would be a waste.
     if w.jobs == 1 { return .None }
+    if guard is .Checked {
+        w.changes = w.tx.conn.total_changes()
+        return .None
+    }
     let saved = try w.tx.conn.control("SAVEPOINT job")
     if saved is .Err(why) { return .Some(why.clone()) }
     .None
 }
 
 /// Ends the job, keeping or undoing what it wrote.
-fn Writer.end(mut w: Writer, keep: bool) -> Option<Error> needs { Host } {
+fn Writer.end(mut w: Writer, keep: bool, guard: Guard, metrics: Metrics, journal: Journal) -> Option<Error> needs { Host } {
     w.tx.conn.finish()
     if w.jobs == 1 {
         if keep { return .None }
         w.jobs = 0
         let undone = try w.tx.conn.control("ROLLBACK")
         if undone is .Err(why) { return .Some(why.clone()) }
+        return .None
+    }
+    // Some errors (a full disk) end the transaction by themselves.
+    let gone = !keep && w.tx.conn.autocommit()
+    if guard is .Checked || gone {
+        if keep || (!gone && w.tx.conn.total_changes() == w.changes) { return .None }
+        if !gone {
+            let undone = try w.tx.conn.batch("ROLLBACK")
+            if undone is .Err(why) { return .Some(why.clone()) }
+        }
+        w.close(metrics, journal, true)
         return .None
     }
     if !keep {
@@ -116,7 +159,7 @@ fn Writer.end(mut w: Writer, keep: bool) -> Option<Error> needs { Host } {
 /// `together`, or commits it.
 fn Engine.settle(e: Engine, mut w: Writer) -> Option<Error> needs { Host } {
     if w.desk.open || (w.jobs < MAX_BATCH && e.waiting.load(.SeqCst) > 0) { return .None }
-    match w.commit(e.metrics) {
+    match w.commit(e.metrics, e.journal) {
         .Some(why) => .Some(Error.internal(why))
         .None => .None
     }
@@ -125,8 +168,17 @@ fn Engine.settle(e: Engine, mut w: Writer) -> Option<Error> needs { Host } {
 /// Runs `job` in a write transaction and returns its result once that has been
 /// committed.
 fn Engine.write<T>(e: Engine, job: (mut Tx) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
+    e.guarded(.Savepoint, job)?
+}
+
+/// `write` for a job that fails, if it does, before its first write.
+fn Engine.write_checked<T>(e: Engine, job: (mut Tx) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
+    e.guarded(.Checked, job)?
+}
+
+fn Engine.guarded<T>(e: Engine, guard: Guard, job: (mut Tx) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
     let out: Option<T> = .None
-    e.transact({ mut tx =>
+    e.transact(guard, { mut tx =>
         let result = job(mut tx)
         match move result {
             .Ok(v) => {
@@ -144,16 +196,16 @@ fn Engine.write<T>(e: Engine, job: (mut Tx) -> Result<T, Error> from {}) -> T ne
 
 /// Runs `job` in a write transaction; what it returns undoes it. Its effects
 /// (wake-ups, metrics) are applied once the transaction has been committed.
-fn Engine.transact(e: Engine, job: (mut Tx) -> Option<Error>) needs { Host } fails { Error } {
+fn Engine.transact(e: Engine, guard: Guard, job: (mut Tx) -> Option<Error>) needs { Host } fails { Error } {
     if e.is_closed() { fail Error.Unavailable }
     let desk = e.is_together()
     let _ = e.waiting.fetch_add(1, .SeqCst)
-    let (problem, fx, batch) = std.sync.Mutex.with(e.writer, { mut w =>
+    let (problem, fx, batch, number) = std.sync.Mutex.with(e.writer, { mut w =>
         let _ = e.waiting.fetch_sub(1, .SeqCst)
-        let problem = w.start(e.now())
+        let problem = w.start(e.now(), guard)
         if problem is .None {
             problem = job(mut w.tx)
-            let undone = w.end(problem is .None)
+            let undone = w.end(problem is .None, guard, e.metrics, e.journal)
             if problem is .None { problem = undone }
             if problem is .None { w.kept += 1 }
         }
@@ -161,7 +213,7 @@ fn Engine.transact(e: Engine, job: (mut Tx) -> Option<Error>) needs { Host } fai
         if desk {
             if w.jobs > 0 { w.desk.open = true }
             if problem is .None { w.desk.fx.push(fx) }
-            return (problem, Effects.none(), Option<Shared<Batch>>.None)
+            return (problem, Effects.none(), Option<Shared<Batch>>.None, 0u64)
         }
         let mine = w.batch.share()
         let failed = e.settle(mut w)
@@ -169,16 +221,17 @@ fn Engine.transact(e: Engine, job: (mut Tx) -> Option<Error>) needs { Host } fai
         // Still open: somebody else commits it. A job that failed has written
         // nothing and need not wait.
         if w.jobs > 0 && problem is .None {
-            (problem, fx, Option.Some(mine))
+            (problem, fx, Option.Some(mine), 0u64)
         } else {
             Shared.release(move mine)
-            (problem, fx, Option<Shared<Batch>>.None)
+            (problem, fx, Option<Shared<Batch>>.None, e.journal.last())
         }
     })
     match move batch {
         .Some(b) => {
             let failed = Shared.with(b, { b =>
                 let _ = b.done.wait_cancel(.None)
+                number = b.number.load(.SeqCst)
                 b.failed.load(.SeqCst)
             })
             Shared.release(move b)
@@ -188,18 +241,34 @@ fn Engine.transact(e: Engine, job: (mut Tx) -> Option<Error>) needs { Host } fai
     }
     if problem is .Some(why) { fail why.clone() }
     e.apply(fx)
+    // Not `together`: the caller answers right away.
+    if !desk { e.secure(number)? }
 }
+
+/// Makes the commits up to `number` durable.
+fn Engine.secure(e: Engine, number: u64) needs { Host } fails { Error } {
+    if !e.journal.sync(number, e.log) { fail Error.internal("syncing the write-ahead log failed") }
+}
+
+/// The number of the last commit, for `is_durable` and `make_durable`.
+pub fn Engine.last_commit(e: Engine) -> u64 { e.journal.last() }
+
+/// Whether the commits up to `number` survive a power loss.
+pub fn Engine.is_durable(e: Engine, number: u64) -> bool { e.journal.is_safe(number) }
+
+/// Sees to that; whether it worked.
+pub fn Engine.make_durable(e: Engine, number: u64) -> bool needs { Host } { e.journal.sync(number, e.log) }
 
 /// Whether the caller is inside `together`.
 fn Engine.is_together(e: Engine) -> bool { e.desk.is_held_by_current_task() }
 
 /// Runs `work`, whose write jobs on this thread share one commit at the end:
-/// none of their results may leave the server before. Whether that commit
-/// succeeded.
+/// none of their results may leave the server before, and before it is durable
+/// (`make_durable`). Whether that commit succeeded.
 pub fn Engine.together(e: Engine, work: () -> () from { work }) -> bool needs { Host } {
     std.sync.Mutex.with(e.desk, { mut _held => work() })
     let desk = std.sync.Mutex.with(e.writer, { mut w =>
-        if w.desk.open { let _ = w.commit(e.metrics) }
+        if w.desk.open { let _ = w.commit(e.metrics, e.journal) }
         std.mem.replace(mut w.desk, Desk.new())
     })
     if desk.failed { return false }
@@ -230,5 +299,8 @@ fn Engine.read<T>(e: Engine, query: (mut sqlite.Conn) -> Result<T, Error> from {
     c.finish()
     std.sync.Mutex.with(e.readers, { mut pool => pool.push(c) })
     e.read_permits.release(1)
-    result?
+    let value = result?
+    // What it saw may not be durable yet.
+    if !e.is_together() { e.secure(e.journal.last())? }
+    move value
 }

@@ -257,7 +257,7 @@ export class Client {
       requestTimeoutMs: toMillis(options.requestTimeout ?? '30s'),
       unprocessedRetryMs: toMillis(options.retryUnavailableFor ?? '30s'),
     });
-    this.api = this.transport.api;
+    this.api = this.transport.publicApi;
     this.runWaiter = new RunWaiter(this.transport, (runId, signal) => waitForRun(this.transport, runId, signal));
     this.runs = new RunsApi(this);
     this.schedules = new SchedulesApi(this);
@@ -288,7 +288,7 @@ export class Client {
     const queue = options.queue ?? definition?.queue;
     const timeout = options.timeout ?? definition?.timeout;
     const request = (signal: AbortSignal) =>
-      this.api.startRun({
+      this.transport.api.startRun({
         body: {
           workflow: name,
           ...(input === undefined ? {} : { input: toJsonValue(input, `input of workflow "${name}"`) }),
@@ -342,13 +342,13 @@ export class Client {
 
   /** Workers seen by the server within the last few minutes. */
   async workers(): Promise<WorkerInfo[]> {
-    const list = await this.transport.callIdempotent((signal) => this.api.listWorkers({ signal }));
+    const list = await this.transport.callIdempotent((signal) => this.transport.api.listWorkers({ signal }));
     return list.items;
   }
 
   /** Run counts and server information. */
   stats(): Promise<Stats> {
-    return this.transport.callIdempotent((signal) => this.api.getStats({ signal }));
+    return this.transport.callIdempotent((signal) => this.transport.api.getStats({ signal }));
   }
 }
 

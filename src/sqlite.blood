@@ -33,12 +33,14 @@ pub struct Raw { priv raw: u64 }
 pub shareable extern service Sqlite {
     fn open_v2(path: std.ffi.CStr, mut db: u64, flags: i32, vfs: Option<std.ffi.CStr>) -> i32 = "sqlite3_open_v2";
     fn close_v2(db: Db) -> i32 = "sqlite3_close_v2";
+    fn db_filename(db: Db, name: std.ffi.CStr) -> Option<std.ffi.CStr> = "sqlite3_db_filename";
     fn busy_timeout(db: Db, ms: i32) -> i32 = "sqlite3_busy_timeout";
     fn errmsg(db: Db) -> Option<std.ffi.CStr> = "sqlite3_errmsg";
     fn errstr(code: i32) -> Option<std.ffi.CStr> = "sqlite3_errstr";
     fn extended_errcode(db: Db) -> i32 = "sqlite3_extended_errcode";
     fn get_autocommit(db: Db) -> i32 = "sqlite3_get_autocommit";
     fn changes64(db: Db) -> i64 = "sqlite3_changes64";
+    fn total_changes64(db: Db) -> i64 = "sqlite3_total_changes64";
     fn exec(db: Db, sql: std.ffi.CStr, callback: Option<std.ffi.MutPtr<u8>>, arg: Option<std.ffi.MutPtr<u8>>, message: Option<std.ffi.MutPtr<u8>>) -> i32 = "sqlite3_exec";
     fn prepare_v3(db: Db, @ptr sql: [u8], n: i32, flags: u32, mut stmt: u64, tail: Option<std.ffi.MutPtr<u64>>) -> i32 = "sqlite3_prepare_v3";
     fn step(stmt: Raw) -> i32 = "sqlite3_step";
@@ -100,8 +102,25 @@ pub fn Conn.close(move c: Conn) needs { Sqlite } {
 
 pub fn Conn.busy_timeout(c: Conn, ms: i32) needs { Sqlite } { let _ = Sqlite.busy_timeout(c.db, ms) }
 
+/// The path of the write-ahead log.
+pub fn Conn.log_path(c: Conn) -> str needs { Sqlite } {
+    let path = provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str("main") {
+            .Ok(name) => match Sqlite.db_filename(c.db, name) {
+                .Some(s) => (s.to_str() ?? "").clone()
+                .None => ""
+            }
+            .Err(_) => ""
+        }
+    }
+    "$path-wal"
+}
+
 /// Whether no transaction is open.
 pub fn Conn.autocommit(c: Conn) -> bool needs { Sqlite } { Sqlite.get_autocommit(c.db) != 0 }
+
+/// Rows changed since the connection was opened, those of triggers included.
+pub fn Conn.total_changes(c: Conn) -> i64 needs { Sqlite } { Sqlite.total_changes64(c.db) }
 
 /// Rows changed by the most recent INSERT, UPDATE or DELETE.
 pub fn Conn.changes(c: Conn) -> i64 needs { Sqlite } { Sqlite.changes64(c.db) }

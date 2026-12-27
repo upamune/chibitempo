@@ -360,7 +360,7 @@ fn Engine.await_tasks(e: Engine, spec: PollSpec, since: i64, deadline: i64, slot
 /// deregistration.
 fn Engine.take_tasks(e: Engine, spec: PollSpec, since: i64) -> (Tasks, Option<i64>) needs { Host } fails { Error } {
     let held: i64 = 0
-    let claimed = try e.write({ mut tx =>
+    let claimed = try e.write_checked({ mut tx =>
         if e.departed(spec.worker_id, since) { .Ok(Claim.idle(.None)) } else { try claim(mut tx, spec, e.budget, mut held) }
     })
     match move claimed {
@@ -423,7 +423,7 @@ pub fn Engine.deregister_worker(e: Engine, worker_id: str) -> Vec<str> needs { H
 
 pub fn Engine.complete_step(e: Engine, run_id: str, lease_id: str, key: str, output: Option<str>) -> Step needs { Host } fails { Error } {
     check_step_key(key)?
-    e.write({ mut tx => try complete_step(mut tx, run_id, lease_id, key, output, e.config.max_history_bytes) })?
+    e.write_checked({ mut tx => try complete_step(mut tx, run_id, lease_id, key, output, e.config.max_history_bytes) })?
 }
 
 pub fn Engine.fail_step(e: Engine, run_id: str, lease_id: str, key: str, attempt: i64, error: ErrorInfo, retry_delay_ms: Option<i64>) -> Step needs { Host } fails { Error } {
@@ -436,7 +436,7 @@ pub fn Engine.fail_step(e: Engine, run_id: str, lease_id: str, key: str, attempt
         let ms = check_duration("retry_delay_ms", d)?
         delay = .Some(if ms < e.config.min_retry_delay_ms { e.config.min_retry_delay_ms } else { ms })
     }
-    e.write({ mut tx => try fail_step(mut tx, run_id, lease_id, key, attempt, error, delay) })?
+    e.write_checked({ mut tx => try fail_step(mut tx, run_id, lease_id, key, attempt, error, delay) })?
 }
 
 pub fn Engine.sleep_step(e: Engine, run_id: str, lease_id: str, key: str, duration_ms: Option<i64>, until: Option<i64>) -> Step needs { Host } fails { Error } {
@@ -444,14 +444,14 @@ pub fn Engine.sleep_step(e: Engine, run_id: str, lease_id: str, key: str, durati
     if (duration_ms is .Some(_)) == (until is .Some(_)) { fail Error.invalid("exactly one of duration_ms and until is required") }
     if duration_ms is .Some(ms) { let _ = check_duration("duration_ms", ms)? }
     let at = check_instant("until", until ?? 0)?
-    e.write({ mut tx => try sleep_step(mut tx, run_id, lease_id, key, duration_ms, at) })?
+    e.write_checked({ mut tx => try sleep_step(mut tx, run_id, lease_id, key, duration_ms, at) })?
 }
 
 pub fn Engine.wait_signal_step(e: Engine, run_id: str, lease_id: str, key: str, signal: str, timeout_ms: Option<i64>) -> Step needs { Host } fails { Error } {
     check_step_key(key)?
     check_name("signal", signal)?
     if timeout_ms is .Some(t) { let _ = check_duration("timeout_ms", t)? }
-    e.write({ mut tx => try wait_signal_step(mut tx, run_id, lease_id, key, signal, timeout_ms) })?
+    e.write_checked({ mut tx => try wait_signal_step(mut tx, run_id, lease_id, key, signal, timeout_ms) })?
 }
 
 pub struct InvokeStep {
@@ -490,12 +490,12 @@ pub fn Engine.suspend_run(e: Engine, run_id: str, lease_id: str) -> RunSummary n
 
 pub fn Engine.complete_run(e: Engine, run_id: str, lease_id: str, output: Option<str>) -> RunSummary needs { Host } fails { Error } {
     let how = Finish { status: "completed", output: output.clone(), error: .None, event: "run.completed", data: .None }
-    e.write({ mut tx => try finish_leased(mut tx, run_id, lease_id, how) })?
+    e.write_checked({ mut tx => try finish_leased(mut tx, run_id, lease_id, how) })?
 }
 
 pub fn Engine.fail_run(e: Engine, run_id: str, lease_id: str, error: ErrorInfo) -> RunSummary needs { Host } fails { Error } {
     let how = Finish.failed(error.encode())
-    e.write({ mut tx => try finish_leased(mut tx, run_id, lease_id, how) })?
+    e.write_checked({ mut tx => try finish_leased(mut tx, run_id, lease_id, how) })?
 }
 
 pub fn Engine.release_run(e: Engine, run_id: str, lease_id: str, delay_ms: Option<i64>) -> RunSummary needs { Host } fails { Error } {

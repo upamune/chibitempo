@@ -64,6 +64,7 @@ pub struct Engine {
     /// The free disk space watermark.
     pub disk: disk.Watermark
     writer: std.sync.Mutex<Writer>
+    journal: Journal
     /// Held by the thread that shares one commit among many requests.
     desk: std.sync.Mutex<bool>
     /// Callers about to take the write connection.
@@ -108,12 +109,14 @@ pub fn Engine.open(config: EngineConfig, log: log.Logger, now: i64 = 0) -> Engin
             // disk refuses new work from the start.
             watermark.sample(log)
             let n = reads.len()
+            let journal = Journal.new(write, config.db, log)
             let e = Engine {
                 config: config.clone()
                 log
                 metrics: Metrics.new()
                 disk: watermark
                 writer: std.sync.Mutex.new(Writer.new(Tx.new(write, now, log)))
+                journal: move journal
                 desk: std.sync.Mutex.new(false)
                 waiting: std.sync.Atomic.new(0i64)
                 readers: std.sync.Mutex.new(reads)
@@ -194,7 +197,7 @@ pub fn Engine.stop_timers(e: Engine) {
 /// The last phase, once no other thread uses the engine: optimizes and closes
 /// the database.
 pub fn Engine.close(move e: Engine) needs { Host } {
-    let Engine { writer, desk, readers, hub, registry, departures, lock, log, config: _, metrics: _, disk: _, waiting: _, read_permits: _, budget: _, poll_waiters: _, stopping: _, timer_stop: _, closed: _, timer_wake: _, timer_next: _, manual_now: _, started: _ } = move e
+    let Engine { writer, journal, desk, readers, hub, registry, departures, lock, log, config: _, metrics: _, disk: _, waiting: _, read_permits: _, budget: _, poll_waiters: _, stopping: _, timer_stop: _, closed: _, timer_wake: _, timer_next: _, manual_now: _, started: _ } = move e
     let _ = std.sync.Mutex.into_inner(move desk)
     for c in move std.sync.Mutex.into_inner(move readers) { c.close() }
     let Writer { tx, jobs: _, kept: _, began: _, batch, desk: _ } = std.sync.Mutex.into_inner(move writer)
@@ -203,6 +206,7 @@ pub fn Engine.close(move e: Engine) needs { Host } {
     let optimized = try conn.run("PRAGMA optimize")
     if optimized is .Err(why) { log.warn("PRAGMA optimize failed", [.Str("error", why.message())]) }
     conn.close()
+    journal.close()
     let Hub { topics, wake: _ } = move hub
     let _ = std.sync.Mutex.into_inner(move topics)
     let _ = std.sync.Mutex.into_inner(move registry)

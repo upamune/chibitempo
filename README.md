@@ -69,12 +69,14 @@ Docker Compose で立てる作業を AI エージェントに任せるなら、[
 
 ### 2. ワークフローとワーカーを書く
 
-[TypeScript SDK](https://www.npmjs.com/package/chibitempo) をインストールします。
+SDK は npm に公開されるまで、このリポジトリから作ったパッケージを入れます(公開後は `npm install chibitempo`)。
 
 ```sh
 mkdir ../my-jobs
+(cd sdk/typescript && npm ci)
+npm pack ./sdk/typescript --pack-destination ../my-jobs   # => ../my-jobs/chibitempo-<バージョン>.tgz
 cd ../my-jobs
-npm init -y && npm pkg set type=module && npm install chibitempo
+npm init -y && npm pkg set type=module && npm install ./chibitempo-*.tgz
 ```
 
 ```ts
