@@ -23,7 +23,7 @@ export function setLongTimeout(callback: () => void, ms: number): () => void {
       }
     }, step);
   };
-  arm(ms > 0 ? ms : 0);
+  arm(Math.max(0, ms || 0));
   return () => clearTimeout(timer);
 }
 
