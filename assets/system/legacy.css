@@ -1,0 +1,53 @@
+:root,
+:root[data-theme="light"],
+:root[data-theme="dark"] {
+  --bg: var(--ct-bg);
+  --surface: var(--ct-surface);
+  --surface-2: var(--ct-subtle);
+  --surface-3: var(--ct-raised);
+  --border: var(--ct-line);
+  --border-strong: var(--ct-outline);
+  --text: var(--ct-fg);
+  --muted: var(--ct-muted);
+  --accent: var(--ct-action);
+  --accent-fg: var(--ct-on-action);
+  --accent-soft: var(--ct-selected);
+  --danger: var(--ct-danger);
+  --danger-fg: var(--ct-on-danger);
+  --mono: var(--ct-font-mono);
+  --radius: var(--ct-radius-md);
+  --ease-out: var(--ct-motion-ease);
+  --chibi-ink: var(--ct-brand-ink);
+  --chibi-face: var(--ct-brand-paper);
+  --chibi-weight: var(--ct-brand-blood);
+  --j-key: var(--ct-status-running-fg);
+  --j-str: var(--ct-status-completed-fg);
+  --j-num: var(--ct-status-cancelled-fg);
+  --j-lit: var(--ct-status-suspended-fg);
+  --pending-f: var(--ct-status-pending-fg);
+  --pending-b: var(--ct-status-pending-bg);
+  --running-f: var(--ct-status-running-fg);
+  --running-b: var(--ct-status-running-bg);
+  --suspended-f: var(--ct-status-suspended-fg);
+  --suspended-b: var(--ct-status-suspended-bg);
+  --completed-f: var(--ct-status-completed-fg);
+  --completed-b: var(--ct-status-completed-bg);
+  --failed-f: var(--ct-status-failed-fg);
+  --failed-b: var(--ct-status-failed-bg);
+  --cancelled-f: var(--ct-status-cancelled-fg);
+  --cancelled-b: var(--ct-status-cancelled-bg);
+  --retrying-f: var(--ct-status-retrying-fg);
+  --retrying-b: var(--ct-status-retrying-bg);
+  --glow: transparent;
+  --dots: color-mix(in srgb, var(--ct-fg) 8%, transparent);
+}
+.brand .ct-name {
+  width: 112px;
+  display: block;
+  color: var(--ct-fg);
+}
+@media (max-width: 640px) {
+  .brand .ct-name {
+    width: 98px;
+  }
+}

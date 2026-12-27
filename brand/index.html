@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ja" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'" />
+    <title>chibitempo / Brand &amp; design system</title>
+    <meta name="description" content="黒うさぎの Chibi と chibitempo のロゴ、配色、書体、コンポーネント、状態と動きの使い方。" />
+    <link rel="icon" href="../assets/icons/favicon.svg" />
+    <link rel="stylesheet" href="../assets/system/tokens.css" />
+    <link rel="stylesheet" href="../assets/system/components.css" />
+    <link rel="stylesheet" href="../assets/system/chibi.css" />
+    <link rel="stylesheet" href="../brand.css" />
+    <script src="../brand.js" defer></script>
+  </head>
+  <body class="ct-ui">
+    <header>
+      <div class="wrap row">
+        <a href="../ja/" class="home">← chibitempo</a>
+        <nav><a href="#logo">Logo</a><a href="#chibi">Chibi</a><a href="#tokens">Tokens</a><a href="#components">UI</a></nav>
+        <button type="button" class="ct-btn" id="theme" aria-pressed="false">Dark mode</button>
+      </div>
+    </header>
+    <main class="wrap">
+      <section class="cover">
+        <div>
+          <small>Brand &amp; design system &nbsp; / &nbsp; 01</small>
+          <h1><img src="../assets/logo/wordmark-classic.svg" alt="chibitempo" /></h1>
+          <h2>止まっても、続きから。</h2>
+          <p>1台で動く小さなワークフローエンジン。<br />黒うさぎの Chibi が、耳で実行のテンポを刻みます。</p>
+          <a href="../chibitempo-brand.zip" class="ct-btn" data-kind="primary" download>ブランド素材をまとめて入手 ↓</a>
+        </div>
+        <img src="../assets/chibi/chibi-walk.svg" alt="切れ込みのある耳に白い仮面をかけ、紫のマフラーをなびかせて歩く Chibi" />
+      </section>
+      <section id="logo">
+        <small>01 / Identity</small>
+        <h2>ロゴの使い分け</h2>
+        <p>名前は小文字で chibitempo。横組みの周囲には、マークの高さの4分の1以上の余白を取ります。耳のおもりは必ず画面右に置き、左右反転や文字の打ち直しは避けます。</p>
+        <div class="pair">
+          <a class="logo paper" href="../assets/logo/lockup-classic.svg" download><img src="../assets/logo/lockup-classic.svg" alt="明るい背景用ロゴ" /><code>Classic · SVG ↓</code></a>
+          <a class="logo night" href="../assets/logo/lockup-reverse.svg" download><img src="../assets/logo/lockup-reverse.svg" alt="暗い背景用ロゴ" /><code>Reverse · SVG ↓</code></a>
+        </div>
+        <div class="pair sizes">
+          <div><h3>横組み 128 px 以上</h3><p>README やナビゲーションに。背景に応じて黒と生成りを切り替えます。単色印刷には black / white 版を使います。</p></div>
+          <div><h3>単体 24 px 以上</h3><p>16〜23 px では目とおもりを太くした <a href="../assets/icons/favicon.svg" download>favicon.svg</a> を使用。全身は高さ 96 px 以上で表示します。</p></div>
+        </div>
+      </section>
+      <section id="chibi">
+        <small>02 / Character &amp; motion</small>
+        <h2>耳でテンポを伝える。</h2>
+        <p>左耳の切れ込みと右耳の赤いおもりが目印です。小さい表示では仮面とマフラーを外し、目と耳で状況を伝えます。ジョブごとの正確な状態は一覧のバッジで確認できます。</p>
+        <div class="ct-card lab">
+          <div class="stage"><span class="chibi ct-chibi" data-mood="awake" aria-hidden="true"><svg viewBox="-63 -21 568 568" aria-hidden="true"><g class="ct-bunny"><path fill="var(--ct-chibi-ink,#171417)" d="M51 304C37 272 16 202 9 164L60 124 2 86C2 30 35 -6 79 -6C146 -6 158 72 173 251C267 243 364 286 362 396C361 474 292 524 184 524C73 524 5 477 6 394C6 357 25 322 51 304Z"/><g class="ct-beat"><path fill="var(--ct-chibi-ink,#171417)" d="M212 282C241 207 294 103 326 63C358 22 391 17 419 38C451 61 424 117 405 151L304 321Z"/><path fill="#EB3D3F" d="M266 104Q272 92 286 98Q355 128 416 168Q427 175 420 188L400 223Q393 235 379 228Q311 190 251 161Q239 155 246 142Z"/></g><g class="c-eyes" style="color:var(--ct-chibi-eye,#F4EDE3);fill:var(--ct-chibi-eye,#F4EDE3)"><g class="ct-exp ct-awake"><g transform="translate(85 355)"><path d="M0 15Q0 0 15 0Q30 0 30 15V80Q30 95 15 95Q0 95 0 80Z"/><g transform="translate(171 0)"><path d="M0 15Q0 0 15 0Q30 0 30 15V80Q30 95 15 95Q0 95 0 80Z"/></g></g></g><g class="ct-exp ct-happy"><g transform="translate(85 355)"><path d="M-9 55Q15 7 39 55M162 55Q186 7 210 55" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="23"/></g></g><g class="ct-exp ct-worried"><g transform="translate(85 355)"><path d="M-10 30L42 8M159 8L211 30" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="17"/><rect x="3" y="41" width="26" height="47" rx="13" fill="currentColor"/><rect x="173" y="41" width="26" height="47" rx="13" fill="currentColor"/><path fill="#8EBFEC" d="M244 45C240 59 210 87 244 93C278 87 248 57 244 45Z"/></g></g><g class="ct-exp ct-sleep"><g transform="translate(85 355)"><path d="M-10 50Q15 88 40 50M161 50Q186 88 211 50" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="21"/></g><path d="M375 329H420L375 377H420 M432 253H467L432 291H467" stroke="var(--ct-chibi-ink,#171417)" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="15"/></g><g class="ct-exp ct-confused"><g transform="translate(85 355)"><rect x="-1" y="14" width="23" height="65" rx="12" fill="currentColor"/><rect x="158" y="-7" width="44" height="106" rx="22" fill="currentColor"/></g><path d="M373 275C388 214 479 246 431 287L408 307V317M408 351V353" stroke="var(--ct-chibi-ink,#171417)" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="21"/></g><g class="ct-exp ct-guard"><g transform="translate(85 355)"><path d="M-4 45H40M154 45H198" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="28"/></g><g fill="none" stroke="#B5791A" stroke-width="22"><circle cx="365" cy="427" r="35"/><path d="M390 402L466 326M424 367L450 393M447 344L472 369"/></g></g></g></g></svg><span class="chibi-fx"><i></i><i></i><i></i><i></i></span></span></div>
+          <div>
+            <div class="ct-row" id="moods"><button type="button" class="ct-btn" data-face="awake" data-meaning="通常。実行数に応じて右耳が振れます。" aria-pressed="true">awake</button><button type="button" class="ct-btn" data-face="happy" data-meaning="完了を検知。両目を細めて喜びます。" aria-pressed="false">happy</button><button type="button" class="ct-btn" data-face="worried" data-meaning="新たな失敗や接続の問題を検知。詳細は画面の警告で伝えます。" aria-pressed="false">worried</button><button type="button" class="ct-btn" data-face="sleep" data-meaning="しばらく変化がありません。耳を止めて眠ります。" aria-pressed="false">sleep</button><button type="button" class="ct-btn" data-face="confused" data-meaning="対象が見つかりません。検索条件の確認を促します。" aria-pressed="false">confused</button><button type="button" class="ct-btn" data-face="guard" data-meaning="認証が必要です。鍵の印を添えます。" aria-pressed="false">guard</button></div>
+            <p id="meaning" aria-live="polite">通常。実行数に応じて右耳が振れます。</p>
+            <label for="tempo" class="row">実行中の run <output id="count">10</output></label>
+            <input type="range" id="tempo" min="0" max="200" value="10" />
+            <div class="row"><code id="rate"></code><button class="ct-btn" id="pause" type="button" aria-pressed="false">動きを止める</button></div>
+          </div>
+        </div>
+        <p>片道 420〜1,150 ms。実行数が0件のとき、睡眠中、タブが非表示のときは静止します。OS の視差効果を減らす設定を優先します。</p>
+      </section>
+      <section id="tokens">
+        <small>03 / Foundations</small><h2>色に役割を持たせる。</h2>
+        <p>赤は耳の目印。主操作はマフラー由来の紫を使います。失敗や削除にはテーマ別の danger と具体的な文言を組み合わせます。</p>
+        <div class="swatches"><div class="ink">Ink<code>#171417</code></div><div class="paper">Paper<code>#F4EDE3</code></div><div class="blood">Blood<code>#EB3D3F</code></div><div class="scarf">Scarf<code>#655584</code></div><div class="bone">Bone<code>#F1DFC7</code></div><div class="dusk">Dusk<code>#CEC1ED</code></div></div>
+        <div class="pair sizes">
+          <div><h3>文字</h3><p>UI は OS 標準のサンセリフ。ID、時刻、実行時間は等幅と等幅数字を使います。小さな画面では表の列を潰さず横にスクロールできます。</p>
+            <div class="type"><strong>Runs</strong> <code>24 / 1.2</code></div><div class="type">ワークフローの履歴 <code>14 / 1.5</code></div><div class="type"><code>run_8dcf · 427 ms</code> <code>13 / 1.5</code></div>
+          </div>
+          <div><h3>余白と角丸</h3><p>基本単位は 4 px。ラベルと入力の間は 4、ボタン間は 8、カード内は 16〜24、セクション間は 48〜64 px。</p>
+            <div class="ct-row radii"><span>6 px</span><span>10 px</span><span>16 px</span><span>pill</span></div>
+            <p><a href="../assets/system/tokens.css" download>CSS ↓</a>　<a href="../assets/system/tokens.json" download>JSON ↓</a>　<a href="../assets/contrast.csv" download>コントラスト検証表 ↓</a></p>
+          </div>
+        </div>
+      </section>
+      <section id="components">
+        <small>04 / Interface</small><h2>状態と、次にできること。</h2>
+        <p>色、形、テキストで状態を示します。下の実行例はブラウザ内のサンプルです。実際のジョブは操作しません。</p>
+        <div class="ct-card panel">
+          <div class="row"><h3>Runs <output id="total"></output></h3><button type="button" class="ct-btn" data-kind="primary" id="add">＋ Start run</button></div>
+          <div class="ct-row filters">
+            <label class="ct-label">Status<select class="ct-field" id="status"><option value="">All statuses</option><option>running</option><option>completed</option><option>suspended</option><option>pending</option><option>failed</option><option>cancelled</option></select></label>
+            <label class="ct-label">Workflow<input type="search" id="search" class="ct-field" placeholder="nightly-backup" /></label>
+            <button class="ct-btn" type="button" id="clear">Reset</button>
+          </div>
+          <div class="ct-scroll">
+            <table class="ct-table"><thead><tr><th scope="col">Run ID</th><th scope="col">Workflow</th><th scope="col">Status</th><th scope="col">Attempt</th><th scope="col">Duration</th></tr></thead>
+              <tbody><tr data-state="running"><td class="ct-code">8dcf21a0</td><td>nightly-backup</td><td><span class="ct-badge" data-status="running"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M4 2.5V13.5L13 8Z"/></svg>running</span></td><td class="ct-code">2</td><td class="ct-code">427 ms</td></tr><tr data-state="completed"><td class="ct-code">421a976c</td><td>send-report</td><td><span class="ct-badge" data-status="completed"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M2.5 8.3L6.2 12L13.7 4"/></svg>completed</span></td><td class="ct-code">1</td><td class="ct-code">1.2 s</td></tr><tr data-state="suspended"><td class="ct-code">839a1bde</td><td>wait-for-approval</td><td><span class="ct-badge" data-status="suspended"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M5.5 3.5V12.5M10.5 3.5V12.5"/></svg>suspended</span></td><td class="ct-code">1</td><td class="ct-code">10 min</td></tr><tr data-state="pending"><td class="ct-code">075b2cc4</td><td>sync-contacts</td><td><span class="ct-badge" data-status="pending"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M8 3a5 5 0 1 1 0 10A5 5 0 1 1 8 3Z"/></svg>pending</span></td><td class="ct-code">1</td><td class="ct-code">—</td></tr><tr data-state="failed"><td class="ct-code">d7ee231f</td><td>upload-archive</td><td><span class="ct-badge" data-status="failed"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M3.5 3.5L12.5 12.5M3.5 12.5L12.5 3.5"/></svg>failed</span></td><td class="ct-code">3</td><td class="ct-code">12 s</td></tr><tr data-state="cancelled"><td class="ct-code">54a19d20</td><td>stale-export</td><td><span class="ct-badge" data-status="cancelled"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M8 2a6 6 0 1 1 0 12A6 6 0 1 1 8 2ZM4 12L12 4"/></svg>cancelled</span></td><td class="ct-code">1</td><td class="ct-code">18 ms</td></tr></tbody>
+            </table>
+          </div>
+          <p hidden id="empty">一致する run がありません。フィルターをリセットしてください。</p>
+        </div>
+        <p class="ct-row"><span class="ct-badge" data-status="retrying"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M2 3V7H6M2.5 6.6A5.5 5.5 0 1 1 3.5 11.3"/></svg>retrying</span> ステップの再試行を示します。run のステータスは上の6種類です。</p>
+        <div class="ct-notice" data-kind="error">
+          <div><strong>アップロードに失敗しました。</strong><br />archive の結果は保存済みです。認証情報を確認して upload を再試行してください。</div>
+        </div>
+        <div class="pair sizes">
+          <div><h3>操作</h3><p>主操作は領域ごとに1つ。赤いボタンは取り消せない操作の最終確認で使います。通常の高さは 36 px、タッチ操作は 44 px 以上です。</p>
+            <div class="ct-row"><button type="button" class="ct-btn" id="confirm">削除の確認例</button><button class="ct-btn" type="button" disabled>実行中</button></div>
+          </div>
+          <div><h3>メッセージ</h3><p>何が起きたか、どこまで保存されたか、次に何をするかの順で伝えます。障害の説明は Chibi の表情だけに頼りません。</p></div>
+        </div>
+      </section>
+      <dialog aria-labelledby="prompt"><h3 id="prompt">サンプルの履歴を削除しますか？</h3><p>この画面の表示例です。実データには影響しません。</p>
+        <div id="modal-actions" class="ct-row"><button id="cancel" type="button" class="ct-btn">キャンセル</button><button type="button" id="remove" data-kind="danger" class="ct-btn">サンプル履歴を削除</button></div>
+      </dialog>
+    </main>
+    <footer class="wrap row"><a href="https://github.com/upamune/chibitempo/tree/main/assets/brand">GitHub / assets/brand ↗</a><a href="../ja/">chibitempo ↗</a></footer>
+  </body>
+</html>

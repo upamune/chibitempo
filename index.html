@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#1B101E" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'" />
+    <title>chibitempo — Durable workflows on one machine</title>
+    <meta name="description" content="Write ordinary TypeScript functions. chibitempo saves each completed step in SQLite so a worker can resume after a crash, deploy, or reboot." />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="chibitempo — Durable workflows on one machine" />
+    <meta property="og:description" content="Write ordinary TypeScript functions. chibitempo saves each completed step in SQLite so a worker can resume after a crash, deploy, or reboot." />
+    <meta property="og:image" content="https://upamune.github.io/chibitempo/assets/artwork/social-1280x640.png" />
+    <meta property="og:url" content="https://upamune.github.io/chibitempo/" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://upamune.github.io/chibitempo/" />
+    <link rel="alternate" hreflang="en" href="https://upamune.github.io/chibitempo/" />
+    <link rel="alternate" hreflang="ja" href="https://upamune.github.io/chibitempo/ja/" />
+    <link rel="alternate" hreflang="x-default" href="https://upamune.github.io/chibitempo/" />
+    <link rel="icon" href="./assets/icons/favicon.svg" />
+    <link rel="stylesheet" href="./assets/system/tokens.css" />
+    <link rel="stylesheet" href="./assets/system/chibi.css" />
+    <link rel="stylesheet" href="./site.css" />
+    <script src="./site.js" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="top">
+      <div class="wrap nav">
+        <a href="./" class="name"><img src="./assets/logo/lockup-reverse.svg" width="160" height="36" alt="chibitempo" /></a>
+        <nav aria-label="Main menu">
+          <a href="#workflow">How it works</a>
+          <a href="#setup">Quickstart</a>
+          <a href="./brand/">Brand</a>
+        </nav>
+        <a href="./ja/" lang="ja" hreflang="ja">日本語</a>
+        <a class="git" href="https://github.com/upamune/chibitempo">GitHub ↗</a>
+      </div>
+    </header>
+    <main id="main">
+      <section class="hero">
+        <picture><img fetchpriority="high" src="./assets/artwork/checkpoints.webp" width="1774" height="887" alt="Chibi walks between checkpoints on a red thread through the moonlit woods." /></picture>
+        <div class="wrap">
+          <div class="copy">
+            <div class="kicker"><i></i> Durable execution &nbsp; / &nbsp; Blood + SQLite</div>
+            <h1>Pick up where<br />you left off<span>.</span></h1>
+            <p>Write ordinary TypeScript functions. chibitempo saves each completed step in SQLite so a worker can resume after a crash, deploy, or reboot.</p>
+            <div class="actions">
+              <a class="button primary" href="#workflow">Try a restart <span>↓</span></a>
+              <a class="textlink" href="https://github.com/upamune/chibitempo#クイックスタート">Read the guide ↗</a>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="workflow" class="wrap section">
+        <div class="kicker"><i></i>01 &nbsp; / &nbsp; How it works</div>
+        <h2>One backup. Two workers.</h2>
+        <p class="intro">The archive is already on disk. Stop the worker mid-upload and see what the next worker needs to do.</p>
+        <div class="runner">
+          <div class="runhead">
+            <div><span class="chibi ct-chibi" data-mood="awake" aria-hidden="true"><svg viewBox="-63 -21 568 568" aria-hidden="true"><g class="ct-bunny"><path fill="var(--ct-chibi-ink,#171417)" d="M51 304C37 272 16 202 9 164L60 124 2 86C2 30 35 -6 79 -6C146 -6 158 72 173 251C267 243 364 286 362 396C361 474 292 524 184 524C73 524 5 477 6 394C6 357 25 322 51 304Z"/><g class="ct-beat"><path fill="var(--ct-chibi-ink,#171417)" d="M212 282C241 207 294 103 326 63C358 22 391 17 419 38C451 61 424 117 405 151L304 321Z"/><path fill="#EB3D3F" d="M266 104Q272 92 286 98Q355 128 416 168Q427 175 420 188L400 223Q393 235 379 228Q311 190 251 161Q239 155 246 142Z"/></g><g class="c-eyes" style="color:var(--ct-chibi-eye,#F4EDE3);fill:var(--ct-chibi-eye,#F4EDE3)"><g class="ct-exp ct-awake"><g transform="translate(85 355)"><path d="M0 15Q0 0 15 0Q30 0 30 15V80Q30 95 15 95Q0 95 0 80Z"/><g transform="translate(171 0)"><path d="M0 15Q0 0 15 0Q30 0 30 15V80Q30 95 15 95Q0 95 0 80Z"/></g></g></g><g class="ct-exp ct-happy"><g transform="translate(85 355)"><path d="M-9 55Q15 7 39 55M162 55Q186 7 210 55" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="23"/></g></g><g class="ct-exp ct-worried"><g transform="translate(85 355)"><path d="M-10 30L42 8M159 8L211 30" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="17"/><rect x="3" y="41" width="26" height="47" rx="13" fill="currentColor"/><rect x="173" y="41" width="26" height="47" rx="13" fill="currentColor"/><path fill="#8EBFEC" d="M244 45C240 59 210 87 244 93C278 87 248 57 244 45Z"/></g></g><g class="ct-exp ct-sleep"><g transform="translate(85 355)"><path d="M-10 50Q15 88 40 50M161 50Q186 88 211 50" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="21"/></g><path d="M375 329H420L375 377H420 M432 253H467L432 291H467" stroke="var(--ct-chibi-ink,#171417)" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="15"/></g><g class="ct-exp ct-confused"><g transform="translate(85 355)"><rect x="-1" y="14" width="23" height="65" rx="12" fill="currentColor"/><rect x="158" y="-7" width="44" height="106" rx="22" fill="currentColor"/></g><path d="M373 275C388 214 479 246 431 287L408 307V317M408 351V353" stroke="var(--ct-chibi-ink,#171417)" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="21"/></g><g class="ct-exp ct-guard"><g transform="translate(85 355)"><path d="M-4 45H40M154 45H198" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="28"/></g><g fill="none" stroke="#B5791A" stroke-width="22"><circle cx="365" cy="427" r="35"/><path d="M390 402L466 326M424 367L450 393M447 344L472 369"/></g></g></g></g></svg><span class="chibi-fx"><i></i><i></i><i></i><i></i></span></span><b>nightly-backup</b></div>
+            <code class="example">Simulation</code>
+          </div>
+          <ol class="steps">
+            <li data-step="archive"><span>01</span><code>archive</code><small>Saved</small></li>
+            <li data-step="upload"><span>02</span><code>upload</code><small>Uploading</small></li>
+            <li data-step="settle"><span>03</span><code>sleep</code><small>Pending</small></li>
+            <li data-step="verify"><span>04</span><code>verify</code><small>Pending</small></li>
+          </ol>
+          <div class="console">
+            <div aria-live="polite" aria-atomic="true">
+              <article data-frame="0">
+                <h3>Worker A is uploading the archive.</h3><p>The archive step returned a file path. Its result is recorded in SQLite.</p>
+              </article>
+              <article data-frame="1" hidden>
+                <h3>Worker A stopped during upload.</h3><p>There is no saved result for upload. Once the lease expires, another worker can take over.</p>
+              </article>
+              <article data-frame="2" hidden>
+                <h3>Worker B picked up the job.</h3><p>Replay returned the saved file path. Worker B retried the upload and scheduled a ten-minute sleep.</p>
+              </article>
+              <article data-frame="3" hidden>
+                <h3>Verification passed.</h3><p>The job finished after two upload attempts. The archive was built only once.</p>
+              </article>
+            </div>
+            <button class="button" type="button" id="next" data-labels="Stop worker A|Resume on B|Skip 10 minutes|Replay demo" data-states="Saved|Uploading|Pending|Interrupted|Reused|Waiting|Done">Stop worker A</button>
+          </div>
+        </div>
+        <p class="fine">Local illustration only. A step with no saved result may run again. Use idempotency keys for external writes. <a href="https://github.com/upamune/chibitempo/blob/main/docs/concepts.md">Execution model ↗</a></p>
+      </section>
+      <div class="setup" id="setup">
+        <section class="wrap section split">
+          <div>
+            <div class="kicker"><i></i>02 &nbsp; / &nbsp; Quickstart</div>
+            <h2>Run it locally.</h2>
+            <p class="intro">Build the server with Blood, Clang 16+ and LLD, then open localhost:7777. Install the TypeScript SDK in your worker project. The guide uses Node.js 22.18+.</p>
+            <a class="textlink" href="https://github.com/upamune/chibitempo#クイックスタート">Read the guide ↗</a>
+          </div>
+          <div class="code">
+            <small>01 &nbsp; / &nbsp; Server</small>
+            <pre><code>git clone https://github.com/upamune/chibitempo.git
+cd chibitempo
+make blood &amp;&amp; make build
+./build/chibitempo serve --db ./chibitempo.db</code></pre>
+            <small>02 &nbsp; / &nbsp; Worker project</small>
+            <pre><code>npm install chibitempo</code></pre>
+          </div>
+        </section>
+      </div>
+      <section class="wrap resources">
+        <div><h3>Write a workflow</h3><p>Name the steps of an async function. Add retries, timers and signals where you need them.</p><a href="https://github.com/upamune/chibitempo/blob/main/sdk/typescript/README.md">TypeScript SDK ↗</a></div>
+        <div><h3>Inspect a run</h3><p>Follow the step history, review errors and see which workers are online in the built-in dashboard.</p><a href="https://github.com/upamune/chibitempo/blob/main/docs/web-ui.md">Web UI ↗</a></div>
+        <div><h3>Keep it running</h3><p>Run one binary with one SQLite database. Set up backups, Docker or systemd for a single host.</p><a href="https://github.com/upamune/chibitempo/blob/main/docs/operations.md">Operations ↗</a></div>
+      </section>
+    </main>
+    <footer class="wrap nav">
+      <img src="./assets/logo/lockup-classic.svg" alt="chibitempo" width="145" height="33" />
+      <a href="./brand/">Brand</a><a href="https://github.com/upamune/chibitempo/blob/main/LICENSE">MIT</a><a href="https://github.com/upamune/chibitempo">GitHub ↗</a>
+    </footer>
+  </body>
+</html>

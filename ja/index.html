@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#1B101E" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'" />
+    <title>chibitempo — 1台で動く小さなワークフローエンジン</title>
+    <meta name="description" content="TypeScript の関数を書くだけで、完了したステップの結果を SQLite に保存。ワーカーが落ちても、デプロイや再起動の後でも、続きから実行できます。" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="chibitempo — 1台で動く小さなワークフローエンジン" />
+    <meta property="og:description" content="TypeScript の関数を書くだけで、完了したステップの結果を SQLite に保存。ワーカーが落ちても、デプロイや再起動の後でも、続きから実行できます。" />
+    <meta property="og:image" content="https://upamune.github.io/chibitempo/assets/artwork/social-1280x640.png" />
+    <meta property="og:url" content="https://upamune.github.io/chibitempo/ja/" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://upamune.github.io/chibitempo/ja/" />
+    <link rel="alternate" hreflang="en" href="https://upamune.github.io/chibitempo/" />
+    <link rel="alternate" hreflang="ja" href="https://upamune.github.io/chibitempo/ja/" />
+    <link rel="alternate" hreflang="x-default" href="https://upamune.github.io/chibitempo/" />
+    <link rel="icon" href="../assets/icons/favicon.svg" />
+    <link rel="stylesheet" href="../assets/system/tokens.css" />
+    <link rel="stylesheet" href="../assets/system/chibi.css" />
+    <link rel="stylesheet" href="../site.css" />
+    <script src="../site.js" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">本文へ移動</a>
+    <header class="top">
+      <div class="wrap nav">
+        <a href="./" class="name"><img src="../assets/logo/lockup-reverse.svg" width="160" height="36" alt="chibitempo" /></a>
+        <nav aria-label="メインメニュー">
+          <a href="#workflow">仕組み</a>
+          <a href="#setup">はじめる</a>
+          <a href="../brand/">ブランド</a>
+        </nav>
+        <a href="../" lang="en" hreflang="en">English</a>
+        <a class="git" href="https://github.com/upamune/chibitempo">GitHub ↗</a>
+      </div>
+    </header>
+    <main id="main">
+      <section class="hero">
+        <picture><img fetchpriority="high" src="../assets/artwork/checkpoints.webp" width="1774" height="887" alt="月明かりの森で、赤い糸のチェックポイントをたどる黒うさぎの Chibi。" /></picture>
+        <div class="wrap">
+          <div class="copy">
+            <div class="kicker"><i></i> Durable execution &nbsp; / &nbsp; Blood + SQLite</div>
+            <h1>止まっても、<br />続きから<span>.</span></h1>
+            <p>TypeScript の関数を書くだけで、完了したステップの結果を SQLite に保存。ワーカーが落ちても、デプロイや再起動の後でも、続きから実行できます。</p>
+            <div class="actions">
+              <a class="button primary" href="#workflow">再開を試す <span>↓</span></a>
+              <a class="textlink" href="https://github.com/upamune/chibitempo#クイックスタート">導入ガイド ↗</a>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="workflow" class="wrap section">
+        <div class="kicker"><i></i>01 &nbsp; / &nbsp; 仕組み</div>
+        <h2>バックアップの途中で落ちたら？</h2>
+        <p class="intro">圧縮ファイルの作成は完了。アップロード中のワーカーを止めて、次のワーカーがどこから再開するか試せます。</p>
+        <div class="runner">
+          <div class="runhead">
+            <div><span class="chibi ct-chibi" data-mood="awake" aria-hidden="true"><svg viewBox="-63 -21 568 568" aria-hidden="true"><g class="ct-bunny"><path fill="var(--ct-chibi-ink,#171417)" d="M51 304C37 272 16 202 9 164L60 124 2 86C2 30 35 -6 79 -6C146 -6 158 72 173 251C267 243 364 286 362 396C361 474 292 524 184 524C73 524 5 477 6 394C6 357 25 322 51 304Z"/><g class="ct-beat"><path fill="var(--ct-chibi-ink,#171417)" d="M212 282C241 207 294 103 326 63C358 22 391 17 419 38C451 61 424 117 405 151L304 321Z"/><path fill="#EB3D3F" d="M266 104Q272 92 286 98Q355 128 416 168Q427 175 420 188L400 223Q393 235 379 228Q311 190 251 161Q239 155 246 142Z"/></g><g class="c-eyes" style="color:var(--ct-chibi-eye,#F4EDE3);fill:var(--ct-chibi-eye,#F4EDE3)"><g class="ct-exp ct-awake"><g transform="translate(85 355)"><path d="M0 15Q0 0 15 0Q30 0 30 15V80Q30 95 15 95Q0 95 0 80Z"/><g transform="translate(171 0)"><path d="M0 15Q0 0 15 0Q30 0 30 15V80Q30 95 15 95Q0 95 0 80Z"/></g></g></g><g class="ct-exp ct-happy"><g transform="translate(85 355)"><path d="M-9 55Q15 7 39 55M162 55Q186 7 210 55" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="23"/></g></g><g class="ct-exp ct-worried"><g transform="translate(85 355)"><path d="M-10 30L42 8M159 8L211 30" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="17"/><rect x="3" y="41" width="26" height="47" rx="13" fill="currentColor"/><rect x="173" y="41" width="26" height="47" rx="13" fill="currentColor"/><path fill="#8EBFEC" d="M244 45C240 59 210 87 244 93C278 87 248 57 244 45Z"/></g></g><g class="ct-exp ct-sleep"><g transform="translate(85 355)"><path d="M-10 50Q15 88 40 50M161 50Q186 88 211 50" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="21"/></g><path d="M375 329H420L375 377H420 M432 253H467L432 291H467" stroke="var(--ct-chibi-ink,#171417)" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="15"/></g><g class="ct-exp ct-confused"><g transform="translate(85 355)"><rect x="-1" y="14" width="23" height="65" rx="12" fill="currentColor"/><rect x="158" y="-7" width="44" height="106" rx="22" fill="currentColor"/></g><path d="M373 275C388 214 479 246 431 287L408 307V317M408 351V353" stroke="var(--ct-chibi-ink,#171417)" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="21"/></g><g class="ct-exp ct-guard"><g transform="translate(85 355)"><path d="M-4 45H40M154 45H198" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="28"/></g><g fill="none" stroke="#B5791A" stroke-width="22"><circle cx="365" cy="427" r="35"/><path d="M390 402L466 326M424 367L450 393M447 344L472 369"/></g></g></g></g></svg><span class="chibi-fx"><i></i><i></i><i></i><i></i></span></span><b>nightly-backup</b></div>
+            <code class="example">デモ</code>
+          </div>
+          <ol class="steps">
+            <li data-step="archive"><span>01</span><code>archive</code><small>保存済み</small></li>
+            <li data-step="upload"><span>02</span><code>upload</code><small>転送中</small></li>
+            <li data-step="settle"><span>03</span><code>sleep</code><small>未実行</small></li>
+            <li data-step="verify"><span>04</span><code>verify</code><small>未実行</small></li>
+          </ol>
+          <div class="console">
+            <div aria-live="polite" aria-atomic="true">
+              <article data-frame="0">
+                <h3>ワーカー A がアップロード中です。</h3><p>圧縮ファイルのパスを archive の結果として SQLite に記録しました。</p>
+              </article>
+              <article data-frame="1" hidden>
+                <h3>アップロード中にワーカー A が停止。</h3><p>upload の結果は未保存です。リースが切れると、別のワーカーが処理を引き継げます。</p>
+              </article>
+              <article data-frame="2" hidden>
+                <h3>ワーカー B が処理を引き継ぎました。</h3><p>保存済みのパスを再利用してアップロードに成功。検証を始めるまで10分間待機します。</p>
+              </article>
+              <article data-frame="3" hidden>
+                <h3>検証に成功しました。</h3><p>アップロードは2回試行しましたが、圧縮ファイルを作ったのは最初の1回だけです。</p>
+              </article>
+            </div>
+            <button class="button" type="button" id="next" data-labels="ワーカー A を停止|B で再開|10分後へ進む|もう一度試す" data-states="保存済み|転送中|未実行|中断|再利用|待機中|完了">ワーカー A を停止</button>
+          </div>
+        </div>
+        <p class="fine">ブラウザ内のデモです。結果が未保存の処理は再実行されることがあります。外部への書き込みには冪等性キーを使います。 <a href="https://github.com/upamune/chibitempo/blob/main/docs/concepts.md">実行の仕組み ↗</a></p>
+      </section>
+      <div class="setup" id="setup">
+        <section class="wrap section split">
+          <div>
+            <div class="kicker"><i></i>02 &nbsp; / &nbsp; はじめる</div>
+            <h2>手元で動かす。</h2>
+            <p class="intro">Blood、Clang 16 以上、LLD でサーバーをビルドし、localhost:7777 を開きます。SDK はワーカー側のプロジェクトに追加します。ガイドの実行例には Node.js 22.18 以上を使います。</p>
+            <a class="textlink" href="https://github.com/upamune/chibitempo#クイックスタート">導入ガイド ↗</a>
+          </div>
+          <div class="code">
+            <small>01 &nbsp; / &nbsp; サーバー</small>
+            <pre><code>git clone https://github.com/upamune/chibitempo.git
+cd chibitempo
+make blood &amp;&amp; make build
+./build/chibitempo serve --db ./chibitempo.db</code></pre>
+            <small>02 &nbsp; / &nbsp; ワーカー側のプロジェクト</small>
+            <pre><code>npm install chibitempo</code></pre>
+          </div>
+        </section>
+      </div>
+      <section class="wrap resources">
+        <div><h3>関数で書く</h3><p>async 関数の処理に名前をつけて、必要なところにリトライやタイマー、シグナル待ちを追加できます。</p><a href="https://github.com/upamune/chibitempo/blob/main/sdk/typescript/README.md">TypeScript SDK ↗</a></div>
+        <div><h3>実行を追う</h3><p>組み込みの画面でステップの履歴、エラーの内容、ワーカーの稼働状況を確認できます。</p><a href="https://github.com/upamune/chibitempo/blob/main/docs/web-ui.md">Web UI ↗</a></div>
+        <div><h3>1台で運用する</h3><p>必要なのはバイナリと SQLite ファイルが1つずつ。バックアップ、Docker、systemd の手順を用意しています。</p><a href="https://github.com/upamune/chibitempo/blob/main/docs/operations.md">運用ガイド ↗</a></div>
+      </section>
+    </main>
+    <footer class="wrap nav">
+      <img src="../assets/logo/lockup-classic.svg" alt="chibitempo" width="145" height="33" />
+      <a href="../brand/">ブランド</a><a href="https://github.com/upamune/chibitempo/blob/main/LICENSE">MIT</a><a href="https://github.com/upamune/chibitempo">GitHub ↗</a>
+    </footer>
+  </body>
+</html>

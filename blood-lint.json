@@ -1,3 +1,0 @@
-{
-  "allow": ["silent_catch", "silent_try_discard", "bool_param_flag", "swappable_str_params"]
-}
