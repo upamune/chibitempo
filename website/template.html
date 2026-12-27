@@ -33,7 +33,7 @@
         <nav aria-label="{{menu}}">
           <a href="#workflow">{{demo}}</a>
           <a href="#setup">{{setup}}</a>
-          <a href="{{repo}}/tree/main/docs">{{docs}}</a>
+          <a href="{{repo}}/blob/main/docs/{{readme}}">{{docs}}</a>
         </nav>
         <a href="{{otherLink}}" lang="{{otherLang}}" hreflang="{{otherLang}}">{{other}}</a>
         <a class="git" href="{{repo}}">GitHub{{externalIcon}}</a>
@@ -155,24 +155,24 @@
             <p>{{codeNote}}</p>
           </details>
         </div>
-        <p class="fine">{{caution}} <a href="{{repo}}/blob/main/docs/concepts.md">{{concepts}}{{externalIcon}}</a></p>
+        <p class="fine">{{caution}} <a href="{{repo}}/blob/main/docs/concepts{{docSuffix}}.md">{{concepts}}{{externalIcon}}</a></p>
       </section>
       <section class="wrap resources" aria-label="{{resources}}">
         <div>
           <img src="{{base}}assets/chibi/awake-classic.svg" width="52" height="52" alt="" />
           <h3>{{workflows}}</h3><p>{{write}}</p>
-          <a href="{{repo}}/blob/main/sdk/typescript/README.md">TypeScript SDK{{externalIcon}}</a>
-          <a href="{{repo}}/blob/main/docs/shell-jobs.md">Shell{{externalIcon}}</a>
+          <a href="{{repo}}/blob/main/sdk/typescript/{{readme}}">TypeScript SDK{{externalIcon}}</a>
+          <a href="{{repo}}/blob/main/docs/shell-jobs{{docSuffix}}.md">Shell{{externalIcon}}</a>
         </div>
         <div>
           <img src="{{base}}assets/chibi/confused-classic.svg" width="52" height="52" alt="" />
           <h3>{{observe}}</h3><p>{{inspect}}</p>
-          <a href="{{repo}}/blob/main/docs/web-ui.md">Web UI{{externalIcon}}</a>
+          <a href="{{repo}}/blob/main/docs/web-ui{{docSuffix}}.md">Web UI{{externalIcon}}</a>
         </div>
         <div>
           <img src="{{base}}assets/chibi/guard-classic.svg" width="52" height="52" alt="" />
           <h3>{{host}}</h3><p>{{backup}}</p>
-          <a href="{{repo}}/blob/main/docs/operations.md">{{operations}}{{externalIcon}}</a>
+          <a href="{{repo}}/blob/main/docs/operations{{docSuffix}}.md">{{operations}}{{externalIcon}}</a>
         </div>
       </section>
       <div class="setup" id="setup">

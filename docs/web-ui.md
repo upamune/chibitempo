@@ -1,34 +1,40 @@
-# Web UI(ダッシュボード)
+# Dashboard
 
-← [README](../README.md)
+**English** · [日本語](web-ui.ja.md) · [Documentation](README.md)
 
-サーバーに組み込まれた 1 ファイルのダッシュボードです(外部リソース無し、gzip 事前圧縮 + ETag で配信、約 60 KB)。
-run の状態を眺め、キャンセル・リトライ・シグナル送信・スケジュールの操作ができます。
+Start the server and open <http://127.0.0.1:7777/> or <http://127.0.0.1:7777/ui>.
+The dashboard ships in the server binary as one precompressed HTML file with an ETag. It loads no external resources.
+To disable it, set `--no-ui` or `CHIBITEMPO_NO_UI`. The [API reference](http://127.0.0.1:7777/docs) stays available.
 
-- サーバーを起動してブラウザで <http://127.0.0.1:7777/> を開くと表示されます(`/ui` でも同じ)。API リファレンスは <http://127.0.0.1:7777/docs> にあります。
-- `--no-ui`(`CHIBITEMPO_NO_UI`)でダッシュボードを無効にできます(`/docs` の API リファレンスは残ります)。
+## Find a run
 
-## 画面
+**Runs** shows each change in state as it happens. The chart tracks completions per minute.
+Filter by status, workflow, or queue to find an existing run. You can also start one here.
 
-- **Runs**: run のライフサイクル(pending → running ⇄ suspended → completed / failed / cancelled)を、実際の状態変化に合わせてパーティクルが流れる図で表示。
-  1 分あたりの完了数のスパークライン、状態・ワークフロー・キューでの絞り込み、run の開始
-- **Run 詳細**: ステップを完了順(`Step.seq`)に並べた路線図。sleep は月、シグナル待ちは電波、リトライは回転矢印、子ワークフローは分岐線で表示し、
-  実行中の run では小さな電車が進みます。入力・出力・エラー、子 run、履歴、キャンセル / リトライ / シグナル送信 / 削除。
-  進捗のないままリースが続けて切れている run(ワーカーを落としている run)には、その回数(`Lease expiries`)も表示します
-- **Schedules**: 次の発火までを表す時計、一時停止 / 再開 / 即時実行 / 編集
-- **Workers**: ワーカーごとの心電図。止まったワーカーはフラットラインに
-- マスコットの **Chibi**(メトロノーム)は、実行中の run が多いほど振り子が速く振れ、run が完了すると跳ね、失敗が出ると汗をかき、何も起きていないと眠ります。
-- ライト / ダークテーマ、スマートフォン幅に対応。アニメーションは変化があったときだけ動き、タブが非表示の間は止まります。
-  OS の「視差効果を減らす」設定ではアニメーションを使いません。
+![Runs and their current states](images/dashboard-runs.png)
 
-![ダッシュボード](images/dashboard-runs.png)
+Select a run to see its steps in resolution order, by `Step.seq`. The map uses a moon for sleep,
+radio waves for a signal wait, a circular arrow for retries, and a branch for a child run.
+A train marks progress. **Lease expiries** counts consecutive lost leases without progress.
+If the number keeps rising, [check whether the run crashes its worker](operations.md#runs-that-crash-workers).
 
-![Run 詳細](images/dashboard-run.png)
+Inspect the input, output, errors, children, and event history. You can send a signal, cancel, retry, or delete the run.
 
-![Chibi](images/chibi-moods.png)
+![Run details and step history](images/dashboard-run.png)
 
-## 認証トークン
+## Monitor workers and schedules
 
-サーバーを `--auth-token` 付きで起動している場合、ダッシュボードは API に拒否されたとき(401)にトークンの入力を求めます。
-入力したトークンはこのブラウザの `localStorage` にだけ保存され、ヘッダーの鍵のボタンから変更・削除できます。
-トークンの設定とサーバー側の防御については [運用ガイドのセキュリティ](operations.md#セキュリティ) を参照してください。
+- **Workers** shows a heartbeat trace per worker. A flat line indicates a stopped worker.
+- **Schedules** shows the time left until the next firing. You can pause, resume, edit, or trigger a schedule.
+- **Chibi** swings faster as more runs start, jumps on completion, sweats on failure, and sleeps when idle.
+
+![Chibi reacting to activity](images/chibi-moods.png)
+
+The layout adapts to phones and supports light and dark themes. Animations pause in hidden tabs.
+Enable reduced motion in your operating system to turn them off.
+
+## API token
+
+If the server requires authentication, the dashboard asks for the token when the API returns HTTP 401.
+The browser saves it in `localStorage` for this origin. Use the key button in the header to replace or remove it.
+See [Server security](operations.md#security) before you expose the dashboard to a network.

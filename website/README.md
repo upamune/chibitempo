@@ -18,11 +18,11 @@ python3 -m http.server --bind 127.0.0.1 --directory "$site" 8080
 | `/` | `website/template.html` and `website/en.json` |
 | `/ja/` | The same template with `website/ja.json` |
 
-The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonical and social URLs in the templates in sync if you move the site. Each locale takes its agent prompt from the single fenced `text` block in `README.md` or `README.ja.md`. The setup link also points to the manual quickstart in that README. Only the contents of the build output belong at the Pages root.
+The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonical and social URLs in the templates in sync if you move the site. Each locale takes its agent prompt from the single fenced `text` block in `README.md` or `README.ja.md`. The manual setup link points to the quickstart in that README. Use `{{docSuffix}}` before `.md` in documentation links so Japanese pages open `.ja.md` files. The build checks that the linked files exist and match the page language. Only the contents of the build output belong at the Pages root.
 
 ## Chibi
 
-The hero shows the Blender portrait immediately. When it enters the viewport, `turntable.js` imports the local Three.js module. The build bundles `assets/brand/model/chibi.bin` into that module. The source Blender and GLB files stay in the repository. See the [model instructions](../assets/brand/README.md#3d-モデルの編集) to regenerate the mesh.
+The hero shows the Blender portrait immediately. When it enters the viewport, `turntable.js` imports the local Three.js module. The build bundles `assets/brand/model/chibi.bin` into that module. The source Blender and GLB files stay in the repository. See the [model instructions](../assets/brand/README.md#edit-the-3d-model) to regenerate the mesh.
 
 Drag to rotate, tap to spin, or use the arrow keys and Home. When idle and facing the viewer, Chibi blinks after 2 seconds, then every 3–6 seconds. Each blink takes 220 ms. The renderer sleeps between blinks and the timer stops off screen. With reduced motion, Chibi keeps both eyes open and tapping turns the figure a quarter turn. Check both languages with WebGL 2 disabled as well. The portrait should remain visible.
 

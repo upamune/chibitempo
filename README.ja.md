@@ -20,10 +20,10 @@ Linux ホストで作業できるエージェントに、このプロンプト�
 下記の手順に従い、Docker Compose を使ってこの Linux ホストに chibitempo をセットアップしてください。
 公開先は 127.0.0.1:7777 に限定し、認証を有効にしてください。トークンは表示しないでください。
 /readyz と認証付きの /v1/stats を確認し、両方のステータスコードとダッシュボードの URL を教えてください。
-https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.md
+https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.ja.md
 ```
 
-[セットアップ手順を確認する](docs/agent-setup.md)
+[セットアップ手順を確認する](docs/agent-setup.ja.md)
 
 ## 手動で試す
 
@@ -46,7 +46,7 @@ sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/chibit
 
 ### 2. SDK をインストールする
 
-別の端末で、npm から SDK をインストールします。
+別の端末で、npm から [TypeScript SDK](sdk/typescript/README.ja.md) をインストールします。
 
 ```sh
 mkdir my-jobs && cd my-jobs
@@ -105,4 +105,4 @@ node welcome.ts
 ダッシュボードで `create-user` の完了を確認したら、10 秒の待機中にワーカーを Ctrl+C で止め、もう一度 `node welcome.ts` を実行してください。
 保存済みのユーザー ID を再利用し、待機が終わるとメール送信のログが出ます。実際にメールは送信しません。
 
-[ドキュメント](docs/README.md)
+[ドキュメント](docs/README.ja.md)

@@ -1,27 +1,28 @@
-# TypeScript で最初のジョブを実行する
+# Run your first TypeScript job
 
-[ドキュメント](README.md) · [シェルスクリプトを使う場合](shell-jobs.md)
+**English** · [日本語](quickstart.ja.md) · [Documentation](README.md) · [Shell alternative](shell-jobs.md)
 
-この例では、レポートの作成と送信を別々のステップにします。送信はログ出力で代用します。
+This job builds a report, then logs a simulated delivery. Each operation has its own checkpoint.
 
-## サーバーを起動する
+## Start the server
 
-Linux(x86_64)、Node.js 22.18 以上、npm が必要です。[リリース](https://github.com/upamune/chibitempo/releases)のバイナリをダウンロードして起動します。
+Use Linux on x86_64, Node.js 22.18 or later, and npm. Download the [release](https://github.com/upamune/chibitempo/releases)
+or [build from source](development.md).
 
 ```sh
 VERSION=v0.1.0
 NAME="chibitempo-$VERSION-x86_64-linux-static"
-curl -fsSL "https://github.com/upamune/chibitempo/releases/download/$VERSION/$NAME.tar.gz" | tar -xz
-"./$NAME/chibitempo" serve
+BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
+curl -fsSLO "$BASE/$NAME.tar.gz"
+curl -fsSLO "$BASE/$NAME.tar.gz.sha256"
+sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/chibitempo" serve
 ```
 
-データはカレントディレクトリの `chibitempo.db` に保存されます。起動中は[ダッシュボード](http://127.0.0.1:7777/)と [API リファレンス](http://127.0.0.1:7777/docs)を利用できます。
+The server writes `chibitempo.db` in the current directory. Open the [dashboard](http://127.0.0.1:7777/) or the [API reference](http://127.0.0.1:7777/docs).
 
-ソースからビルドする場合は[開発環境](development.md)を参照してください。
+## Write the workflow and worker
 
-## ワークフローとワーカーを書く
-
-別の端末で npm から SDK をインストールし、作成した `my-jobs` に以下のファイルを置きます。
+Open a second terminal. Create the project and install the SDK.
 
 ```sh
 mkdir my-jobs && cd my-jobs
@@ -29,6 +30,8 @@ npm init -y
 npm pkg set type=module
 npm install chibitempo
 ```
+
+Save the workflow in `workflows.ts`. Replace the two functions at the end with your own report builder and mail service when you are ready.
 
 ```ts
 // workflows.ts
@@ -43,45 +46,47 @@ export const sendReport = defineWorkflow({
   },
 });
 
-// 仮の実装(実際の処理に置き換える)
 async function buildReport(userId: string) { return { rows: [userId] }; }
 async function sendMail(report: { rows: string[] }, options: { idempotencyKey: string }) { console.log('send', report, options); }
 ```
 
+Save the long-running worker in `worker.ts`. It handles SIGINT, SIGTERM, and SIGHUP with a graceful shutdown.
+
 ```ts
-// worker.ts(常駐プロセス。SIGINT / SIGTERM / SIGHUP で graceful shutdown)
 import { Client, Worker } from 'chibitempo';
 import { sendReport } from './workflows.ts';
 
 await new Worker({ client: new Client(), workflows: [sendReport], concurrency: 4 }).run();
 ```
 
+Start the worker and leave it running.
+
 ```sh
 node worker.ts
 ```
 
-## ジョブを投入する
+## Submit a job
 
-別の端末で同じ `my-jobs` に移動し、次のファイルを作成します。
+Open another terminal in `my-jobs`. Save this file as `client.ts`. The client reads `CHIBITEMPO_URL` and `CHIBITEMPO_AUTH_TOKEN` if set.
 
 ```ts
 // client.ts
 import { Client } from 'chibitempo';
 import { sendReport } from './workflows.ts';
 
-const client = new Client(); // CHIBITEMPO_URL / CHIBITEMPO_AUTH_TOKEN を参照
+const client = new Client();
 const handle = await client.start(sendReport, { userId: 'u-1' }, { idempotencyKey: 'report:u-1:2026-09' });
-console.log(await handle.result()); // { rows: number } 型
+console.log(await handle.result());
 ```
 
 ```sh
 node client.ts
 ```
 
-`{ rows: 1 }` が表示されたら完了です。同じキーで再実行すると、既存の run の結果を取得します。
+The client prints `{ rows: 1 }`. Run it again with the same key to retrieve the existing result.
 
-## 次に試すこと
+## Next steps
 
-- [README のクイックスタート](../README.md#クイックスタート)の `welcome.ts` を実行し、待機中に止めて再実行すると、最初のステップの結果が再利用されます。ほかの例は[サンプル](../sdk/typescript/examples/)にあります。
-- [実行の保証](concepts.md#保証とセマンティクス)を確認してください。処理後、結果が保存される前にワーカーが落ちた場合、そのステップは再実行されることがあります。外部への書き込みには `idempotencyKey` を使います。
-- サーバーを常駐させる場合は [systemd](operations.md#systemd) または [Docker](operations.md#docker) の手順を参照してください。
+- Interrupt the [welcome example](../README.md#manual-quickstart) during its wait, then restart it to see step reuse. See [more examples](../sdk/typescript/examples/).
+- Read the [execution guarantees](concepts.md#guarantees). Use `idempotencyKey` for external writes in case a worker stops before it records a result.
+- For a persistent service, follow the [systemd](operations.md#systemd) or [Docker](operations.md#docker) instructions.

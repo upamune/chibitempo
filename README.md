@@ -23,7 +23,7 @@ Check /readyz and authenticated /v1/stats. Report both status codes and the dash
 https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.md
 ```
 
-[Review the setup instructions (Japanese)](docs/agent-setup.md)
+[Review the setup instructions](docs/agent-setup.md)
 
 ## Manual quickstart
 
@@ -46,7 +46,7 @@ The server stores its data in `chibitempo.db` in the current directory. Open the
 
 ### 2. Install the SDK
 
-In a second terminal, create a project and install the [TypeScript SDK](https://www.npmjs.com/package/chibitempo).
+In a second terminal, create a project and install the [TypeScript SDK](sdk/typescript/README.md) from [npm](https://www.npmjs.com/package/chibitempo).
 
 ```sh
 mkdir my-jobs && cd my-jobs
@@ -107,4 +107,4 @@ Run `node welcome.ts` again. The worker reuses the saved user ID and logs the em
 
 A step can run again if the worker stops before its result is saved. Use the step's idempotency key for external writes.
 
-[Documentation (Japanese)](docs/README.md) · [Design](docs/DESIGN.md) · [MIT license](LICENSE)
+[Documentation](docs/README.md) · [Design](docs/DESIGN.md) · [MIT license](LICENSE)
