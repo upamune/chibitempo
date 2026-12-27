@@ -1,0 +1,130 @@
+namespace chibitempo
+
+/// The version of the server, the command line and the MCP server.
+pub const VERSION: str = "0.1.0"
+
+/// Engine level errors. The HTTP layer maps these onto RFC 9457 problems.
+pub enum Error {
+    InvalidRequest { message: str }
+    NotFound { kind: str, id: str }
+    LeaseLost { message: str }
+    InvalidState { message: str }
+    StepConflict { message: str }
+    /// The key of a `start_run` belongs to a run of another workflow.
+    IdempotencyConflict { key: str, run_id: str, workflow: str }
+    /// The key of a signal was used on the run for a signal of another name.
+    SignalIdempotencyConflict { key: str, name: str, requested: str }
+    PayloadTooLarge { message: str }
+    Unavailable
+    InsufficientStorage { free_bytes: u64, min_free_bytes: u64 }
+    Internal { message: str }
+}
+
+/// Machine readable error code of a `Problem` (docs/DESIGN.md §5).
+@derive(Copy, Eq)
+pub enum ErrorCode {
+    InvalidRequest
+    Unauthorized
+    Forbidden
+    NotFound
+    MethodNotAllowed
+    LeaseLost
+    InvalidState
+    StepConflict
+    IdempotencyConflict
+    PayloadTooLarge
+    RequestTimeout
+    Internal
+    Unavailable
+    InsufficientStorage
+}
+
+pub fn ErrorCode.name(c: ErrorCode) -> str {
+    match c {
+        .InvalidRequest => "invalid_request"
+        .Unauthorized => "unauthorized"
+        .Forbidden => "forbidden"
+        .NotFound => "not_found"
+        .MethodNotAllowed => "method_not_allowed"
+        .LeaseLost => "lease_lost"
+        .InvalidState => "invalid_state"
+        .StepConflict => "step_conflict"
+        .IdempotencyConflict => "idempotency_conflict"
+        .PayloadTooLarge => "payload_too_large"
+        .RequestTimeout => "request_timeout"
+        .Internal => "internal"
+        .Unavailable => "unavailable"
+        .InsufficientStorage => "insufficient_storage"
+    }
+}
+
+pub fn Error.invalid(message: str) -> Error { Error.InvalidRequest(message.clone()) }
+
+pub fn Error.not_found(kind: str, id: str) -> Error {
+    Error.NotFound { kind: kind.clone(), id: id.clone() }
+}
+
+pub fn Error.internal(message: str) -> Error { Error.Internal(message.clone()) }
+
+pub fn Error.code(e: Error) -> ErrorCode {
+    match e {
+        .InvalidRequest(_) => .InvalidRequest
+        .NotFound { .. } => .NotFound
+        .LeaseLost(_) => .LeaseLost
+        .InvalidState(_) => .InvalidState
+        .StepConflict(_) => .StepConflict
+        .IdempotencyConflict { .. } => .IdempotencyConflict
+        .SignalIdempotencyConflict { .. } => .IdempotencyConflict
+        .PayloadTooLarge(_) => .PayloadTooLarge
+        .Unavailable => .Unavailable
+        .InsufficientStorage { .. } => .InsufficientStorage
+        .Internal(_) => .Internal
+    }
+}
+
+/// `s` in double quotes, escaped for a message.
+pub fn quoted(s: str) -> str { std.text.fmt_quoted(s) }
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidRequest(m) => m.clone()
+        .LeaseLost(m) => "lease lost: $m"
+        .InvalidState(m) => m.clone()
+        .StepConflict(m) => m.clone()
+        .PayloadTooLarge(m) => m.clone()
+        .Internal(m) => m.clone()
+        .NotFound { kind, id } => "$kind $id not found"
+        .IdempotencyConflict { key, run_id, workflow } =>
+            "idempotency key ${quoted(key)} is already used by run $run_id of workflow ${quoted(workflow)}"
+        .SignalIdempotencyConflict { key, name, requested } =>
+            "idempotency key ${quoted(key)} was already used on this run for signal ${quoted(name)}, not ${quoted(requested)}; use another key for another signal"
+        .Unavailable => "server is shutting down"
+        .InsufficientStorage { free_bytes, min_free_bytes } =>
+            "not enough free disk space: ${human_bytes(free_bytes)} free on the database's file system, below --min-free-disk (${human_bytes(min_free_bytes)}); starting runs, sending signals and triggering schedules is refused until space is freed (finishing, cancelling and deleting runs still works)"
+    }
+}
+
+/// `268435456` → `256.0 MiB`.
+pub fn human_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units = ["KiB", "MiB", "GiB", "TiB", "PiB"]
+    let value = bytes.to_f64() / 1024.0
+    let unit: u64 = 0
+    while value >= 1024.0 && unit + 1 < units.len() {
+        value = value / 1024.0
+        unit += 1
+    }
+    "${std.text.fmt_f64_fixed_ties_even(value, 1)} ${units[unit]}"
+}
+
+test "human_bytes picks a unit" {
+    assert human_bytes(1023) == "1023 B"
+    assert human_bytes(268435456) == "256.0 MiB"
+    assert human_bytes(1536) == "1.5 KiB"
+}
+
+test "messages and codes" {
+    let e = Error.IdempotencyConflict { key: "k", run_id: "r", workflow: "w" }
+    assert e.message() == "idempotency key \"k\" is already used by run r of workflow \"w\""
+    assert e.code().name() == "idempotency_conflict"
+}

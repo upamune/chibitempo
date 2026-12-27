@@ -1,0 +1,207 @@
+/// What the tests of the engine stand on: an engine in this process whose
+/// clock the test sets and whose timer passes it runs, asked through the
+/// endpoints without a server in between.
+namespace chibitempo
+
+/// 2026-01-01T00:00:30Z.
+const T0: i64 = 1767225630000
+const MINUTE: i64 = 60000
+const DAY: i64 = 86400000
+
+fn lab_error(e: Error) -> Broken { Broken { why: e.message() } }
+
+/// Opens an engine on the database `path` at the time `now` for `body`.
+fn with_engine(path: str, now: i64, change: (mut EngineConfig) -> () from { change }, body: (Engine) -> Result<(), Broken> from {}) needs { Host } fails { Broken } {
+    let config = EngineConfig.new(path)
+    config.db.full_sync = false
+    change(mut config)
+    let e = Engine.open(config, log.Logger.silent(), now) catch { why => fail lab_error(why) }
+    let result = body(e)
+    e.close()
+    result?
+}
+
+/// Runs `body` with an engine on a new database at `T0`.
+fn in_lab(change: (mut EngineConfig) -> () from { change }, body: (Engine) -> Result<(), Broken> from {}) needs { Host } fails { Broken } {
+    let dir = temp_dir()?
+    let result = try with_engine("$dir/test.db", T0, change, body)
+    let _ = try std.sys.Fs.remove_tree(dir)
+    result?
+}
+
+/// Number of topics somebody waits for.
+fn Hub.len(h: Hub) -> u64 { std.sync.Mutex.with(h.topics, { mut t => t.slots.len() }) }
+
+fn Engine.advance(e: Engine, ms: i64) { let _ = e.manual_now.fetch_add(ms, .SeqCst) }
+
+/// The time of the engine.
+fn Engine.time(e: Engine) -> i64 { e.manual_now.load(.SeqCst) }
+
+/// Answers a request such as `POST /v1/runs`, with `'` for `"` in the body.
+fn Engine.ask(e: Engine, line: str, body: str) -> Answer needs { Host } fails { Broken } { e.ask_until(line, body, { => false })? }
+
+/// The same, given up once `gone` is true.
+fn Engine.ask_until(e: Engine, line: str, body: str, gone: () -> bool from { gone }) -> Answer needs { Host } fails { Broken } {
+    let space = line.find(" ") ?? 0
+    let target = line[space + 1..].clone()
+    let mark = target.find("?") ?? target.len()
+    let query = if mark < target.len() { target[mark + 1..].clone() } else { "" }
+    let r = Request { method: line[..space].clone(), path: target[..mark].clone(), query, headers: [], framing: .Length(0), old: false, keep_alive: true }
+    let .Op { op, param } = find_route(r.method, r.path) else { fail Broken { why: "no endpoint $line" } }
+    let content = std.bytes.Bytes.new()
+    content.push_str(js(body))
+    let reply = e.run_op(op, param, r, content, { => gone() }, { => false }) catch {
+        json.Fault { data, path, message, at } => bad_body(json.Fault { data, path, message, at }, content, true).reply()
+        Problem { status, code, detail, run_id, retry_after, close } => (Problem { status, code, detail, run_id, retry_after, close }).reply()
+        why => Problem.of(why).reply()
+    }
+    let head: Vec<(str, str)> = [("content-type", reply.header("content-type"))]
+    Answer { status: reply.status, head, body: std.text.from_utf8_lossy(reply.body.view_of()) }
+}
+
+/// Sends a request that waits, and runs `act` while it does.
+fn Engine.while_waiting(e: Engine, line: str, body: str, act: () -> Result<(), Broken> from {}) -> cli.Doc needs { Host } fails { Broken } {
+    let looks = 0u64
+    let result: Result<(), Broken> = .Ok(())
+    let a = e.ask_until(line, body, { =>
+        looks += 1
+        if looks == 2 { result = act() }
+        false
+    })?
+    result?
+    if looks < 2 { fail Broken { why: "$line did not wait: ${a.body}" } }
+    a.json(200)?
+}
+
+fn Reply.header(r: Reply, name: str) -> str {
+    for h in r.headers { if h.name == name { return h.value.clone() } }
+    ""
+}
+
+/// The answer to a request that succeeds.
+fn Engine.ok(e: Engine, line: str, body: str) -> cli.Doc needs { Host } fails { Broken } {
+    let a = e.ask(line, body)?
+    if a.status == 204 { return cli.Doc.null() }
+    if a.status >= 300 { fail Broken { why: "$line: ${a.body}" } }
+    a.json(a.status)?
+}
+
+/// The problem of a request that fails with `code`.
+fn Engine.no(e: Engine, line: str, body: str, code: str) -> cli.Doc needs { Host } fails { Broken } {
+    let a = e.ask(line, body)?
+    if a.status < 400 { fail Broken { why: "$line $body succeeded" } }
+    a.problem(a.status, code)?
+}
+
+fn Engine.begin(e: Engine, body: str) -> cli.Doc needs { Host } fails { Broken } { e.ok("POST /v1/runs", body)?.at("run") }
+
+/// Starts a run with no options; returns its id.
+fn Engine.start(e: Engine, workflow: str) -> str needs { Host } fails { Broken } { e.begin("{'workflow':'$workflow'}")?.s("id") }
+
+fn Engine.run(e: Engine, id: str) -> cli.Doc needs { Host } fails { Broken } { e.ok("GET /v1/runs/$id", "")? }
+
+fn Engine.status(e: Engine, id: str) -> str needs { Host } fails { Broken } { e.run(id)?.s("status") }
+
+fn Engine.step(e: Engine, id: str, key: str) -> cli.Doc needs { Host } fails { Broken } { item_of(e.ok("GET /v1/runs/$id/steps", "")?.list("items"), "key", key) }
+
+fn Engine.events(e: Engine, id: str) -> Vec<cli.Doc> needs { Host } fails { Broken } { e.ok("GET /v1/runs/$id/events?limit=1000", "")?.list("items") }
+
+/// The types of a run's events, separated by spaces.
+fn Engine.kinds(e: Engine, id: str) -> str needs { Host } fails { Broken } { std.text.join(column(e.events(id)?, "type"), " ") }
+
+/// The data of the last event of a type.
+fn Engine.last_event(e: Engine, id: str, kind: str) -> cli.Doc needs { Host } fails { Broken } {
+    let found = cli.Doc.null()
+    for ev in e.events(id)? { if ev.s("type") == kind { found = ev.at("data") } }
+    found
+}
+
+/// The body of a poll as `worker-1` for up to 10 tasks of the workflows named
+/// in `workflows` (separated by spaces), changed by the fields in `extra`.
+fn poll_body(workflows: str, extra: str) -> str {
+    let names: Vec<str> = []
+    for w in workflows.split(" ") { if w != "" { names.push("{'name':'$w'}") } }
+    let d = doc("{'worker_id':'worker-1','workflows':[${std.text.join(names, ",")}],'max_tasks':10,'wait_ms':0}")
+    for (k, v) in doc("{$extra}").members() { d = d.set(k, v) }
+    d.raw
+}
+
+fn Engine.tasks(e: Engine, workflows: str, extra: str) -> Vec<cli.Doc> needs { Host } fails { Broken } { e.ok("POST /v1/worker/poll", poll_body(workflows, extra))?.list("tasks") }
+
+/// The ids of the runs that a poll gets, separated by spaces.
+fn Engine.claims(e: Engine, workflows: str, extra: str) -> str needs { Host } fails { Broken } { std.text.join(column(e.tasks(workflows, extra)?, "run.id"), " ") }
+
+/// The only task a poll for `workflow` gets.
+fn Engine.claim_with(e: Engine, workflow: str, extra: str) -> cli.Doc needs { Host } fails { Broken } {
+    let all = e.tasks(workflow, "'max_tasks':1${if extra == "" { "" } else { ",$extra" }}")?
+    if all.len() != 1 { fail Broken { why: "no task for $workflow" } }
+    all[0].clone()
+}
+
+fn Engine.claim(e: Engine, workflow: str) -> cli.Doc needs { Host } fails { Broken } { e.claim_with(workflow, "")? }
+
+fn lease_body(task: cli.Doc, fields: str) -> str { "{'lease_id':'${task.s("lease_id")}'${if fields == "" { "" } else { ",$fields" }}}" }
+
+/// What the holder of a lease does: `op` such as `steps/sleep`.
+fn Engine.hold(e: Engine, task: cli.Doc, op: str, fields: str) -> cli.Doc needs { Host } fails { Broken } { e.ok("POST /v1/runs/${task.s("run.id")}/$op", lease_body(task, fields))? }
+
+/// The same, refused with `code`.
+fn Engine.holds_not(e: Engine, task: cli.Doc, op: str, fields: str, code: str) -> cli.Doc needs { Host } fails { Broken } { e.no("POST /v1/runs/${task.s("run.id")}/$op", lease_body(task, fields), code)? }
+
+fn Engine.record(e: Engine, task: cli.Doc, key: str, output: str) -> cli.Doc needs { Host } fails { Broken } { e.hold(task, "steps/complete", "'key':'$key','output':$output")? }
+
+const BOOM: str = "'error':{'name':'Error','message':'boom'}"
+
+/// Starts a child run; returns its id.
+fn Engine.child(e: Engine, task: cli.Doc, key: str, workflow: str) -> str needs { Host } fails { Broken } { e.hold(task, "steps/invoke", "'key':'$key','workflow':'$workflow','input':{'n':1}")?.s("child_run_id") }
+
+fn Engine.signal(e: Engine, id: str, fields: str) -> cli.Doc needs { Host } fails { Broken } { e.ok("POST /v1/runs/$id/signals", "{$fields}")? }
+
+fn Engine.cancel(e: Engine, id: str) -> cli.Doc needs { Host } fails { Broken } { e.ok("POST /v1/runs/$id/cancel", "{}")? }
+
+/// A pass of the timers with the state `t`; returns when the next one is due.
+fn Engine.pass(e: Engine, mut t: Timers) -> i64 needs { Host } fails { Broken } { e.run_timers(mut t) catch { why => fail lab_error(why) } }
+
+/// A pass of timers that have just started.
+fn Engine.tick(e: Engine) needs { Host } fails { Broken } {
+    let t = Timers.new(e.time())
+    let _ = e.pass(mut t)?
+}
+
+/// Runs statements in the database of the engine.
+fn Engine.batch(e: Engine, sql: str) needs { Host } fails { Broken } {
+    e.write({ mut tx => try tx.conn.batch(sql) }) catch { why => fail lab_error(why) }
+}
+
+/// The first column of the first row of a query.
+fn Engine.sql(e: Engine, text: str) -> str needs { Host } fails { Broken } { query(e.config.db.path, text) catch { why => fail lab_error(why) } }
+
+/// Fails if the database violates an invariant.
+fn Engine.check(e: Engine) needs { Host } fails { Broken } {
+    let wrong = violations(e.config.db.path) catch { why => fail lab_error(why) }
+    if wrong != "" { fail Broken { why: wrong } }
+}
+
+/// Leases a run for 1 s and lets the lease run out.
+fn Engine.crash(e: Engine, workflow: str) -> cli.Doc needs { Host } fails { Broken } {
+    let t = e.claim_with(workflow, "'lease_ms':1000")?
+    e.advance(1000)
+    e.tick()?
+    t
+}
+
+fn Engine.declare(e: Engine, id: str, cron: str, extra: str) -> cli.Doc needs { Host } fails { Broken } {
+    let d = doc("{'cron':'$cron','workflow':'tick','input':{'from':'schedule'}}")
+    for (k, v) in doc("{$extra}").members() { d = d.set(k, v) }
+    e.ok("PUT /v1/schedules/$id", d.raw)?
+}
+
+fn Engine.fired(e: Engine, id: str) -> Vec<cli.Doc> needs { Host } fails { Broken } { e.ok("GET /v1/runs?schedule_id=$id", "")?.list("items") }
+
+/// How long the next claim waits after `n` lease expiries in a row (what
+/// `EXPIRE_LEASES` computes).
+fn lease_expiry_delay_ms(n: i64) -> i64 {
+    let delay = if n <= 1 { 0i64 } else { 5000 }
+    for _ in 2..n { if delay < 300000 { delay *= 2 } }
+    if delay > 300000 { 300000 } else { delay }
+}

@@ -1,0 +1,209 @@
+/// The registry of recently active workers (docs/DESIGN.md §4.6), in memory.
+///
+/// Memory is bounded twice: by the number of entries and by the bytes they
+/// hold. Workers are identified by ids clients choose and each poll may list
+/// up to 1000 workflow names of up to 256 characters, so an entry count alone
+/// would still let a client pin gigabytes.
+namespace chibitempo
+
+/// Workers not seen for this long are forgotten.
+const WORKER_TTL_MS: i64 = 300000
+/// Entry count above which stale entries are pruned on insert.
+const PRUNE_THRESHOLD: u64 = 1024
+/// Beyond these caps the least recently seen workers are forgotten. A real
+/// deployment uses a few KiB.
+const MAX_WORKERS: u64 = 4096
+const MAX_REGISTRY_BYTES: u64 = 4194304
+
+pub struct WorkerInfo {
+    pub worker_id: str
+    pub queue: str
+    pub workflows: Vec<str>
+    pub active_leases: i64
+    pub first_seen: i64
+    pub last_seen: i64
+    /// Estimated memory held by this entry.
+    bytes: u64
+}
+
+struct Registry { workers: Map<str, WorkerInfo>, bytes: u64 }
+
+fn Registry.new() -> Registry { Registry { workers: Map.new(), bytes: 0 } }
+
+fn alive(w: WorkerInfo, now: i64) -> bool { now - w.last_seen <= WORKER_TTL_MS }
+
+fn weight(w: WorkerInfo) -> u64 {
+    let n = 160 + w.worker_id.len() * 2 + w.queue.len()
+    for name in w.workflows { n += 24 + name.len() }
+    n
+}
+
+/// Drops workers not seen for `WORKER_TTL_MS`.
+fn Registry.prune(mut r: Registry, now: i64) {
+    let bytes: u64 = 0
+    r.workers.retain({ _, w =>
+        let keep = alive(w, now)
+        if keep { bytes += w.bytes }
+        keep
+    })
+    r.bytes = bytes
+}
+
+/// Forgets the least recently seen worker other than `keep`.
+fn Registry.evict_oldest(mut r: Registry, keep: str) -> bool {
+    let oldest: str = ""
+    let seen: i64 = 0
+    let found = false
+    r.workers.for_each({ id, w =>
+        if id != keep && (!found || w.last_seen < seen) {
+            found = true
+            oldest = id.clone()
+            seen = w.last_seen
+        }
+    })
+    if found { r.remove(oldest) }
+    found
+}
+
+/// Forgets a worker.
+fn Registry.remove(mut r: Registry, worker_id: str) {
+    if r.workers.remove(worker_id) is .Some(w) { r.bytes -= w.bytes }
+}
+
+/// The worker's entry, taken out to be changed and `put` back.
+fn Registry.take(mut r: Registry, worker_id: str, queue: str, now: i64) -> WorkerInfo {
+    let known = r.workers.remove(worker_id)
+    match move known {
+        .Some(w) => {
+            r.bytes -= w.bytes
+            w
+        }
+        .None => {
+            if r.workers.len() >= PRUNE_THRESHOLD { r.prune(now) }
+            if r.workers.len() >= MAX_WORKERS { let _ = r.evict_oldest(worker_id) }
+            WorkerInfo { worker_id: worker_id.clone(), queue: queue.clone(), workflows: [], active_leases: 0, first_seen: now, last_seen: now, bytes: 0 }
+        }
+    }
+}
+
+fn Registry.put(mut r: Registry, move w: WorkerInfo, now: i64) {
+    w.last_seen = now
+    w.bytes = weight(w)
+    r.bytes += w.bytes
+    let id = w.worker_id.clone()
+    r.workers.insert(id.clone(), w)
+    while r.bytes > MAX_REGISTRY_BYTES && r.evict_oldest(id) {}
+}
+
+/// Records a poll: the worker's queue and workflow names.
+fn Registry.record_poll(mut r: Registry, spec: PollSpec, now: i64) {
+    let w = r.take(spec.worker_id, spec.queue, now)
+    w.queue = spec.queue.clone()
+    let names: Vec<str> = []
+    for p in spec.workflows { names.push(p.name.clone()) }
+    w.workflows = names
+    r.put(w, now)
+}
+
+/// Records a heartbeat carrying `leases` leases.
+fn Registry.record_heartbeat(mut r: Registry, worker_id: str, leases: u64, now: i64) {
+    let w = r.take(worker_id, DEFAULT_QUEUE, now)
+    w.active_leases = leases.to_i64()
+    r.put(w, now)
+}
+
+fn Registry.count(r: Registry, now: i64) -> u64 {
+    let n: u64 = 0
+    r.workers.for_each({ _, w => if alive(w, now) { n += 1 } })
+    n
+}
+
+/// Live workers sorted by id.
+fn Registry.list(r: Registry, now: i64) -> Vec<WorkerInfo> {
+    let items: Vec<WorkerInfo> = []
+    r.workers.for_each({ _, w => if alive(w, now) { items.push(w.clone()) } })
+    items.sort_by({ a, b => std.text.cmp(a.worker_id, b.worker_id) })
+    items
+}
+
+/// How long a deregistration is remembered: longer than any poll that was in
+/// flight at the time can still take.
+const DEPARTURE_TTL_MS: i64 = 120000
+const MAX_DEPARTURES: u64 = 1024
+
+@derive(Copy)
+struct Departure { seq: i64, at: i64 }
+
+/// Recent deregistrations, so that polls a worker still had in flight when it
+/// deregistered lease nothing: the worker is gone and would never execute or
+/// release those runs. Polls it starts afterwards (the same id may come back,
+/// e.g. a restarted process) are unaffected.
+struct Departures { seq: i64, workers: Map<str, Departure> }
+
+fn Departures.new() -> Departures { Departures { seq: 0, workers: Map.new() } }
+
+fn Departures.record(mut d: Departures, worker_id: str, now: i64) {
+    d.workers.retain({ _, w => now - w.at < DEPARTURE_TTL_MS })
+    if d.workers.len() >= MAX_DEPARTURES {
+        let oldest: str = ""
+        let seq: i64 = 0x7fffffffffffffff
+        d.workers.for_each({ id, w =>
+            if w.seq < seq {
+                seq = w.seq
+                oldest = id.clone()
+            }
+        })
+        let _ = d.workers.remove(oldest)
+    }
+    d.seq += 1
+    d.workers.insert(worker_id.clone(), Departure { seq: d.seq, at: now })
+}
+
+/// Whether the worker deregistered after the sequence number was `since`.
+fn Departures.departed_since(d: Departures, worker_id: str, since: i64) -> bool {
+    if d.seq == since { return false }
+    match d.workers.lookup_str(worker_id) {
+        .Some(w) => w.seq > since
+        .None => false
+    }
+}
+
+test "the registry forgets old workers and stays within its caps" {
+    let r = Registry.new()
+    r.record_heartbeat("a", 2, 0)
+    r.record_heartbeat("b", 0, 1000)
+    assert r.count(WORKER_TTL_MS) == 2
+    assert r.count(WORKER_TTL_MS + 1) == 1
+    let live = r.list(WORKER_TTL_MS + 1)
+    assert live.len() == 1
+    assert live[0].worker_id == "b"
+    r.prune(WORKER_TTL_MS + 1)
+    assert r.workers.len() == 1
+    for i in 0..5000i64 { r.record_heartbeat("w$i", 0, 2000 + i) }
+    assert r.workers.len() <= MAX_WORKERS
+    assert !r.workers.contains_str("b")
+    assert r.workers.contains_str("w4999")
+    let names: Vec<Polled> = []
+    for i in 0..1000i64 { names.push(Polled { name: "${std.text.repeat("x", 250)}$i", limit: 1, default_timeout_ms: .None }) }
+    let spec = PollSpec { worker_id: "", queue: "q", workflows: names, max_tasks: 1, lease_ms: 1000, max_history_bytes: 1, fifo: false, suspect_after: 2 }
+    for i in 0..40i64 {
+        spec.worker_id = "big$i"
+        r.record_poll(spec, 10000 + i)
+        assert r.bytes <= MAX_REGISTRY_BYTES
+    }
+    assert r.workers.contains_str("big39")
+    let sum: u64 = 0
+    r.workers.for_each({ _, w => sum += w.bytes })
+    assert sum == r.bytes
+}
+
+test "a deregistration ends only polls that started before it" {
+    let d = Departures.new()
+    let since = d.seq
+    d.record("w", 0)
+    assert d.departed_since("w", since)
+    assert !d.departed_since("other", since)
+    assert !d.departed_since("w", d.seq)
+    for i in 0..1100i64 { d.record("x$i", 1) }
+    assert d.workers.len() == MAX_DEPARTURES
+}

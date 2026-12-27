@@ -1,0 +1,182 @@
+/// `chibitempo backup` and `chibitempo restore`.
+namespace chibitempo
+
+fn io_error(what: str, e: std.sys.IoError) -> Error { Error.internal("$what: ${cli.io_why(e.kind)}") }
+
+/// Runs `f` on a connection of its own.
+fn with_database<T>(path: str, flags: i32, busy_ms: i32, f: (mut sqlite.Conn) -> Result<T, Error> from { f }) -> T needs { sqlite.Sqlite } fails { Error } {
+    let c = sqlite.Conn.open(path, flags | sqlite.OPEN_NOMUTEX)?
+    c.busy_timeout(busy_ms)
+    let r = f(mut c)
+    c.finish()
+    c.close()
+    r?
+}
+
+/// Writes a consistent snapshot of `db` to `dest`. Safe while a server is
+/// running (readers never block writers).
+///
+/// The copy holds every payload of the database, so it is created readable by
+/// its owner only (whatever the umask), and never through an existing file or
+/// symbolic link.
+pub fn backup(db: str, dest: str) needs { Host } fails { Error } {
+    if !(std.sys.Fs.exists(db) ?? false) { fail Error.internal("database $db does not exist") }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .CreateNew, 0o600) catch { e => {
+        if e.kind == .Exists { fail Error.internal("destination $dest already exists") }
+        fail io_error("creating $dest", e)
+    } }
+    std.sys.Fs.close(move fd) ?? ()
+    // `VACUUM INTO` accepts an existing empty file and keeps its mode.
+    let written: Result<(), Error> = try with_database(db, sqlite.OPEN_READONLY, 30000, { mut c => try {
+        let q = c.prepare("VACUUM INTO ?1")?
+        q.text(1, dest)?
+        let _ = q.exec()?
+    } })
+    if written is .Err(e) {
+        std.sys.Fs.remove(dest) ?? ()
+        fail Error.internal("writing backup to $dest: ${e.message()}")
+    }
+}
+
+/// How long `restore` waits for other connections before giving up.
+const RESTORE_BUSY_MS: i32 = 5000
+
+/// Replaces `db` with the backup file `source`. Returns where the previous
+/// database was kept, if there was one.
+///
+/// Copying a backup over the database by hand is unsafe: after a crash the old
+/// `-wal` file is still there and SQLite replays its frames onto the restored
+/// file on the next open, corrupting it; and a file copied in by root is not
+/// writable by the user the server runs as.
+///
+/// Restore typically runs as root in a directory the service user can write
+/// to, so it never follows a symbolic link there: `db` must not be one, the
+/// temporary copy is created exclusively, and owner and mode are set on the
+/// open file.
+pub fn restore(source: str, db: str, log: log.Logger) -> Option<str> needs { Host, Posix, std.os.Libc } fails { Error } {
+    check_backup(source)?
+    let existing = stat_or_none(db)?
+    if existing is .Some(s) {
+        if s.kind == .Symlink { fail Error.internal("$db is a symbolic link; pass the path of the database file itself") }
+        if s.kind != .File { fail Error.internal("$db is not a regular file") }
+    }
+    // No server may be using the database; its lock is held until done.
+    let how: std.sys.OpenHow = if existing is .Some { .ReadWriteNoFollow } else { .ReadWriteCreateNoFollow }
+    let held = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(db), how, 0o666) catch { e => fail io_error("opening $db", e) }
+    let result: Result<Option<str>, Error> = try restore_locked(source, db, held, existing, log)
+    std.sys.Fs.close(move held) ?? ()
+    result?
+}
+
+/// The backup must be a complete database of a supported version.
+fn check_backup(source: str) needs { sqlite.Sqlite } fails { Error } {
+    let verdict: Result<(str, i64), Error> = try with_database(source, sqlite.OPEN_READONLY, 0, { mut c => try {
+        (c.scalar_text("PRAGMA integrity_check")?, c.scalar("PRAGMA user_version")?)
+    } })
+    let (check, version) = match verdict {
+        .Ok(v) => v
+        .Err(e) => fail Error.internal("checking backup $source: ${e.message()}")
+    }
+    if check != "ok" { fail Error.internal("backup $source is damaged: $check") }
+    if version < 1 || version > chibitempo.db.SCHEMA_VERSION {
+        fail Error.internal("$source is not a chibitempo database of a supported version (schema $version)")
+    }
+}
+
+fn stat_or_none(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    let s = std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) catch { e => {
+        if e.kind == .NotFound { return .None }
+        fail io_error("inspecting $path", e)
+    } }
+    .Some(s)
+}
+
+/// Removes the file or symbolic link at `path`, if any (never what a link
+/// points to).
+fn remove_if_present(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove(path) catch { e => if e.kind != .NotFound { fail io_error("removing $path", e) } }
+}
+
+fn move_file(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.rename(from, to) catch { e => fail io_error("renaming $from to $to", e) }
+}
+
+fn restore_locked(source: str, db: str, held: std.os.Fd, existing: Option<std.sys.Stat>, log: log.Logger) -> Option<str> needs { Host, Posix, std.os.Libc } fails { Error } {
+    chibitempo.db.hold(held, db) catch { e => fail Error.internal("stop the server before restoring: ${e.message()}") }
+    let keep = existing is .Some(s) && s.len > 0
+    let kept = "$db.pre-restore"
+    if keep {
+        // Never replace an earlier kept copy: after a mistaken restore it is
+        // the only copy of the original data.
+        for path in [kept.clone(), "$db.pre-restore-wal", "$db.pre-restore-shm"] {
+            if stat_or_none(path)? is .Some { fail Error.internal("$path already exists (kept by an earlier restore); move it away first") }
+        }
+        fold_wal(db, log)?
+    }
+    let temp = "$db.restore-tmp"
+    remove_if_present(temp)?
+    // Durable before use.
+    let copied: Result<(), Error> = try copy_backup(source, db, temp, if keep { existing } else { .None })
+    if copied is .Err(e) {
+        std.sys.Fs.remove(temp) ?? ()
+        fail Error.internal("copying $source to $temp: ${e.message()}")
+    }
+    // Keep the old database (with what is left of its WAL, under the name
+    // SQLite looks for), drop stale files, swap in the copy.
+    if keep {
+        move_file(db, kept)?
+        if stat_or_none("$db-wal")? is .Some(w) { if w.kind == .File && w.len > 0 { move_file("$db-wal", "$db.pre-restore-wal")? } }
+    }
+    remove_if_present("$db-wal")?
+    remove_if_present("$db-shm")?
+    move_file(temp, db)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(chibitempo.db.parent(db))) catch { e => fail io_error("syncing the directory of $db", e) }
+    if keep { .Some(kept) } else { .None }
+}
+
+/// Folds the WAL into the database so that the kept copy is complete. A
+/// connection of another process (a `sqlite3` shell, a running backup) blocks
+/// that; it could also still write.
+fn fold_wal(db: str, log: log.Logger) needs { Host } fails { Error } {
+    let blocked: Result<i64, Error> = try with_database(db, sqlite.OPEN_READWRITE | sqlite.OPEN_NOFOLLOW, RESTORE_BUSY_MS, { mut c => try c.scalar("PRAGMA wal_checkpoint(TRUNCATE)") })
+    match blocked {
+        .Ok(0) => ()
+        .Ok(_) => fail Error.internal("$db is open in another process (a sqlite3 shell or a running backup?); close it and retry")
+        // A damaged database cannot be checkpointed; its WAL is kept too.
+        .Err(e) => log.warn("could not checkpoint the database being replaced", [.Str("error", e.message())])
+    }
+}
+
+/// Copies the backup to a new file with the owner and mode of the database it
+/// replaces, or else the owner of its directory.
+fn copy_backup(source: str, db: str, temp: str, old: Option<std.sys.Stat>) needs { Host, Posix, std.os.Libc } fails { Error } {
+    let from = std.sys.Fs.open(source, .Read) catch { e => fail io_error("opening $source", e) }
+    let to = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600) catch { e => {
+        std.sys.Fs.close(move from) ?? ()
+        fail io_error("creating $temp", e)
+    } }
+    let copied: Result<(), Error> = try {
+        copy_all(from, to)?
+        let model = if old is .Some { db.clone() } else { chibitempo.db.parent(db) }
+        let wanted = owner_of(model) ?? fail Error.internal("reading the owner of $model")
+        if owner_of(temp) != .Some(wanted) && Posix.fchown(to.borrow().raw_fd(), wanted.user, wanted.group) != 0 {
+            fail Error.internal("giving $temp to uid ${wanted.user} / gid ${wanted.group} (the owner of the database; run as root)")
+        }
+        let mode: u32 = match old { .Some(s) => s.mode.to_u32() & 0o7777, .None => 0o600 }
+        if Posix.fchmod(to.borrow().raw_fd(), mode) != 0 { fail Error.internal("setting the mode of $temp") }
+        std.sys.Fs.sync(to, .Stable) catch { e => fail io_error("syncing $temp", e) }
+    }
+    std.sys.Fs.close(move from) ?? ()
+    std.sys.Fs.close(move to) ?? ()
+    copied?
+}
+
+fn copy_all(from: std.os.Fd, to: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    let buf = std.bytes.Bytes.with_capacity(1048576)
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(from, mut buf) catch { e => fail io_error("reading the backup", e) }
+        if n == 0 { return }
+        std.sys.Fs.write_all(to, buf.view_of()) catch { e => fail io_error("writing the copy", e) }
+    }
+}

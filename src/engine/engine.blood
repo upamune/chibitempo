@@ -1,0 +1,255 @@
+/// The durable execution engine: persistence, leases, timers and schedules
+/// (docs/DESIGN.md).
+///
+/// All state lives in SQLite; the engine keeps only wake-ups and the worker
+/// registry in memory. Every request runs on a thread of its own and calls the
+/// operations in `operations.blood`; the timer loop runs on another.
+namespace chibitempo
+
+pub struct EngineConfig {
+    /// The SQLite database file, created (with its directories) if missing.
+    pub db: db.Options
+    pub read_connections: u64
+    /// Lease duration when a poll does not specify one.
+    pub default_lease_ms: i64
+    /// Terminal runs older than this are deleted; `.None` keeps them.
+    pub retention_ms: Option<i64>
+    /// Limit on a run's step history (outputs, errors and keys of its steps
+    /// plus a fixed overhead per step), which every claim loads and sends to
+    /// the worker.
+    pub max_history_bytes: i64
+    /// Server-wide limit on the input and step history of the tasks being
+    /// handed out at once.
+    pub task_budget_bytes: i64
+    /// A run whose lease expires this many times in a row without progress
+    /// fails with `LeaseExpiredRepeatedly`. 0: never.
+    pub max_lease_expiries: i64
+    /// Extend the leases of running runs to at least `now + lease_ms` when the
+    /// engine opens and when the timer loop wakes up much later than planned
+    /// (the server or the machine was stopped or frozen), before expiring any.
+    pub lease_grace: bool
+    /// Hand out the oldest runs first across all workflows of a poll, instead
+    /// of those of the least busy workflow.
+    pub fifo: bool
+    /// Retries of a failed step come at least this long after the failure.
+    pub min_retry_delay_ms: i64
+    /// Free disk space below which new work is refused; 0 disables that.
+    pub min_free_disk: u64
+    /// How many callers may wait (long-polls) at the same time.
+    pub waiters: u64
+}
+
+/// The defaults, for the database at `path`.
+pub fn EngineConfig.new(path: str) -> EngineConfig {
+    EngineConfig {
+        db: db.Options { path: path.clone(), full_sync: true, cache_kib: 4096, mmap_bytes: 0 }
+        read_connections: 2
+        default_lease_ms: 30000
+        retention_ms: .Some(2592000000)
+        max_history_bytes: 33554432
+        task_budget_bytes: 33554432
+        max_lease_expiries: 5
+        lease_grace: true
+        fifo: false
+        min_retry_delay_ms: 1000
+        min_free_disk: 0
+        waiters: 320
+    }
+}
+
+pub struct Engine {
+    pub config: EngineConfig
+    pub log: log.Logger
+    pub metrics: Metrics
+    /// The free disk space watermark.
+    pub disk: disk.Watermark
+    writer: std.sync.Mutex<Writer>
+    /// Held by the thread that shares one commit among many requests.
+    desk: std.sync.Mutex<bool>
+    /// Callers about to take the write connection.
+    waiting: std.sync.Atomic<i64>
+    readers: std.sync.Mutex<Vec<sqlite.Conn>>
+    read_permits: std.sync.Semaphore
+    hub: Hub
+    budget: Budget
+    registry: std.sync.Mutex<Registry>
+    departures: std.sync.Mutex<Departures>
+    /// Long-polls currently waiting.
+    poll_waiters: std.sync.Atomic<u64>
+    /// Long-polls return at once.
+    stopping: std.sync.Atomic<bool>
+    /// The timer loop ends.
+    timer_stop: std.sync.Atomic<bool>
+    /// Every operation fails with `unavailable`.
+    closed: std.sync.Atomic<bool>
+    timer_wake: std.sync.Semaphore
+    /// When the timer loop plans to wake up next (epoch ms).
+    timer_next: std.sync.Atomic<i64>
+    /// The time tests set (epoch ms); 0: the system clock.
+    manual_now: std.sync.Atomic<i64>
+    /// When the engine was opened (monotonic ns).
+    started: u64
+    /// Keeps other servers away from the database.
+    lock: std.sync.Mutex<std.os.Fd>
+}
+
+const NEVER: i64 = 0x7fffffffffffffff
+
+/// Opens (creating or migrating) the database.
+pub fn Engine.open(config: EngineConfig, log: log.Logger, now: i64 = 0) -> Engine needs { Host } fails { Error } {
+    let watermark = disk.Watermark.new(db.parent(config.db.path), config.min_free_disk)
+    // Before anything touches the database, migrations included.
+    let lock = db.lock(config.db.path)?
+    let opened = try open_connections(config, log)
+    match move opened {
+        .Ok(c) => {
+            let (write, reads) = move c
+            // Before the first request, so that a server started on a full
+            // disk refuses new work from the start.
+            watermark.sample(log)
+            let n = reads.len()
+            let e = Engine {
+                config: config.clone()
+                log
+                metrics: Metrics.new()
+                disk: watermark
+                writer: std.sync.Mutex.new(Writer.new(Tx.new(write, now, log)))
+                desk: std.sync.Mutex.new(false)
+                waiting: std.sync.Atomic.new(0i64)
+                readers: std.sync.Mutex.new(reads)
+                read_permits: std.sync.Semaphore.new(n)
+                hub: Hub.new(config.waiters)
+                budget: Budget.new(config.task_budget_bytes)
+                registry: std.sync.Mutex.new(Registry.new())
+                departures: std.sync.Mutex.new(Departures.new())
+                poll_waiters: std.sync.Atomic.new(0u64)
+                stopping: std.sync.Atomic.new(false)
+                timer_stop: std.sync.Atomic.new(false)
+                closed: std.sync.Atomic.new(false)
+                timer_wake: std.sync.Semaphore.new(0)
+                timer_next: std.sync.Atomic.new(NEVER)
+                manual_now: std.sync.Atomic.new(now)
+                started: std.sys.Clock.now()
+                lock: std.sync.Mutex.new(move lock)
+            }
+            // Leases that ran out while the server was down belong to workers
+            // that may well be alive (they retry their heartbeats); give them a
+            // lease period to reconnect instead of discarding their work.
+            if config.lease_grace {
+                let extended = e.extend_leases() catch {
+                    why => {
+                        e.close()
+                        fail why
+                    }
+                }
+                if extended > 0 {
+                    log.info("extended the leases of running runs at startup, so that their workers can reconnect", [.Int("runs", extended)])
+                }
+            }
+            e
+        }
+        .Err(why) => {
+            std.sys.Fs.close_quiet(move lock)
+            fail why
+        }
+    }
+}
+
+fn open_connections(config: EngineConfig, log: log.Logger) -> (sqlite.Conn, Vec<sqlite.Conn>) needs { Host } fails { Error } {
+    let write = db.open_writer(config.db, log)?
+    let reads: Vec<sqlite.Conn> = []
+    let n = if config.read_connections == 0 { 1 } else { config.read_connections }
+    for _ in 0..n { reads.push(db.open_reader(config.db)?) }
+    (write, reads)
+}
+
+/// Wall clock in ms since the Unix epoch. Every decision about time reads it
+/// here, so that tests can set it.
+pub fn Engine.now(e: Engine) -> i64 needs { std.sys.Clock } {
+    let manual = e.manual_now.load(.Relaxed)
+    if manual != 0 { manual } else { std.sys.Clock.wall().ns / 1000000 }
+}
+
+pub fn Engine.is_stopping(e: Engine) -> bool { e.stopping.load(.SeqCst) }
+
+fn Engine.is_closed(e: Engine) -> bool { e.closed.load(.SeqCst) }
+
+fn Engine.ensure_open(e: Engine) fails { Error } {
+    if e.is_closed() { fail Error.Unavailable }
+}
+
+/// The first phase of a shutdown (while requests are still being served):
+/// makes every current and future long-poll return at once.
+pub fn Engine.stop_waiting(e: Engine) {
+    e.stopping.store(true, .SeqCst)
+    e.hub.notify_all()
+}
+
+/// Asks the timer loop to end.
+pub fn Engine.stop_timers(e: Engine) {
+    e.timer_stop.store(true, .SeqCst)
+    e.timer_wake.release(1)
+}
+
+/// The last phase, once no other thread uses the engine: optimizes and closes
+/// the database.
+pub fn Engine.close(move e: Engine) needs { Host } {
+    let Engine { writer, desk, readers, hub, registry, departures, lock, log, config: _, metrics: _, disk: _, waiting: _, read_permits: _, budget: _, poll_waiters: _, stopping: _, timer_stop: _, closed: _, timer_wake: _, timer_next: _, manual_now: _, started: _ } = move e
+    let _ = std.sync.Mutex.into_inner(move desk)
+    for c in move std.sync.Mutex.into_inner(move readers) { c.close() }
+    let Writer { tx, jobs: _, kept: _, began: _, batch, desk: _ } = std.sync.Mutex.into_inner(move writer)
+    Shared.release(move batch)
+    let Tx { conn, now: _, fx: _, cascade_budget: _, ids: _, log: _ } = move tx
+    let optimized = try conn.run("PRAGMA optimize")
+    if optimized is .Err(why) { log.warn("PRAGMA optimize failed", [.Str("error", why.message())]) }
+    conn.close()
+    let Hub { topics, wake: _ } = move hub
+    let _ = std.sync.Mutex.into_inner(move topics)
+    let _ = std.sync.Mutex.into_inner(move registry)
+    let _ = std.sync.Mutex.into_inner(move departures)
+    std.sys.Fs.close_quiet(std.sync.Mutex.into_inner(move lock))
+    log.info("database closed", [])
+}
+
+/// What ended a wait.
+@derive(Copy, Eq)
+enum Woken { Notified, Elapsed, Interrupted }
+
+/// Longest a waiter sleeps without checking whether its caller still wants the
+/// answer.
+const SLICE_MS: i64 = 500
+
+/// Waits for a wake-up of `slot` until `deadline` (monotonic ms), asking
+/// `interrupted` now and then.
+fn Engine.wait(e: Engine, slot: Option<u64>, deadline: i64, interrupted: () -> bool from { interrupted }) -> Woken needs { std.sys.Clock } {
+    loop {
+        if e.is_stopping() || interrupted() { return .Interrupted }
+        let left = deadline - mono_ms()
+        if left <= 0 { return .Elapsed }
+        match slot {
+            .Some(s) => {
+                let nap = std.time.millis(if left < SLICE_MS { left } else { SLICE_MS })
+                if e.hub.wake[s].acquire_timeout(1, nap) { return .Notified }
+            }
+            // Every slot is taken: look again after a while.
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(if left < 100 { left } else { 100 }))
+                return .Notified
+            }
+        }
+    }
+}
+
+/// The monotonic clock in ms.
+pub fn mono_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1000000).to_i64() }
+
+/// Gives bytes reserved in the task budget back once a response is out.
+pub fn Engine.give_back(e: Engine, bytes: i64) {
+    if bytes <= 0 { return }
+    let held = bytes
+    e.budget.release(bytes, mut held)
+    e.hub.notify(BUDGET_TOPIC)
+}
+
+/// Makes every long-poll ask again whether its caller still wants to wait.
+pub fn Engine.nudge(e: Engine) { e.hub.notify_all() }

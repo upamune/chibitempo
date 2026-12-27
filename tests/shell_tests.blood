@@ -1,0 +1,267 @@
+/// What the tests of the command line client and the MCP server share: a
+/// console that runs the real binary with a clean environment, and a scripted
+/// HTTP server for answers a real one does not give.
+namespace chibitempo
+
+fn App.url(a: App) -> str { "http://127.0.0.1:${a.port}" }
+
+/// Where commands are run: their environment, with the file of the named
+/// environments among it.
+struct Console { env: Vec<str>, config: str }
+
+/// A console with nothing configured.
+fn Console.at(dir: str) -> Console { Console { env: ["CHIBITEMPO_CONFIG_FILE=$dir/cli-config.json"], config: "$dir/cli-config.json" } }
+
+/// A console set up for this server, token included.
+fn App.console(a: App) -> Console {
+    let c = Console.at(a.dir).with(["CHIBITEMPO_URL=${a.url()}"])
+    if a.token.len() > 0 { c.with(["CHIBITEMPO_AUTH_TOKEN=${a.token}"]) } else { c }
+}
+
+/// The console with more variables.
+fn Console.with(c: Console, more: [str]) -> Console {
+    let next = c.clone()
+    for m in more { next.env.push(m.clone()) }
+    next
+}
+
+/// What a command printed, and its exit code.
+struct Out { code: i64, stdout: str, stderr: str }
+
+/// The arguments of a command line: separated by spaces, with `'` for `"` and
+/// `~` for a space within an argument.
+fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { if w.len() > 0 { out.push(js(w).replace("~", " ")) } }
+    out
+}
+
+/// Starts a command without waiting for it.
+fn Console.begin(c: Console, args: [str], piped: bool) -> std.sys.IoChild needs { Rig } fails { Broken } {
+    spawn_command(args, c.env, if piped { .Pipe } else { .Null }, .Capture, .Capture, false)?
+}
+
+/// Waits (at most 60 s) for a command to end.
+fn finish(move child: std.sys.IoChild) -> Out needs { Rig } fails { Broken } {
+    let ended = (try child.wait_within(60000000000)).ok()
+    if !(ended is .Some(.Some(_))) {
+        (move child).abort()
+        fail Broken { why: "the command did not end" }
+    }
+    let o = (move child).close() catch { e => fail broken("reading the command's output", e) }
+    let code = match o.status {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0 - number.to_i64()
+        .Unknown => -1000
+    }
+    Out { code, stdout: o.stdout.clone(), stderr: o.stderr.clone() }
+}
+
+/// Runs a command line while `play` does its part, such as the worker's. A
+/// command that cannot be run is an exit code of -1 with the reason on
+/// standard error.
+fn Console.meanwhile(c: Console, line: str, play: () -> () from { play } fails E) -> Out needs { Rig } fails E {
+    let child = match move (try c.begin(words(line), false)) {
+        .Ok(p) => move p
+        .Err(e) => return Out { code: -1, stdout: "", stderr: e.why.clone() }
+    }
+    errdefer { (move child).abort() }
+    play()?
+    match try finish(move child) {
+        .Ok(o) => o
+        .Err(e) => Out { code: -1, stdout: "", stderr: e.why.clone() }
+    }
+}
+
+/// Writes a file, with `'` for `"`.
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Broken } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(js(text))
+    std.sys.Fs.write(path, b.into_vec()) catch { e => fail broken("writing $path", e) }
+}
+
+fn Console.exec(c: Console, args: [str]) -> Out needs { Rig } fails { Broken } { finish(c.begin(args, false)?)? }
+
+/// Runs a command line (see `words`).
+fn Console.run(c: Console, line: str) -> Out needs { Rig } fails { Broken } { c.exec(words(line))? }
+
+/// Runs a command line with `input` on its standard input.
+fn Console.feed(c: Console, line: str, input: str) -> Out needs { Rig } fails { Broken } {
+    let child = c.begin(words(line), true)?
+    let _ = try child.write_all(js(input))
+    child.close_stdin()
+    finish(move child)?
+}
+
+/// The output if the exit code is `code`.
+fn Out.must(o: Out, code: i64) -> Out fails { Broken } {
+    if o.code != code { fail Broken { why: "exit code ${o.code}, not $code; stdout: ${o.stdout}; stderr: ${o.stderr}" } }
+    o.clone()
+}
+
+fn Out.json(o: Out) -> cli.Doc fails { Broken } { cli.Doc.parse(o.stdout) catch { _ => fail Broken { why: "stdout is not JSON: ${o.stdout}; stderr: ${o.stderr}" } } }
+
+/// The JSON lines on standard output.
+fn Out.lines(o: Out) -> Vec<cli.Doc> fails { Broken } { json_lines(o.stdout)? }
+
+fn json_lines(text: str) -> Vec<cli.Doc> fails { Broken } {
+    let out: Vec<cli.Doc> = []
+    for l in text.split("\n") {
+        if l.len() > 0 { out.push(cli.Doc.parse(l) catch { _ => fail Broken { why: "not a JSON line: $l" } }) }
+    }
+    out
+}
+
+/// The error object of the last line on standard error.
+fn Out.error(o: Out) -> cli.Doc fails { Broken } {
+    let all = o.stderr.trim().split("\n")
+    let last = cli.Doc.parse(all[all.len() - 1]) catch { _ => fail Broken { why: "no JSON error: ${o.stderr}" } }
+    last.get("error")
+}
+
+/// Fails unless every text is on standard output.
+fn Out.shows(o: Out, all: [str]) fails { Broken } {
+    for t in all { if !o.stdout.contains(t) { fail Broken { why: "no $t in: ${o.stdout}" } } }
+}
+
+/// Fails unless every text is on standard error.
+fn Out.notes(o: Out, all: [str]) fails { Broken } {
+    for t in all { if !o.stderr.contains(t) { fail Broken { why: "no $t in stderr: ${o.stderr}" } } }
+}
+
+/// The JSON a command that succeeds prints.
+fn Console.json(c: Console, line: str) -> cli.Doc needs { Rig } fails { Broken } { c.run(line)?.must(0)?.json()? }
+
+/// What a command that succeeds prints for people.
+fn Console.text(c: Console, line: str) -> Out needs { Rig } fails { Broken } { c.run("$line -o text")?.must(0)? }
+
+/// The error of a command that ends with `code`.
+fn Console.refused(c: Console, line: str, code: i64) -> cli.Doc needs { Rig } fails { Broken } { c.run(line)?.must(code)?.error()? }
+
+fn lines_of(text: str) -> u64 {
+    let n: u64 = 0
+    for l in text.split("\n") { if l.len() > 0 { n += 1 } }
+    n
+}
+
+/// The text with every run of white space as one space.
+fn unwrapped(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.split("\n") { for w in l.split(" ") { if w.len() > 0 { out.push(w.clone()) } } }
+    std.text.join(out, " ")
+}
+
+fn occurrences(text: str, what: str) -> u64 { text.split(what).len() - 1 }
+
+// ----- playing the worker -----------------------------------------------------
+
+/// Leases the next run of `workflow`, waiting up to 10 s for it.
+fn App.leased(a: App, workflow: str) -> cli.Doc needs { Rig } fails { Broken } {
+    let all = a.poll([workflow.clone()], "'worker_id':'test-worker','wait_ms':10000")?
+    if all.len() == 0 { fail Broken { why: "no run of $workflow to lease" } }
+    all[0].clone()
+}
+
+fn App.fail_step(a: App, task: cli.Doc, key: str, message: str) needs { Rig } fails { Broken } {
+    a.lease(task, "steps/fail", "'key':'$key','attempt':1,'error':{'name':'Error','message':'$message'}")?.ok(200)?
+}
+
+fn App.fail_run(a: App, task: cli.Doc, message: str) needs { Rig } fails { Broken } {
+    a.lease(task, "fail", "'error':{'name':'StepFailedError','message':'$message'}")?.ok(200)?
+}
+
+/// A run that completed with `output`.
+fn App.completed(a: App, workflow: str, output: str) -> str needs { Rig } fails { Broken } {
+    a.start_simple(workflow)?
+    let t = a.leased(workflow)?
+    a.complete_step(t, "work", "{'ok':true}")?.ok(200)?
+    a.complete(t, output)?.ok(200)?
+    t.s("run.id")
+}
+
+/// A run that failed with `message`.
+fn App.failed(a: App, workflow: str, message: str) -> str needs { Rig } fails { Broken } {
+    a.start_simple(workflow)?
+    let t = a.leased(workflow)?
+    a.fail_step(t, "work", message)?
+    a.fail_run(t, message)?
+    t.s("run.id")
+}
+
+// ----- a scripted server --------------------------------------------------------
+
+/// A request a scripted server got.
+struct Seen { line: str, authorization: str }
+
+/// An HTTP server that answers with what a function makes of the request line;
+/// it serves while a command runs (`during`) or on request (`serve`).
+linear struct Fake { fd: std.os.Fd, port: u16, seen: Vec<Seen>, held: Vec<std.os.Fd> }
+
+fn Fake.new() -> Fake needs { std.sys.Net } fails { Broken } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), 0), std.sys.ListenOptions { backlog: 64 }) catch { e => fail broken("listening", e) }
+    let port = std.sys.Net.local_port(l) ?? 0
+    Fake { fd: move l, port, seen: [], held: Vec.new_linear<std.os.Fd>() }
+}
+
+fn Fake.url(f: Fake) -> str { "http://127.0.0.1:${f.port}" }
+
+fn Fake.close(move f: Fake) needs { std.sys.Net } {
+    let Fake { fd, seen: _, held } = move f
+    std.sys.Net.close_quiet(move fd)
+    held.drain_with({ move c => std.sys.Net.close_quiet(move c) })
+}
+
+/// The part of a request that is the header `name`, or "".
+fn header_in(request: str, name: str) -> str {
+    for l in request.split("\r\n") {
+        let colon = l.find(":") ?? 0
+        if colon > 0 && std.text.eq_ignore_ascii_case(l[..colon], name) { return l[colon + 1..].clone().trim().clone() }
+    }
+    ""
+}
+
+/// Serves connections for `ms`: `answer` makes the raw response of the request
+/// line, or `.None` to leave the connection open without ever answering.
+fn Fake.serve(mut f: Fake, ms: i64, answer: (str) -> Option<str> from { answer }) needs { Rig, Posix } {
+    let until = cli.mono_ms() + ms
+    while wait_ready(f.fd.borrow().raw_fd(), POLL_IN, until) {
+        match try std.sys.Net.accept(f.fd) {
+            .Ok(fd) => {
+                let bytes = std.bytes.Bytes.with_capacity(1024)
+                let request = ""
+                loop {
+                    if (std.sys.Net.recv_upto(fd, mut bytes, 65536) ?? 0) == 0 { break }
+                    request = std.text.from_utf8_lossy(bytes.view_of())
+                    let end = request.find("\r\n\r\n") ?? request.len()
+                    let length = std.num.parse_u64(header_in(request, "content-length")) ?? 0
+                    if end < request.len() && request.len() >= end + 4 + length { break }
+                }
+                let line = request.split("\r\n")[0].clone()
+                f.seen.push(Seen { line: line.clone(), authorization: header_in(request, "authorization") })
+                // A wait that finds nothing takes a moment.
+                if line.starts_with("POST /v1/runs/wait") { nap(100) }
+                if answer(line) is .Some(response) {
+                    let _ = try std.sys.Net.send(fd, response)
+                    std.sys.Net.close_quiet(move fd)
+                } else {
+                    f.held.push_linear(move fd)
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+/// Runs a command line against this server and serves it until it ends.
+fn Fake.during(mut f: Fake, c: Console, line: str, answer: (str) -> Option<str> from { answer }) -> Out needs { Rig, Posix } fails { Broken } {
+    let child = c.with(["CHIBITEMPO_URL=${f.url()}"]).begin(words(line), false)?
+    let until = cli.mono_ms() + 60000
+    while cli.mono_ms() < until && (try child.wait_within(0)).ok() is .Some(.None) { f.serve(20, answer) }
+    finish(move child)?
+}
+
+/// A raw HTTP response with a JSON body.
+fn http_answer(status: str, headers: str, body: str) -> str {
+    let b = js(body)
+    "HTTP/1.1 $status\r\ncontent-type: application/json\r\n${headers}content-length: ${b.len()}\r\nconnection: close\r\n\r\n$b"
+}

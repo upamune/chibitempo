@@ -1,0 +1,369 @@
+/// Queries. They run on the read pool and, where a write job needs them,
+/// inside the write transaction.
+namespace chibitempo
+
+fn load_run(mut c: sqlite.Conn, run_id: str) -> Option<Run> needs { Host } fails { Error } {
+    let q = c.prepare("SELECT ${RUN_COLS} FROM ${RUN_FROM} WHERE id = ?1")?
+    q.text(1, run_id)?
+    if !q.step()? { return .None }
+    let run = Run.read(q)?
+    q.done()
+    .Some(run)
+}
+
+fn load_summary(mut c: sqlite.Conn, run_id: str) -> Option<RunSummary> needs { Host } fails { Error } {
+    let q = c.prepare("SELECT ${SUMMARY_COLS} FROM runs WHERE id = ?1")?
+    q.text(1, run_id)?
+    if !q.step()? { return .None }
+    let run = RunSummary.read(q)?
+    q.done()
+    .Some(run)
+}
+
+fn load_input(mut c: sqlite.Conn, run_id: str) -> Option<str> needs { Host } fails { Error } {
+    let q = c.prepare("SELECT input FROM run_inputs WHERE run_id = ?1")?
+    q.text(1, run_id)?
+    let input: Option<str> = if q.step()? { q.get_opt_text(0)? } else { .None }
+    q.done()
+    input
+}
+
+/// The status of a run, `.None` if it does not exist.
+fn run_status(mut c: sqlite.Conn, run_id: str) -> Option<str> needs { Host } fails { Error } {
+    let q = c.prepare("SELECT status FROM runs WHERE id = ?1")?
+    q.text(1, run_id)?
+    let status: Option<str> = if q.step()? { .Some(q.get_text(0)?) } else { .None }
+    q.done()
+    status
+}
+
+fn ensure_run_exists(mut c: sqlite.Conn, run_id: str) needs { Host } fails { Error } {
+    if run_status(mut c, run_id)? is .None { fail missing_run(run_id) }
+}
+
+/// The missing and the terminal runs among the ids in the JSON array `?1`
+/// (one index lookup each): id, status (`NULL` if missing) and size in a
+/// response, in array order. Other runs are left out.
+///
+/// The size is the run's payloads plus a fixed allowance for its other fields.
+/// `octet_length` of a column is read from the record header, so the payloads
+/// themselves are not read: a run is loaded only once its size is reserved.
+pub const FINISHED_STATUS: str = "SELECT j.value, r.status, 512 + COALESCE(octet_length(r.error), 0) + COALESCE(octet_length(r.metadata), 0) + COALESCE((SELECT octet_length(output) FROM run_outputs WHERE run_id = r.id), 0) + COALESCE((SELECT octet_length(input) FROM run_inputs WHERE run_id = r.id), 0) FROM json_each(?1) AS j LEFT JOIN runs AS r ON r.id = j.value WHERE r.id IS NULL OR r.status IN ('completed', 'failed', 'cancelled')"
+
+/// The answer of `wait_runs`: terminal runs with payloads, and the listed ids
+/// that do not exist.
+pub struct Finished {
+    pub runs: Vec<Run>
+    pub missing: Vec<str>
+    /// A terminal run was left out because the budget had no room. Once set,
+    /// terminal runs are skipped (missing ids are still collected).
+    exhausted: bool
+    /// Bytes this response may still take.
+    limit: i64
+    /// Bytes reserved in the task budget.
+    held: i64
+}
+
+pub fn Finished.is_empty(f: Finished) -> bool { f.runs.len() == 0 && f.missing.len() == 0 }
+
+struct Candidate { id: str, missing: bool, size: i64 }
+
+/// Sorts the runs among `ids` into terminal ones (in full) and missing ones;
+/// others are skipped. A terminal run is taken only while its payloads fit
+/// into `out.limit` (which always admits the first one) and into the
+/// server-wide budget; the rest is left for the caller's next request.
+fn finished_runs(mut c: sqlite.Conn, ids: str, budget: Budget, mut out: Finished) needs { Host } fails { Error } {
+    let q = c.prepare(FINISHED_STATUS)?
+    q.text(1, ids)?
+    let found: Vec<Candidate> = []
+    while q.step()? {
+        found.push(Candidate { id: q.get_text(0)?, missing: q.is_null(1), size: q.get_int(2) })
+    }
+    q.done()
+    for f in found {
+        if f.missing {
+            out.missing.push(f.id.clone())
+            continue
+        }
+        let first = out.runs.len() == 0
+        if out.exhausted || (out.limit == 0 && !first) { continue }
+        if f.size > out.limit && !first {
+            out.limit = 0
+            continue
+        }
+        if !budget.reserve(f.size, mut out.held) {
+            out.exhausted = true
+            continue
+        }
+        let run = load_run(mut c, f.id)?
+        match move run {
+            .Some(r) => {
+                out.limit = if f.size > out.limit { 0 } else { out.limit - f.size }
+                out.runs.push(r)
+            }
+            // Gone between the two statements: the next request reports it.
+            .None => budget.release(f.size, mut out.held)
+        }
+    }
+}
+
+/// The parameters of `list_runs`.
+pub struct RunFilter {
+    /// Runs in any of these statuses; empty: any.
+    pub statuses: Vec<str>
+    pub workflow: Option<str>
+    pub queue: Option<str>
+    pub schedule_id: Option<str>
+    pub parent_run_id: Option<str>
+    /// The previous page's last id.
+    pub cursor: Option<str>
+    pub limit: Option<i64>
+}
+
+/// `wanted` without duplicates in the order of `all`; empty (no filter) when
+/// it names every status.
+fn status_set(wanted: Vec<str>, all: [str]) -> Vec<str> {
+    let set: Vec<str> = []
+    for s in all {
+        for w in wanted {
+            if w == s {
+                set.push(s.clone())
+                break
+            }
+        }
+    }
+    if set.len() == all.len() { set.clear() }
+    set
+}
+
+/// The `list_runs` query for the given conditions, newest first, with the page
+/// size as last parameter.
+///
+/// With several statuses there is one arm per status and the arms are merged
+/// in id order. Each arm walks an index in id order, so a page reads about
+/// `limit` rows however many runs match, where `status IN (…)` would read and
+/// sort all of them.
+fn list_runs_sql(conditions: [str], arms: u64) -> str {
+    let arm = "SELECT ${SUMMARY_COLS} FROM runs"
+    for i in 0..conditions.len() {
+        arm.push(if i == 0 { " WHERE " } else { " AND " })
+        arm.push(conditions[i])
+    }
+    let sql = arm.clone()
+    for _ in 1..arms { sql.push(" UNION ALL $arm") }
+    sql.push(" ORDER BY id DESC LIMIT ?")
+    sql
+}
+
+pub struct RunPage { pub items: Vec<RunSummary>, pub next_cursor: Option<str> }
+
+fn list_runs(mut c: sqlite.Conn, f: RunFilter, limit: i64) -> RunPage needs { Host } fails { Error } {
+    let statuses = status_set(f.statuses, RUN_STATUSES)
+    let conditions: Vec<str> = []
+    let values: Vec<str> = []
+    if statuses.len() > 0 { conditions.push("status = ?") }
+    if f.workflow is .Some(v) { conditions.push("workflow = ?"); values.push(v.clone()) }
+    if f.queue is .Some(v) { conditions.push("queue = ?"); values.push(v.clone()) }
+    if f.schedule_id is .Some(v) { conditions.push("schedule_id = ?"); values.push(v.clone()) }
+    if f.parent_run_id is .Some(v) { conditions.push("parent_run_id = ?"); values.push(v.clone()) }
+    if f.cursor is .Some(v) { conditions.push("id < ?"); values.push(v.clone()) }
+    let arms = if statuses.len() == 0 { 1 } else { statuses.len() }
+    let q = c.prepare(list_runs_sql(conditions, arms))?
+    let at: i32 = 1
+    for arm in 0..arms {
+        if statuses.len() > 0 {
+            q.text(at, statuses[arm])?
+            at += 1
+        }
+        for v in values {
+            q.text(at, v)?
+            at += 1
+        }
+    }
+    q.int(at, limit + 1)?
+    let items: Vec<RunSummary> = []
+    let more = false
+    while q.step()? {
+        if items.len().to_i64() == limit {
+            more = true
+            break
+        }
+        items.push(RunSummary.read(q)?)
+    }
+    q.done()
+    let next: Option<str> = if more { .Some(items[items.len() - 1].id.clone()) } else { .None }
+    RunPage { items, next_cursor: next }
+}
+
+fn collect_steps(q: sqlite.Stmt) -> Vec<Step> needs { Host } fails { Error } {
+    let items: Vec<Step> = []
+    while q.step()? { items.push(Step.read(q)?) }
+    q.done()
+    items
+}
+
+/// All steps of a run, in creation order.
+fn run_steps(mut c: sqlite.Conn, run_id: str) -> Vec<Step> needs { Host } fails { Error } {
+    let q = c.prepare("SELECT ${STEP_COLS} FROM steps WHERE run_id = ?1 ORDER BY id")?
+    q.text(1, run_id)?
+    collect_steps(q)?
+}
+
+/// `SELECT <what>` of the steps of run `?1` in one of `statuses` (any if
+/// empty) and, with `after`, with `seq > ?2`. The statuses are the server's own
+/// names, so they are written into the statement.
+fn steps_sql(what: str, statuses: Vec<str>, after: bool) -> str {
+    let sql = "SELECT $what FROM steps WHERE run_id = ?1"
+    for i in 0..statuses.len() {
+        sql.push(if i == 0 { " AND status IN ('" } else { "', '" })
+        sql.push(statuses[i])
+    }
+    if statuses.len() > 0 { sql.push("')") }
+    if after { sql.push(" AND seq > ?2") }
+    sql
+}
+
+pub struct StepPage { pub items: Vec<Step>, held: i64 }
+
+/// All steps of a run in creation order or, with `after`, those resolved after
+/// that one in `seq` order; only those in `statuses` unless it is empty.
+///
+/// The steps are sized first (from the record headers: no payload is read) and
+/// loaded only once the budget holds their size: `.None`, with nothing loaded,
+/// if it has no room.
+fn list_steps(mut c: sqlite.Conn, run_id: str, after: Option<i64>, statuses: Vec<str>, budget: Budget) -> Option<StepPage> needs { Host } fails { Error } {
+    let ranged = after is .Some(_)
+    let q = c.prepare(steps_sql("COALESCE(SUM(${STEP_SIZE}), 0)", statuses, ranged))?
+    q.text(1, run_id)?
+    if ranged { q.opt_int(2, after)? }
+    let _ = q.step()?
+    let size = q.get_int(0)
+    q.done()
+    let page = StepPage { items: [], held: 0 }
+    // Nothing to reserve for an empty list (which must not wait either).
+    if size > 0 && !budget.reserve(size, mut page.held) { return .None }
+    let q = c.prepare("${steps_sql(STEP_COLS, statuses, ranged)} ORDER BY ${if ranged { "seq" } else { "id" }}")?
+    q.text(1, run_id)?
+    if ranged { q.opt_int(2, after)? }
+    page.items = collect_steps(q) catch {
+        e => {
+            budget.release(size, mut page.held)
+            fail e
+        }
+    }
+    if page.items.len() == 0 { ensure_run_exists(mut c, run_id)? }
+    .Some(page)
+}
+
+pub struct EventPage { pub items: Vec<RunEvent>, pub next_after: Option<i64> }
+
+/// The history of a run, oldest first.
+fn list_events(mut c: sqlite.Conn, run_id: str, after: i64, limit: i64) -> EventPage needs { Host } fails { Error } {
+    let q = c.prepare("SELECT ${EVENT_COLS} FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3")?
+    q.text(1, run_id)?
+    q.int(2, after)?
+    q.int(3, limit + 1)?
+    let items: Vec<RunEvent> = []
+    let next: Option<i64> = .None
+    while q.step()? {
+        if items.len().to_i64() == limit {
+            next = .Some(items[items.len() - 1].id)
+            break
+        }
+        items.push(RunEvent.read(q)?)
+    }
+    q.done()
+    if items.len() == 0 { ensure_run_exists(mut c, run_id)? }
+    EventPage { items, next_after: next }
+}
+
+fn load_schedule(mut c: sqlite.Conn, id: str) -> Schedule needs { Host } fails { Error } {
+    let q = c.prepare("SELECT ${SCHEDULE_COLS} FROM schedules WHERE id = ?1")?
+    q.text(1, id)?
+    if !q.step()? { fail missing_schedule(id) }
+    let s = Schedule.read(q)?
+    q.done()
+    s
+}
+
+fn all_schedules(mut c: sqlite.Conn) -> Vec<Schedule> needs { Host } fails { Error } {
+    let q = c.prepare("SELECT ${SCHEDULE_COLS} FROM schedules ORDER BY id")?
+    let items: Vec<Schedule> = []
+    while q.step()? { items.push(Schedule.read(q)?) }
+    q.done()
+    items
+}
+
+/// Runs per status, from the trigger-maintained `run_counts` (one row per
+/// workflow and status) instead of a scan of every retained run.
+fn run_counts(mut c: sqlite.Conn) -> RunCounts needs { Host } fails { Error } {
+    let counts = RunCounts.zero()
+    let q = c.prepare("SELECT status, SUM(n) FROM run_counts WHERE n > 0 GROUP BY status")?
+    while q.step()? { counts.add(q.get_text(0)?, q.get_int(1)) }
+    q.done()
+    counts
+}
+
+pub struct WorkflowStats { pub workflow: str, pub counts: RunCounts }
+
+struct Totals { runs: RunCounts, workflows: Vec<WorkflowStats>, schedules: i64 }
+
+fn totals(mut c: sqlite.Conn) -> Totals needs { Host } fails { Error } {
+    let t = Totals { runs: RunCounts.zero(), workflows: [], schedules: 0 }
+    let q = c.prepare("SELECT workflow, status, n FROM run_counts WHERE n > 0 ORDER BY workflow, status")?
+    while q.step()? {
+        let workflow = q.get_text(0)?
+        let status = q.get_text(1)?
+        let n = q.get_int(2)
+        let last = t.workflows.len()
+        if last == 0 || t.workflows[last - 1].workflow != workflow {
+            t.workflows.push(WorkflowStats { workflow, counts: RunCounts.zero() })
+            last += 1
+        }
+        t.workflows[last - 1].counts.add(status, n)
+        t.runs.add(status, n)
+    }
+    q.done()
+    t.schedules = c.scalar("SELECT COUNT(*) FROM schedules")?
+    t
+}
+
+/// The earliest work of the timer loop of each kind (epoch ms).
+@derive(Copy)
+struct Due {
+    lease_expiry: Option<i64>
+    deadline: Option<i64>
+    schedule: Option<i64>
+    /// When the oldest pending cascade was started (due at once).
+    cascade: Option<i64>
+}
+
+/// Each subquery is a single partial-index lookup (or a look into the tiny
+/// `cascade_pending`).
+pub const NEXT_DUE: str = "SELECT (SELECT MIN(lease_expires_at) FROM runs INDEXED BY runs_lease WHERE status = 'running'), (SELECT MIN(deadline_at) FROM runs WHERE deadline_at IS NOT NULL), (SELECT MIN(next_fire_at) FROM schedules WHERE next_fire_at IS NOT NULL), (SELECT MIN(created_at) FROM cascade_pending)"
+
+fn next_due(mut c: sqlite.Conn) -> Due needs { Host } fails { Error } {
+    let q = c.prepare(NEXT_DUE)?
+    let _ = q.step()?
+    let due = Due { lease_expiry: q.get_opt_int(0), deadline: q.get_opt_int(1), schedule: q.get_opt_int(2), cascade: q.get_opt_int(3) }
+    q.done()
+    due
+}
+
+fn is_due(at: Option<i64>, now: i64) -> bool {
+    match at {
+        .Some(t) => t <= now
+        .None => false
+    }
+}
+
+test "list_runs has one arm per status" {
+    let sql = list_runs_sql(["status = ?", "id < ?"], 2)
+    let arm = "SELECT ${SUMMARY_COLS} FROM runs WHERE status = ? AND id < ?"
+    assert sql == "$arm UNION ALL $arm ORDER BY id DESC LIMIT ?"
+}
+
+test "status sets" {
+    assert status_set(["failed", "pending", "failed"], RUN_STATUSES) == ["pending", "failed"]
+    assert status_set(["cancelled", "failed", "completed", "suspended", "running", "pending"], RUN_STATUSES).len() == 0
+}

@@ -1,0 +1,679 @@
+/// Operations on a chibitempo server, shared by the commands and the MCP
+/// server. Each returns the server's JSON unchanged, or a documented wrapper
+/// where the API has no body or several calls are combined.
+namespace chibitempo.cli
+
+/// Most items `--all` and batch operations collect.
+pub const LIST_CAP: u64 = 10000
+const RUN_PAGE: u64 = 500
+const EVENT_PAGE: u64 = 1000
+/// Longest long-poll the server accepts.
+pub const MAX_POLL_MS: i64 = 60000
+/// Most runs `trace` collects.
+const TRACE_CAP: u64 = 1000
+/// How long the advisory lookups of one note or hint may take in all.
+const ADVISORY_MS: i64 = 1500
+
+pub const UNFINISHED: [str; 3] = ["pending", "running", "suspended"]
+pub const FINISHED: [str; 3] = ["completed", "failed", "cancelled"]
+pub const RUN_STATUSES: [str; 6] = ["pending", "running", "suspended", "completed", "failed", "cancelled"]
+pub const STEP_STATUSES: [str; 5] = ["completed", "failed", "retrying", "waiting", "timed_out"]
+/// What a suspended run waits for.
+pub const OPEN_STEPS: [str; 2] = ["waiting", "retrying"]
+
+pub fn one_of(s: str, all: [str]) -> bool {
+    for a in all { if a == s { return true } }
+    false
+}
+
+/// Statuses after which nothing changes (unless the run is retried).
+pub fn is_terminal(status: str) -> bool { one_of(status, FINISHED) }
+
+pub fn list_from(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in items { out.push(i.clone()) }
+    out
+}
+
+/// The items without repetitions.
+pub fn distinct(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in items { if !one_of(i, out) { out.push(i.clone()) } }
+    out
+}
+
+/// A copy of `c` for the reads behind a `note:` or `hint`: every request is
+/// sent once, and all must be done within 1.5 s, never after `until` or the
+/// client's own deadline. `None` when no time is left. A lookup that fails is
+/// skipped, so a server that hangs costs a command at most that long.
+pub fn advisory(c: Client, until: Option<i64>) -> Option<Client> needs { std.sys.Clock } {
+    let now = mono_ms()
+    let left = (earlier(earlier(until, c.deadline), .Some(now + ADVISORY_MS)) ?? now) - now
+    if left <= 0 { .None } else { .Some(c.once().with_deadline(.Some(left))) }
+}
+
+/// Filters of `GET /v1/runs`; all must match. No statuses: any.
+pub struct RunFilter {
+    pub statuses: Vec<str> = []
+    pub workflow: Option<str> = .None
+    pub queue: Option<str> = .None
+    pub schedule_id: Option<str> = .None
+    pub parent_run_id: Option<str> = .None
+}
+
+pub fn RunFilter.is_empty(f: RunFilter) -> bool {
+    f.statuses.len() == 0 && f.workflow is .None && f.queue is .None && f.schedule_id is .None && f.parent_run_id is .None
+}
+
+fn joined_or_none(items: Vec<str>) -> Option<str> { if items.len() == 0 { .None } else { .Some(std.text.join(items, ",")) } }
+
+fn number(n: Option<i64>) -> Option<str> {
+    match n { .Some(v) => .Some("$v"), .None => .None }
+}
+
+/// One page of runs, newest first: `{items, next_cursor}`.
+pub fn list_runs(c: Client, f: RunFilter, limit: u64, cursor: Option<str>) -> Doc needs { Caller } fails { CliError } {
+    c.get(with_query("/v1/runs", [
+        ("status", joined_or_none(f.statuses)),
+        ("workflow", f.workflow.clone()),
+        ("queue", f.queue.clone()),
+        ("schedule_id", f.schedule_id.clone()),
+        ("parent_run_id", f.parent_run_id.clone()),
+        ("limit", .Some("${std.num.max(std.num.min(limit, RUN_PAGE), 1)}")),
+        ("cursor", cursor.clone()),
+    ]))?
+}
+
+/// Up to `max` runs, following cursors, and the cursor to continue with;
+/// `max` 0 fetches nothing and keeps `cursor`.
+pub fn list_runs_upto(c: Client, f: RunFilter, max: u64, cursor: Option<str>) -> (Vec<Doc>, Option<str>) needs { Caller } fails { CliError } {
+    let items: Vec<Doc> = []
+    let next = cursor.clone()
+    while items.len() < max {
+        let page = list_runs(c, f, std.num.min(max - items.len(), RUN_PAGE), next)?
+        for i in page.get("items").items() { items.push(i.clone()) }
+        next = page.get("next_cursor").as_text()
+        if next is .None { break }
+    }
+    (items, next)
+}
+
+fn run_path(id: str) -> str { "/v1/runs/${encode(id)}" }
+
+pub fn get_run(c: Client, id: str) -> Doc needs { Caller } fails { CliError } { c.get(run_path(id))? }
+
+/// The run without input and output.
+pub fn get_run_summary(c: Client, id: str) -> Doc needs { Caller } fails { CliError } { c.get("${run_path(id)}/summary")? }
+
+/// Body of `POST /v1/runs`.
+pub struct StartRun {
+    pub workflow: str
+    pub queue: Option<str> = .None
+    pub input: Option<str> = .None
+    pub idempotency_key: Option<str> = .None
+    pub start_at: Option<i64> = .None
+    pub delay_ms: Option<i64> = .None
+    pub timeout_ms: Option<i64> = .None
+    pub metadata: Option<str> = .None
+}
+
+/// Members that are left out when there is no value.
+fn put_text(mut o: chibitempo.json.Object, key: str, v: Option<str>) { if v is .Some(x) { o.text(key, x) } }
+fn put_raw(mut o: chibitempo.json.Object, key: str, v: Option<str>) { if v is .Some(x) { o.raw(key, x) } }
+fn put_int(mut o: chibitempo.json.Object, key: str, v: Option<i64>) { if v is .Some(x) { o.int(key, x) } }
+
+/// Starts a run: the API's `{run, created}` plus `dashboard_url`. Retried on
+/// transient failures only with an idempotency key.
+pub fn start_run(c: Client, r: StartRun) -> Doc needs { Caller } fails { CliError } {
+    let o = chibitempo.json.Object.new()
+    o.text("workflow", r.workflow)
+    put_text(mut o, "queue", r.queue)
+    put_raw(mut o, "input", r.input)
+    put_text(mut o, "idempotency_key", r.idempotency_key)
+    if r.start_at is .Some(at) { o.text("start_at", chibitempo.json.format_time(at)) }
+    put_int(mut o, "delay_ms", r.delay_ms)
+    put_int(mut o, "timeout_ms", r.timeout_ms)
+    put_raw(mut o, "metadata", r.metadata)
+    let q = Request.post("/v1/runs", .Some(o.finish()))
+    if r.idempotency_key is .Some { q.retry = .Safe }
+    with_dashboard(c, c.call(q)?)
+}
+
+fn with_dashboard(c: Client, d: Doc) -> Doc { d.set("dashboard_url", Doc.text(c.run_url(d.get("run").word("id")))) }
+
+/// How a wait ended.
+pub struct WaitOutcome {
+    /// Finished runs, in the order of the ids asked for.
+    pub runs: Vec<Doc>
+    /// Ids of runs that do not exist.
+    pub missing: Vec<str>
+    pub pending: Vec<str>
+}
+
+/// `{runs, missing, pending}`
+pub fn WaitOutcome.doc(w: WaitOutcome) -> Doc {
+    Doc { raw: "{\"runs\":${list_of(w.runs).raw},\"missing\":${texts(w.missing)},\"pending\":${texts(w.pending)}}" }
+}
+
+/// The error of an incomplete or unsuccessful wait: missing runs, then
+/// unfinished ones, then failed or cancelled ones.
+pub fn WaitOutcome.error(w: WaitOutcome) -> Option<CliError> {
+    if w.missing.len() > 0 {
+        return .Some(CliError.new(.NotFound, "not_found", "no such run: ${std.text.join(w.missing, ", ")}").with_raw("run_ids", texts(w.missing)))
+    }
+    if w.pending.len() > 0 {
+        return .Some(CliError.new(.Timeout, "wait_timeout", "${w.pending.len()} run(s) still unfinished when the wait ended (they are not affected; wait again to keep waiting): ${std.text.join(w.pending, ", ")}").with_raw("run_ids", texts(w.pending)))
+    }
+    let bad: Vec<Doc> = []
+    let ids: Vec<str> = []
+    for r in w.runs {
+        if r.word("status") != "completed" {
+            bad.push(r.clone())
+            ids.push(r.word("id"))
+        }
+    }
+    if bad.len() == 0 { return .None }
+    if bad.len() == 1 { return .Some(run_failure(bad[0])) }
+    .Some(CliError.new(.RunFailed, "run_failed", "${bad.len()} run(s) failed or were cancelled").with_raw("run_ids", texts(ids)))
+}
+
+/// The error for a run that failed or was cancelled.
+pub fn run_failure(run: Doc) -> CliError {
+    let status = run.word("status")
+    let id = run.word("id")
+    let error = run.get("error")
+    let reason = match error.get("message").as_text() {
+        .Some(m) => match error.get("name").as_text() { .Some(n) => ": $n: $m", .None => ": $m" }
+        .None => ""
+    }
+    CliError.new(.RunFailed, if status == "cancelled" { "run_cancelled" } else { "run_failed" }, "run $id $status$reason")
+        .with("run_id", id)
+        .with("run_status", status)
+        .with_raw("run_error", error.raw)
+}
+
+fn drop_id(ids: Vec<str>, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in ids { if i != id { out.push(i.clone()) } }
+    out
+}
+
+/// What waits have collected so far.
+pub struct Tally { pub pending: Vec<str>, pub missing: Vec<str>, pub done: Vec<Doc> }
+
+pub fn Tally.new(ids: Vec<str>) -> Tally { Tally { pending: distinct(ids), missing: [], done: [] } }
+
+/// Takes in a `POST /v1/runs/wait` answer; whether it had any news.
+pub fn Tally.add(mut t: Tally, answer: Doc) -> bool {
+    let news = false
+    for run in answer.get("runs").items() {
+        t.pending = drop_id(t.pending, run.word("id"))
+        t.done.push(run.clone())
+        news = true
+    }
+    for gone in answer.get("missing").items() {
+        let id = gone.as_text() ?? ""
+        t.pending = drop_id(t.pending, id)
+        if !one_of(id, t.missing) { t.missing.push(id) }
+        news = true
+    }
+    news
+}
+
+/// The finished runs in the order of `ids`.
+pub fn Tally.outcome(t: Tally, ids: Vec<str>) -> WaitOutcome {
+    let runs: Vec<Doc> = []
+    for id in distinct(ids) { for r in t.done { if r.word("id") == id { runs.push(r.clone()) } } }
+    WaitOutcome { runs, missing: t.missing.clone(), pending: t.pending.clone() }
+}
+
+/// Waits until every run is finished or missing, or `timeout` (none: no limit
+/// but `--command-timeout`) is over. When `--command-timeout` ends the wait
+/// first, the error is `command_timeout` with the unfinished `run_ids`.
+pub fn wait_runs(c: Client, ids: Vec<str>, timeout: Option<i64>) -> WaitOutcome needs { Caller } fails { CliError } {
+    if ids.len() == 0 || ids.len() > 1000 { fail CliError.usage("wait for 1 to 1000 runs at a time") }
+    let until: Option<i64> = match timeout { .Some(t) => .Some(mono_ms() + t), .None => .None }
+    let t = Tally.new(ids)
+    let idle: i64 = 100
+    let first = true
+    while t.pending.len() > 0 {
+        let asked = mono_ms()
+        let over = until is .Some(u) && asked >= u
+        if !first {
+            if over { break }
+            if c.out_of_time() { fail c.deadline_error().with_raw("run_ids", texts(t.pending)) }
+        }
+        first = false
+        let left = c.poll_hold(until, MAX_POLL_MS)
+        let answer: Option<Doc> = c.poll(t.pending, until, MAX_POLL_MS) catch { e => {
+            if e.code == "command_timeout" {
+                if until is .Some(u) { if mono_ms() >= u { break } }
+                fail e.with_raw("run_ids", texts(t.pending))
+            }
+            fail e
+        } }
+        // Out of time while retrying: the checks above end the loop.
+        let .Some(a) = answer else { continue }
+        if t.add(a) {
+            idle = 100
+        } else if mono_ms() - asked < left / 2 {
+            // An empty answer well before the timeout: the server is shutting
+            // down or needs the connection; do not hammer it.
+            pause_for(std.num.min(idle, c.poll_hold(until, MAX_POLL_MS)))?
+            idle = std.num.min(idle * 2, 2000)
+        }
+    }
+    t.outcome(ids)
+}
+
+fn reason_body(reason: Option<str>) -> Option<str> {
+    match reason { .Some(r) => .Some("{\"reason\":${quote(r)}}"), .None => .None }
+}
+
+pub fn cancel_run(c: Client, id: str, reason: Option<str>) -> Doc needs { Caller } fails { CliError } {
+    c.call(Request.post("${run_path(id)}/cancel", reason_body(reason)).safe())?
+}
+
+pub fn retry_run(c: Client, id: str) -> Doc needs { Caller } fails { CliError } { c.call(Request.post("${run_path(id)}/retry", .None))? }
+
+/// `{deleted: true, run_id}`; the API answers without a body.
+pub fn delete_run(c: Client, id: str) -> Doc needs { Caller } fails { CliError } {
+    let _ = c.call(Request.new(.Delete, run_path(id)))?
+    Doc { raw: "{\"deleted\":true,\"run_id\":${quote(id)}}" }
+}
+
+pub fn send_signal(c: Client, id: str, name: str, payload: Option<str>, key: Option<str>) -> Doc needs { Caller } fails { CliError } {
+    let o = chibitempo.json.Object.new()
+    o.text("name", name)
+    put_raw(mut o, "payload", payload)
+    put_text(mut o, "idempotency_key", key)
+    let q = Request.post("${run_path(id)}/signals", .Some(o.finish()))
+    if key is .Some { q.retry = .Safe }
+    c.call(q)?
+}
+
+/// All steps, or with `after_seq` those resolved later; only those in
+/// `statuses` unless it is empty.
+pub fn list_steps(c: Client, id: str, after_seq: Option<i64>, statuses: Vec<str>) -> Doc needs { Caller } fails { CliError } {
+    c.get(with_query("${run_path(id)}/steps", [("after_seq", number(after_seq)), ("status", joined_or_none(statuses))]))?
+}
+
+/// One page of a run's history (`{items, next_after}`), oldest first.
+pub fn list_events(c: Client, id: str, after: Option<i64>, limit: Option<i64>) -> Doc needs { Caller } fails { CliError } {
+    c.get(with_query("${run_path(id)}/events", [("after", number(after)), ("limit", number(limit))]))?
+}
+
+/// Up to `max` events after `after`, and where to continue; `max` 0 fetches
+/// nothing and keeps `after`.
+pub fn list_events_upto(c: Client, id: str, after: Option<i64>, max: u64) -> (Vec<Doc>, Option<i64>) needs { Caller } fails { CliError } {
+    let items: Vec<Doc> = []
+    let next = after
+    while items.len() < max {
+        let page = list_events(c, id, next, .Some(std.num.min(max - items.len(), EVENT_PAGE).to_i64()))?
+        for e in page.get("items").items() { items.push(e.clone()) }
+        next = page.get("next_after").as_whole()
+        if next is .None { break }
+    }
+    (items, next)
+}
+
+/// What a batch operation does to each run.
+pub enum BatchAction {
+    Cancel { reason: Option<str> }
+    Retry
+    Delete
+}
+
+pub fn BatchAction.name(a: BatchAction) -> str {
+    match a { .Cancel { .. } => "cancel", .Retry => "retry", .Delete => "delete" }
+}
+
+/// The statuses of the runs it applies to.
+pub fn BatchAction.statuses(a: BatchAction) -> Vec<str> {
+    match a {
+        .Cancel { .. } => list_from(UNFINISHED)
+        .Retry => ["failed", "cancelled"]
+        .Delete => list_from(FINISHED)
+    }
+}
+
+pub fn BatchAction.apply(a: BatchAction, c: Client, id: str) -> Doc needs { Caller } fails { CliError } {
+    match a {
+        .Cancel { reason } => cancel_run(c, id, reason)?
+        .Retry => retry_run(c, id)?
+        .Delete => delete_run(c, id)?
+    }
+}
+
+/// Runs matching the filter that the action applies to (up to 10000), and
+/// whether more matched than that.
+pub fn batch_targets(c: Client, filter: RunFilter, action: BatchAction, cap: u64) -> (Vec<Doc>, bool) needs { Caller } fails { CliError } {
+    let applicable = action.statuses()
+    let f = filter.clone()
+    if f.statuses.len() == 0 {
+        f.statuses = applicable.clone()
+    } else {
+        let kept: Vec<str> = []
+        for s in f.statuses { if one_of(s, applicable) { kept.push(s.clone()) } }
+        if kept.len() == 0 { return ([], false) }
+        f.statuses = kept
+    }
+    let targets: Vec<Doc> = []
+    let cursor: Option<str> = .None
+    loop {
+        check_cancel()?
+        let (page, next) = list_runs_upto(c, f, RUN_PAGE, cursor)?
+        for r in page {
+            if !one_of(r.word("status"), applicable) { continue }
+            if targets.len() == cap { return (targets, true) }
+            targets.push(r.clone())
+        }
+        if next is .None { return (targets, false) }
+        cursor = next
+    }
+}
+
+/// Applies the action to each run and reports `{action, dry_run, matched,
+/// succeeded, failed, truncated, results}` where each result is `{run_id,
+/// workflow, ok, status}` or `{run_id, workflow, ok: false, error}`; in a dry
+/// run `status` is the current one and `ok` whether the action applies to it.
+/// Also the first error.
+pub fn batch_apply(c: Client, action: BatchAction, targets: Vec<Doc>, dry_run: bool, truncated: bool) -> (Doc, Option<CliError>) needs { Caller } {
+    let results: Vec<Doc> = []
+    let first: Option<CliError> = .None
+    let cancelled: Option<CliError> = .None
+    let ok: i64 = 0
+    let failed: i64 = 0
+    for t in targets {
+        let o = chibitempo.json.Object.new()
+        let id = t.word("id")
+        o.text("run_id", id)
+        if dry_run {
+            o.raw("workflow", t.get("workflow").raw)
+            o.bool("ok", one_of(t.word("status"), action.statuses()))
+            o.raw("status", t.get("status").raw)
+            results.push(Doc { raw: o.finish() })
+            continue
+        }
+        if (try check_cancel()) is .Err(e) {
+            cancelled = .Some(e)
+            break
+        }
+        let answer: Result<Doc, CliError> = try action.apply(c, id)
+        match answer {
+            .Ok(v) => {
+                ok += 1
+                // Runs given by id: the workflow comes with the answer.
+                let workflow = t.get("workflow")
+                o.raw("workflow", if workflow.is_null() { v.get("workflow").raw } else { workflow.raw.clone() })
+                o.bool("ok", true)
+                o.raw("status", if v.get("deleted").is_true() { "\"deleted\"" } else { v.get("status").raw })
+            }
+            .Err(e) => {
+                failed += 1
+                o.raw("workflow", t.get("workflow").raw)
+                o.bool("ok", false)
+                o.raw("error", e.object())
+                if first is .None { first = .Some(e) }
+            }
+        }
+        results.push(Doc { raw: o.finish() })
+    }
+    let o = chibitempo.json.Object.new()
+    o.text("action", action.name())
+    o.bool("dry_run", dry_run)
+    o.int("matched", targets.len().to_i64())
+    o.int("succeeded", ok)
+    o.int("failed", failed)
+    o.bool("truncated", truncated)
+    o.raw("results", list_of(results).raw)
+    let report = Doc { raw: o.finish() }
+    if cancelled is .Some { return (report, cancelled) }
+    match first {
+        .Some(e) => {
+            let all = CliError.new(e.exit, e.code, "$failed of ${targets.len()} ${action.name()} operation(s) failed; first: ${e.message}")
+            all.status = e.status
+            (report, .Some(all))
+        }
+        .None => (report, .None)
+    }
+}
+
+/// How many runs a trace has read, and whether it left some out.
+@derive(Copy)
+struct Traced { count: u64, truncated: bool }
+
+/// The run tree below a run: `{run, children}` with summaries, children
+/// ordered by creation. Stops at `max_depth` and after 1000 runs (then
+/// `truncated: true` is set on the root).
+pub fn trace(c: Client, id: str, max_depth: u64) -> Doc needs { Caller } fails { CliError } {
+    let seen = Traced { count: 1, truncated: false }
+    let tree = trace_node(c, get_run_summary(c, id)?, max_depth, mut seen)?
+    if seen.truncated { tree.set("truncated", Doc { raw: "true" }) } else { tree }
+}
+
+fn trace_node(c: Client, run: Doc, depth_left: u64, mut seen: Traced) -> Doc needs { Caller } fails { CliError } {
+    let children: Vec<Doc> = []
+    if depth_left > 0 && seen.count >= TRACE_CAP {
+        seen.truncated = true
+    } else if depth_left > 0 {
+        let (kids, more) = list_runs_upto(c, RunFilter { parent_run_id: .Some(run.word("id")) }, TRACE_CAP - seen.count, .None)?
+        if more is .Some { seen.truncated = true }
+        seen.count += kids.len()
+        for i in 0..kids.len() { children.push(trace_node(c, kids[kids.len() - 1 - i], depth_left - 1, mut seen)?) }
+    }
+    Doc { raw: "{\"run\":${run.raw},\"children\":${list_of(children).raw}}" }
+}
+
+/// Whether every run in a trace has finished.
+pub fn trace_finished(tree: Doc) -> bool {
+    if !is_terminal(tree.get("run").word("status")) { return false }
+    for kid in tree.get("children").items() { if !trace_finished(kid) { return false } }
+    true
+}
+
+/// Body of `PUT /v1/schedules/{id}`.
+pub struct ScheduleSpec {
+    pub cron: str
+    pub workflow: str
+    pub timezone: Option<str> = .None
+    pub queue: Option<str> = .None
+    pub input: Option<str> = .None
+    pub timeout_ms: Option<i64> = .None
+    pub metadata: Option<str> = .None
+    pub overlap_policy: Option<str> = .None
+    pub catchup_window_ms: Option<i64> = .None
+    /// None: keep the state.
+    pub paused: Option<bool> = .None
+}
+
+fn schedule_path(id: str) -> str { "/v1/schedules/${encode(id)}" }
+
+fn raw_or_none(d: Doc) -> Option<str> { if d.is_null() { .None } else { .Some(d.raw.clone()) } }
+
+/// The definition of an existing schedule, to change and send back; `input`
+/// and `metadata` are the server's exact text.
+pub fn get_schedule_spec(c: Client, id: str) -> ScheduleSpec needs { Caller } fails { CliError } {
+    let s = get_schedule(c, id)?
+    if !s.get("cron").is_text() || !s.get("workflow").is_text() {
+        fail CliError.transport("invalid_response", "the server answered with a schedule this client cannot read")
+    }
+    ScheduleSpec {
+        cron: s.word("cron")
+        workflow: s.word("workflow")
+        timezone: s.get("timezone").as_text()
+        queue: s.get("queue").as_text()
+        input: raw_or_none(s.get("input"))
+        timeout_ms: s.get("timeout_ms").as_whole()
+        metadata: raw_or_none(s.get("metadata"))
+        overlap_policy: s.get("overlap_policy").as_text()
+        catchup_window_ms: s.get("catchup_window_ms").as_whole()
+    }
+}
+
+/// The schedule and whether it was created.
+pub fn upsert_schedule(c: Client, id: str, s: ScheduleSpec) -> (Doc, bool) needs { Caller } fails { CliError } {
+    let o = chibitempo.json.Object.new()
+    o.text("cron", s.cron)
+    put_text(mut o, "timezone", s.timezone)
+    o.text("workflow", s.workflow)
+    put_text(mut o, "queue", s.queue)
+    put_raw(mut o, "input", s.input)
+    put_int(mut o, "timeout_ms", s.timeout_ms)
+    put_raw(mut o, "metadata", s.metadata)
+    put_text(mut o, "overlap_policy", s.overlap_policy)
+    put_int(mut o, "catchup_window_ms", s.catchup_window_ms)
+    if s.paused is .Some(p) { o.bool("paused", p) }
+    let q = Request.new(.Put, schedule_path(id))
+    q.body = .Some(o.finish())
+    let answer = c.send(q)?
+    (c.body(q, answer)?, answer.status == 201)
+}
+
+pub fn list_schedules(c: Client) -> Doc needs { Caller } fails { CliError } { c.get("/v1/schedules")? }
+
+pub fn get_schedule(c: Client, id: str) -> Doc needs { Caller } fails { CliError } { c.get(schedule_path(id))? }
+
+/// `{deleted: true, schedule_id}`
+pub fn delete_schedule(c: Client, id: str) -> Doc needs { Caller } fails { CliError } {
+    let _ = c.call(Request.new(.Delete, schedule_path(id)))?
+    Doc { raw: "{\"deleted\":true,\"schedule_id\":${quote(id)}}" }
+}
+
+pub fn pause_schedule(c: Client, id: str, reason: Option<str>) -> Doc needs { Caller } fails { CliError } {
+    c.call(Request.post("${schedule_path(id)}/pause", reason_body(reason)).safe())?
+}
+
+pub fn resume_schedule(c: Client, id: str) -> Doc needs { Caller } fails { CliError } { c.call(Request.post("${schedule_path(id)}/resume", .None).safe())? }
+
+/// `{run, created, dashboard_url}`
+pub fn trigger_schedule(c: Client, id: str) -> Doc needs { Caller } fails { CliError } {
+    with_dashboard(c, c.call(Request.post("${schedule_path(id)}/trigger", .None))?)
+}
+
+pub fn list_workers(c: Client) -> Doc needs { Caller } fails { CliError } { c.get("/v1/workers")? }
+
+/// `{released: [run ids]}`; repeating it is harmless.
+pub fn deregister_worker(c: Client, id: str) -> Doc needs { Caller } fails { CliError } {
+    c.call(Request.post("/v1/worker/deregister", .Some("{\"worker_id\":${quote(id)}}")).safe())?
+}
+
+pub fn get_stats(c: Client) -> Doc needs { Caller } fails { CliError } { c.get("/v1/stats")? }
+
+fn total(counts: Doc) -> i64 {
+    let n: i64 = 0
+    for (_, v) in counts.members() { n += v.as_whole() ?? 0 }
+    n
+}
+
+/// `{total, counts}` for all runs or one workflow, plus `workflows:
+/// [{workflow, total, counts}]` with `by_workflow`.
+pub fn count_runs(stats: Doc, workflow: Option<str>, by_workflow: bool) -> Doc {
+    let counts = stats.get("runs")
+    let all = stats.get("workflows").items()
+    if workflow is .Some(w) {
+        counts = Doc { raw: "{\"pending\":0,\"running\":0,\"suspended\":0,\"completed\":0,\"failed\":0,\"cancelled\":0}" }
+        for s in all { if s.word("workflow") == w { counts = s.get("counts") } }
+    }
+    let o = chibitempo.json.Object.new()
+    o.int("total", total(counts))
+    o.raw("counts", counts.raw)
+    if workflow is .Some(w) { o.text("workflow", w) }
+    if by_workflow {
+        o.open_list("workflows")
+        for s in all {
+            o.raw_item("{\"workflow\":${s.get("workflow").raw},\"total\":${total(s.get("counts"))},\"counts\":${s.get("counts").raw}}")
+        }
+        o.close_list()
+    }
+    Doc { raw: o.finish() }
+}
+
+/// Probes the server: its status, and the error that describes a problem, if
+/// any. `degraded` is null, or why a ready server refuses new work.
+pub fn server_status(c: Client) -> (Doc, Option<CliError>) needs { Caller } {
+    let o = chibitempo.json.Object.new()
+    o.text("url", c.base)
+    o.bool("reachable", false)
+    o.bool("ready", false)
+    o.raw("auth", "null")
+    o.bool("token_sent", c.has_token())
+    for key in ["version", "uptime_ms", "runs", "schedules", "workers"] { o.raw(key, "null") }
+    o.text("dashboard_url", c.dashboard_url())
+    o.raw("degraded", "null")
+    let s = Doc { raw: o.finish() }
+    let yes = Doc { raw: "true" }
+    let probe = Request.new(.Get, "/readyz")
+    probe.retry = .Never
+    let ready: Result<Response, CliError> = try c.send(probe)
+    match ready {
+        .Err(e) => return (s, .Some(e))
+        .Ok(r) => {
+            s = s.set("reachable", yes)
+            if r.status >= 300 && r.status < 400 { return (s, c.status_error(probe, r)) }
+            if r.status == 200 {
+                s = s.set("ready", yes)
+                let body = std.text.from_utf8_lossy(r.body).trim().clone()
+                if body.starts_with("degraded: ") { s = s.set("degraded", Doc.text(body[10..body.len()].clone())) }
+            }
+        }
+    }
+    let q = Request.new(.Get, "/v1/stats")
+    q.retry = .Never
+    let stats: Result<Response, CliError> = try c.send(q)
+    match stats {
+        .Err(e) => (s, .Some(e))
+        .Ok(r) => {
+            if r.status != 200 {
+                let verdict = match r.status { 401 => "unauthorized", 403 => "forbidden", _ => "error" }
+                let e = c.status_error(q, r) ?? CliError.transport("http_error", "the server answered HTTP ${r.status} to GET /v1/stats")
+                return (s.set("auth", Doc.text(verdict)), .Some(e))
+            }
+            s = s.set("auth", Doc.text("ok"))
+            if (try Doc.parse(r.body)).ok() is .Some(d) {
+                for key in ["version", "uptime_ms", "runs", "schedules", "workers"] { s = s.set(key, d.get(key)) }
+            }
+            if s.get("ready").is_true() { (s, .None) } else { (s, .Some(CliError.transport("unavailable", "the server is up but not ready (database?)"))) }
+        }
+    }
+}
+
+/// A hint when no worker seen recently serves `workflow` on `queue`; none when
+/// the workers cannot be listed.
+pub fn no_worker_hint(c: Client, workflow: str, queue: str) -> Option<str> needs { Caller } {
+    let .Some(quick) = advisory(c, .None) else { return .None }
+    let .Some(workers) = (try list_workers(quick)).ok() else { return .None }
+    no_worker_hint_in(workers, workflow, queue)
+}
+
+pub fn no_worker_hint_in(workers: Doc, workflow: str, queue: str) -> Option<str> {
+    for w in workers.get("items").items() {
+        if w.word("queue") != queue { continue }
+        for n in w.get("workflows").items() { if (n.as_text() ?? "") == workflow { return .None } }
+    }
+    .Some("no worker has polled queue ${quote(queue)} for workflow ${quote(workflow)} recently; the run stays pending until one does")
+}
+
+/// A hint and the ids of the pending runs it is about.
+pub struct IdleHint { pub ids: Vec<str>, pub hint: str }
+
+/// The no-worker hints for the pending runs among the first `max` ids, one per
+/// workflow and queue. When a request fails, it stops with what it has.
+pub fn idle_hints(c: Client, run_ids: Vec<str>, max: u64) -> Vec<IdleHint> needs { Caller } {
+    let pairs: Vec<(str, str, Vec<str>)> = []
+    for i in 0..std.num.min(max, run_ids.len()) {
+        let .Some(run) = (try get_run_summary(c, run_ids[i])).ok() else { break }
+        if run.word("status") != "pending" { continue }
+        let at = pairs.len()
+        for k in 0..pairs.len() { if pairs[k].0 == run.word("workflow") && pairs[k].1 == run.word("queue") { at = k } }
+        if at == pairs.len() { pairs.push((run.word("workflow"), run.word("queue"), [])) }
+        pairs[at].2.push(run_ids[i].clone())
+    }
+    let out: Vec<IdleHint> = []
+    if pairs.len() == 0 { return out }
+    let .Some(workers) = (try list_workers(c)).ok() else { return out }
+    for (workflow, queue, ids) in pairs {
+        if no_worker_hint_in(workers, workflow, queue) is .Some(hint) { out.push(IdleHint { ids: ids.clone(), hint }) }
+    }
+    out
+}

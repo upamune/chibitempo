@@ -8,17 +8,17 @@ checkpoint every **step** through the HTTP API. A run interrupted by a crash,
 deploy or reboot resumes from its last completed step. The same binary is
 also a command line client and an MCP server for that API (§7).
 
-This document is the implementation contract. `src/model.rs` (wire types) and
-`openapi.json` (generated from `src/http/*`) are normative for shapes; this
-document is normative for behaviour.
+This document is the implementation contract. `openapi.json` (written by
+hand, embedded in the binary) is normative for shapes, and `src/model.blood`
+holds the wire types; this document is normative for behaviour.
 
 ---------------------------------------------------------------------------
 
 ## 1. Architecture
 
 ```
-               +---------------------------- chibitempo (Rust) ---------------------------+
- clients  ---> | axum HTTP  --->  Engine  ---> writer thread (1 conn, group commit)  ---> | SQLite
+               +---------------------------- chibitempo (Blood) --------------------------+
+ clients  ---> | HTTP       --->  Engine  ---> writer (1 conn, group commit)         ---> | SQLite
  workers  ---> | (/v1/*)          |   ^   ---> reader pool (N read-only conns)        ---> | (WAL)
  browser  ---> | UI, /metrics     |   |                                                  |
                |                  v   |                                                  |
@@ -26,23 +26,39 @@ document is normative for behaviour.
                +---------------------------------------------------------------------------+
 ```
 
-* **Language / runtime**: Rust, tokio (2 worker threads by default), axum 0.8,
-  rusqlite with bundled SQLite. Chosen for the smallest memory footprint and
-  highest throughput per watt.
-* **Single writer, group commit.** All mutations run on one dedicated OS thread
-  owning the only read-write connection. The thread takes a job from its
-  channel, then drains up to 255 more that are already queued, and executes
-  them in one `BEGIN IMMEDIATE … COMMIT`, each job inside its own
-  `SAVEPOINT` so one failing job cannot poison the others. Results are sent
-  back to the async callers **only after COMMIT succeeded** (if COMMIT fails,
+* **Language / runtime**: [Blood](https://github.com/anomalyco/blood), with
+  SQLite's C amalgamation (`vendor/sqlite/`) called through its FFI. The
+  server is synchronous: one thread owns all connections and answers the short
+  requests (see "HTTP server"), a pool of threads that grows and shrinks with
+  the need does what may have to wait (with a 512 KiB stack each, of which
+  only what is touched takes memory), and one runs the timer loop. A failed assertion of the language (an index out of bounds, an
+  integer overflow) ends the process, not just the request; the service
+  manager restarts it, and nothing acknowledged is lost.
+* **Single writer, group commit.** All mutations go through the only read-write
+  connection, one job at a time. The thread that owns the connections runs the
+  jobs of all requests that have arrived in one transaction, commits it, and
+  only then sends their responses (`Engine.together`); a job of another
+  thread leaves the transaction open for the callers already waiting for the
+  connection, and the last of them (at most 256 jobs) commits for all: one
+  `BEGIN IMMEDIATE … COMMIT`, each job but the first inside its own
+  `SAVEPOINT` so one failing job cannot poison the others (the first is undone
+  by rolling the transaction back: a savepoint copies every page changed
+  within it). Every caller gets
+  its result **only after COMMIT succeeded** (if COMMIT fails,
   every job in the batch receives the error). Under load this amortises
   `fsync` over many operations; idle latency is a single transaction.
 * **Readers.** A small pool of read-only connections (`query_only=ON`) serves
-  GET endpoints via `spawn_blocking`. WAL gives readers snapshot isolation and
+  GET endpoints. WAL gives readers snapshot isolation and
   they never block the writer.
 * **Notifications are in-memory**, state is not. After a commit, the engine
   wakes long-polls of the affected queue and `wait_run` waiters of the affected
   run. On restart nothing is lost because pollers always re-query the DB.
+
+* **Cheap statements.** Statements are prepared once per connection. Hot
+  paths avoid what makes SQLite set up a temporary table for each execution
+  (`RETURNING`, recursive queries), and SQLite is built with
+  `SQLITE_ENABLE_QPSG`: otherwise binding a new value for the column of a
+  partial index parses the statement again.
 
 ### SQLite configuration (write connection; readers the same where applicable)
 
@@ -410,9 +426,9 @@ Validation common to all operations (→ `400 invalid_request`):
 * `idempotency_key`: 1–512 chars.
 * schedule id: 1–128 chars of `[A-Za-z0-9._:-]`.
 * `worker_id`: 1–256 chars.
-* numeric ranges as documented in `model.rs` (`limit`, `wait_ms`, `lease_ms`, …);
+* numeric ranges as documented in `openapi.json` (`limit`, `wait_ms`, `lease_ms`, …);
   negative `delay_ms` / `timeout_ms` are invalid.
-* JSON payloads must be valid JSON (guaranteed by `RawValue`); size is limited
+* JSON payloads must be valid JSON (checked, then kept as the text it was); size is limited
   by the HTTP body limit (`--max-body-bytes`, default 4 MiB).
 * A run's step history (`history_bytes`) is limited by `--max-history-bytes`
   (default 32 MiB): every claim loads the whole history and sends it to the
@@ -588,13 +604,10 @@ costs server memory and counts against `--max-connections`).
   each.
 * Wake-ups: after every commit, the ids in the job's `finished_runs` effect
   (runs that became terminal or were deleted — the same effect that wakes
-  `wait_run`) are sent as one message on a `tokio::sync::broadcast` channel
-  (capacity 1024 messages, sent only while a receiver exists). A waiter
-  subscribes *before* its first read, so nothing is lost; it looks each id of
-  a message up in its sorted id list (O(log n), no per-waiter map) and
-  re-reads only the ids that finished. A receiver that falls behind
-  (`Lagged`) re-reads all of its ids. Per finished run an idle waiter does
-  one lookup, never a database read.
+  `wait_run`) wake the waiters subscribed to them (`src/engine/hub.blood`). A
+  waiter subscribes to all of its ids *before* its first read, so nothing is
+  lost, and once woken reads all of them again. Runs that a waiter did not
+  ask for never wake it.
 * Reads go through the reader pool in jobs of at most 128 ids: one
   statement finds the missing and the terminal ones among them (`json_each`
   over the ids joined to `runs` by primary key) together with each terminal
@@ -739,9 +752,9 @@ costs server memory and counts against `--max-connections`).
 3. **Lost responses**: if the HTTP request is dropped (client disconnected)
    after runs were claimed but before the response is produced, those runs
    must be released again (status `pending`, `wake_at=now`, event
-   `run.released` `{reason:"poll aborted"}`), e.g. run the claim in a spawned
-   task that hands the result to the request through a oneshot and releases
-   the leases if the receiver is gone.
+   `run.released` `{reason:"poll aborted"}`), which the thread that serves
+   the poll does when it finds the client gone or cannot write the
+   response.
 4. During shutdown: return an empty task list immediately.
 5. A poll that was in flight when its worker deregistered (see
    `deregister_worker`) returns an empty task list and leases nothing: the
@@ -867,11 +880,11 @@ clear lease fields (keep `worker_id`). Event `run.released`. Notify the queue.
 
 ### 4.3 Timer loop (background task)
 
-One tokio task sleeps until the earliest of: next lease expiry
+One thread sleeps until the earliest of: next lease expiry
 (`MIN(lease_expires_at) WHERE status='running'`), next run deadline, next
 schedule fire, a pending descendant cascade (due at once), next retention
 sweep; capped at 30 s; also woken by an
-in-memory `Notify` whenever something may have moved one of these earlier
+in-memory wake-up whenever something may have moved one of these earlier
 (new run with a timeout, schedule upserts / resumes, claims, a cascade
 recorded in `cascade_pending`). It sleeps in slices of at most 1 s, looking
 at the clock after each (no database access), so that a stall is noticed
@@ -975,7 +988,8 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
 ### 4.5 Schedules
 
 * **upsert_schedule**: validate id, cron (5 or 6 fields or `@macro`, parsed
-  with `croner`, seconds optional), timezone (`chrono_tz::Tz`, default `UTC`),
+  by `src/cron.blood`, seconds optional), timezone (an IANA name of the
+  embedded tz database, default `UTC`),
   names, and that the first occurrence plus `timeout_ms` (the first run's
   deadline) is still a valid timestamp. Defaults: queue `default`, `overlap_policy=skip`,
   `catchup_window_ms=86400000`, `paused=false` for new schedules. On update,
@@ -1049,10 +1063,10 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   server must keep receiving heartbeats and the calls that free space, so a
   health check or proxy must not take it out of service for that.
 * **Free disk space watermark** (`--min-free-disk`, default 256 MiB, `0`
-  disables; `src/disk.rs`). SQLite needs free space for every write,
+  disables; `src/disk.blood`). SQLite needs free space for every write,
   including those that finish or remove work (heartbeats, completed steps,
   cancellations, the retention purge); on a full file system all of them
-  fail. A task samples `statvfs` of the database's directory (blocks
+  fail. The timer loop samples `statvfs` of the database's directory (blocks
   available to unprivileged users) at startup and every 10 s on the
   blocking pool. While the last sample is below the watermark, operations
   that add work are refused with `507 insufficient_storage` and
@@ -1127,22 +1141,29 @@ matched case-insensitively); a 405 carries `Allow`; a 408 carries
 a 400). A 503 from the request body budget carries `Retry-After: 1` and
 `Connection: close` (its body is read and discarded first, see below); a
 507 carries `Retry-After: 10`. Neither request was processed. The server's
-request log (`tower_http`'s trace layer) reports 5xx responses at ERROR,
+request log reports 5xx responses at ERROR,
 except 503 and 507, which are expected answers to conditions logged once
 when they begin (a WARN when the disk runs low, for example): at DEBUG,
 so that a client retrying them does not write an ERROR line per attempt
 (measured before: about 90 in 21 s on a nearly full disk, into the
 journal on that disk too). The OpenAPI document lists 401, 403,
 500 and 503 on every operation, plus 400 wherever parameters or a body are
-parsed and 408 and 413 wherever a body is; a post-processing pass adds them
-so they cannot drift from the handlers. 507 is listed on the three
+parsed and 408 and 413 wherever a body is. 507 is listed on the three
 operations that can answer it.
 
 ### HTTP server
 
-* Connections are served by hyper directly (not `axum::serve`, which sets no
-  timer and thereby disables hyper's header timeout): a request head must
-  arrive within 15 s of the connection becoming ready for one (this also
+* One thread, the reactor (`src/http/reactor.blood`, epoll), accepts and
+  owns the connections. Whatever has arrived when it looks is one round: it
+  answers the short requests (writes with bodies below 64 KiB, and polls that
+  find something at once) within one transaction, then sends the responses. So a
+  request costs no switch between threads, and the busier the server is, the
+  fewer commits each request takes. Requests that may take a while (long-polls
+  that have to wait, reads, larger bodies, responses that the client does not
+  read at once) are handed, with their connection, to a pool of threads
+  (`src/http/crew.blood`), which grows as needed and whose threads end after
+  10 s without work.
+* Limits (`src/http/serve.blood`): a request head must arrive within 15 s of the connection becoming ready for one (this also
   closes idle keep-alive connections; handler time, e.g. long-polls, does not
   count), a request body may not stall for more than 30 s between chunks
   and must be complete within `--body-deadline` (default 60 s, `0`: no
@@ -1155,8 +1176,8 @@ operations that can answer it.
   because the client does not read it (the connection is closed: a client
   that pipelines requests, even unauthenticated ones, and never reads would
   otherwise hold its slot forever), a request head may take at most 32 KiB
-  of buffer (`431`; hyper's default is about 400 KiB, which unauthenticated
-  clients could pin on every connection), and at most `--max-connections`
+  of buffer (`431`: unauthenticated clients could otherwise pin more on
+  every connection), and at most `--max-connections`
   (default 256) connections are served at once.
   One connection accepted beyond that waits for a slot (the rest wait in the
   listen backlog); while one waits, every response is sent with
@@ -1174,17 +1195,16 @@ operations that can answer it.
   Shutdown stops accepting, closes idle connections, drains in-flight
   requests for up to 10 s, then closes the engine.
 * **Request body budget** (`--max-inflight-body-bytes`, default 32 MiB,
-  `0` disables; `src/http/budget.rs`). Bodies are buffered whole (up to
+  `0` disables; `src/http/serve.blood`). Bodies are buffered whole (up to
   `--max-body-bytes`) and a request keeps its body, the parsed copy, the
   write job and the response until the handler returns: measured, a 4 MiB
-  `start_run` costs about four times its size in RSS, and 32 concurrent
-  ones got the server OOM-killed under a 256 MiB memory limit. A
-  middleware (a route layer inside authentication, so a request without a
-  valid token reserves nothing; before the handlers extract bodies)
-  reserves the body's size from one semaphore in KiB permits: the
+  `start_run` costs four to six times its size in RSS, and without the budget
+  32 concurrent ones got the server OOM-killed under a 256 MiB memory limit
+  (with it, the peak is about 160 MB). After authentication (so a request
+  without a valid token reserves nothing) and before it reads the body, the
+  server reserves the body's size from one semaphore in KiB permits: the
   `Content-Length` when it is at least 64 KiB, `--max-body-bytes` for a
-  body of unknown length (`Transfer-Encoding: chunked`; the body's own size
-  hint cannot be used, the body timeout layers do not pass it on), capped
+  body of unknown length (`Transfer-Encoding: chunked`), capped
   at the whole budget so that a body larger than it proceeds alone.
   Requests with smaller bodies (heartbeats, polls, most step results) never
   wait. The reservation is held until the handler returns, which covers the
@@ -1199,10 +1219,12 @@ operations that can answer it.
   still possible for a body beyond those bounds; the request was not
   processed either way. With the default 4 MiB bodies, about eight are handled at once.
 * **Connections and file descriptors** (operator notes). An open connection
-  costs a task, hyper's buffers and a file descriptor — measured about
-  11 KiB of server RSS per connection, idle or long-polling, and at most
-  about 64 KiB for a connection that sends a large request head — plus
-  kernel socket buffers. Clients should therefore not hold one long-poll per
+  costs a file descriptor and kernel socket buffers, and hardly any memory of
+  the server while it is idle; one that long-polls also costs a thread, measured
+  about 90 KiB of server RSS. A limit on the number of threads (`TasksMax=`,
+  `pids_limit`) must leave room for `--max-connections`; a connection whose
+  request needs a thread that cannot be started is closed with a warning in
+  the log. Clients should therefore not hold one long-poll per
   awaited run: the SDK multiplexes all awaited runs of a `Client` onto a
   few `wait_runs` requests, and a worker needs roughly one connection per
   concurrently executing run plus its polls and heartbeats. The default of
@@ -1685,7 +1707,7 @@ operations that can answer it.
 
 ---------------------------------------------------------------------------
 
-## 7. Command line client and MCP server (`src/cli/`, `src/mcp.rs`)
+## 7. Command line client and MCP server (`src/cli/`, `src/mcp/`)
 
 The server binary is also a client of a running server, so that a person, a
 script or an AI agent on the machine operates chibitempo with one tool. The
@@ -1704,36 +1726,30 @@ key, and filter flags replace the query language.
   output options are global within each noun (`run list -o json` and `run -o
   json list`); written before a client noun (`chibitempo -o json run list`,
   also `--output=json`, `-ojson`, `--address URL`), `main` moves them to just
-  after it (after `server status`) before clap parses. They are never
+  after it (after `server status`) before the arguments are parsed. They are never
   accepted by `serve`, `server start-dev` or the maintenance commands, and
   are not moved there, so `chibitempo --token x serve` stays an error and
   cannot silently start a server without authentication.
 * **Layers.** `cli::ops` has one function per API operation that returns the
-  server's JSON (`serde_json::Value`; the model types stay Serialize-only),
+  server's JSON,
   or a documented wrapper where the API answers 204 or several calls are
   combined. It is shared by the commands (`cli::commands`, which add waiting,
   following, batches and rendering) and by the MCP tools. Request bodies
-  carry user JSON (`input`, `metadata`, payloads) as `RawValue`s, validated
-  locally and sent as the user wrote them. serde_json's `preserve_order`
-  keeps the API's key order in printed JSON. Responses are read into
-  `Value`s without `arbitrary_precision` (a crate-wide feature the server
-  does not want), so numbers beyond 64 bits come out rounded; the
-  exceptions are lossless: `api` prints the body's text, only re-indented,
-  and `schedule update` reads `input` / `metadata` as `RawValue`s and sends
-  them back byte for byte. JSON arguments are validated with the limits of
-  that parser, so that anything sent can be read back: numbers must fit an
-  f64 and nesting is limited to 120 levels (responses embed arguments up to
-  four levels below serde_json's 127); others are refused with exit 2.
-* **HTTP client.** ureq 3, blocking, default features off: plain HTTP adds
-  about 0.3 MB to the binary. The `tls` cargo feature adds HTTPS (rustls,
-  ring, Mozilla roots via webpki-roots; about 1.4 MB more, which is why it
-  is not on by default for a server usually reached over loopback); it
-  works with the static glibc build. Proxy variables are ignored, like the
-  SDK. `localhost` and `*.localhost` resolve to 127.0.0.1 and (if the host
-  has IPv6) ::1 without a lookup: a static glibc binary looks names up
-  through NSS modules it must load at run time, which the container image
-  does not have; other names are looked up normally. Connect timeout 5 s; a
-  request may take 30 s, an attempt of a long-poll (`Client::long_poll`) the
+  carry user JSON (`input`, `metadata`, payloads) as text, validated
+  locally and sent as the user wrote them. Printed JSON keeps the API's key
+  order and the digits of every number; `schedule update` sends `input` /
+  `metadata` back byte for byte. JSON arguments must be readable by common
+  parsers: numbers must fit an f64 and nesting is limited to 120 levels;
+  others are refused with exit 2.
+* **HTTP client.** Blood's `http` package, with one connection per request.
+  HTTPS (TLS 1.3 only, by Blood's `tls` package, which has not been audited)
+  is in every build and checks certificates against the certificate store of
+  the operating system; the container image has none. Proxy variables are
+  ignored, like the SDK. `localhost` and `*.localhost` resolve to 127.0.0.1 and (if the host
+  has IPv6) ::1 without a lookup (RFC 6761); other names are looked up
+  normally (the static build reads `/etc/hosts` and asks DNS, without NSS
+  plugins). Connect timeout 5 s; a
+  request may take 30 s, an attempt of a long-poll (`src/cli/client.blood`) the
   time the server may hold it plus 5 s (so a server that stops answering
   delays a wait at most 5 s past its end, not 30 s); `--command-timeout`
   bounds the whole command (exit 124). Retries (5 attempts, 250 ms doubling
@@ -1742,7 +1758,7 @@ key, and filter flags replace the query language.
   pause / resume, start and signal with an idempotency key) on connection
   errors, timeouts, 408, 429, 502, 503 and 504; other writes only when the
   connection was refused (the request cannot have arrived). A long-poll
-  (`Client::long_poll`) rebuilds its body for every attempt with the time
+  (`src/cli/client.blood`) rebuilds its body for every attempt with the time
   left then, and never backs off past its own deadline or
   `--command-timeout`: it then answers "nothing in time" and the wait ends
   as a timeout (exit 124), not as a transport error. Only 2xx answers are
@@ -1792,8 +1808,7 @@ key, and filter flags replace the query language.
   URL (no redirects are followed) and appears in no output, error or
   `Debug`; URLs with credentials are refused. Sending a token over `http://`
   to a host that is not a loopback address or `localhost` prints one
-  `warning:` line on stderr (TLS stays opt-in: `--features tls`, which the
-  release tarball is built with).
+  `warning:` line on stderr.
 * **Output.** `-o auto | text | json | jsonl | none` (`auto`: text on a
   terminal, JSON otherwise). JSON is the API's body or a wrapper:
   `{run, created, dashboard_url}` (start, trigger), `{runs, missing,
@@ -1814,7 +1829,7 @@ key, and filter flags replace the query language.
   with control characters (C0, DEL, C1) escaped as `\u{1b}`: worker ids and
   error messages are chosen by workers and their users, and an escape
   sequence could retitle, clear or rewrite the operator's terminal (JSON
-  output is escaped by serde_json; the text renderings of JSON escape DEL
+  output is always escaped; the text renderings of JSON escape DEL
   and C1 too). Text output also explains: what a suspended run waits for
   (from its steps), that a pending run has no worker, steps left open
   by a finished run as `abandoned`, and (`run describe`, when the server
@@ -1840,12 +1855,11 @@ key, and filter flags replace the query language.
   when there is one. Command line parse errors are reported the same way
   whenever the output would be JSON (`-o json|jsonl`, or `auto` or an
   invalid format with stdout not a terminal), for every command but the
-  server ones: the message without clap's boilerplate, and a hint with
-  clap's tips, advice for common slips (`chibitempo stats` → `server
+  server ones: the message, and a hint with tips for
+  misspelt names, advice for common slips (`chibitempo stats` → `server
   status`, `api /v1/stats` → `api GET /v1/stats`) and the command's own
-  usage line (clap's names the options it saw, which includes ones set
-  through the environment, such as `--address <URL>`). In text mode they
-  keep clap's layout with that usage line. Exit codes:
+  usage line. In text mode they are printed as `error:`, tips and that usage
+  line. Exit codes:
   0 ok; 1 an awaited run failed or was cancelled; 2 usage, 400, 405, 413;
   3 404; 4 409, or `schedule create` of an existing id; 5 401 / 403; 6 5xx,
   408, 429, redirects, transport errors; 124 a wait or `--command-timeout`
@@ -1921,7 +1935,7 @@ key, and filter flags replace the query language.
   cancelled says so ("nothing changed") instead of "now cancelled".
   `chibitempo mcp --help` describes `--command-timeout` as the limit of a
   tool call. A usage error of `help` with options points to `chibitempo help
-  <command>` / `chibitempo <command> --help` instead of clap's usage line of
+  <command>` / `chibitempo <command> --help` instead of the usage line of
   `help`.
 * **`server start-dev`.** `serve` with a loopback address, the dashboard,
   `--log warn`, and a database in a new 0700 temporary directory that is
@@ -1930,8 +1944,8 @@ key, and filter flags replace the query language.
   (`--port 0` picks a free port).
 * **`guide` and `commands`.** `guide` prints `src/cli/guide.md`, written for
   agents; `guide --skill` prints `skills/chibitempo/SKILL.md` (a Claude Code
-  skill), both embedded at build time. `commands --json` walks the clap
-  definitions: every command with its aliases, arguments and options (type,
+  skill), both embedded at build time. `commands --json` walks the
+  command definitions (`src/cli/grammar.blood`): every command with its aliases, arguments and options (type,
   value name, default, environment variable, possible values, help), the
   shared options, output formats and exit codes. Types come from value names
   (`DURATION`, `JSON`, `TIMESTAMP`, `N`, `PATH`, `URL`, `IP`); a test fails
@@ -1942,8 +1956,7 @@ key, and filter flags replace the query language.
 
 `chibitempo mcp [--read-only]` serves the Model Context Protocol over stdio:
 newline-delimited JSON-RPC 2.0, diagnostics on stderr (write errors are
-ignored, so a host that closes stderr does not stop the server), serde_json
-only. The connection (URL, token, `--env`) is resolved once at start.
+ignored, so a host that closes stderr does not stop the server). The connection (URL, token, `--env`) is resolved once at start.
 
 * **Messages.** Stdin is read as bytes, one message per line; a line that is
   not UTF-8 or not JSON is answered with `-32700` (id null) and the server

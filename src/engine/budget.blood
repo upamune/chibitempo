@@ -1,0 +1,53 @@
+/// A server-wide bound on the memory of large responses being built.
+///
+/// A claim loads each leased run's input and whole step history (up to
+/// `--max-history-bytes`), and the response is serialized into a second
+/// buffer. `MAX_POLL_BYTES` bounds one poll, but not how many polls do that at
+/// once: after a restart every lease expires together and every worker slot
+/// polls at the same moment. Each claimed task therefore reserves its size
+/// here until its response has been serialized; a claim that does not fit
+/// leases nothing more and the poll waits for a release. The responses of
+/// `wait_runs` and `list_steps` reserve theirs the same way.
+namespace chibitempo
+
+pub struct Budget {
+    used: std.sync.Atomic<i64>
+    limit: i64
+}
+
+fn Budget.new(limit: i64) -> Budget { Budget { used: std.sync.Atomic.new(0i64), limit } }
+
+/// Reserves `bytes` and adds them to `held`, if there is room. A response
+/// larger than the whole budget still goes out, alone.
+fn Budget.reserve(b: Budget, bytes: i64, mut held: i64) -> bool {
+    let used = b.used.load(.SeqCst)
+    loop {
+        if used != 0 && used + bytes > b.limit { return false }
+        let (seen, done) = b.used.compare_exchange(used, used + bytes, .SeqCst, .SeqCst)
+        if done {
+            held += bytes
+            return true
+        }
+        used = seen
+    }
+}
+
+/// Gives `bytes` of `held` back. `Engine.give_back` also wakes the waiters.
+fn Budget.release(b: Budget, bytes: i64, mut held: i64) {
+    held -= bytes
+    let _ = b.used.fetch_sub(bytes, .SeqCst)
+}
+
+test "reservations fit the budget, but one task always goes out" {
+    let b = Budget.new(100)
+    let a: i64 = 0
+    assert b.reserve(1000, mut a)
+    let c: i64 = 0
+    assert !b.reserve(1, mut c)
+    b.release(1000, mut a)
+    assert b.used.load(.SeqCst) == 0
+    assert b.reserve(60, mut c)
+    assert b.reserve(40, mut c)
+    assert !b.reserve(1, mut c)
+    assert c == 100
+}

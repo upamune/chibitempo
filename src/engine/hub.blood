@@ -1,0 +1,110 @@
+/// Wake-ups for long-polls.
+///
+/// State lives in SQLite; a wake-up only tells a waiter to look again. A
+/// waiter takes one of a fixed number of slots and subscribes it to its topics
+/// *before* it queries the database, so a commit that lands between the query
+/// and the wait is never missed: the slot's semaphore keeps the permit.
+/// Topics exist only while somebody waits for them.
+namespace chibitempo
+
+struct Topics {
+    /// The slots waiting for each topic.
+    slots: Map<str, Vec<u64>>
+    free: Vec<u64>
+}
+
+struct Hub {
+    topics: std.sync.Mutex<Topics>
+    wake: Vec<std.sync.Semaphore>
+}
+
+fn Hub.new(slots: u64) -> Hub {
+    let wake: Vec<std.sync.Semaphore> = []
+    let free: Vec<u64> = []
+    for i in 0..slots {
+        wake.push(std.sync.Semaphore.new(0))
+        free.push(i)
+    }
+    Hub { topics: std.sync.Mutex.new(Topics { slots: Map.new(), free }), wake }
+}
+
+/// The topics of the runs `ids`.
+fn run_topics(ids: Vec<str>) -> Vec<str> {
+    let topics: Vec<str> = []
+    for id in ids { topics.push("r:$id") }
+    topics
+}
+
+/// Released bytes of the task budget.
+const BUDGET_TOPIC: str = "b"
+
+/// Takes a slot and subscribes it to `topics`; `.None` if none is free.
+fn Hub.subscribe(h: Hub, topics: Vec<str>) -> Option<u64> {
+    let slot = std.sync.Mutex.with(h.topics, { mut t =>
+        match t.free.try_pop() {
+            .Some(slot) => {
+                for topic in topics { t.slots.push_entry(topic.clone(), slot) }
+                Option.Some(slot)
+            }
+            .None => Option<u64>.None
+        }
+    })
+    if slot is .Some(s) { h.clear(s) }
+    slot
+}
+
+fn Hub.unsubscribe(h: Hub, slot: u64, topics: Vec<str>) {
+    std.sync.Mutex.with(h.topics, { mut t =>
+        for topic in topics {
+            let empty = false
+            let _ = t.slots.modify(topic, { mut waiting =>
+                waiting.retain({ s => s != slot })
+                empty = waiting.len() == 0
+            })
+            if empty { let _ = t.slots.remove(topic) }
+        }
+        t.free.push(slot)
+    })
+}
+
+/// Wakes every current subscriber of `topic`.
+fn Hub.notify(h: Hub, topic: str) {
+    std.sync.Mutex.with(h.topics, { mut t =>
+        if t.slots.get_view_str(topic) is .Some(waiting) {
+            for i in 0..waiting.len() { h.wake[waiting[i]].release(1) }
+        }
+    })
+}
+
+fn Hub.notify_all(h: Hub) {
+    for i in 0..h.wake.len() { h.wake[i].release(1) }
+}
+
+/// Forgets wake-ups that already happened, before looking at the database.
+fn Hub.clear(h: Hub, slot: u64) {
+    while h.wake[slot].try_acquire_one() {}
+}
+
+test "wake-ups are kept until the waiter looks, and topics go with their waiters" {
+    let h = Hub.new(2)
+    let a = h.subscribe(["q", "b"]) ?? 9
+    let b = h.subscribe(["q"]) ?? 9
+    assert h.subscribe(["q"]) is .None
+    assert h.len() == 2
+    h.notify("q")
+    h.notify("nobody")
+    assert h.wake[a].try_acquire_one()
+    assert h.wake[b].try_acquire_one()
+    assert !h.wake[a].try_acquire_one()
+    h.unsubscribe(a, ["q", "b"])
+    h.notify("q")
+    assert !h.wake[a].try_acquire_one()
+    h.unsubscribe(b, ["q"])
+    assert h.len() == 0
+    // A slot starts without the wake-ups of its previous user.
+    let again = h.subscribe(["x"]) ?? 9
+    assert !h.wake[again].try_acquire_one()
+    h.unsubscribe(again, ["x"])
+    let Hub { topics, wake: _ } = move h
+    let _ = std.sync.Mutex.into_inner(move topics)
+}

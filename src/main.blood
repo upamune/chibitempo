@@ -1,0 +1,107 @@
+namespace chibitempo
+
+/// Everything a command may need.
+bundle Process = { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.os.Libc, std.sys.Threads }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.os.Libc, std.sys.Threads.Live } {
+        // A closed pipe is an error to handle, not the end of the program.
+        std.sys.Process.ignore_sigpipe()
+        let words: Vec<str> = []
+        let i: u64 = 0
+        while std.sys.Env.arg(i) is .Some(w) {
+            words.push(w)
+            i += 1
+        }
+        words = cli.normalized(words)
+        let parsed = cli.parse(words) catch {
+            cli.Stop.Show { text } => {
+                cli.write_stdout(text, false)
+                return 0
+            }
+            cli.Stop.Bad { problem } => {
+                cli.report(problem, words)
+                return 2
+            }
+        }
+        if parsed.path[0] == "serve" || std.text.join(parsed.path, " ") == "server start-dev" {
+            return_large_blocks()
+        }
+        run_words(parsed)
+    }
+}
+
+/// Runs a command and returns the exit code.
+fn run_words(p: cli.Parsed) -> u8 needs { Process } {
+    let out = cli.Out.new(p)
+    match std.text.join(p.path, " ") {
+        "serve" => return served(try { serve(serve_config(p)?, { _ => () })? })
+        "server start-dev" => return served(try start_dev(p))
+        "backup" => return served(try run_backup(p))
+        "restore" => return served(try run_restore(p))
+        "openapi" => return served(try print_openapi(p))
+        _ => ()
+    }
+    match p.path[0] {
+        "guide" => {
+            cli.write_stdout(if p.flag("skill") { embedded.skill.TEXT } else { embedded.guide.TEXT }, false)
+            0
+        }
+        "commands" => {
+            if p.flag("json") { out.format = .Json }
+            cli.print_catalog(out)
+            0
+        }
+        "env" => finished(out, try cli.run_env(p, out))
+        "mcp" => {
+            out.format = .Text
+            finished(out, try cli.run_mcp(p))
+        }
+        _ => provide { http.DnsLookup, cli.LoopbackLookup, http.ClientFetch(cli.CLIENT_HTTP), cli.Unstoppable } {
+            if p.path[0] == "healthcheck" { return served(try healthcheck(p)) }
+            finished(out, try cli.run_client(p, out))
+        }
+    }
+}
+
+/// The exit code of a client command, after printing its error.
+fn finished(out: cli.Out, r: Result<(), cli.CliError>) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Ok(_) => 0
+        .Err(e) => {
+            out.error(e)
+            e.exit.code()
+        }
+    }
+}
+
+/// The exit code of a server command, after printing its error.
+fn served(r: Result<(), Error>) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Ok(_) => 0
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message()}")
+            1
+        }
+    }
+}
+
+fn run_backup(p: cli.Parsed) needs { Process } fails { Error } {
+    backup(p.word("db"), p.word("dest"))?
+    std.sys.Stdio.eprintln("backup written to ${p.word("dest")}")
+}
+
+fn run_restore(p: cli.Parsed) needs { Process } fails { Error } {
+    let log = log.Logger { json: false, color: false, level: .Info, quiet: false }
+    let kept = restore(p.word("backup"), p.word("db"), log)?
+    std.sys.Stdio.eprintln("${p.word("db")} restored from ${p.word("backup")}")
+    if kept is .Some(k) { std.sys.Stdio.eprintln("the previous database was kept as $k") }
+}
+
+fn print_openapi(p: cli.Parsed) needs { Process } fails { Error } {
+    let text = "${embedded.openapi.TEXT.trim_end()}\n"
+    match p.text("output") {
+        .Some(path) => std.sys.Fs.write_os(std.path.OsPath.from_str(path), std.bytes.of_str(text)) catch { e => fail Error.internal("writing $path: ${cli.io_why(e.kind)}") }
+        .None => cli.write_stdout(text, false)
+    }
+}

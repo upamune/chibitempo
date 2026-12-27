@@ -1,0 +1,140 @@
+/// `chibitempo commands`: every command with its arguments, from the same
+/// definitions as the parser.
+namespace chibitempo.cli
+
+/// Value names and the types they stand for; other values are strings.
+const VALUE_TYPES: [(str, str); 8] = [
+    ("DURATION", "duration"),
+    ("JSON", "json"),
+    ("TIMESTAMP", "timestamp"),
+    ("N", "integer"),
+    ("PATH", "path"),
+    ("URL", "url"),
+    ("IP", "ip"),
+    ("SIZE", "size"),
+]
+
+fn type_of(a: Arg) -> str {
+    if a.value.len() == 0 { return "boolean" }
+    if a.choices.len() > 0 { return "enum" }
+    for (name, type) in VALUE_TYPES { if name == a.value { return type.clone() } }
+    "string"
+}
+
+fn non_empty(s: str) -> Option<str> { if s.len() > 0 { .Some(s.clone()) } else { .None } }
+
+fn arg_json(a: Arg) -> str {
+    let o = chibitempo.json.Object.sized(400)
+    let flag = a.value.len() == 0
+    o.text("name", a.id)
+    o.opt_text("long", if a.positional { .None } else { .Some("--${a.long()}") })
+    o.opt_text("short", if a.short.len() > 0 { .Some("-${a.short}") } else { .None })
+    o.texts("aliases", if a.alias.len() > 0 { ["--${a.alias}"] } else { [] })
+    o.bool("positional", a.positional)
+    o.text("type", type_of(a))
+    o.opt_text("value_name", non_empty(a.value))
+    o.bool("required", a.needed)
+    o.bool("multiple", a.many)
+    o.opt_text("default", if flag { .Some("false") } else { non_empty(a.preset) })
+    o.opt_text("env", non_empty(a.env))
+    if a.choices.len() == 0 {
+        o.raw("possible_values", "null")
+    } else {
+        o.open_list("possible_values")
+        for c in a.choices {
+            o.open_item()
+            o.text("value", c.name)
+            o.opt_text("help", non_empty(c.help))
+            o.close()
+        }
+        o.close_list()
+    }
+    o.text("help", a.help)
+    o.finish()
+}
+
+/// Adds `c` and the commands below it to `commands`.
+fn describe(c: Command, above: str, inherited: Vec<Arg>, mut commands: Vec<Doc>, mut shared: Vec<Arg>) {
+    let path = "$above ${c.name}"
+    let o = chibitempo.json.Object.sized(4096)
+    let other_names = c.aliases.clone()
+    for a in c.hidden { other_names.push(a.clone()) }
+    let names: Vec<str> = []
+    for s in c.subs { names.push(s.name.clone()) }
+    o.text("command", path)
+    o.texts("aliases", other_names)
+    o.text("summary", c.about)
+    o.text("description", c.about)
+    o.texts("subcommands", names)
+    let accepted = c.accepted(inherited)
+    for (key, positional) in [("arguments", true), ("options", false)] {
+        o.open_list(key)
+        for a in accepted { if !a.shared && a.positional == positional { o.raw_item(arg_json(a)) } }
+        o.close_list()
+    }
+    let shown: Vec<str> = []
+    for a in accepted {
+        if !a.shared { continue }
+        shown.push("--${a.long()}")
+        let known = false
+        for s in shared { if s.id == a.id { known = true } }
+        if !known { shared.push(a.clone()) }
+    }
+    o.texts("shared_options", shown)
+    commands.push(Doc { raw: o.finish() })
+    let down = c.passed_down(inherited)
+    for s in c.subs { describe(s, path, down, mut commands, mut shared) }
+}
+
+/// The whole catalog, and its commands.
+fn catalog() -> (Doc, Vec<Doc>) {
+    let root = program()
+    let commands: Vec<Doc> = []
+    let shared: Vec<Arg> = []
+    for s in root.subs { describe(s, "chibitempo", [], mut commands, mut shared) }
+    let o = chibitempo.json.Object.sized(65536)
+    o.text("name", "chibitempo")
+    o.text("version", chibitempo.VERSION)
+    o.text("summary", root.about)
+    o.raw("commands", list_of(commands).raw)
+    o.open_list("shared_options")
+    for a in shared { o.raw_item(arg_json(a)) }
+    o.close_list()
+    o.open("value_types")
+    o.text("duration", "whole numbers with the units ms, s, m, h, d (lower case), compound with each unit at most once, largest first: 500ms, 30s, 5m, 1h30m, 2d; 0 for none where allowed; a bare number, any other unit, a repeated or out-of-order unit is an error")
+    o.text("json", "inline JSON, @path to read a file, or - to read standard input; numbers must fit a 64-bit float and nesting is limited to 120 levels")
+    o.text("timestamp", "RFC 3339, e.g. 2026-09-25T09:00:00Z")
+    o.text("integer", "a whole number")
+    o.text("enum", "one of possible_values")
+    o.text("boolean", "a flag without a value")
+    o.close()
+    o.open("output_formats")
+    o.text("auto", "text on a terminal, json otherwise (the default)")
+    o.text("text", "tables and cards for people")
+    o.text("json", "the API's JSON or a documented wrapper, pretty-printed")
+    o.text("jsonl", "one compact JSON value per line: list items, stream events, else one document; where to continue a list as one JSON line on stderr ({\"next_cursor\"} / {\"next_after\"})")
+    o.text("none", "nothing on stdout; use the exit code")
+    o.close()
+    o.text("errors", "on stderr; in json/jsonl (and auto with stdout not a terminal, usage errors included): one line {\"error\": {\"code\", \"status\", \"message\", \"hint\"?, ...}}; notes are other stderr lines starting with note: or warning:")
+    o.open_list("exit_codes")
+    for (exit, meaning) in EXITS {
+        o.open_item()
+        o.int("code", exit.code().to_i64())
+        o.text("meaning", meaning)
+        o.close()
+    }
+    o.close_list()
+    (Doc { raw: o.finish() }, commands)
+}
+
+/// Prints the catalog: JSON, or a short list of commands as text.
+pub fn print_catalog(out: Out) needs { std.sys.Stdio, std.sys.Process } {
+    let (whole, commands) = catalog()
+    if !out.is_text() {
+        out.list(whole, commands)
+        return
+    }
+    let rows: Vec<Vec<str>> = []
+    for c in commands { if c.get("subcommands").items().len() == 0 { rows.push([c.word("command"), c.word("summary")]) } }
+    out.table(["COMMAND", "SUMMARY"], rows)
+}

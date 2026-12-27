@@ -1,0 +1,128 @@
+/// The embedded web dashboard and the API reference.
+///
+/// The dashboard is a single self-contained HTML file, compiled in twice: as is,
+/// and gzip-compressed (scripts/embed.py). Clients that accept gzip get the
+/// compressed copy. Every response carries a strong `ETag` and
+/// `Cache-Control: no-cache`, so a reload revalidates and costs a 304.
+namespace chibitempo
+
+const UI_CSP: str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+
+fn dashboard(r: Request) -> Reply {
+    let gzip = accepts_gzip(r.list("accept-encoding"))
+    // A content coding makes a different representation, so it has a tag of its
+    // own (RFC 9110 §8.8.3).
+    let tag = if gzip { "\"${embedded.ui.TAG}-gzip\"" } else { "\"${embedded.ui.TAG}\"" }
+    let fresh = is_listed(r.list("if-none-match"), tag)
+    let body = if fresh {
+        std.bytes.Bytes.new()
+    } else if gzip {
+        std.bytes.Bytes.from_vec(std.enc.base64_decode_vec(embedded.ui.GZIP, .Standard) ?? [])
+    } else {
+        std.bytes.Bytes.from_vec(std.bytes.of_str(embedded.ui.TEXT))
+    }
+    let out = Reply { status: if fresh { 304 } else { 200 }, headers: [], body, close: false }
+    // Sent with 304 responses too (RFC 9110 §15.4.5).
+    out.with("etag", tag)
+    out.with("cache-control", "no-cache")
+    out.with("vary", "Accept-Encoding")
+    out.with("content-security-policy", UI_CSP)
+    out.with("x-content-type-options", "nosniff")
+    if !fresh {
+        out.with("content-type", "text/html; charset=utf-8")
+        if gzip { out.with("content-encoding", "gzip") }
+    }
+    out
+}
+
+/// Whether `If-None-Match` lists `tag` (weak comparison, RFC 9110 §13.1.2) or
+/// `*`.
+fn is_listed(tags: Vec<str>, tag: str) -> bool {
+    for t in tags {
+        if t == "*" || t == tag || t == "W/$tag" { return true }
+    }
+    false
+}
+
+/// Whether `Accept-Encoding` allows gzip: listed (or covered by `*`) with a
+/// non-zero weight. No header means identity only.
+fn accepts_gzip(codings: Vec<str>) -> bool {
+    let gzip: Option<bool> = .None
+    let any: Option<bool> = .None
+    for item in codings {
+        let end = item.find(";") ?? item.len()
+        let coding = std.text.ascii_lower_str(item[..end].trim())
+        let wanted = end == item.len() || weight_is_positive(item[end + 1..])
+        if coding == "gzip" || coding == "x-gzip" { gzip = .Some(wanted) }
+        if coding == "*" { any = .Some(wanted) }
+    }
+    gzip ?? any ?? false
+}
+
+/// Whether the `q` among the parameters of a coding is above 0; a malformed one
+/// disables the coding rather than guessing.
+fn weight_is_positive(params: str) -> bool {
+    for p in params.split(";") {
+        let at = p.find("=") catch { _ => continue }
+        if !std.text.eq_ignore_ascii_case(p[..at].trim(), "q") { continue }
+        let value = p[at + 1..].trim()
+        let positive = false
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            if c >= '1' && c <= '9' { positive = true } else if c != '0' && c != '.' { return false }
+        }
+        return positive
+    }
+    true
+}
+
+/// Scalar API reference bundle, pinned to an exact version and checked with
+/// Subresource Integrity. The page shares its origin with the dashboard,
+/// which keeps the API token in `localStorage`: an unpinned CDN script would
+/// run whatever the CDN serves next with access to that token.
+///
+/// To upgrade: change the version, download the file and set the hash to
+/// `sha384-` + base64(SHA-384 of the file); verify it against the file in
+/// the package's npm tarball.
+const SCALAR_SCRIPT: str = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.72.0/dist/browser/standalone.js"
+const SCALAR_INTEGRITY: str = "sha384-OPr81V05YKGVtMFR7bgn6teWINJ+Qb5LIgvuAi2xv2C/5Y1/PcjZ0DrvpMdP39ix"
+
+/// Restricts the docs page to the pinned script, its fonts and same-origin
+/// requests, so that even a compromised bundle cannot send data elsewhere with
+/// `fetch`.
+const DOCS_CSP: str = "default-src 'none'; script-src $SCALAR_SCRIPT; style-src 'unsafe-inline'; font-src https://fonts.scalar.com data:; img-src 'self' data: blob: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+const DOCS_HTML: str = "<!doctype html>
+<html>
+  <head>
+    <title>chibitempo API</title>
+    <meta charset=\"utf-8\" />
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+  </head>
+  <body>
+    <script id=\"api-reference\" data-url=\"/openapi.json\"></script>
+    <script src=\"$SCALAR_SCRIPT\" integrity=\"$SCALAR_INTEGRITY\" crossorigin=\"anonymous\" referrerpolicy=\"no-referrer\"></script>
+  </body>
+</html>"
+
+/// Interactive API reference (Scalar, loaded from a CDN).
+fn docs_page() -> Reply {
+    let out = Reply.new(200, "text/html; charset=utf-8", std.bytes.Bytes.from_vec(std.bytes.of_str(DOCS_HTML)))
+    out.with("content-security-policy", DOCS_CSP)
+    out.with("referrer-policy", "no-referrer")
+    out.with("x-content-type-options", "nosniff")
+    out
+}
+
+test "gzip is negotiated" {
+    let yes: Vec<Vec<str>> = [["gzip"], ["br", "GZIP;q=0.5"], ["*"], ["x-gzip"], ["identity;q=0", "gzip;q=1.0"]]
+    for list in yes { assert accepts_gzip(list) }
+    let no: Vec<Vec<str>> = [[], ["br"], ["gzip;q=0"], ["gzip; q=0.000", "*"], ["*;q=0"], ["gzip;q=abc"]]
+    for list in no { assert !accepts_gzip(list) }
+}
+
+test "entity tags are compared weakly" {
+    assert is_listed(["\"x\"", "W/\"a\""], "\"a\"")
+    assert is_listed(["*"], "\"a\"")
+    assert !is_listed(["\"b\""], "\"a\"")
+}

@@ -1,15 +1,14 @@
 # Allow-list: the image is built from these paths only. Keeps the build context
 # small and secrets / local databases out of it.
 *
-!Cargo.toml
-!Cargo.lock
-!build.rs
+!package.blood
+!package.lock
 !src/
-!ui/
-!skills/
+!vendor/
+!scripts/blood.sha256
+!scripts/install-blood.sh
+!scripts/static-cc.sh
 # The license texts in the image: LICENSE and the notices of what the binary
-# is built from (cargo-about; glibc's license files come from the builder image).
+# is built from.
 !LICENSE
-!about.toml
-!about.hbs
 !scripts/third-party-licenses.sh

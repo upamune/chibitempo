@@ -1,0 +1,278 @@
+/// Runs, steps, signals and children in the engine: what the tests of the API
+/// don't reach because it takes a clock, many children or a look inside.
+namespace chibitempo
+
+test "a repeated report of a failed step is ignored" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let _ = e.start("wf")?
+            let task = e.claim("wf")?
+            let step = e.hold(task, "steps/fail", "'key':'call','attempt':1,'retry_delay_ms':5000,$BOOM")?
+            assert step.s("status") == "retrying"
+            assert step.ms("wake_at") == T0 + 5000
+            let twice = e.hold(task, "steps/fail", "'key':'call','attempt':1,'retry_delay_ms':9000,$BOOM")?
+            assert twice.ms("wake_at") == T0 + 5000
+            assert e.metrics.steps_retried.get() == 1
+            assert e.hold(task, "suspend", "")?.ms("wake_at") == T0 + 5000
+            assert e.claims("wf", "")? == ""
+            e.advance(5000)
+            let again = e.claim("wf")?
+            assert again.n("run.attempt") == 2
+            assert again.s("steps.0.status") == "retrying"
+            let done = e.record(again, "call", "42")?
+            assert done.n("attempts") == 2
+            assert done.j("error") == "null"
+            assert done.j("wake_at") == "null"
+            let _ = e.holds_not(again, "steps/fail", "'key':'call','attempt':3,$BOOM", "invalid_state")?
+            let failed = e.hold(again, "steps/fail", "'key':'fatal','attempt':1,$BOOM")?
+            assert failed.s("status") == "failed"
+            e.advance(1)
+            assert e.hold(again, "steps/fail", "'key':'fatal','attempt':1,$BOOM")?.s("updated_at") == failed.s("updated_at")
+            let _ = e.holds_not(again, "steps/fail", "'key':'fatal','attempt':2,$BOOM", "invalid_state")?
+            let _ = e.holds_not(again, "steps/complete", "'key':'fatal','output':1", "invalid_state")?
+            let _ = e.holds_not(again, "steps/fail", "'key':'x','attempt':0,$BOOM", "invalid_request")?
+            let _ = e.hold(again, "steps/sleep", "'key':'nap','duration_ms':10")?
+            let _ = e.holds_not(again, "steps/fail", "'key':'nap','attempt':1,$BOOM", "step_conflict")?
+            assert e.metrics.steps_failed.get() == 1
+        } })?
+    }
+}
+
+/// Retries come at least `min_retry_delay_ms` after the failure, and their
+/// events carry only the error's name and the start of its message.
+test "retries have a minimum delay and brief events" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        let cases: Vec<(i64, i64, i64)> = [(1000, 0, 1000), (1000, 2500, 2500), (0, 0, 0)]
+        for (floor, asked, expected) in cases {
+            in_lab({ mut c => c.min_retry_delay_ms = floor }, { e => try {
+                let id = e.start("wf")?
+                let task = e.claim("wf")?
+                let head = "x".repeat(1023)
+                let message = "${head}é${"y".repeat(5000)}"
+                let stack = "s".repeat(10000)
+                let step = e.hold(task, "steps/fail", "'key':'call','attempt':1,'retry_delay_ms':$asked,'error':{'name':'UpstreamError','message':'$message','stack':'$stack','data':{'body':'big'}}")?
+                assert step.s("status") == "retrying"
+                assert step.ms("wake_at") == e.time() + expected
+                assert step.s("error.message") == message
+                assert step.s("error.stack") == stack
+                let data = e.last_event(id, "step.retry_scheduled")?
+                // "é" (two bytes) would end at byte 1025: cut before it.
+                assert data.j("error") == js("{'name':'UpstreamError','message':'$head'}")
+                assert data.n("attempt") == 1
+            } })?
+        }
+    }
+}
+
+test "a signal after the timeout of its wait is buffered" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let id = e.start("wf")?
+            let task = e.claim("wf")?
+            assert e.hold(task, "steps/wait-signal", "'key':'w','signal':'x','timeout_ms':1000")?.ms("wake_at") == T0 + 1000
+            assert e.hold(task, "suspend", "")?.ms("wake_at") == T0 + 1000
+            e.advance(1000)
+            assert e.signal(id, "'name':'x','payload':1")?.j("delivered_to_step") == "null"
+            let again = e.claim("wf")?
+            assert again.s("steps.0.status") == "timed_out"
+            assert again.j("steps.0.output") == "null"
+            assert e.kinds(id)?.contains("step.timed_out")
+        } })?
+    }
+}
+
+test "a signal's key belongs to one name" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let id = e.start("wf")?
+            let uri = "POST /v1/runs/$id/signals"
+            let first = e.signal(id, "'name':'s','payload':1,'idempotency_key':'k1'")?
+            let again = e.signal(id, "'name':'s','payload':2,'idempotency_key':'k1'")?
+            assert again.j("duplicate") == "true"
+            assert again.j("signal_id") == first.j("signal_id")
+            let _ = e.no(uri, "{'name':'','payload':1}", "invalid_request")?
+            let _ = e.no("POST /v1/runs/missing/signals", "{'name':'s'}", "not_found")?
+            let _ = e.cancel(id)?
+            let _ = e.no(uri, "{'name':'s'}", "invalid_state")?
+            // Reused for another name it is a conflict, not a duplicate.
+            let detail = e.no(uri, "{'name':'other','idempotency_key':'k1'}", "idempotency_conflict")?.s("detail")
+            assert detail.contains("\"k1\"") && detail.contains("\"s\"") && detail.contains("\"other\"")
+            // A key that was delivered still answers once the run finished.
+            let late = e.signal(id, "'name':'s','payload':3,'idempotency_key':'k1'")?
+            assert late.j("duplicate") == "true"
+            assert late.j("signal_id") == first.j("signal_id")
+            let _ = e.no(uri, "{'name':'s','idempotency_key':'k2'}", "invalid_state")?
+            assert e.metrics.signals_received.get() == 1
+        } })?
+    }
+}
+
+test "child runs are retried through their parent" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let pid = e.start("parent")?
+            let task = e.claim("parent")?
+            let child = e.child(task, "a", "child")?
+            let _ = e.hold(e.claim("child")?, "fail", BOOM)?
+            let _ = e.hold(task, "fail", BOOM)?
+            assert e.no("POST /v1/runs/$child/retry", "", "invalid_state")?.s("detail").contains("retry the parent")
+            assert e.status(child)? == "failed"
+            let _ = e.ok("POST /v1/runs/$pid/retry", "")?
+            // A child whose parent is gone is an ordinary run.
+            let _ = e.cancel(pid)?
+            let _ = e.ok("DELETE /v1/runs/$pid", "")?
+            assert e.ok("POST /v1/runs/$child/retry", "")?.s("status") == "pending"
+        } })?
+    }
+}
+
+test "what a run's state allows" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let id = e.start("wf")?
+            let cancelled = e.cancel(id)?
+            assert cancelled.s("error.message") == "cancelled"
+            assert cancelled.j("wake_at") == "null"
+            let again = e.ok("POST /v1/runs/$id/cancel", "{'reason':'twice'}")?
+            assert again.s("error.message") == "cancelled"
+            assert e.metrics.runs_cancelled.get() == 1
+            let retried = e.ok("POST /v1/runs/$id/retry", "")?
+            assert retried.s("status") == "pending"
+            assert retried.j("error") == "null"
+            assert retried.j("completed_at") == "null"
+            assert retried.ms("wake_at") == T0
+            let _ = e.no("POST /v1/runs/$id/retry", "", "invalid_state")?
+            let _ = e.no("DELETE /v1/runs/$id", "", "invalid_state")?
+
+            // A retry keeps the completed steps, drops the failed ones and
+            // starts the timeout over.
+            let timed = e.begin("{'workflow':'timed','timeout_ms':60000}")?.s("id")
+            let task = e.claim("timed")?
+            let _ = e.record(task, "ok", "1")?
+            let _ = e.hold(task, "steps/fail", "'key':'bad','attempt':1,$BOOM")?
+            let _ = e.hold(task, "fail", BOOM)?
+            e.advance(10000)
+            assert e.ok("POST /v1/runs/$timed/retry", "")?.ms("deadline_at") == T0 + 70000
+            assert column(e.ok("GET /v1/runs/$timed/steps", "")?.list("items"), "key") == ["ok"]
+            assert e.kinds(timed)?.contains("run.retried")
+
+            let _ = e.hold(e.claim("timed")?, "complete", "'output':1")?
+            let _ = e.no("POST /v1/runs/$timed/cancel", "{}", "invalid_state")?
+            let _ = e.no("POST /v1/runs/$timed/retry", "", "invalid_state")?
+            let _ = e.ok("DELETE /v1/runs/$timed", "")?
+            for line in ["GET /v1/runs/$timed", "GET /v1/runs/$timed/steps", "GET /v1/runs/$timed/events", "DELETE /v1/runs/$timed", "POST /v1/runs/$timed/retry"] {
+                let _ = e.no(line, "", "not_found")?
+            }
+        } })?
+    }
+}
+
+/// Starts `n` children `child` of the run of `task`.
+fn Engine.children(e: Engine, task: cli.Doc, n: i64) needs { Host } fails { Broken } {
+    for i in 0..n { let _ = e.hold(task, "steps/invoke", "'key':'child-$i','workflow':'child'")? }
+}
+
+/// How many runs `child` have a status.
+fn Engine.having(e: Engine, status: str) -> i64 needs { Host } fails { Broken } {
+    cli.Doc { raw: e.sql("SELECT COUNT(*) FROM runs WHERE workflow = 'child' AND status = '$status'")? }.as_whole() ?? -1
+}
+
+/// The runs whose descendants the timer loop has yet to cancel.
+fn Engine.unfinished_cascades(e: Engine) -> str needs { Host } fails { Broken } {
+    e.sql("SELECT COALESCE(GROUP_CONCAT(root_id), '') FROM cascade_pending")?
+}
+
+/// A run with more descendants than one write job cancels: the first go at
+/// once, the timer loop cancels the rest in bounded jobs. Meanwhile the run
+/// cannot be retried, and what the remaining ones start goes with them.
+test "large cascades are finished by the timer loop" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let pid = e.start("parent")?
+            e.children(e.claim("parent")?, 600)?
+            assert e.cancel(pid)?.s("status") == "cancelled"
+            assert e.having("cancelled")? == CASCADE_INLINE
+            assert e.having("pending")? == 600 - CASCADE_INLINE
+            assert e.unfinished_cascades()? == pid
+            let _ = e.no("POST /v1/runs/$pid/retry", "", "invalid_state")?
+
+            // Oldest first: a remaining child still runs meanwhile.
+            let child = e.claim("child")?
+            assert child.s("run.parent_step_key") == "child-$CASCADE_INLINE"
+            let grandchild = e.child(child, "g", "grandchild")?
+            e.tick()?
+            assert e.having("cancelled")? == 600
+            assert e.sql("SELECT COUNT(*) FROM runs WHERE workflow = 'child' AND json_extract(error, '$.message') = 'parent run cancelled'")? == "600"
+            assert e.status(grandchild)? == "cancelled"
+            assert e.unfinished_cascades()? == ""
+            assert e.metrics.runs_cancelled.get() == 602
+            let _ = e.holds_not(child, "steps/complete", "'key':'x','output':1", "lease_lost")?
+            let _ = e.ok("POST /v1/runs/$pid/retry", "")?
+            e.check()?
+        } })?
+    }
+}
+
+test "a pending cascade survives a restart" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        let dir = temp_dir()?
+        let path = "$dir/test.db"
+        let pid = ""
+        with_engine(path, T0, { mut _ => }, { e => try {
+            pid = e.start("parent")?
+            let parent = e.claim("parent")?
+            e.children(parent, 300)?
+            let _ = e.hold(parent, "complete", "'output':1")?
+            assert e.having("pending")? == 300 - CASCADE_INLINE
+        } })?
+        with_engine(path, T0, { mut _ => }, { e => try {
+            assert e.unfinished_cascades()? == pid
+            e.tick()?
+            assert e.having("cancelled")? == 300
+            assert e.unfinished_cascades()? == ""
+        } })?
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+/// The inline part of cascades is bounded per write job, not per run.
+test "inline cascades are bounded per job" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let parents: Vec<str> = []
+            for _ in 0u64..2 {
+                parents.push(e.begin("{'workflow':'parent','timeout_ms':60000}")?.s("id"))
+                e.children(e.claim("parent")?, 200)?
+            }
+            e.advance(60000)
+            // Only the deadline batch, not the whole pass (which drains cascades).
+            let timed_out = e.write({ mut tx => try expire_deadlines(mut tx, 100) }) catch { why => fail lab_error(why) }
+            assert timed_out == 2
+            assert e.having("cancelled")? == CASCADE_INLINE
+            // The first parent's 200 went at once, 56 of the second one's.
+            assert e.unfinished_cascades()? == parents[1]
+            e.tick()?
+            assert e.having("cancelled")? == 400
+            assert e.unfinished_cascades()? == ""
+        } })?
+    }
+}
+
+/// One pass runs a bounded number of cascade jobs, then asks for the next one
+/// right away (other timer work runs in between).
+test "cascade jobs are bounded per pass" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let pid = e.start("parent")?
+            let n = CASCADE_INLINE + 10 * CASCADE_BATCH + 44
+            e.children(e.claim("parent")?, n)?
+            let _ = e.cancel(pid)?
+            let t = Timers.new(e.time())
+            assert e.pass(mut t)? == e.time()
+            assert e.having("pending")? == 44
+            assert e.pass(mut t)? > e.time()
+            assert e.having("cancelled")? == n
+            assert e.unfinished_cascades()? == ""
+        } })?
+    }
+}

@@ -1,7 +1,7 @@
-# Keeps pinned dependencies (base image digest, action SHAs, the Rust
-# toolchain, crates, npm packages) moving. A new release is proposed after a
-# 7-day cooldown (time for a compromised or broken release to be caught and
-# yanked); security updates are opened at once, regardless of the schedule.
+# Keeps pinned dependencies (base image digest, action SHAs, npm packages)
+# moving. A new release is proposed after a 7-day cooldown (time for a
+# compromised or broken release to be caught and yanked); security updates are
+# opened at once, regardless of the schedule.
 version: 2
 updates:
   - package-ecosystem: docker
@@ -19,23 +19,7 @@ updates:
     groups:
       actions:
         patterns: ["*"]
-  # rust-toolchain.toml. Bump the Rust image in the Dockerfile to the same
-  # release in the same pull request (CI's lint job checks it).
-  - package-ecosystem: rust-toolchain
-    directory: /
-    schedule:
-      interval: weekly
-    cooldown:
-      default-days: 7
-  - package-ecosystem: cargo
-    directory: /
-    schedule:
-      interval: weekly
-    cooldown:
-      default-days: 7
-    groups:
-      minor-and-patch:
-        update-types: [minor, patch]
+  # Dependabot does not know Blood: package.blood (toolchain) says what to do.
   - package-ecosystem: npm
     directory: /sdk/typescript
     schedule:

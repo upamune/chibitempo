@@ -1,0 +1,632 @@
+/// The operations of the engine, as the HTTP API offers them: each validates
+/// its request and runs one or more jobs.
+namespace chibitempo
+
+/// Limits of requests.
+const DEFAULT_POLL_WAIT_MS: i64 = 30000
+const MAX_POLL_WAIT_MS: i64 = 60000
+const MAX_TASKS: i64 = 100
+const MIN_LEASE_MS: i64 = 1000
+const MAX_LEASE_MS: i64 = 3600000
+const MAX_POLL_WORKFLOWS: u64 = 1000
+const MAX_HEARTBEAT_LEASES: u64 = 10000
+const DEFAULT_CATCHUP_WINDOW_MS: i64 = 86400000
+const DEFAULT_WAIT_MS: i64 = 30000
+const MAX_WAIT_MS: i64 = 60000
+const MAX_WAIT_RUN_IDS: u64 = 1000
+/// `wait_runs` reads its runs in jobs of at most this many ids, so that one
+/// request never holds a read connection for long.
+const WAIT_READ_CHUNK: u64 = 128
+/// A `wait_runs` response stops taking runs once their payloads reach this
+/// many bytes (it always takes at least one); the next call returns the rest.
+const MAX_WAIT_RESPONSE_BYTES: i64 = 16777216
+/// After the first of its runs finished, `wait_runs` waits this long for more,
+/// so that runs finishing in quick succession share a response.
+const WAIT_LINGER_MS: i64 = 25
+/// `deregister_worker` releases the worker's runs in jobs of this size.
+const RELEASE_BATCH: i64 = 500
+
+// ----- runs ------------------------------------------------------------------
+
+pub struct StartRun {
+    pub workflow: str
+    pub queue: Option<str>
+    pub input: Option<str>
+    pub idempotency_key: Option<str>
+    pub start_at: Option<i64>
+    pub delay_ms: Option<i64>
+    pub timeout_ms: Option<i64>
+    pub metadata: Option<str>
+}
+
+pub fn Engine.start_run(e: Engine, r: StartRun) -> Started needs { Host } fails { Error } {
+    check_name("workflow", r.workflow)?
+    let queue = check_queue(r.queue)?
+    check_idempotency_key(r.idempotency_key)?
+    check_timeout("timeout_ms", r.timeout_ms)?
+    if r.start_at is .Some(_) && r.delay_ms is .Some(_) {
+        fail Error.invalid("start_at and delay_ms are mutually exclusive")
+    }
+    let start: StartAt = .Now
+    if r.start_at is .Some(at) { start = .At(check_instant("start_at", at)?) }
+    if r.delay_ms is .Some(ms) { start = .Delay(check_duration("delay_ms", ms)?) }
+    let new = NewRun {
+        workflow: r.workflow.clone()
+        queue
+        input: r.input.clone()
+        metadata: r.metadata.clone()
+        idempotency_key: r.idempotency_key.clone()
+        parent_run_id: .None
+        parent_step_key: .None
+        schedule_id: .None
+        start
+        timeout_ms: r.timeout_ms
+    }
+    e.disk.check()?
+    e.write({ mut tx => try start_run(mut tx, new) })?
+}
+
+pub fn Engine.get_run(e: Engine, run_id: str) -> Run needs { Host } fails { Error } {
+    let run = e.read({ mut c => try load_run(mut c, run_id) })?
+    match move run {
+        .Some(r) => r
+        .None => fail missing_run(run_id)
+    }
+}
+
+/// A run without its payloads.
+pub fn Engine.get_run_summary(e: Engine, run_id: str) -> RunSummary needs { Host } fails { Error } {
+    let run = e.read({ mut c => try load_summary(mut c, run_id) })?
+    match move run {
+        .Some(r) => r
+        .None => fail missing_run(run_id)
+    }
+}
+
+pub fn Engine.list_runs(e: Engine, f: RunFilter) -> RunPage needs { Host } fails { Error } {
+    let limit = check_limit(f.limit, 50, 500)?
+    let filter = f.clone()
+    if f.cursor is .Some(c) {
+        let id = std.Uuid.parse(c) catch { _ => fail Error.invalid("malformed cursor") }
+        filter.cursor = .Some(id.text())
+    }
+    e.read({ mut c => try list_runs(mut c, filter, limit) })?
+}
+
+/// The steps of a run: with `after`, only those resolved after that one, in
+/// `seq` order; with `statuses`, only those in one of them. Their size stays
+/// reserved in the task budget until `release_steps`; while the budget has no
+/// room, the call waits.
+pub fn Engine.list_steps(e: Engine, run_id: str, after: Option<i64>, statuses: Vec<str>) -> StepPage needs { Host } fails { Error } {
+    e.ensure_open()?
+    if (after ?? 0) < 0 { fail Error.invalid("after_seq must not be negative") }
+    let set = status_set(statuses, STEP_STATUSES)
+    let topics: Vec<str> = [BUDGET_TOPIC]
+    let slot = e.hub.subscribe(topics)
+    let result = try e.await_steps(run_id, after, set, slot)
+    if slot is .Some(s) { e.hub.unsubscribe(s, topics) }
+    result?
+}
+
+fn Engine.await_steps(e: Engine, run_id: str, after: Option<i64>, set: Vec<str>, slot: Option<u64>) -> StepPage needs { Host } fails { Error } {
+    loop {
+        if slot is .Some(s) { e.hub.clear(s) }
+        let page = e.read({ mut c => try list_steps(mut c, run_id, after, set, e.budget) })?
+        match move page {
+            .Some(p) => return p
+            .None => {}
+        }
+        if e.wait(slot, NEVER, { => false }) == .Interrupted { fail Error.Unavailable }
+    }
+}
+
+pub fn Engine.release_steps(e: Engine, page: StepPage) { e.give_back(page.held) }
+
+pub fn Engine.list_events(e: Engine, run_id: str, after: Option<i64>, limit: Option<i64>) -> EventPage needs { Host } fails { Error } {
+    let n = check_limit(limit, 100, 1000)?
+    e.read({ mut c => try list_events(mut c, run_id, after ?? 0, n) })?
+}
+
+pub fn Engine.cancel_run(e: Engine, run_id: str, reason: Option<str>) -> Run needs { Host } fails { Error } {
+    e.write({ mut tx => try cancel_run(mut tx, run_id, reason) })?
+}
+
+pub fn Engine.retry_run(e: Engine, run_id: str) -> Run needs { Host } fails { Error } {
+    e.write({ mut tx => try retry_run(mut tx, run_id) })?
+}
+
+pub fn Engine.delete_run(e: Engine, run_id: str) needs { Host } fails { Error } {
+    e.write({ mut tx => try delete_run(mut tx, run_id) })?
+}
+
+pub fn Engine.send_signal(e: Engine, run_id: str, name: str, payload: Option<str>, key: Option<str>) -> Delivery needs { Host } fails { Error } {
+    check_name("name", name)?
+    check_idempotency_key(key)?
+    e.disk.check()?
+    e.write({ mut tx => try send_signal(mut tx, run_id, name, payload, key) })?
+}
+
+/// Waits until the run is terminal or `timeout_ms` elapsed (or `interrupted`
+/// says that the caller is needed elsewhere); the run as it is then.
+pub fn Engine.wait_run(e: Engine, run_id: str, timeout_ms: i64, interrupted: () -> bool from { interrupted }) -> Run needs { Host } fails { Error } {
+    e.ensure_open()?
+    let deadline = mono_ms() + timeout_ms
+    let topics = run_topics([run_id.clone()])
+    let slot = e.hub.subscribe(topics)
+    let result = try e.await_run(run_id, deadline, slot, interrupted)
+    if slot is .Some(s) { e.hub.unsubscribe(s, topics) }
+    result?
+}
+
+fn Engine.await_run(e: Engine, run_id: str, deadline: i64, slot: Option<u64>, interrupted: () -> bool from { interrupted }) -> Run needs { Host } fails { Error } {
+    loop {
+        if slot is .Some(s) { e.hub.clear(s) }
+        let run = e.get_run(run_id)?
+        if is_terminal(run.summary.status) || e.is_stopping() { return run }
+        match e.wait(slot, deadline, interrupted) {
+            .Notified => {}
+            _ => return run
+        }
+    }
+}
+
+/// Waits until at least one of the runs is terminal (or gone), the timeout
+/// elapsed or a shutdown begins (§4.1). The response's payloads stay reserved
+/// in the task budget until `release_finished`.
+pub fn Engine.wait_runs(e: Engine, run_ids: Vec<str>, timeout_ms: Option<i64>, interrupted: () -> bool from { interrupted }) -> Finished needs { Host } fails { Error } {
+    e.ensure_open()?
+    if run_ids.len() == 0 || run_ids.len() > MAX_WAIT_RUN_IDS {
+        fail Error.invalid("run_ids must list 1-$MAX_WAIT_RUN_IDS runs")
+    }
+    let timeout = timeout_ms ?? DEFAULT_WAIT_MS
+    if timeout > MAX_WAIT_MS { fail Error.invalid("timeout_ms must be between 0 and $MAX_WAIT_MS") }
+    for id in run_ids { check_text("run id", id, 128, false)? }
+    let ids = run_ids.clone()
+    ids.sort()
+    ids.dedup()
+    let deadline = mono_ms() + timeout
+    let topics = run_topics(ids)
+    topics.push(BUDGET_TOPIC.clone())
+    let slot = e.hub.subscribe(topics)
+    let result = try e.await_runs(ids, deadline, slot, interrupted)
+    if slot is .Some(s) { e.hub.unsubscribe(s, topics) }
+    result?
+}
+
+fn Engine.await_runs(e: Engine, ids: Vec<str>, deadline: i64, slot: Option<u64>, interrupted: () -> bool from { interrupted }) -> Finished needs { Host } fails { Error } {
+    let last = false
+    loop {
+        if slot is .Some(s) { e.hub.clear(s) }
+        let found = e.read_finished(ids)?
+        if last || !found.is_empty() || e.is_stopping() { return found }
+        match e.wait(slot, deadline, interrupted) {
+            .Notified => {
+                // Runs finishing right after this one share the answer.
+                let left = deadline - mono_ms()
+                if ids.len() > 1 && left > 0 && !found.exhausted {
+                    std.sys.Clock.sleep(std.time.millis(if left < WAIT_LINGER_MS { left } else { WAIT_LINGER_MS }))
+                }
+            }
+            // On the way out, whatever finished in the last moment is
+            // reported too.
+            _ => last = true
+        }
+    }
+}
+
+/// The terminal and the missing runs among `ids`.
+fn Engine.read_finished(e: Engine, ids: Vec<str>) -> Finished needs { Host } fails { Error } {
+    let out = Finished { runs: [], missing: [], exhausted: false, limit: MAX_WAIT_RESPONSE_BYTES, held: 0 }
+    let from: u64 = 0
+    // A response with runs goes out once it is full or the budget ran out; one
+    // without runs reads on, as missing ids may follow in later chunks.
+    while from < ids.len() && (out.runs.len() == 0 || (out.limit > 0 && !out.exhausted)) {
+        let end = if from + WAIT_READ_CHUNK < ids.len() { from + WAIT_READ_CHUNK } else { ids.len() }
+        let list = json.array_of(ids[from..end])
+        let done = try e.read({ mut c => try finished_runs(mut c, list, e.budget, mut out) })
+        if done is .Err(why) {
+            e.give_back(out.held)
+            fail why.clone()
+        }
+        from = end
+    }
+    out
+}
+
+pub fn Engine.release_finished(e: Engine, f: Finished) { e.give_back(f.held) }
+
+// ----- worker protocol ---------------------------------------------------------
+
+pub struct PollWorkflow { pub name: str, pub max_tasks: Option<i64>, pub default_timeout_ms: Option<i64> }
+
+pub struct Poll {
+    pub worker_id: str
+    pub queue: Option<str>
+    pub workflows: Vec<PollWorkflow>
+    pub max_tasks: Option<i64>
+    pub wait_ms: Option<i64>
+    pub lease_ms: Option<i64>
+}
+
+fn Engine.check_poll(e: Engine, r: Poll) -> PollSpec fails { Error } {
+    check_worker_id(r.worker_id)?
+    let queue = check_queue(r.queue)?
+    let max_tasks = r.max_tasks ?? 1
+    if max_tasks < 1 || max_tasks > MAX_TASKS { fail Error.invalid("max_tasks must be between 1 and $MAX_TASKS") }
+    if (r.wait_ms ?? 0) > MAX_POLL_WAIT_MS { fail Error.invalid("wait_ms must be between 0 and $MAX_POLL_WAIT_MS") }
+    let lease_ms = r.lease_ms ?? e.config.default_lease_ms
+    if lease_ms < MIN_LEASE_MS || lease_ms > MAX_LEASE_MS {
+        fail Error.invalid("lease_ms must be between $MIN_LEASE_MS and $MAX_LEASE_MS")
+    }
+    if r.workflows.len() == 0 || r.workflows.len() > MAX_POLL_WORKFLOWS {
+        fail Error.invalid("workflows must list 1-$MAX_POLL_WORKFLOWS workflows")
+    }
+    let seen: Map<str, bool> = Map.new()
+    for w in r.workflows {
+        check_name("workflow", w.name)?
+        if seen.contains_str(w.name) { fail Error.invalid("workflow ${quoted(w.name)} is listed more than once") }
+        seen.insert(w.name.clone(), true)
+    }
+    let workflows: Vec<Polled> = []
+    for w in r.workflows {
+        let limit = w.max_tasks ?? max_tasks
+        if limit < 1 { fail Error.invalid("workflow max_tasks must be at least 1") }
+        check_timeout("default_timeout_ms", w.default_timeout_ms)?
+        workflows.push(Polled { name: w.name.clone(), limit: if limit < max_tasks { limit } else { max_tasks }, default_timeout_ms: w.default_timeout_ms })
+    }
+    PollSpec {
+        worker_id: r.worker_id.clone()
+        queue
+        workflows
+        max_tasks
+        lease_ms
+        max_history_bytes: e.config.max_history_bytes
+        fifo: e.config.fifo
+        suspect_after: suspect_after(e.config.max_lease_expiries)
+    }
+}
+
+/// Leased runs, with the bytes reserved for them.
+pub struct Tasks {
+    pub items: Vec<Task>
+    held: i64
+    /// There are none yet, and the caller must not be kept waiting: poll again
+    /// outside of `together`.
+    pub later: bool
+}
+
+/// Waits for tasks (§4.2). Answers without any as soon as `interrupted` is
+/// true. The caller hands the tasks out and calls `release_tasks` or, if they
+/// could not be delivered, `abandon_tasks`.
+pub fn Engine.poll(e: Engine, r: Poll, interrupted: () -> bool from { interrupted }) -> Tasks needs { Host } fails { Error } {
+    e.ensure_open()?
+    let spec = e.check_poll(r)?
+    let now = e.now()
+    std.sync.Mutex.with(e.registry, { mut w => w.record_poll(spec, now) })
+    // A deregistration of this worker from now on ends the poll.
+    let since = std.sync.Mutex.with(e.departures, { mut d => d.seq })
+    if e.is_together() && !e.is_stopping() {
+        let (tasks, _) = e.take_tasks(spec, since)?
+        if tasks.items.len() == 0 { return Tasks { items: [], held: 0, later: true } }
+        e.metrics.polls.add(1)
+        return tasks
+    }
+    e.metrics.polls.add(1)
+    let deadline = mono_ms() + (r.wait_ms ?? DEFAULT_POLL_WAIT_MS)
+    let topics: Vec<str> = ["q:${spec.queue}", BUDGET_TOPIC]
+    let slot = e.hub.subscribe(topics)
+    let result = try e.await_tasks(spec, since, deadline, slot, interrupted)
+    if slot is .Some(s) { e.hub.unsubscribe(s, topics) }
+    result?
+}
+
+fn Engine.departed(e: Engine, worker_id: str, since: i64) -> bool {
+    std.sync.Mutex.with(e.departures, { mut d => d.departed_since(worker_id, since) })
+}
+
+fn Tasks.none() -> Tasks { Tasks { items: [], held: 0, later: false } }
+
+fn Engine.await_tasks(e: Engine, spec: PollSpec, since: i64, deadline: i64, slot: Option<u64>, interrupted: () -> bool from { interrupted }) -> Tasks needs { Host } fails { Error } {
+    loop {
+        if slot is .Some(s) { e.hub.clear(s) }
+        if e.is_stopping() || e.departed(spec.worker_id, since) { return Tasks.none() }
+        let seen = e.read({ mut c => try probe(mut c, spec, e.now()) })?
+        let next = seen.next_wake_at
+        if seen.ready {
+            // Nobody is left to take them.
+            if interrupted() { return Tasks.none() }
+            let (tasks, at) = e.take_tasks(spec, since)?
+            if tasks.items.len() > 0 { return tasks }
+            next = at
+        }
+        // The next run that becomes claimable by itself, or the deadline.
+        let until = deadline
+        if next is .Some(at) {
+            let wake = mono_ms() + at - e.now()
+            if wake < until { until = wake }
+        }
+        let _ = e.poll_waiters.fetch_add(1, .Relaxed)
+        let woken = e.wait(slot, until, interrupted)
+        let _ = e.poll_waiters.fetch_sub(1, .Relaxed)
+        if woken == .Interrupted || (woken == .Elapsed && mono_ms() >= deadline) { return Tasks.none() }
+    }
+}
+
+/// Claims runs; without any, also when the next one becomes claimable.
+///
+/// Nothing is leased if the worker deregistered after `since`. The writer
+/// orders this against the job that releases the worker's runs: a claim
+/// committed before that job is released by it, one after it sees the
+/// deregistration.
+fn Engine.take_tasks(e: Engine, spec: PollSpec, since: i64) -> (Tasks, Option<i64>) needs { Host } fails { Error } {
+    let held: i64 = 0
+    let claimed = try e.write({ mut tx =>
+        if e.departed(spec.worker_id, since) { .Ok(Claim.idle(.None)) } else { try claim(mut tx, spec, e.budget, mut held) }
+    })
+    match move claimed {
+        .Ok(c) => {
+            let Claim { tasks, ready: _, next_wake_at } = move c
+            (Tasks { items: tasks, held, later: false }, next_wake_at)
+        }
+        .Err(why) => {
+            e.give_back(held)
+            fail why
+        }
+    }
+}
+
+/// Frees the memory reserved for tasks that were handed out.
+pub fn Engine.release_tasks(e: Engine, t: Tasks) { e.give_back(t.held) }
+
+/// Puts back the runs of a poll whose response could not be delivered.
+pub fn Engine.abandon_tasks(e: Engine, t: Tasks) needs { Host } {
+    e.give_back(t.held)
+    if t.items.len() == 0 { return }
+    let leases: Vec<Lease> = []
+    for task in t.items { leases.push(Lease { run_id: task.run.summary.id.clone(), lease_id: task.lease_id.clone() }) }
+    e.log.debug("poll aborted; releasing claimed runs", [.Uint("runs", leases.len())])
+    let done = try e.write({ mut tx => try release_abandoned(mut tx, leases) })
+    if done is .Err(why) { e.log.warn("releasing runs of an aborted poll failed", [.Str("error", why.message())]) }
+}
+
+pub fn Engine.heartbeat(e: Engine, worker_id: str, leases: Vec<Lease>) -> Vec<LeaseStatus> needs { Host } fails { Error } {
+    check_worker_id(worker_id)?
+    if leases.len() > MAX_HEARTBEAT_LEASES { fail Error.invalid("at most $MAX_HEARTBEAT_LEASES leases per heartbeat") }
+    let now = e.now()
+    std.sync.Mutex.with(e.registry, { mut w => w.record_heartbeat(worker_id, leases.len(), now) })
+    e.ensure_open()?
+    if leases.len() == 0 { return [] }
+    e.write({ mut tx => try heartbeat(mut tx, leases) })?
+}
+
+/// A worker is going away (§4.2): its running runs become claimable again at
+/// once, polls it still has in flight lease nothing more, and it is dropped
+/// from the registry. The ids of the released runs.
+pub fn Engine.deregister_worker(e: Engine, worker_id: str) -> Vec<str> needs { Host } fails { Error } {
+    check_worker_id(worker_id)?
+    e.ensure_open()?
+    // Before the release jobs (see `await_tasks`).
+    let now = mono_ms()
+    std.sync.Mutex.with(e.departures, { mut d => d.record(worker_id, now) })
+    let released: Vec<str> = []
+    loop {
+        let ids = e.write({ mut tx => try release_worker(mut tx, worker_id, RELEASE_BATCH) })?
+        for id in ids { released.push(id.clone()) }
+        if ids.len().to_i64() < RELEASE_BATCH { break }
+    }
+    std.sync.Mutex.with(e.registry, { mut w => w.remove(worker_id) })
+    if released.len() > 0 {
+        e.log.info("released the runs of a deregistered worker", [.Str("worker_id", worker_id), .Uint("runs", released.len())])
+    }
+    released
+}
+
+pub fn Engine.complete_step(e: Engine, run_id: str, lease_id: str, key: str, output: Option<str>) -> Step needs { Host } fails { Error } {
+    check_step_key(key)?
+    e.write({ mut tx => try complete_step(mut tx, run_id, lease_id, key, output, e.config.max_history_bytes) })?
+}
+
+pub fn Engine.fail_step(e: Engine, run_id: str, lease_id: str, key: str, attempt: i64, error: ErrorInfo, retry_delay_ms: Option<i64>) -> Step needs { Host } fails { Error } {
+    check_step_key(key)?
+    if attempt < 1 { fail Error.invalid("attempt must be at least 1") }
+    // A step failing at once with no delay would otherwise spin (a write, an
+    // fsync and an event per attempt, forever with unlimited attempts).
+    let delay: Option<i64> = .None
+    if retry_delay_ms is .Some(d) {
+        let ms = check_duration("retry_delay_ms", d)?
+        delay = .Some(if ms < e.config.min_retry_delay_ms { e.config.min_retry_delay_ms } else { ms })
+    }
+    e.write({ mut tx => try fail_step(mut tx, run_id, lease_id, key, attempt, error, delay) })?
+}
+
+pub fn Engine.sleep_step(e: Engine, run_id: str, lease_id: str, key: str, duration_ms: Option<i64>, until: Option<i64>) -> Step needs { Host } fails { Error } {
+    check_step_key(key)?
+    if (duration_ms is .Some(_)) == (until is .Some(_)) { fail Error.invalid("exactly one of duration_ms and until is required") }
+    if duration_ms is .Some(ms) { let _ = check_duration("duration_ms", ms)? }
+    let at = check_instant("until", until ?? 0)?
+    e.write({ mut tx => try sleep_step(mut tx, run_id, lease_id, key, duration_ms, at) })?
+}
+
+pub fn Engine.wait_signal_step(e: Engine, run_id: str, lease_id: str, key: str, signal: str, timeout_ms: Option<i64>) -> Step needs { Host } fails { Error } {
+    check_step_key(key)?
+    check_name("signal", signal)?
+    if timeout_ms is .Some(t) { let _ = check_duration("timeout_ms", t)? }
+    e.write({ mut tx => try wait_signal_step(mut tx, run_id, lease_id, key, signal, timeout_ms) })?
+}
+
+pub struct InvokeStep {
+    pub lease_id: str
+    pub key: str
+    pub workflow: str
+    pub queue: Option<str>
+    pub input: Option<str>
+    pub timeout_ms: Option<i64>
+    pub metadata: Option<str>
+}
+
+pub fn Engine.invoke_step(e: Engine, run_id: str, r: InvokeStep) -> Step needs { Host } fails { Error } {
+    check_step_key(r.key)?
+    check_name("workflow", r.workflow)?
+    let queue = check_queue(r.queue)?
+    check_timeout("timeout_ms", r.timeout_ms)?
+    let child = NewRun {
+        workflow: r.workflow.clone()
+        queue
+        input: r.input.clone()
+        metadata: r.metadata.clone()
+        idempotency_key: .None
+        parent_run_id: .Some(run_id.clone())
+        parent_step_key: .Some(r.key.clone())
+        schedule_id: .None
+        start: .Now
+        timeout_ms: r.timeout_ms
+    }
+    e.write({ mut tx => try invoke_step(mut tx, run_id, r.lease_id, r.key, child) })?
+}
+
+pub fn Engine.suspend_run(e: Engine, run_id: str, lease_id: str) -> RunSummary needs { Host } fails { Error } {
+    e.write({ mut tx => try suspend_run(mut tx, run_id, lease_id) })?
+}
+
+pub fn Engine.complete_run(e: Engine, run_id: str, lease_id: str, output: Option<str>) -> RunSummary needs { Host } fails { Error } {
+    let how = Finish { status: "completed", output: output.clone(), error: .None, event: "run.completed", data: .None }
+    e.write({ mut tx => try finish_leased(mut tx, run_id, lease_id, how) })?
+}
+
+pub fn Engine.fail_run(e: Engine, run_id: str, lease_id: str, error: ErrorInfo) -> RunSummary needs { Host } fails { Error } {
+    let how = Finish.failed(error.encode())
+    e.write({ mut tx => try finish_leased(mut tx, run_id, lease_id, how) })?
+}
+
+pub fn Engine.release_run(e: Engine, run_id: str, lease_id: str, delay_ms: Option<i64>) -> RunSummary needs { Host } fails { Error } {
+    let delay = check_duration("delay_ms", delay_ms ?? 0)?
+    e.write({ mut tx => try release_run(mut tx, run_id, lease_id, delay) })?
+}
+
+// ----- schedules ----------------------------------------------------------------
+
+pub struct UpsertSchedule {
+    pub cron: str
+    pub timezone: Option<str>
+    pub workflow: str
+    pub queue: Option<str>
+    pub input: Option<str>
+    pub timeout_ms: Option<i64>
+    pub metadata: Option<str>
+    pub overlap_policy: Option<str>
+    pub catchup_window_ms: Option<i64>
+    pub paused: Option<bool>
+}
+
+/// Creates or replaces a schedule. Accepted below the free disk space
+/// watermark: a schedule adds no work while firing waits, and workers declare
+/// their schedules before they poll, so refusing would keep a restarted worker
+/// from draining its runs.
+pub fn Engine.upsert_schedule(e: Engine, id: str, r: UpsertSchedule) -> Upserted needs { Host } fails { Error } {
+    check_schedule_id(id)?
+    check_name("workflow", r.workflow)?
+    let queue = check_queue(r.queue)?
+    check_timeout("timeout_ms", r.timeout_ms)?
+    let window = check_duration("catchup_window_ms", r.catchup_window_ms ?? DEFAULT_CATCHUP_WINDOW_MS)?
+    let expr = r.cron.trim().clone()
+    let zone = r.timezone.clone() ?? "UTC"
+    let spec = cron.parse(expr, zone)?
+    let .Some(first) = spec.next_after(e.now()) else { fail Error.invalid("cron expression ${quoted(expr)} never fires") }
+    // A run's deadline must stay representable; checked against the first
+    // occurrence (firing skips an occurrence where it is not).
+    if r.timeout_ms is .Some(t) { let _ = add_ms(first, t, "the deadline (timeout_ms) of the first run")? }
+    let def = ScheduleDef {
+        spec
+        cron: expr
+        timezone: zone
+        workflow: r.workflow.clone()
+        queue
+        input: r.input.clone()
+        timeout_ms: r.timeout_ms
+        metadata: r.metadata.clone()
+        overlap_policy: r.overlap_policy.clone() ?? "skip"
+        catchup_window_ms: window
+        paused: r.paused
+    }
+    e.write({ mut tx => try upsert_schedule(mut tx, id, def) })?
+}
+
+pub fn Engine.get_schedule(e: Engine, id: str) -> Schedule needs { Host } fails { Error } {
+    e.read({ mut c => try load_schedule(mut c, id) })?
+}
+
+pub fn Engine.list_schedules(e: Engine) -> Vec<Schedule> needs { Host } fails { Error } {
+    e.read({ mut c => try all_schedules(mut c) })?
+}
+
+pub fn Engine.delete_schedule(e: Engine, id: str) needs { Host } fails { Error } {
+    e.write({ mut tx => try delete_schedule(mut tx, id) })?
+}
+
+pub fn Engine.pause_schedule(e: Engine, id: str, reason: Option<str>) -> Schedule needs { Host } fails { Error } {
+    if reason is .Some(r) { check_text("reason", r, 1024, false)? }
+    e.write({ mut tx => try pause_schedule(mut tx, id, reason) })?
+}
+
+pub fn Engine.resume_schedule(e: Engine, id: str) -> Schedule needs { Host } fails { Error } {
+    e.write({ mut tx => try resume_schedule(mut tx, id) })?
+}
+
+pub fn Engine.trigger_schedule(e: Engine, id: str) -> Started needs { Host } fails { Error } {
+    e.disk.check()?
+    e.write({ mut tx => try trigger_schedule(mut tx, id) })?
+}
+
+// ----- system -------------------------------------------------------------------
+
+pub fn Engine.list_workers(e: Engine) -> Vec<WorkerInfo> needs { Host } fails { Error } {
+    e.ensure_open()?
+    let now = e.now()
+    std.sync.Mutex.with(e.registry, { mut w => w.list(now) })
+}
+
+pub struct Stats {
+    pub server_time: i64
+    pub uptime_ms: i64
+    pub runs: RunCounts
+    pub workflows: Vec<WorkflowStats>
+    pub schedules: i64
+    pub workers: u64
+}
+
+pub fn Engine.stats(e: Engine) -> Stats needs { Host } fails { Error } {
+    let t = e.read({ mut c => try totals(mut c) })?
+    let now = e.now()
+    Stats {
+        server_time: now
+        uptime_ms: ((std.sys.Clock.now() - e.started) / 1000000).to_i64()
+        runs: t.runs
+        workflows: t.workflows
+        schedules: t.schedules
+        workers: std.sync.Mutex.with(e.registry, { mut w => w.count(now) })
+    }
+}
+
+/// Fails unless the database answers a trivial query.
+pub fn Engine.ready(e: Engine) needs { Host } fails { Error } {
+    let _ = e.read({ mut c => try c.scalar("SELECT 1") })?
+}
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { _ => return 0 }
+    stat.len
+}
+
+pub fn Engine.gauges(e: Engine) -> Gauges needs { Host } fails { Error } {
+    let runs = e.read({ mut c => try run_counts(mut c) })?
+    let now = e.now()
+    Gauges {
+        runs
+        workers: std.sync.Mutex.with(e.registry, { mut w => w.count(now) })
+        poll_waiters: e.poll_waiters.load(.Relaxed)
+        db_size_bytes: file_size(e.config.db.path)
+        wal_size_bytes: file_size("${e.config.db.path}-wal")
+        disk_free_bytes: e.disk.free_bytes()
+        resident_bytes: resident_bytes()
+    }
+}

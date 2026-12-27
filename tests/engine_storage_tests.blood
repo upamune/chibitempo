@@ -1,0 +1,470 @@
+/// What the engine keeps in the database: numbered steps, derived counters,
+/// retention, query plans and the free space on the disk.
+namespace chibitempo
+
+test "migrations run once and newer schemas are refused" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        let dir = temp_dir()?
+        let path = "$dir/test.db"
+        let id = ""
+        with_engine(path, T0, { mut _ => }, { e => try {
+            id = e.start("persisted")?
+            assert e.sql("PRAGMA user_version")? == "${db.SCHEMA_VERSION}"
+            // Incremental.
+            assert e.sql("PRAGMA auto_vacuum")? == "2"
+            e.batch("PRAGMA user_version = 999")?
+        } })?
+        let refused = try with_engine(path, T0, { mut _ => }, { _ => .Ok(()) })
+        assert refused is .Err(_)
+        let c = sqlite.Conn.open(path, sqlite.OPEN_READWRITE)?
+        let restored = try c.batch("PRAGMA user_version = ${db.SCHEMA_VERSION}")
+        c.close()
+        restored?
+        with_engine(path, T0, { mut _ => }, { e => try {
+            assert e.status(id)? == "pending"
+            assert e.run(id)?.s("workflow") == "persisted"
+        } })?
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+/// `key:seq` of a run's steps in creation order.
+fn Engine.seqs(e: Engine, id: str) -> str needs { Host } fails { Broken } {
+    let out: Vec<str> = []
+    for s in e.ok("GET /v1/runs/$id/steps", "")?.list("items") { out.push("${s.s("key")}:${s.j("seq")}") }
+    std.text.join(out, " ")
+}
+
+test "every resolution of a step takes the next number of its run" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let pid = e.start("parent")?
+            let task = e.claim("parent")?
+            // Open steps have none.
+            let _ = e.hold(task, "steps/fail", "'key':'flaky','attempt':1,'retry_delay_ms':1000,$BOOM")?
+            let _ = e.hold(task, "steps/wait-signal", "'key':'sig','signal':'go'")?
+            let _ = e.hold(task, "steps/sleep", "'key':'nap','duration_ms':60000")?
+            let _ = e.child(task, "kid", "child")?
+            let doomed = e.child(task, "doomed", "child")?
+            assert e.seqs(pid)? == "flaky:null sig:null nap:null kid:null doomed:null"
+            // A new step; repeating it changes nothing.
+            let a = e.record(task, "a", "1")?
+            assert a.n("seq") == 1
+            assert e.record(task, "a", "2")?.n("seq") == 1
+            // A child that completes or is cancelled resolves its step.
+            let _ = e.hold(e.claim("child")?, "complete", "'output':3")?
+            let _ = e.cancel(doomed)?
+            assert e.step(pid, "kid")?.n("seq") == 2
+            assert e.step(pid, "doomed")?.n("seq") == 3
+            // The server's clock stepping backwards does not affect the order.
+            e.advance(-3600000)
+            let flaky = e.record(task, "flaky", "4")?
+            assert flaky.n("seq") == 4
+            assert flaky.ms("completed_at") < a.ms("completed_at")
+            // Failures for good, of a new and of a retrying step.
+            for _ in 0u64..2 { assert e.hold(task, "steps/fail", "'key':'bad','attempt':1,$BOOM")?.n("seq") == 5 }
+            let _ = e.hold(task, "steps/fail", "'key':'flaky2','attempt':1,'retry_delay_ms':1,$BOOM")?
+            assert e.hold(task, "steps/fail", "'key':'flaky2','attempt':2,$BOOM")?.n("seq") == 6
+            // A sleep that is already due, a delivered and a buffered signal.
+            assert e.hold(task, "steps/sleep", "'key':'zero','duration_ms':0")?.n("seq") == 7
+            let _ = e.signal(pid, "'name':'go','payload':8")?
+            assert e.step(pid, "sig")?.n("seq") == 8
+            let _ = e.signal(pid, "'name':'early','payload':9")?
+            assert e.hold(task, "steps/wait-signal", "'key':'sig2','signal':'early'")?.n("seq") == 9
+            e.check()?
+            // A retry drops the failed steps and renumbers the rest in order.
+            let _ = e.hold(task, "fail", BOOM)?
+            let _ = e.ok("POST /v1/runs/$pid/retry", "")?
+            assert e.seqs(pid)? == "flaky:3 sig:5 nap:null kid:2 a:1 zero:4 sig2:6"
+            e.check()?
+            assert e.record(e.claim("parent")?, "after", "10")?.n("seq") == 7
+            e.check()?
+        } })?
+    }
+}
+
+test "due timers are numbered in the order they were due" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let id = e.start("wf")?
+            let task = e.claim("wf")?
+            // Due in the order a and c (at the same time), b.
+            let _ = e.hold(task, "steps/sleep", "'key':'b','duration_ms':20000")?
+            let _ = e.hold(task, "steps/wait-signal", "'key':'a','signal':'go','timeout_ms':10000")?
+            let _ = e.hold(task, "steps/sleep", "'key':'c','duration_ms':10000")?
+            let _ = e.hold(task, "steps/sleep", "'key':'later','duration_ms':60000")?
+            let _ = e.record(task, "first", "1")?
+            let _ = e.hold(task, "suspend", "")?
+            e.advance(30000)
+            let steps = e.claim("wf")?.list("steps")
+            assert column(steps, "status") == ["completed", "timed_out", "completed", "waiting", "completed"]
+            assert e.seqs(id)? == "b:4 a:2 c:3 later:null first:1"
+            let events = e.events(id)?
+            let last = events[events.len() - 3..].to_vec()
+            assert column(last, "type") == ["step.timed_out", "step.completed", "step.completed"]
+            assert column(last, "step_key") == ["a", "c", "b"]
+            e.check()?
+        } })?
+    }
+}
+
+test "derived counters follow every transition" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let pid = e.start("parent")?
+            let first = e.claim("parent")?
+            let _ = e.record(first, "a", "{'big':'xxxxxxxxxxxxxxxx'}")?
+            let _ = e.hold(first, "steps/fail", "'key':'b','attempt':1,'retry_delay_ms':1000,$BOOM")?
+            let _ = e.record(first, "b", "2")?
+            let _ = e.hold(first, "steps/fail", "'key':'c','attempt':1,$BOOM")?
+            let _ = e.hold(first, "steps/sleep", "'key':'nap','duration_ms':60000")?
+            let _ = e.hold(first, "steps/wait-signal", "'key':'sig','signal':'go'")?
+            let _ = e.child(first, "kid", "child")?
+            let _ = e.hold(first, "suspend", "")?
+            e.check()?
+            let _ = e.signal(pid, "'name':'go','payload':{'payload':[1,2,3]}")?
+            let _ = e.signal(pid, "'name':'buffered','payload':42")?
+            let _ = e.hold(e.claim("child")?, "complete", "'output':{'child':'output'}")?
+            e.check()?
+            let second = e.claim("parent")?
+            let _ = e.hold(second, "steps/wait-signal", "'key':'sig2','signal':'buffered'")?
+            let _ = e.hold(second, "fail", BOOM)?
+            e.check()?
+            let _ = e.ok("POST /v1/runs/$pid/retry", "")?
+            e.check()?
+            let _ = e.cancel(pid)?
+            for _ in 0u64..3 { let _ = e.start("other")? }
+            let _ = e.claim("other")?
+            e.advance(31000)
+            e.tick()?
+            let _ = e.hold(e.claim("other")?, "release", "")?
+            let _ = e.ok("DELETE /v1/runs/$pid", "")?
+            e.check()?
+            // Retention.
+            e.advance(40 * DAY)
+            e.tick()?
+            e.check()?
+            let stats = e.ok("GET /v1/stats", "")?
+            assert stats.n("runs.pending") == 3
+            assert stats.n("runs.completed") == 0
+            assert stats.column("workflows", "workflow") == ["other"]
+        } })?
+    }
+}
+
+test "retention purges old finished runs with all they have" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let old = e.start("wf")?
+            let task = e.claim("wf")?
+            let _ = e.record(task, "a", "1")?
+            let _ = e.signal(old, "'name':'s','payload':1")?
+            let _ = e.hold(task, "complete", "'output':1")?
+            e.advance(10 * DAY)
+            let recent = e.start("wf")?
+            let _ = e.hold(e.claim("wf")?, "complete", "'output':2")?
+            let pending = e.start("wf")?
+            e.advance(20 * DAY + 1)
+            e.tick()?
+            let _ = e.no("GET /v1/runs/$old", "", "not_found")?
+            assert e.status(recent)? == "completed"
+            assert e.status(pending)? == "pending"
+            assert e.metrics.runs_purged.get() == 1
+            assert e.sql("SELECT (SELECT COUNT(*) FROM steps) + (SELECT COUNT(*) FROM signals) + (SELECT COUNT(*) FROM events WHERE run_id NOT IN (SELECT id FROM runs))")? == "0"
+        } })?
+    }
+}
+
+test "a backlog of old runs is purged over several passes" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let at = T0 - 40 * DAY
+            e.batch("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 2500) INSERT INTO runs (id, workflow, queue, status, created_at, updated_at, completed_at) SELECT printf('old-%06d', x), 'wf', 'default', 'completed', $at, $at, $at FROM n; INSERT INTO run_inputs (run_id, input) SELECT id, json_quote(hex(randomblob(2000))) FROM runs WHERE id LIKE 'old-%'")?
+            // A worker died: its lease expires while the backlog is purged.
+            let id = e.start("wf")?
+            let _ = e.claim("wf")?
+            e.advance(31000)
+            let t = Timers.new(e.time())
+            assert e.pass(mut t)? <= e.time()
+            let purged = e.metrics.runs_purged.get()
+            assert purged > 0 && purged < 2500
+            assert e.status(id)? == "pending"
+            let passes = 1u64
+            while t.next_housekeeping <= e.time() {
+                let _ = e.pass(mut t)?
+                passes += 1
+                assert passes < 100
+            }
+            assert e.metrics.runs_purged.get() == 2500
+            // The freed space went back to the file system but for a reserve.
+            let pages = std.num.parse_i64(e.sql("PRAGMA page_count")?) ?? 0
+            assert between(pages, 1, 1000)
+            assert (std.num.parse_i64(e.sql("PRAGMA freelist_count")?) ?? -1) <= KEEP_FREE_PAGES
+        } })?
+    }
+}
+
+test "a pass that finds everything due plans the next one" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let t = Timers.new(e.time() - OPTIMIZE_INTERVAL_MS)
+            assert between(e.pass(mut t)?, e.time() + 1, e.time() + MAX_SLEEP_MS)
+        } })?
+    }
+}
+
+/// Frames in the write-ahead log since it was last reset.
+fn Engine.wal_frames(e: Engine, mode: str) -> i64 needs { Host } fails { Broken } {
+    let c = sqlite.Conn.open(e.config.db.path, sqlite.OPEN_READWRITE) catch { why => fail lab_error(why) }
+    let read = try count_frames(mut c, mode)
+    c.close()
+    match read {
+        .Ok(n) => n
+        .Err(why) => fail lab_error(why)
+    }
+}
+
+fn count_frames(mut c: sqlite.Conn, mode: str) -> i64 needs { sqlite.Sqlite } fails { Error } {
+    let q = c.prepare("PRAGMA wal_checkpoint($mode)")?
+    let _ = q.step()?
+    let n = q.get_int(1)
+    q.done()
+    n
+}
+
+/// With the input stored in the row of the run, every claim and suspension
+/// would rewrite it.
+test "resuming a run does not rewrite its input" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let _ = e.begin("{'workflow':'wf','input':${blob(262144)}}")?
+            let _ = e.wal_frames("TRUNCATE")?
+            for i in 0u64..5 {
+                let task = e.claim("wf")?
+                let _ = e.hold(task, "steps/sleep", "'key':'nap-$i','duration_ms':1000")?
+                let _ = e.hold(task, "suspend", "")?
+                e.advance(1000)
+            }
+            assert between(e.wal_frames("PASSIVE")?, 1, 200)
+            assert e.claim("wf")?.s("run.input").len() == 262144
+        } })?
+    }
+}
+
+test "listing runs by several statuses" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            let completed = e.start("x")?
+            let _ = e.hold(e.claim("x")?, "complete", "'output':1")?
+            let suspended = e.start("y")?
+            let waiting = e.claim("y")?
+            let _ = e.hold(waiting, "steps/wait-signal", "'key':'w','signal':'go'")?
+            let _ = e.hold(waiting, "suspend", "")?
+            let failed = e.start("x")?
+            let _ = e.hold(e.claim("x")?, "fail", BOOM)?
+            let running = e.start("x")?
+            let _ = e.claim("x")?
+            let cancelled = e.start("y")?
+            let _ = e.cancel(cancelled)?
+            let px = e.start("x")?
+            let py = e.start("y")?
+            let unfinished = "GET /v1/runs?status=suspended,pending,running"
+            // Newest first, paged across the statuses.
+            let page = e.ok("$unfinished&limit=2", "")?
+            assert page.column("items", "id") == [py.clone(), px.clone()]
+            assert page.s("next_cursor") == px
+            let rest = e.ok("$unfinished&limit=2&cursor=$px", "")?
+            assert rest.column("items", "id") == [running.clone(), suspended.clone()]
+            assert rest.j("next_cursor") == "null"
+            assert e.ok("$unfinished&workflow=x", "")?.column("items", "id") == [px.clone(), running.clone()]
+            assert e.ok("GET /v1/runs?status=completed,failed,cancelled", "")?.column("items", "id") == [cancelled.clone(), failed.clone(), completed.clone()]
+            assert e.ok("GET /v1/runs?status=pending,pending", "")?.column("items", "id") == [py.clone(), px.clone()]
+            assert e.ok("GET /v1/runs?status=pending,running,suspended,completed,failed,cancelled,failed", "")?.list("items").len() == 7
+        } })?
+    }
+}
+
+test "statistics, gauges and workers" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            for w in ["a", "a", "b"] { let _ = e.start(w)? }
+            let _ = e.hold(e.claim("b")?, "complete", "'output':1")?
+            let _ = e.declare("s", "@daily", "")?
+            let stats = e.ok("GET /v1/stats", "")?
+            assert stats.s("version") == VERSION
+            assert stats.ms("server_time") == T0
+            assert stats.n("runs.pending") == 2
+            assert stats.n("runs.completed") == 1
+            assert stats.n("schedules") == 1
+            assert stats.n("workers") == 1
+            assert stats.column("workflows", "workflow") == ["a", "b"]
+            assert stats.n("workflows.0.counts.pending") == 2
+            assert stats.n("workflows.1.counts.completed") == 1
+            let g = e.gauges() catch { why => fail lab_error(why) }
+            assert g.db_size_bytes > 0
+            let text = e.metrics.render(g)
+            assert text.contains("chibitempo_runs_created_total 3")
+            assert text.contains("chibitempo_db_write_batches_total")
+            assert e.ok("GET /v1/workers", "")?.at("items.0").j("workflows") == js("['b']")
+            // Workers are forgotten after a while.
+            e.advance(WORKER_TTL_MS + 1)
+            e.tick()?
+            assert e.ok("GET /v1/workers", "")?.list("items").len() == 0
+        } })?
+    }
+}
+
+test "low disk space refuses new work but not progress" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut c => c.min_free_disk = 268435456 }, { e => try {
+            e.disk.record(.Some(314572800), e.log)
+            let _ = e.declare("nightly", "0 3 * * *", "")?
+            let running = e.start("w")?
+            let doomed = e.start("other")?
+            let finished = e.start("done")?
+            let task = e.claim("w")?
+            let _ = e.hold(e.claim("done")?, "complete", "'output':1")?
+            e.disk.record(.Some(104857600), e.log)
+            for (line, body) in [("POST /v1/runs", "{'workflow':'w'}"), ("POST /v1/runs/$running/signals", "{'name':'go','payload':1,'idempotency_key':'k'}"), ("POST /v1/schedules/nightly/trigger", "")] {
+                assert e.no(line, body, "insufficient_storage")?.s("detail").contains("100.0 MiB")
+            }
+            // Schedules can still be declared: a restarting worker does so
+            // before it polls.
+            let _ = e.declare("hourly", "0 * * * *", "")?
+            // What finishes, releases or removes work goes on.
+            assert e.beat(task)?.j("ok") == "true"
+            let _ = e.record(task, "a", "1")?
+            let _ = e.hold(task, "complete", "'output':2")?
+            let _ = e.cancel(doomed)?
+            let _ = e.ok("DELETE /v1/runs/$finished", "")?
+            let _ = e.pause("nightly", "")?
+            let _ = e.ok("DELETE /v1/schedules/nightly", "")?
+            assert e.claims("w", "")? == ""
+            // Once there is room again, new work is accepted.
+            e.disk.record(.Some(314572800), e.log)
+            let _ = e.start("w")?
+            let _ = e.ok("POST /v1/schedules/hourly/trigger", "")?
+        } })?
+        // The watermark is off by default.
+        in_lab({ mut _ => }, { e => try {
+            e.disk.record(.Some(0), e.log)
+            let _ = e.start("w")?
+            let full = e.gauges() catch { why => fail lab_error(why) }
+            assert full.disk_free_bytes == .Some(0)
+            e.disk.record(.None, e.log)
+            let unknown = e.gauges() catch { why => fail lab_error(why) }
+            assert unknown.disk_free_bytes is .None
+        } })?
+    }
+}
+
+// ----- query plans ------------------------------------------------------------
+
+/// The lines of `EXPLAIN QUERY PLAN` for a statement.
+fn Engine.plan(e: Engine, sql: str) -> str needs { Host } fails { Broken } {
+    e.write({ mut tx => try explain(mut tx.conn, sql) }) catch { why => fail lab_error(why) }
+}
+
+fn explain(mut c: sqlite.Conn, sql: str) -> str needs { sqlite.Sqlite } fails { Error } {
+    let q = c.prepare("EXPLAIN QUERY PLAN $sql")?
+    let out: Vec<str> = []
+    while q.step()? { out.push(q.get_text(3)?) }
+    q.done()
+    std.text.join(out, "\n")
+}
+
+fn needs_plan(plan: str, sql: str, wanted: [str], unwanted: [str]) fails { Broken } {
+    for w in wanted { if !plan.contains(w) { fail Broken { why: "no $w: $sql\n$plan" } } }
+    for w in unwanted { if plan.contains(w) { fail Broken { why: "$w: $sql\n$plan" } } }
+}
+
+test "listing runs uses the indexes, in order" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            // The conditions, separated by commas, and what the plan has.
+            for (conditions, index) in [
+                ("", "sqlite_autoindex_runs_1"),
+                ("id < ?", "sqlite_autoindex_runs_1"),
+                ("status = ?", "runs_status (status=?)"),
+                ("status = ?,id < ?", "runs_status (status=? AND id<?)"),
+                ("workflow = ?", "runs_workflow (workflow=?)"),
+                ("workflow = ?,id < ?", "runs_workflow (workflow=? AND id<?)"),
+                ("queue = ?,id < ?", "runs_queue (queue=? AND id<?)"),
+                ("schedule_id = ?", "runs_schedule (schedule_id=?)"),
+                ("parent_run_id = ?", "runs_parent (parent_run_id=?)"),
+            ] {
+                let sql = list_runs_sql(conditions_of(conditions), 1)
+                needs_plan(e.plan(sql)?, sql, [index.clone()], ["TEMP B-TREE"])?
+            }
+            // Several statuses: one arm per status, merged without sorting.
+            for (conditions, index) in [
+                ("status = ?", "runs_status (status=?)"),
+                ("status = ?,id < ?", "runs_status (status=? AND id<?)"),
+                // Either index serves this one in the order of the ids.
+                ("status = ?,workflow = ?", "SEARCH runs USING INDEX runs_"),
+                ("status = ?,queue = ?,id < ?", "runs_queue (queue=? AND id<?)"),
+                ("status = ?,schedule_id = ?", "runs_schedule (schedule_id=?)"),
+            ] {
+                let sql = list_runs_sql(conditions_of(conditions), 3)
+                let plan = e.plan(sql)?
+                needs_plan(plan, sql, ["MERGE (UNION ALL)"], ["SCAN", "TEMP B-TREE"])?
+                assert occurrences(plan, index) == 3
+            }
+        } })?
+    }
+}
+
+fn conditions_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.split(",") { if c != "" { out.push(c.clone()) } }
+    out
+}
+
+test "frequent queries use the indexes" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            for (sql, index) in [
+                (READY, "COVERING INDEX runs_ready"),
+                // The same range, reading `lease_expiries` per row.
+                (READY_NO_SUSPECTS, "SEARCH runs USING INDEX runs_ready (queue=? AND workflow=?"),
+                (HOLDS_SUSPECT, "runs_lease"),
+                (RUNNING_COUNT, "SEARCH run_counts USING PRIMARY KEY (workflow=? AND status=?)"),
+                (EXTEND_LEASES, "runs_lease"),
+                (steps_sql("key", [], true), "SEARCH steps USING INDEX steps_seq (run_id=? AND seq>?)"),
+                (steps_sql("COUNT(*)", [], true), "COVERING INDEX steps_seq (run_id=? AND seq>?)"),
+                (steps_sql("key", ["waiting", "retrying"], true), "steps_seq (run_id=? AND seq>?)"),
+                (steps_sql("key", ["waiting", "retrying"], false), "sqlite_autoindex_steps_1 (run_id=?)"),
+                (steps_sql("COUNT(*)", ["waiting", "retrying"], false), "sqlite_autoindex_steps_1 (run_id=?)"),
+                (FINISHED_STATUS, "SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)"),
+                (DUE_TIMERS, "SEARCH steps USING INDEX sqlite_autoindex_steps_1 (run_id=?)"),
+                (ACTIVE_SCHEDULE_RUN, "COVERING INDEX runs_schedule_active (schedule_id=?"),
+                (NEXT_DUE, "runs_lease"),
+                (NEXT_DUE, "runs_deadline"),
+                (NEXT_DUE, "schedules_due"),
+                (EXPIRE_LEASES, "runs_lease"),
+                (DUE_DEADLINES, "runs_deadline"),
+                (PURGE, "runs_finished"),
+                (ACTIVE_DESCENDANTS, "runs_parent"),
+                (RELEASE_WORKER, "runs_lease"),
+            ] {
+                // A scan of a partial index is fine, one of the table is not.
+                let plan = "${e.plan(sql)?}\n"
+                needs_plan(plan, sql, [index.clone()], ["runs_status", "SCAN steps", "SCAN runs\n", "SCAN r\n"])?
+            }
+            for sql in [READY_NO_SUSPECTS, steps_sql("key", [], true)] {
+                needs_plan(e.plan(sql)?, sql, [], ["TEMP B-TREE"])?
+            }
+        } })?
+    }
+}
+
+/// `PRAGMA optimize` may record that no run ever had children; the plan must
+/// not turn into a scan of every run then.
+test "the plan for descendants does not depend on statistics" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ mut _ => }, { e => try {
+            e.batch("ANALYZE; INSERT OR REPLACE INTO sqlite_stat1 (tbl, idx, stat) VALUES ('runs', 'runs_parent', '0 0 0'), ('runs', NULL, '3000'); ANALYZE sqlite_schema")?
+            needs_plan(e.plan(ACTIVE_DESCENDANTS)?, ACTIVE_DESCENDANTS, ["SEARCH r USING INDEX runs_parent (parent_run_id=?)"], ["SCAN r"])?
+        } })?
+    }
+}

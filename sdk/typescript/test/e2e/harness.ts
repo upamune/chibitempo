@@ -2,15 +2,15 @@
  * Helpers for end-to-end tests: start / stop the real server binary on a free
  * port with a temporary database, and run worker processes.
  *
- * The binary is taken from `CHIBITEMPO_BIN` (default: the cargo debug build at
- * `../../target/debug/chibitempo`). When it does not exist the suites are
+ * The binary is taken from `CHIBITEMPO_BIN` (default: the result of
+ * `make build`, `../../build/chibitempo`). When it does not exist the suites are
  * skipped with a message.
  *
  * When a test fails (test/e2e/setup.ts calls {@link recordFailure}), the
  * servers of its file keep their logs: {@link TestServer.dispose} copies the
  * server log, the output of the worker processes and the lines of
  * {@link recordingLogger} into `CHIBITEMPO_E2E_LOG_DIR` (default
- * `target/e2e-logs` in the repository) instead of deleting them with the
+ * `build/e2e-logs` in the repository) instead of deleting them with the
  * server's directory. The server logs at `CHIBITEMPO_E2E_SERVER_LOG` (an
  * `--log` filter; default `info,tower_http=debug`, one line per request).
  */
@@ -42,7 +42,7 @@ import {
 const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
 /** Path of the server binary under test. */
-export const SERVER_BIN = resolve(PACKAGE_DIR, process.env['CHIBITEMPO_BIN'] ?? '../../target/debug/chibitempo');
+export const SERVER_BIN = resolve(PACKAGE_DIR, process.env['CHIBITEMPO_BIN'] ?? '../../build/chibitempo');
 
 /** `true` if the server binary exists; suites use `describe.skipIf(!serverAvailable)`. */
 export const serverAvailable = existsSync(SERVER_BIN);
@@ -52,7 +52,7 @@ const SERVER_LOG_FILTER = process.env['CHIBITEMPO_E2E_SERVER_LOG'] || 'info,towe
 
 /** Where the logs of servers that saw a failed test are kept (read when a server is disposed). */
 export function e2eLogDir(): string {
-  return resolve(PACKAGE_DIR, process.env['CHIBITEMPO_E2E_LOG_DIR'] || '../../target/e2e-logs');
+  return resolve(PACKAGE_DIR, process.env['CHIBITEMPO_E2E_LOG_DIR'] || '../../build/e2e-logs');
 }
 
 /** The tests of this file that failed so far (each test file has its own module instance). */

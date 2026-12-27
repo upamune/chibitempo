@@ -1,0 +1,237 @@
+/// Answering HTTP/1.1 requests. The reactor (reactor.blood) owns the
+/// connections; whatever may take a while is done on a thread. Limits keep
+/// clients from holding the server's resources:
+///
+/// * a connection whose peer stops reading is closed: otherwise a client that
+///   sends requests (even unauthenticated ones, answered with `401`) and never
+///   reads the responses would hold its slot forever;
+/// * request bodies share a budget (`max_inflight_body_bytes`): a body is
+///   buffered whole, and with the write job and the response a large request
+///   costs four to six times its body in memory. A request whose body may be
+///   large first reserves that many bytes until it has been handled. One that
+///   finds no room within `BODY_WAIT_MS` is answered `503`; its body is read and
+///   dropped first, so that a client that writes its whole body before it reads
+///   gets to see the answer. Small requests (heartbeats, polls, most step
+///   results) never wait. A body larger than the whole budget reserves all of
+///   it, so it proceeds alone.
+namespace chibitempo
+
+pub struct HttpConfig {
+    /// Bearer token required on `/v1/*` and `/metrics`.
+    pub auth_token: Option<str>
+    pub ui: bool
+    /// Host names accepted without an auth token besides IP addresses and
+    /// `localhost` (see guard.blood).
+    pub allowed_hosts: Vec<str>
+    pub max_body_bytes: u64
+    /// Budget for request bodies being received and processed; 0: none.
+    pub max_inflight_body_bytes: u64
+    /// A body must be complete this long after its request head; 0: no limit.
+    pub body_deadline_ms: i64
+    pub body_stall_ms: i64
+    pub max_connections: u64
+    pub head_timeout_ms: i64
+    /// How long a response may make no progress because the client does not
+    /// read it.
+    pub write_timeout_ms: i64
+    pub drain_timeout_ms: i64
+}
+
+pub fn HttpConfig.new() -> HttpConfig {
+    HttpConfig {
+        auth_token: .None
+        ui: true
+        allowed_hosts: []
+        max_body_bytes: 4194304
+        max_inflight_body_bytes: 33554432
+        body_deadline_ms: 60000
+        body_stall_ms: 30000
+        max_connections: 256
+        head_timeout_ms: 15000
+        write_timeout_ms: 30000
+        drain_timeout_ms: 10000
+    }
+}
+
+/// Bodies shorter than this are never counted (nor held up).
+const MIN_BUDGETED_BODY: u64 = 65536
+/// How long a request waits for room before it is answered `503`.
+const BODY_WAIT_MS: i64 = 10000
+/// How long the body of a request answered `503` is read and dropped at most.
+const BODY_DRAIN_MS: i64 = 5000
+/// Unread bodies up to this size are skipped to keep the connection.
+const SKIPPED_BODY: u64 = 65536
+
+pub struct Server {
+    pub engine: Engine
+    config: HttpConfig
+    /// KiB of request bodies that may still be received.
+    room: std.sync.Semaphore
+    room_total: u64
+    /// Accepted connections waiting for a slot.
+    waiting: std.sync.Atomic<i64>
+    /// How many long-polls should answer at once (one per waiting connection,
+    /// withdrawn once that got its slot).
+    tickets: std.sync.Atomic<i64>
+    crew: Crew
+}
+
+fn kib(bytes: u64) -> u64 { bytes / 1024 + (if bytes % 1024 > 0 { 1 } else { 0 }) }
+
+pub fn Server.new(move engine: Engine, config: HttpConfig) -> Server needs { Posix } {
+    let total = if config.max_inflight_body_bytes == 0 { 0 } else { kib(config.max_inflight_body_bytes) }
+    Server {
+        engine: move engine
+        config: config.clone()
+        room: std.sync.Semaphore.new(total)
+        room_total: total
+        waiting: std.sync.Atomic.new(0i64)
+        tickets: std.sync.Atomic.new(0i64)
+        crew: Crew.new()
+    }
+}
+
+/// Closes the engine.
+pub fn Server.close(move s: Server) needs { Host, Wire } {
+    let Server { engine, config: _, room: _, room_total: _, waiting: _, tickets: _, crew } = move s
+    crew.close()
+    engine.close()
+}
+
+/// Whether this long-poll should give its connection up for a waiting one.
+fn Server.take_ticket(s: Server) -> bool {
+    let n = s.tickets.load(.SeqCst)
+    while n > 0 {
+        let (seen, done) = s.tickets.compare_exchange(n, n - 1, .SeqCst, .SeqCst)
+        if done { return true }
+        n = seen
+    }
+    false
+}
+
+/// The credentials of an `Authorization: Bearer <token>` header. The scheme is
+/// case-insensitive (RFC 9110 §11.1).
+fn bearer_token(value: str) -> str {
+    let v = value.trim()
+    let at = v.find(" ") catch { _ => return "" }
+    if std.text.eq_ignore_ascii_case(v[..at], "bearer") { v[at + 1..].trim_start().clone() } else { "" }
+}
+
+/// KiB to reserve for the body of a request; 0 for one that is not counted.
+fn Server.reservation(s: Server, f: Framing) -> u64 {
+    if s.room_total == 0 { return 0 }
+    // Unknown: as much as is accepted.
+    let bytes = s.config.max_body_bytes
+    if f is .Length(n) { if n < bytes { bytes = n } }
+    if bytes < MIN_BUDGETED_BODY { return 0 }
+    let need = kib(bytes)
+    if need < s.room_total { need } else { s.room_total }
+}
+
+fn busy() -> Problem {
+    let p = Problem.new(.Unavailable, "the server is busy receiving other large request bodies (--max-inflight-body-bytes); the request was not processed, retry it shortly")
+    p.retry_after = .Some(1)
+    p.close = true
+    p
+}
+
+/// Answers one request.
+fn Server.answer(s: Server, r: Request, found: Found, mut p: Peer, since: i64) -> Reply needs { Host, Wire } fails { Problem } {
+    if s.config.auth_token is .None {
+        if refusal(s.config.allowed_hosts, r) is .Some(why) {
+            s.engine.log.warn("request refused", [.Str("method", r.method), .Str("path", r.path), .Str("reason", why)])
+            fail Problem.new(.Forbidden, why)
+        }
+    }
+    let (op, param) = match found {
+        .Op { op, param } => (op, param.clone())
+        .Nothing => fail Problem.new(.NotFound, "no such endpoint")
+        .Not { allow } => {
+            let out = Problem.new(.MethodNotAllowed, "method ${r.method} is not allowed on this endpoint").reply()
+            out.with("allow", allow)
+            return out
+        }
+    }
+    if op == .Dashboard && !s.config.ui { fail Problem.new(.NotFound, "no such endpoint") }
+    if !is_open(op) {
+        if s.config.auth_token is .Some(token) {
+            if !std.crypto.ct_eq(bearer_token(r.header("authorization") ?? ""), token) {
+                fail Problem.new(.Unauthorized, "missing or invalid bearer token")
+            }
+        }
+    }
+    let held = if is_open(op) { 0 } else { s.reservation(r.framing) }
+    if held > 0 && !s.room.acquire_timeout(held, std.time.millis(BODY_WAIT_MS)) {
+        s.engine.log.debug("no room in the request body budget; answered 503 unavailable", [.Uint("kib", held)])
+        p.admit()
+        p.discard(s.config.max_body_bytes, mono_ms() + BODY_DRAIN_MS)
+        fail busy()
+    }
+    let result = try s.perform(op, param, r, mut p, since)
+    if held > 0 { s.room.release(held) }
+    result?
+}
+
+fn Server.limits(s: Server, since: i64) -> BodyLimits {
+    BodyLimits { max_bytes: s.config.max_body_bytes, stall_ms: s.config.body_stall_ms, deadline_ms: s.config.body_deadline_ms, since }
+}
+
+fn Server.perform(s: Server, op: Op, param: str, r: Request, mut p: Peer, since: i64) -> Reply needs { Host, Wire } fails { Problem } {
+    let id = decode_param(param, if r.path.starts_with("/v1/schedules") { "schedule_id" } else { "run_id" })?
+    let kind = takes(op)
+    if kind == .Json && !is_json(r.header("content-type") ?? "") {
+        fail Problem.invalid("Expected request with `Content-Type: application/json`")
+    }
+    let limits = s.limits(since)
+    let body = if kind == .Nothing { std.bytes.Bytes.new() } else { p.read_body(limits)? }
+    s.engine.run_op(op, id, r, body, { => p.is_gone() }, { => s.take_ticket() }) catch {
+        json.Fault { data, path, message, at } => fail bad_body(json.Fault { data, path, message, at }, body, kind == .Json)
+        Problem { status, code, detail, run_id, retry_after, close } => fail Problem { status, code, detail, run_id, retry_after, close }
+        e => {
+            if e is .Internal(m) { s.engine.log.error("internal error", [.Str("error", m)]) }
+            fail Problem.of(e)
+        }
+    }
+}
+
+/// Counts a response and logs failures. `503` (the server is busy or shutting
+/// down) and `507` (the free disk space is below `--min-free-disk`) are expected
+/// answers to conditions that are logged once when they begin: a client retrying
+/// them would log a line per attempt.
+fn Server.record(s: Server, r: Request, status: u16, since: i64) needs { Host } {
+    s.engine.metrics.http_requests.add(1)
+    if status >= 400 && status < 500 { s.engine.metrics.http_errors_4xx.add(1) }
+    let log = s.engine.log
+    if status < 500 && !log.requests { return }
+    let fields: [std.log.Field; 4] = [.Str("method", r.method), .Str("path", r.path), .Uint("status", status.to_u64()), .Int("latency_ms", mono_ms() - since)]
+    if log.requests { log.request(fields) }
+    if status < 500 { return }
+    s.engine.metrics.http_errors_5xx.add(1)
+    if status == 503 || status == 507 { log.debug("response failed", fields) } else { log.error("response failed", fields) }
+}
+
+/// Whether the connection may stay open after `out`. Checked when the response
+/// is ready: a long-poll that started before a connection had to wait hands its
+/// slot over too.
+fn Server.keeps(s: Server, r: Request, out: Reply, p: Peer) -> bool {
+    r.keep_alive && !out.close && p.is_drained() && s.waiting.load(.SeqCst) == 0 && !s.engine.is_stopping()
+}
+
+/// Answers a request on a thread, waiting where needed. Whether the connection
+/// can be used for another one.
+fn Server.serve(s: Server, r: Request, mut p: Peer, since: i64) -> bool needs { Host, Wire } {
+    let out = s.answer(r, find_route(r.method, r.path), mut p, since) catch { why => why.reply() }
+    s.record(r, out.status, since)
+    // Read on to the next request, unless too much is left.
+    if !p.is_drained() && !out.close && !p.expects { p.discard(SKIPPED_BODY, mono_ms() + 1000) }
+    let keep = s.keeps(r, out, p)
+    if !p.reply(out, r.old, keep, r.method == "HEAD", s.config.write_timeout_ms) { return false }
+    if !keep { p.hang_up() }
+    keep
+}
+
+test "bearer tokens" {
+    assert bearer_token("Bearer abc") == "abc"
+    assert bearer_token(" bEaReR  abc ") == "abc"
+    for bad in ["Basic abc", "abc", "", "Bearer"] { assert bearer_token(bad) == "" }
+}

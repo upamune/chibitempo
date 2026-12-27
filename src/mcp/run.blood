@@ -1,0 +1,240 @@
+/// What each tool does.
+namespace chibitempo.cli
+
+/// Longest long-poll of a wait: cancellation and the closing of standard
+/// input are noticed between two.
+const WAIT_SLICE_MS: i64 = 1000
+/// Progress notifications of a wait come at least this far apart, unless a run
+/// has finished since the last one.
+const PROGRESS_EVERY_MS: i64 = 5000
+
+/// What a tool needs besides the server.
+bundle Answering = { Caller, std.sys.Stdio, std.sys.Process }
+
+fn run_tool(s: Mcp, call: ToolCall) -> Doc needs { Answering } fails { CliError } {
+    let c = s.client.with_deadline(s.call_timeout)
+    let a = ToolArgs { doc: call.args.clone() }
+    for t in all_tools() {
+        if t.name != call.tool { continue }
+        let known: Vec<str> = []
+        let definition = Doc { raw: t.json }
+        for (k, _) in definition.get("inputSchema").get("properties").members() { known.push(k.clone()) }
+        for (k, _) in a.doc.members() {
+            if !one_of(k, known) { fail CliError.usage("unknown argument ${quote(k)}; ${t.name} takes ${if known.len() == 0 { "no arguments" } else { std.text.join(known, ", ") }}") }
+        }
+    }
+    match call.tool {
+        "list_runs" => {
+            let filter = RunFilter { statuses: a.run_statuses()?, workflow: a.text("workflow")?, queue: a.text("queue")?, schedule_id: a.text("schedule_id")?, parent_run_id: a.text("parent_run_id")? }
+            let limit = a.whole("limit")? ?? 50
+            if limit < 1 || limit > 500 { fail CliError.usage("limit: must be between 1 and 500") }
+            let page = list_runs(c, filter, limit.to_u64(), a.text("cursor")?)?
+            page.set("items", list_of(slim_runs(page.get("items").items())))
+        }
+        "get_run" => {
+            let id = a.needed("run_id")?
+            hinted(s, c, if a.flag("summary")? ?? false { slim_run(get_run_summary(c, id)?) } else { get_run(c, id)? })
+        }
+        "start_run" => start_tool(s, c, call, a)?
+        "wait_runs" => {
+            let ids = a.texts("run_ids")?
+            let (w, end) = wait_tool(s, c, call, ids, a.wait_timeout("timeout")?)?
+            let v = WaitOutcome { runs: slim_runs(w.runs), missing: w.missing.clone(), pending: w.pending.clone() }.doc()
+            if w.pending.len() > 0 && cut_short(end) is .Some(why) {
+                v = v.set("note", Doc.text("$why: ${w.pending.len()} run(s) had not finished (they keep going; call wait_runs again with their ids to wait longer)"))
+            }
+            let hints: Vec<str> = []
+            if !s.is_closing() && advisory(c, .None) is .Some(quick) { for h in idle_hints(quick, w.pending, 10) { hints.push(h.hint.clone()) } }
+            if hints.len() > 0 { v.set("hint", Doc.text(std.text.join(hints, " "))) } else { v }
+        }
+        "cancel_run" => cancel_run(c, a.needed("run_id")?, a.text("reason")?)?
+        "retry_run" => hinted(s, c, retry_run(c, a.needed("run_id")?)?)
+        "delete_run" => delete_run(c, a.needed("run_id")?)?
+        "send_signal" => send_signal(c, a.needed("run_id")?, a.needed("name")?, a.raw("payload"), a.text("idempotency_key")?)?
+        "list_steps" => {
+            let statuses = a.step_statuses()?
+            list_steps(c, a.needed("run_id")?, a.whole("after_seq")?, statuses)?
+        }
+        "list_events" => {
+            let limit = a.whole("limit")?
+            if (limit ?? 1) < 1 || (limit ?? 1) > 1000 { fail CliError.usage("limit: must be between 1 and 1000") }
+            list_events(c, a.needed("run_id")?, a.whole("after")?, limit)?
+        }
+        "list_schedules" => list_schedules(c)?
+        "get_schedule" => get_schedule(c, a.needed("schedule_id")?)?
+        "upsert_schedule" => {
+            let spec = ScheduleSpec {
+                cron: a.needed("cron")?
+                timezone: a.text("timezone")?
+                workflow: a.needed("workflow")?
+                queue: a.text("queue")?
+                input: a.raw("input")
+                timeout_ms: positive(a.millis("timeout")?)
+                metadata: a.raw("metadata")
+                overlap_policy: a.text("overlap_policy")?
+                catchup_window_ms: a.millis("catchup_window")?
+                paused: a.flag("paused")?
+            }
+            let (schedule, created) = upsert_schedule(c, a.needed("schedule_id")?, spec)?
+            Doc { raw: "{\"schedule\":${schedule.raw},\"created\":$created}" }
+        }
+        "pause_schedule" => pause_schedule(c, a.needed("schedule_id")?, a.text("reason")?)?
+        "resume_schedule" => resume_schedule(c, a.needed("schedule_id")?)?
+        "trigger_schedule" => {
+            let v = trigger_schedule(c, a.needed("schedule_id")?)?
+            let run = v.get("run")
+            with_hint(s, c, v.set("run", slim_run(run)), run)
+        }
+        "delete_schedule" => delete_schedule(c, a.needed("schedule_id")?)?
+        "list_workers" => list_workers(c)?
+        _ => get_stats(c)?
+    }
+}
+
+/// `v` with the no-worker hint for `run`, if it is pending without a worker.
+fn with_hint(s: Mcp, c: Client, v: Doc, run: Doc) -> Doc needs { Caller } {
+    if s.is_closing() { return v.clone() }
+    match idle_hint(c, run) {
+        .Some(h) => v.set("hint", Doc.text(h))
+        .None => v.clone()
+    }
+}
+
+fn hinted(s: Mcp, c: Client, run: Doc) -> Doc needs { Caller } { with_hint(s, c, run, run) }
+
+fn start_tool(s: Mcp, c: Client, call: ToolCall, a: ToolArgs) -> Doc needs { Answering } fails { CliError } {
+    let start_at: Option<i64> = .None
+    if a.text("start_at")? is .Some(t) { start_at = .Some(parse_timestamp(t) catch { e => fail CliError.usage("start_at: ${e.why}") }) }
+    let r = StartRun {
+        workflow: a.needed("workflow")?
+        queue: a.text("queue")?
+        input: a.raw("input")
+        idempotency_key: a.text("idempotency_key")?
+        start_at
+        delay_ms: a.millis("delay")?
+        timeout_ms: positive(a.millis("timeout")?)
+        metadata: a.raw("metadata")
+    }
+    // Checked before the run is started: an invalid argument must not leave a
+    // run behind.
+    let wait = a.flag("wait")? ?? false
+    let timeout = a.wait_timeout("wait_timeout")?
+    let v = start_run(c, r)?
+    v = v.set("run", slim_run(v.get("run")))
+    if wait { v = wait_for_started(s, c, call, v, timeout) }
+    if v.has("wait_error") { v } else { with_hint(s, c, v, v.get("run")) }
+}
+
+/// `start_run` with `wait`: the run as the wait left it, a note when it has not
+/// finished, or `wait_error` when waiting failed (the run exists all the same).
+fn wait_for_started(s: Mcp, c: Client, call: ToolCall, v: Doc, timeout: i64) -> Doc needs { Answering } {
+    let id = v.get("run").word("id")
+    let waited: Result<(WaitOutcome, WaitEnd), CliError> = try wait_tool(s, c, call, [id.clone()], timeout)
+    match waited {
+        .Ok((w, end)) => {
+            if w.runs.len() > 0 { return v.set("run", slim_run(w.runs[0])) }
+            if w.missing.len() > 0 { return v.set("note", Doc.text("run $id was deleted while waiting for it")) }
+            // Unfinished: show its current state (it may be running by now).
+            let now = (try get_run_summary(c, id)).ok()
+            let shown = match now { .Some(r) => v.set("run", slim_run(r)), .None => v.clone() }
+            shown.set("note", Doc.text("run $id has not finished (${cut_short(end) ?? "wait_timeout elapsed"}); it keeps going: call wait_runs with its id to wait longer"))
+        }
+        .Err(e) => {
+            let note = "run $id was started (created: ${v.get("created").is_true()}), but waiting for it failed: ${e.message}. The run exists: do not start it again; call wait_runs or get_run with its id."
+            v.set("note", Doc.text(note)).set("wait_error", Doc { raw: e.object() })
+        }
+    }
+}
+
+/// Why a wait ended.
+@derive(Copy, Eq)
+enum WaitEnd {
+    /// Every run finished or does not exist.
+    Finished
+    /// Its timeout is over.
+    Timeout
+    /// The call's `--command-timeout` is (nearly) over.
+    CommandTimeout
+    /// Standard input closed.
+    Closing
+}
+
+/// Why a wait that ended this way was cut short, if it was.
+fn cut_short(end: WaitEnd) -> Option<str> {
+    match end {
+        .Closing => .Some("the wait was cut short because the client closed stdin")
+        .CommandTimeout => .Some("the wait was cut short by --command-timeout, the server's time limit for a call")
+        .Finished | .Timeout => .None
+    }
+}
+
+/// Waits for runs in long-polls of at most a second: between them it notices
+/// cancellation (an error), the closing of standard input and the call's
+/// deadline, and sends progress notifications. It stops a little before the
+/// call's deadline, so that its last long-poll is answered instead of cut off.
+fn wait_tool(s: Mcp, c: Client, call: ToolCall, ids: Vec<str>, timeout: i64) -> (WaitOutcome, WaitEnd) needs { Answering } fails { CliError } {
+    if ids.len() == 0 || ids.len() > 1000 { fail CliError.usage("wait for 1 to 1000 runs at a time") }
+    let start = mono_ms()
+    let t = Tally.new(ids)
+    let total = t.pending.len()
+    let progress = Progress { at: start, finished: 0, sent: 0 }
+    let margin = std.num.min(500, (s.call_timeout ?? 2000) / 4)
+    let first = true
+    let end: WaitEnd = .Finished
+    loop {
+        check_cancel()?
+        let now = mono_ms()
+        let until = start + timeout
+        if c.remaining() is .Some(left) {
+            if left <= margin && !first {
+                end = .CommandTimeout
+                break
+            }
+            until = std.num.min(until, now + std.num.max(left - margin, 0))
+        }
+        first = false
+        let hold = c.poll_hold(.Some(until), WAIT_SLICE_MS)
+        // Nothing: `until` passed while retrying; the checks below end the wait.
+        if c.poll(t.pending, .Some(until), WAIT_SLICE_MS)? is .Some(answer) {
+            // An empty answer long before the hold was up: the server is
+            // shutting down; do not hammer it.
+            if !t.add(answer) && mono_ms() - now < hold / 4 { pause_for(200)? }
+        }
+        if t.pending.len() == 0 { break }
+        check_cancel()?
+        if s.is_closing() {
+            end = .Closing
+            break
+        }
+        let waited = mono_ms() - start
+        if waited >= timeout {
+            end = .Timeout
+            break
+        }
+        progress.report(s, call, total - t.pending.len(), total, waited, timeout)
+    }
+    (t.outcome(ids), end)
+}
+
+/// The last progress notification of a wait.
+@derive(Copy)
+struct Progress { at: i64, finished: u64, sent: i64 }
+
+/// Sends `notifications/progress` (seconds waited of the timeout), if the
+/// client asked for it, when a run has finished or some time has passed.
+fn Progress.report(mut p: Progress, s: Mcp, call: ToolCall, finished: u64, total: u64, waited: i64, timeout: i64) needs { Answering } {
+    let .Some(token) = call.token else { return }
+    let now = mono_ms()
+    if (finished == p.finished && now - p.at < PROGRESS_EVERY_MS) || waited <= p.sent { return }
+    let message = "$finished of $total run(s) finished after ${waited / 1000}s (waiting at most ${format_duration(timeout)})"
+    s.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":$token,\"progress\":${seconds(waited)},\"total\":${seconds(timeout)},\"message\":${quote(message)}}}")
+    p.at = now
+    p.finished = finished
+    p.sent = waited
+}
+
+/// Milliseconds as a number of seconds.
+fn seconds(ms: i64) -> str {
+    let part = "${ms % 1000}"
+    "${ms / 1000}.${"0".repeat(3 - part.len())}$part"
+}

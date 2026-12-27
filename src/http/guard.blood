@@ -1,0 +1,130 @@
+/// Protection of a server without an auth token against web pages.
+///
+/// Without a token, whoever can send requests controls the server. For a
+/// loopback-only server that is the operator alone, except for two ways a web
+/// page open in the operator's browser can reach it:
+///
+/// * **Cross-site requests.** A "simple" POST (an HTML form, or
+///   `fetch(url, {method: 'POST', mode: 'no-cors'})`) is sent without a CORS
+///   preflight. The page cannot read the response, but the side effect
+///   (cancelling a run, triggering or pausing a schedule) happens.
+/// * **DNS rebinding.** A page on an attacker's domain re-resolves that domain
+///   to `127.0.0.1` and then talks to the server as if it were same-origin,
+///   reading and changing everything.
+///
+/// So without a token, the server refuses (403 `forbidden`)
+///
+/// * requests whose `Host` is a DNS name other than `localhost`, `*.localhost`
+///   or one allowed with `--allowed-hosts` (rebinding needs a name the
+///   attacker controls; IP literals are always accepted), and
+/// * state-changing requests that the browser marks as coming from another
+///   site (`Sec-Fetch-Site: cross-site` / `same-site`), or, for browsers that
+///   do not send that header, whose `Origin` differs from `Host`.
+///
+/// With a token neither check is needed: browsers never attach the token to
+/// cross-site requests, and a rebinding page does not know it.
+namespace chibitempo
+
+/// A host name in lower case without its trailing dots.
+fn plain_host(name: str) -> str {
+    let s = std.text.ascii_lower_str(name.trim())
+    while s.ends_with(".") { s = s[..s.len() - 1].clone() }
+    s
+}
+
+/// Whether the host part of a request is one an attacker cannot control.
+fn host_allowed(allowed: Vec<str>, host: str) -> bool {
+    let name = plain_host(host)
+    if name == "localhost" || name.ends_with(".localhost") { return true }
+    if (try std.sys.IpAddr.parse(name)).is_ok() { return true }
+    for a in allowed { if name.len() > 0 && plain_host(a) == name { return true } }
+    false
+}
+
+fn is_port(s: str) -> bool {
+    if s.len() == 0 || s.len() > 5 { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+/// The host part of a `Host` header (`name`, `name:port`, `1.2.3.4:80`,
+/// `[::1]:80`), `.None` if it is malformed.
+fn host_of(authority: str) -> Option<str> {
+    if authority.starts_with("[") {
+        let end = authority.find("]") catch { _ => return .None }
+        let v6 = authority[1..end].clone()
+        if !(try std.sys.Ipv6Addr.parse(v6)).is_ok() { return .None }
+        let after = authority[end + 1..].clone()
+        return if after.len() == 0 || (after.starts_with(":") && is_port(after[1..])) { .Some(v6) } else { .None }
+    }
+    let colon = authority.len()
+    for i in 0..authority.len() { if authority.byte(i) == ':' { colon = i } }
+    if colon < authority.len() && !is_port(authority[colon + 1..]) { return .None }
+    if colon == 0 { .None } else { .Some(authority[..colon].clone()) }
+}
+
+/// Why a request is refused, if it is.
+fn refusal(allowed: Vec<str>, r: Request) -> Option<str> {
+    let host = r.header("host")
+    if host is .Some(h) {
+        let ok = match host_of(h) {
+            .Some(name) => host_allowed(allowed, name)
+            .None => false
+        }
+        if !ok {
+            return .Some("host ${quoted(h)} is not allowed: without an auth token only IP addresses, localhost and --allowed-hosts are accepted (DNS rebinding protection)")
+        }
+    }
+    if r.method == "GET" || r.method == "HEAD" || r.method == "OPTIONS" { return .None }
+    let cross = if r.header("sec-fetch-site") is .Some(site) {
+        std.text.eq_ignore_ascii_case(site, "cross-site") || std.text.eq_ignore_ascii_case(site, "same-site")
+    } else if r.header("origin") is .Some(origin) {
+        let at = origin.find("://") ?? origin.len()
+        at == origin.len() || host is .None || !std.text.eq_ignore_ascii_case(origin[at + 3..], host ?? "")
+    } else {
+        false
+    }
+    if cross { .Some("cross-site requests are not allowed on a server without an auth token") } else { .None }
+}
+
+/// A request with the header lines `headers`.
+priv fn sent(method: str, headers: str) -> Request {
+    parse_head("$method / HTTP/1.1\n$headers\n") ?? Request { method: "", path: "", query: "", headers: [], framing: .Length(0), old: false, keep_alive: false }
+}
+
+test "host names" {
+    assert host_of("localhost:7777") == .Some("localhost")
+    assert host_of("example.com") == .Some("example.com")
+    assert host_of("[::1]:7777") == .Some("::1")
+    assert host_of("[::1]") == .Some("::1")
+    assert host_of("10.0.0.2:80") == .Some("10.0.0.2")
+    for bad in ["[nope]:1", "a:b", ":80", "[::1", "[::1]x"] { assert host_of(bad) is .None }
+}
+
+test "hosts without a token" {
+    let allowed: Vec<str> = ["Jobs.Internal"]
+    for ok in ["127.0.0.1:7777", "localhost:7777", "LOCALHOST", "app.localhost:1", "[::1]:7777", "192.168.1.20:7777", "jobs.internal:7777", "jobs.internal."] {
+        assert refusal(allowed, sent("GET", "Host: $ok")) is .None
+    }
+    for bad in ["evil.example:7777", "localhost.evil.example", "a:b", "127.0.0.1.nip.io"] {
+        assert refusal(allowed, sent("GET", "Host: $bad")) is .Some(_)
+    }
+    // Clients that send no Host at all (HTTP/1.0) are not browsers.
+    assert refusal(allowed, sent("GET", "X: y")) is .None
+}
+
+test "cross-site writes" {
+    let none: Vec<str> = []
+    let host = "Host: 127.0.0.1:7777"
+    // Non-browser clients and same-origin pages.
+    assert refusal(none, sent("POST", host)) is .None
+    assert refusal(none, sent("POST", "$host\nOrigin: http://127.0.0.1:7777\nSec-Fetch-Site: same-origin")) is .None
+    assert refusal(none, sent("POST", "$host\nOrigin: http://127.0.0.1:7777")) is .None
+    // Other sites, also on another port of the same machine.
+    for from in ["Sec-Fetch-Site: cross-site", "Sec-Fetch-Site: same-site", "Origin: https://evil.example", "Origin: null"] {
+        assert refusal(none, sent("POST", "$host\n$from")) is .Some(_)
+        assert refusal(none, sent("DELETE", "$host\n$from")) is .Some(_)
+        // Reads (following a link to the dashboard) are fine.
+        assert refusal(none, sent("GET", "$host\n$from")) is .None
+    }
+}

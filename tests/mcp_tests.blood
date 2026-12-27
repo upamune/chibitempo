@@ -1,0 +1,698 @@
+/// `chibitempo mcp`: the real binary speaking JSON-RPC over its standard
+/// streams, against a real server.
+namespace chibitempo
+
+/// A running `chibitempo mcp` and the client end of its streams.
+linear struct Client { child: std.sys.IoChild, unread: std.bytes.Bytes, last: i64 }
+
+fn Console.mcp(c: Console, options: str) -> Client needs { Rig } fails { Broken } {
+    Client { child: move spawn_command(words("mcp $options"), c.env, .Pipe, .Capture, .Null, false)?, unread: std.bytes.Bytes.new(), last: 0 }
+}
+
+fn Client.drop(move m: Client) needs { std.sys.Process } {
+    let Client { child, unread: _, last: _ } = move m
+    (move child).abort()
+}
+
+/// Sends bytes as they are.
+fn Client.push(mut m: Client, bytes: [u8]) fails { Broken } { m.child.write_all(bytes) catch { e => fail broken("writing to the MCP server", e) } }
+
+/// Sends a line, with `'` for `"`.
+fn Client.send(mut m: Client, line: str) fails { Broken } { m.push("${js(line)}\n")? }
+
+/// The next message if one arrives within `ms`.
+fn Client.next(mut m: Client, ms: i64) -> Option<str> needs { std.sys.Clock } fails { Broken } {
+    let until = cli.mono_ms() + ms
+    loop {
+        let text = m.unread.view_of()
+        for i in 0..text.len() {
+            if text[i] == '\n' {
+                let line = std.text.from_utf8_lossy(text[..i])
+                m.unread.consume(i + 1)
+                return .Some(line)
+            }
+        }
+        let left = until - cli.mono_ms()
+        if left < 0 { return .None }
+        match try m.child.read_stdout_within(mut m.unread, (left + 1).to_u64() * 1000000) {
+            .Ok(n) => if n == 0 { fail Broken { why: "the MCP server closed its output" } }
+            .Err(e) => if !(e.kind is .TimedOut) { fail broken("reading from the MCP server", e) }
+        }
+    }
+}
+
+fn parsed(line: str) -> cli.Doc fails { Broken } { cli.Doc.parse(line) catch { _ => fail Broken { why: "not JSON: $line" } } }
+
+/// The next message, waiting up to 30 s for it.
+fn Client.read(mut m: Client) -> cli.Doc needs { std.sys.Clock } fails { Broken } {
+    if m.next(30000)? is .Some(line) { return parsed(line)? }
+    fail Broken { why: "the MCP server is silent" }
+}
+
+/// Sends a request and returns its response.
+fn Client.ask(mut m: Client, method: str, params: str) -> cli.Doc needs { std.sys.Clock } fails { Broken } {
+    m.last += 1
+    m.send("{'jsonrpc':'2.0','id':${m.last},'method':'$method','params':$params}")?
+    let r = m.read()?
+    if r.s("jsonrpc") != "2.0" || r.n("id") != m.last { fail Broken { why: "not the response to ${m.last}: ${r.raw}" } }
+    r
+}
+
+fn Client.ping(mut m: Client) needs { std.sys.Clock } fails { Broken } {
+    if m.ask("ping", "{}")?.j("result") != "{}" { fail Broken { why: "no pong" } }
+}
+
+fn Client.hello(mut m: Client, version: str) -> cli.Doc needs { std.sys.Clock } fails { Broken } {
+    let r = m.ask("initialize", "{'protocolVersion':'$version','capabilities':{},'clientInfo':{'name':'test','version':'0'}}")?
+    if r.s("result.protocolVersion") != version { fail Broken { why: "another protocol: ${r.raw}" } }
+    m.send("{'jsonrpc':'2.0','method':'notifications/initialized'}")?
+    r
+}
+
+/// Starts `chibitempo mcp` and initializes it.
+fn Console.client(c: Console, options: str) -> Client needs { Rig } fails { Broken } {
+    let m = c.mcp(options)?
+    errdefer { m.drop() }
+    m.hello("2025-06-18")?
+    move m
+}
+
+/// Sends a `tools/call` without waiting for its response; `id` is JSON.
+fn Client.start(mut m: Client, id: str, name: str, arguments: str) fails { Broken } {
+    m.send("{'jsonrpc':'2.0','id':$id,'method':'tools/call','params':{'name':'$name','arguments':$arguments}}")?
+}
+
+fn Client.cancel(mut m: Client, id: str) fails { Broken } {
+    m.send("{'jsonrpc':'2.0','method':'notifications/cancelled','params':{'requestId':$id,'reason':'test'}}")?
+}
+
+/// Calls a tool; returns its result.
+fn Client.tool(mut m: Client, name: str, arguments: str) -> cli.Doc needs { std.sys.Clock } fails { Broken } {
+    let r = m.ask("tools/call", "{'name':'$name','arguments':$arguments}")?.at("result")
+    // The text is the structured content as JSON (and the message, for errors).
+    if r.s("content.0.type") != "text" || !r.s("content.0.text").contains(r.j("structuredContent")) { fail Broken { why: "$name: ${r.raw}" } }
+    r
+}
+
+/// What a tool that succeeds returns.
+fn Client.call(mut m: Client, name: str, arguments: str) -> cli.Doc needs { std.sys.Clock } fails { Broken } {
+    let r = m.tool(name, arguments)?
+    if r.j("isError") != "false" { fail Broken { why: "$name failed: ${r.raw}" } }
+    r.at("structuredContent")
+}
+
+/// The error of a tool that fails.
+fn Client.failed(mut m: Client, name: str, arguments: str) -> cli.Doc needs { std.sys.Clock } fails { Broken } {
+    let r = m.tool(name, arguments)?
+    if r.j("isError") != "true" { fail Broken { why: "$name did not fail: ${r.raw}" } }
+    r.at("structuredContent.error")
+}
+
+/// Whether the server exits with success within 10 s.
+fn Client.is_over(mut m: Client) -> bool needs { std.sys.Process } {
+    m.child.close_stdin()
+    (try m.child.wait_within(10000000000)).ok() is .Some(.Some(.Code { code: 0 }))
+}
+
+/// The number of threads of the server.
+fn Client.threads(m: Client) -> u64 needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/${m.child.pid()}/status") ?? ""
+    for l in status.split("\n") { if l.starts_with("Threads:") { return std.num.parse_u64(l[8..].clone().trim()) ?? 0 } }
+    0
+}
+
+test "MCP: initializing and listing the tools" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let m = app.console().mcp("")?
+        defer { m.drop() }
+        let init = m.hello("2025-06-18")?
+        assert init.j("result.capabilities.tools.listChanged") == "false"
+        assert init.s("result.serverInfo.name") == "chibitempo"
+        assert init.s("result.instructions").contains("idempotency_key")
+        m.ping()?
+        let tools = m.ask("tools/list", "{}")?.list("result.tools")
+        for n in [
+            "list_runs", "get_run", "start_run", "wait_runs", "cancel_run", "retry_run", "delete_run", "send_signal", "list_steps", "list_events",
+            "list_schedules", "get_schedule", "upsert_schedule", "pause_schedule", "resume_schedule", "trigger_schedule", "delete_schedule", "list_workers", "get_stats",
+        ] {
+            if how_many(tools, "name", n) != 1 { fail Broken { why: "missing $n" } }
+        }
+        let schema = item_of(tools, "name", "start_run").at("inputSchema")
+        assert schema.s("type") == "object"
+        assert schema.j("required") == js("['workflow']")
+        assert schema.j("additionalProperties") == "false"
+        assert schema.at("properties.idempotency_key").is_object()
+        assert item_of(tools, "name", "list_runs").s("inputSchema.properties.status.type") == "array"
+        for (n, hint, value) in [("cancel_run", "destructiveHint", "true"), ("delete_schedule", "destructiveHint", "true"), ("get_run", "readOnlyHint", "true"), ("start_run", "readOnlyHint", "false")] {
+            assert item_of(tools, "name", n).j("annotations.$hint") == value
+        }
+        assert item_of(tools, "name", "delete_run").s("description").contains("DESTRUCTIVE")
+    }
+}
+
+test "MCP: tools for runs" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let m = app.console().client("")?
+        defer { m.drop() }
+        // Starting and waiting: a worker completes the run meanwhile.
+        m.start("'s'", "start_run", "{'workflow':'mcp-demo','input':{'q':'life'},'idempotency_key':'mcp:1','wait':true,'wait_timeout':'20s'}")?
+        let t = app.leased("mcp-demo")?
+        app.complete_step(t, "work", "1")?.ok(200)?
+        app.complete(t, "{'answer':42}")?.ok(200)?
+        let r = m.read()?
+        assert r.s("id") == "s"
+        assert r.j("result.isError") == "false"
+        let v = r.at("result.structuredContent")
+        assert v.j("created") == "true"
+        assert v.s("run.status") == "completed"
+        assert v.j("run.output") == js("{'answer':42}")
+        let id = v.s("run.id")
+        assert v.s("dashboard_url").ends_with(id)
+
+        let again = m.call("start_run", "{'workflow':'mcp-demo','idempotency_key':'mcp:1'}")?
+        assert again.j("created") == "false"
+        assert again.s("run.id") == id
+        // JSON Schema's "integer" allows 10.0.
+        assert m.call("list_runs", "{'workflow':'mcp-demo','limit':10.0}")?.s("items.0.id") == id
+        assert m.call("get_run", "{'run_id':'$id'}")?.j("input") == js("{'q':'life'}")
+        assert !m.call("get_run", "{'run_id':'$id','summary':true}")?.has("input")
+        assert m.call("list_steps", "{'run_id':'$id'}")?.s("items.0.key") == "work"
+        let events = m.call("list_events", "{'run_id':'$id','limit':2}")?
+        assert events.list("items").len() == 2
+        assert events.n("next_after") > 0
+        assert m.call("get_stats", "{}")?.n("runs.completed") == 1
+        assert m.call("list_workers", "{}")?.s("items.0.worker_id") == "test-worker"
+
+        // A duration without a unit is refused before anything starts, a
+        // number as much as a string: 60 is not 60 ms.
+        for timeout in ["60", "60.0", "'60'"] {
+            assert m.failed("start_run", "{'workflow':'idle','timeout':$timeout}")?.s("message").contains("timeout: \"60\" has no unit; write e.g. 60s, 60ms or 60m")
+        }
+        assert m.call("list_runs", "{'workflow':'idle'}")?.j("items") == "[]"
+
+        // Waiting: a pending run times out, a missing one is reported.
+        let pending = m.call("start_run", "{'workflow':'idle','delay':'1h','timeout':'1h'}")?
+        let idle = pending.s("run.id")
+        assert pending.n("run.timeout_ms") == 3600000
+        // No worker executes "idle": the result says so.
+        assert pending.s("hint").contains("idle")
+        let w = m.call("wait_runs", "{'run_ids':['$id','$idle','nope'],'timeout':'300ms'}")?
+        assert w.s("runs.0.id") == id
+        assert !w.at("runs.0").has("input")
+        assert w.j("runs.0.output") == js("{'answer':42}")
+        assert w.j("missing") == js("['nope']")
+        assert w.j("pending") == js("['$idle']")
+        assert w.at("hint").is_text()
+        // It ended at its own timeout: no note about being cut short.
+        assert !w.has("note")
+
+        // Statuses as an array or as one string.
+        for (status, ids) in [("['pending','running','suspended']", idle.clone()), ("['completed','pending']", "$idle $id"), ("'completed'", id.clone()), ("'completed, pending'", "$idle $id")] {
+            assert std.text.join(m.call("list_runs", "{'status':$status}")?.column("items", "id"), " ") == ids
+        }
+        for status in ["['done']", "[]", "3", "'pending,'"] { assert m.failed("list_runs", "{'status':$status}")?.s("code") == "usage" }
+
+        // Signals, cancel, retry, delete.
+        assert m.call("send_signal", "{'run_id':'$idle','name':'go','payload':[1,2]}")?.j("delivered_to_step") == "null"
+        assert m.call("cancel_run", "{'run_id':'$idle','reason':'test'}")?.s("status") == "cancelled"
+        assert m.call("retry_run", "{'run_id':'$idle'}")?.s("status") == "pending"
+        m.call("cancel_run", "{'run_id':'$idle'}")?
+        assert m.call("delete_run", "{'run_id':'$idle'}")?.compact() == js("{'deleted':true,'run_id':'$idle'}")
+
+        // Errors are results with the CLI's error object.
+        let missing = m.failed("get_run", "{'run_id':'$idle'}")?
+        assert missing.s("code") == "not_found"
+        assert missing.n("status") == 404
+        assert m.failed("cancel_run", "{'run_id':'$id'}")?.s("code") == "invalid_state"
+        assert m.failed("start_run", "{'workflow':'x','delay':'soon'}")?.s("code") == "usage"
+        assert m.failed("get_run", "{}")?.s("message").contains("run_id")
+        assert m.failed("list_runs", "{'colour':'red'}")?.s("message").contains("colour")
+        // Unknown tools and methods are JSON-RPC errors.
+        let unknown = m.ask("tools/call", "{'name':'rm_rf','arguments':{}}")?
+        assert unknown.n("error.code") == -32602
+        assert unknown.s("error.message").contains("available tools: list_runs")
+        assert m.ask("tools/call", "{'name':5,'arguments':{}}")?.n("error.code") == -32602
+        assert m.ask("tools/call", "{'name':'get_stats','arguments':[]}")?.n("error.code") == -32602
+        assert m.ask("prompts/list", "{}")?.n("error.code") == -32601
+    }
+}
+
+test "MCP: tools for schedules" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let m = app.console().client("")?
+        defer { m.drop() }
+        let up = m.call("upsert_schedule", "{'schedule_id':'nightly','cron':'0 3 * * *','workflow':'backup','timezone':'Asia/Tokyo','overlap_policy':'allow','catchup_window':'2h','paused':true}")?
+        assert up.j("created") == "true"
+        assert up.n("schedule.catchup_window_ms") == 7200000
+        assert up.j("schedule.paused") == "true"
+        assert m.call("resume_schedule", "{'schedule_id':'nightly'}")?.j("paused") == "false"
+        // A reason is stored with the pause and kept by one without.
+        let paused = m.call("pause_schedule", "{'schedule_id':'nightly','reason':'disk migration'}")?
+        assert paused.j("paused") == "true"
+        assert paused.s("paused_reason") == "disk migration"
+        assert m.call("pause_schedule", "{'schedule_id':'nightly'}")?.s("paused_reason") == "disk migration"
+        m.failed("pause_schedule", "{'schedule_id':'nightly','reason':'two\\nlines'}")?
+        let fired = m.call("trigger_schedule", "{'schedule_id':'nightly'}")?
+        assert fired.s("run.schedule_id") == "nightly"
+        let got = m.call("get_schedule", "{'schedule_id':'nightly'}")?
+        assert got.s("last_run_id") == fired.s("run.id")
+        assert got.s("paused_reason") == "disk migration"
+        assert m.call("list_schedules", "{}")?.column("items", "paused_reason") == ["disk migration"]
+        assert m.call("resume_schedule", "{'schedule_id':'nightly'}")?.j("paused_reason") == "null"
+        assert m.call("delete_schedule", "{'schedule_id':'nightly'}")?.j("deleted") == "true"
+        assert m.failed("upsert_schedule", "{'schedule_id':'x','cron':'never','workflow':'w'}")?.s("code") == "invalid_request"
+    }
+}
+
+test "MCP: edge cases of the protocol" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let m = app.console().mcp("")?
+        defer { m.drop() }
+        // An unknown version is answered with the newest known one.
+        assert m.ask("initialize", "{'protocolVersion':'2099-01-01','capabilities':{}}")?.s("result.protocolVersion") == "2025-11-25"
+        // Malformed messages and requests without a usable id: id null.
+        for (line, code) in [("'not an object'", -32600i64), ("{nope", -32700), ("{'jsonrpc':'2.0','method':1,'params':'bar'}", -32600)] {
+            m.send(line)?
+            let r = m.read()?
+            assert r.n("error.code") == code
+            assert r.j("id") == "null"
+        }
+        // A response is never answered; ids keep their digits.
+        m.send("{'jsonrpc':'2.0','id':999,'result':{}}")?
+        m.send("{'jsonrpc':'2.0','id':18446744073709551616,'method':'ping'}")?
+        assert m.next(10000)? == .Some(js("{'jsonrpc':'2.0','id':18446744073709551616,'result':{}}"))
+        // 2025-11-25 has no batches; one of 2025-03-26 answers every request
+        // in one array.
+        let batch = "[{'jsonrpc':'2.0','id':'a','method':'ping'},{'jsonrpc':'2.0','method':'notifications/initialized'},{'jsonrpc':'2.0','id':'b','method':'tools/call','params':{'name':'get_stats','arguments':{}}}]"
+        m.send(batch)?
+        assert m.read()?.n("error.code") == -32600
+        m.hello("2025-03-26")?
+        m.send(batch)?
+        let all = m.read()?
+        assert all.column("", "id") == ["a", "b"]
+        assert all.j("1.result.isError") == "false"
+        // The id of a call in progress cannot be used again.
+        let id = app.start_simple("idle")?
+        let wait = "{'run_ids':['$id'],'timeout':'3s'}"
+        m.start("99", "wait_runs", wait)?
+        for again in ["{'jsonrpc':'2.0','id':99,'method':'tools/call','params':{'name':'wait_runs','arguments':$wait}}", "{'jsonrpc':'2.0','id':99,'method':'ping'}"] {
+            m.send(again)?
+            let r = m.read()?
+            assert r.n("error.code") == -32600
+            assert r.j("id") == "null"
+            assert r.s("error.message").contains("already used by a call in progress")
+        }
+        m.cancel("99")?
+        // A long wait does not block other requests; a cancelled call gets no
+        // answer.
+        m.start("100", "wait_runs", wait)?
+        nap(200)
+        m.cancel("100")?
+        m.ping()?
+        m.start("101", "wait_runs", wait)?
+        let r = m.read()?
+        assert r.n("id") == 101
+        assert r.j("result.structuredContent.pending") == js("['$id']")
+        // Closing stdin ends the server.
+        assert m.is_over()
+    }
+}
+
+test "MCP: read-only servers and tokens" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.with(Setup { token: "mcp-token" })?
+        defer { app.drop() }
+        let m = app.console().client("--read-only")?
+        defer { m.drop() }
+        let tools = m.ask("tools/list", "{}")?.list("result.tools")
+        assert how_many(tools, "name", "list_runs") == 1
+        for t in tools { assert t.j("annotations.readOnlyHint") == "true" }
+        let r = m.ask("tools/call", "{'name':'cancel_run','arguments':{'run_id':'x'}}")?
+        assert r.n("error.code") == -32602
+        assert r.s("error.message").starts_with("cancel_run is not available: the server was started with --read-only")
+        // The token from the environment is used.
+        m.call("get_stats", "{}")?
+        // Without it: the server's 401.
+        let anon = Console.at(app.dir).with(["CHIBITEMPO_URL=${app.url()}"]).client("")?
+        defer { anon.drop() }
+        let denied = anon.failed("list_runs", "{}")?
+        assert denied.s("code") == "unauthorized"
+        assert denied.n("status") == 401
+        assert !denied.raw.contains("mcp-token")
+    }
+}
+
+/// Checks that calls are bounded by a --command-timeout of 2 s, not the
+/// server's life.
+fn Client.check_limit(mut m: Client, id: str) needs { std.sys.Clock } fails { Broken } {
+    m.call("get_stats", "{}")?
+    nap(2500)
+    // Past the timeout since the start: calls still work.
+    m.call("get_stats", "{}")?
+    // A longer wait ends before the call's own deadline and says why.
+    let started = cli.mono_ms()
+    let w = m.call("wait_runs", "{'run_ids':['$id'],'timeout':'10s'}")?
+    if cli.mono_ms() - started >= 4000 || w.j("pending") != js("['$id']") || !w.s("note").contains("cut short by --command-timeout") { fail Broken { why: w.raw } }
+    let r = m.call("start_run", "{'workflow':'idle','wait':true,'wait_timeout':'10s'}")?
+    if r.s("run.status") != "pending" || !r.s("note").contains("--command-timeout") { fail Broken { why: r.raw } }
+}
+
+test "MCP: --command-timeout bounds each call" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let c = app.console()
+        let id = app.start_simple("idle")?
+        // As an option, and as the variable an agent may have set for the CLI.
+        let flag = c.client("--command-timeout 2s")?
+        defer { flag.drop() }
+        flag.check_limit(id)?
+        let env = c.with(["CHIBITEMPO_COMMAND_TIMEOUT=2s"]).client("")?
+        defer { env.drop() }
+        env.check_limit(id)?
+        // At or below half a second a call still waits for most of it.
+        for limit in [400i64, 200] {
+            let short = c.client("--command-timeout ${limit}ms")?
+            defer { short.drop() }
+            let started = cli.mono_ms()
+            let w = short.call("wait_runs", "{'run_ids':['$id'],'timeout':'5s'}")?
+            assert between(cli.mono_ms() - started, limit / 2, 2000)
+            assert w.j("pending") == js("['$id']")
+            assert w.s("note").contains("cut short by --command-timeout")
+        }
+    }
+}
+
+test "MCP: calls queue for slots and cancelling frees them" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("idle")?
+        let m = app.console().client("")?
+        defer { m.drop() }
+        let idle = m.threads()
+        // 16 calls run at once; more wait for a slot instead of failing.
+        for i in 0u64..16 { m.start("'w$i'", "wait_runs", "{'run_ids':['$id'],'timeout':'1h'}")? }
+        m.start("'queued-start'", "start_run", "{'workflow':'never-started'}")?
+        m.start("'queued-stats'", "get_stats", "{}")?
+        // The reader still answers at once, and nothing else has been.
+        m.ping()?
+        assert m.threads() >= idle + 16
+        // A queued call that is cancelled never runs; cancelling a running
+        // one gives its slot to the next in the queue.
+        m.cancel("'queued-start'")?
+        m.cancel("'w0'")?
+        let r = m.read()?
+        assert r.s("id") == "queued-stats"
+        assert r.j("result.isError") == "false"
+        // Cancelled calls end and send no responses; unknown ids are ignored.
+        for i in 1u64..16 { m.cancel("'w$i'")? }
+        for i in 0u64..100 { m.cancel("'unknown$i'")? }
+        assert m.call("list_runs", "{'workflow':'never-started'}")?.j("items") == "[]"
+        let until = cli.mono_ms() + 8000
+        while m.threads() > idle {
+            assert cli.mono_ms() < until
+            nap(100)
+        }
+        m.ping()?
+    }
+}
+
+test "MCP: bursts of calls are queued, not refused" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("burst")?
+        let m = app.console().client("")?
+        defer { m.drop() }
+        let lines = ""
+        for i in 0u64..40 { lines.push(js("{'jsonrpc':'2.0','id':'c$i','method':'tools/call','params':{'name':'get_run','arguments':{'run_id':'$id'}}}\n")) }
+        m.push(lines)?
+        let answered: Vec<str> = []
+        for _ in 0u64..40 {
+            let r = m.read()?
+            assert r.s("result.structuredContent.id") == id
+            assert !cli.one_of(r.s("id"), answered)
+            answered.push(r.s("id"))
+        }
+    }
+}
+
+/// Answers the list of workers and nothing else.
+fn only_workers(line: str) -> Option<str> { if line.starts_with("GET /v1/workers") { answers("{'items':[]}") } else { .None } }
+
+/// The next message, while the scripted server answers.
+fn Client.read_with(mut m: Client, mut f: Fake) -> cli.Doc needs { Rig, Posix } fails { Broken } {
+    let until = cli.mono_ms() + 10000
+    while cli.mono_ms() < until {
+        f.serve(10, { l => only_workers(l) })
+        if m.next(0)? is .Some(line) { return parsed(line)? }
+    }
+    fail Broken { why: "the MCP server is silent" }
+}
+
+test "MCP: cancelled calls that are blocked in a request free their slot" {
+    provide { std.sys.Host, sqlite.Sqlite, Posix } {
+        let dir = temp_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let f = Fake.new()?
+        defer { f.close() }
+        let m = Console.at(dir).with(["CHIBITEMPO_URL=${f.url()}"]).client("")?
+        defer { m.drop() }
+        for i in 0u64..16 { m.start("'h$i'", "get_stats", "{}")? }
+        // Every slot is held by a call blocked in its request: this one waits.
+        m.start("'workers'", "list_workers", "{}")?
+        f.serve(300, { l => only_workers(l) })
+        assert f.seen.len() == 16
+        m.ping()?
+        let started = cli.mono_ms()
+        m.cancel("'h0'")?
+        let r = m.read_with(mut f)?
+        assert r.s("id") == "workers"
+        assert r.j("result.isError") == "false"
+        assert cli.mono_ms() - started < 3000
+        // The same for the others; none of them is answered.
+        for i in 1u64..16 { m.cancel("'h$i'")? }
+        started = cli.mono_ms()
+        for i in 0u64..20 {
+            m.start("'again$i'", "list_workers", "{}")?
+            assert m.read_with(mut f)?.s("id") == "again$i"
+        }
+        assert cli.mono_ms() - started < 5000
+        m.ping()?
+    }
+}
+
+test "MCP: batches run calls off the reader" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("idle")?
+        let m = app.console().mcp("")?
+        defer { m.drop() }
+        m.hello("2025-03-26")?
+        m.send("[{'jsonrpc':'2.0','id':'b1','method':'tools/call','params':{'name':'wait_runs','arguments':{'run_ids':['$id'],'timeout':'4s'}}},{'jsonrpc':'2.0','id':'b2','method':'ping'}]")?
+        // A ping sent after the batch is answered at once.
+        let started = cli.mono_ms()
+        m.ping()?
+        assert cli.mono_ms() - started < 1000
+        // A cancelled member is left out of the batch's answer.
+        m.cancel("'b1'")?
+        assert m.read()?.compact() == js("[{'jsonrpc':'2.0','id':'b2','result':{}}]")
+        assert cli.mono_ms() - started < 3000
+    }
+}
+
+test "MCP: invalid UTF-8 is an error of that message only" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("idle")?
+        let m = app.console().client("")?
+        defer { m.drop() }
+        m.start("50", "wait_runs", "{'run_ids':['$id'],'timeout':'2s'}")?
+        let bad = std.bytes.Bytes.new()
+        bad.push_str(js("{'jsonrpc':'2.0','id':51,'method':'ping','params':{'x':'"))
+        bad.push_byte(255)
+        bad.push_str("\"}}\n")
+        bad.push_byte(255)
+        bad.push_byte(254)
+        bad.push_str(" garbage\n")
+        m.push(bad.view_of())?
+        for _ in 0u64..2 {
+            let r = m.read()?
+            assert r.n("error.code") == -32700
+            assert r.j("id") == "null"
+        }
+        m.ping()?
+        // The call in progress is still answered.
+        let r = m.read()?
+        assert r.n("id") == 50
+        assert r.j("result.structuredContent.pending") == js("['$id']")
+    }
+}
+
+test "MCP: calls in progress are answered when stdin closes" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        // A one-shot pipeline: the call is answered before the server exits.
+        let one = app.console().mcp("")?
+        defer { one.drop() }
+        one.start("1", "get_stats", "{}")?
+        one.child.close_stdin()
+        let r = one.read()?
+        assert r.n("id") == 1
+        assert r.j("result.isError") == "false"
+        assert one.is_over()
+        // A start_run that waits ends early and reports the run it started.
+        let two = app.console().client("")?
+        defer { two.drop() }
+        two.start("3", "start_run", "{'workflow':'eof-probe','wait':true,'wait_timeout':'30s'}")?
+        nap(500)
+        let started = cli.mono_ms()
+        two.child.close_stdin()
+        r = two.read()?
+        assert r.n("id") == 3
+        assert r.j("result.isError") == "false"
+        let v = r.at("result.structuredContent")
+        assert v.j("created") == "true"
+        assert v.s("run.workflow") == "eof-probe"
+        assert v.s("note").contains("closed stdin")
+        assert two.is_over()
+        assert cli.mono_ms() - started < 4000
+    }
+}
+
+test "MCP: start_run reports the run when waiting for it fails" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let m = app.console().client("")?
+        defer { m.drop() }
+        m.start("7", "start_run", "{'workflow':'dup-probe','wait':true,'wait_timeout':'60s'}")?
+        nap(500)
+        // The server goes away during the wait: retried for a few seconds, not
+        // until wait_timeout.
+        app.kill()
+        let gone = cli.mono_ms()
+        let r = m.read()?
+        assert cli.mono_ms() - gone < 15000
+        assert r.n("id") == 7
+        // The run exists: the result has its id, so that nobody starts another.
+        let v = r.at("result.structuredContent")
+        assert v.at("run.id").is_text()
+        assert v.j("created") == "true"
+        assert v.at("wait_error.code").is_text()
+        assert r.s("result.content.0.text").contains("do not start it again")
+    }
+}
+
+test "MCP: results are compact and hint at missing workers" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let m = app.console().client("")?
+        defer { m.drop() }
+        // start_run does not echo the input; with no worker on the queue the
+        // run stays pending, and the result says why.
+        let v = m.call("start_run", "{'workflow':'greet','queue':'nope-queue','input':{'name':'${"x".repeat(1000)}'},'wait':true,'wait_timeout':'1s'}")?
+        assert v.s("run.status") == "pending"
+        assert !v.at("run").has("input")
+        assert !v.raw.contains("x".repeat(1000))
+        assert v.s("hint").contains("nope-queue") && v.s("hint").contains("greet")
+        assert v.s("note").contains("wait_timeout")
+        let id = v.s("run.id")
+        let got = m.call("get_run", "{'run_id':'$id'}")?
+        assert got.at("hint").is_text()
+        assert got.at("input").is_object()
+        let w = m.call("wait_runs", "{'run_ids':['$id'],'timeout':'0s'}")?
+        assert w.j("pending") == js("['$id']")
+        assert w.at("hint").is_text()
+        // With a worker serving the workflow on the queue: no hint.
+        app.start_simple("served")?
+        app.leased("served")?
+        v = m.call("start_run", "{'workflow':'served'}")?
+        assert v.s("run.status") == "pending"
+        assert !v.has("hint")
+
+        // Stack traces are left out of lists and summaries, not of get_run.
+        app.start_simple("stacky")?
+        let t = app.leased("stacky")?
+        app.lease(t, "fail", "'error':{'name':'StepFailedError','message':'boom','stack':'StepFailedError: boom\\n    at file:///run.js:1:1','data':{'step_key':'parse','attempts':2,'error':{'name':'TypeError','message':'boom','stack':'TypeError: boom\\n    at file:///step.js:1:1'}}}")?.ok(200)?
+        let failed = t.s("run.id")
+        let item = m.call("list_runs", "{'status':'failed','limit':1}")?.at("items.0")
+        assert item.s("error.message") == "boom"
+        assert item.s("error.data.error.message") == "boom"
+        assert !item.raw.contains("file:///")
+        let full = m.call("get_run", "{'run_id':'$failed'}")?
+        assert full.at("error.stack").is_text()
+        assert full.at("error.data.error.stack").is_text()
+        assert !m.call("get_run", "{'run_id':'$failed','summary':true}")?.raw.contains("file:///")
+        let run = m.call("wait_runs", "{'run_ids':['$failed']}")?.at("runs.0")
+        assert run.s("status") == "failed"
+        assert !run.raw.contains("file:///")
+        assert !run.has("input")
+    }
+}
+
+test "MCP: waits report progress when asked" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let a = app.start_simple("first")?
+        let b = app.start_simple("second")?
+        let m = app.console().client("")?
+        defer { m.drop() }
+        m.send("{'jsonrpc':'2.0','id':9,'method':'tools/call','params':{'name':'wait_runs','arguments':{'run_ids':['$a','$b'],'timeout':'20s'},'_meta':{'progressToken':'tok-1'}}}")?
+        for wf in ["first", "second"] {
+            nap(1500)
+            app.complete(app.leased(wf)?, "1")?.ok(200)?
+        }
+        let progress = -1.0
+        let one_done = false
+        loop {
+            let r = m.read()?
+            if r.s("method") != "notifications/progress" {
+                assert r.n("id") == 9
+                assert r.list("result.structuredContent.runs").len() == 2
+                break
+            }
+            assert r.s("params.progressToken") == "tok-1"
+            assert r.at("params.total").compact().starts_with("20")
+            let now = std.num.parse_f64(r.j("params.progress"))?
+            assert now > progress
+            progress = now
+            if r.s("params.message").starts_with("1 of 2") { one_done = true }
+        }
+        assert one_done
+    }
+}
+
+test "MCP: a closed stderr is harmless" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        // The reader of stderr is gone before the server starts.
+        let sh = std.sys.command("sh")
+        for a in ["-c", "exec 3>&1; { sleep 0.2; exec ${binary()} mcp 2>&1 >&3 3>&-; } | exec true; sleep 30"] { sh.args.push(a.clone()) }
+        sh.env = .Some(clean_env(app.console().env))
+        let child = std.sys.spawn_io(sh, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false })?
+        let m = Client { child: move child, unread: std.bytes.Bytes.new(), last: 0 }
+        defer { m.drop() }
+        m.hello("2025-06-18")?
+        m.ping()?
+        // A response sent to the server is logged (to the closed stderr).
+        m.send("{'jsonrpc':'2.0','id':'r','result':{}}")?
+        m.call("get_stats", "{}")?
+        ()
+    }
+}

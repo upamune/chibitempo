@@ -14,133 +14,34 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-
 jobs:
-  rust:
-    name: Rust (fmt, clippy, doc, test)
+  blood:
+    name: Blood (check, lint, test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      # The toolchain and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo fmt --all --check
-      # All features: also lints the `tls` build of the release binary.
-      - run: cargo clippy --all-targets --all-features --locked
-      - name: Documentation (no broken intra-doc links)
-        run: cargo doc --no-deps --all-features --document-private-items --locked
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - run: cargo test --locked
-      - name: OpenAPI document is up to date
+      # clang and lld build SQLite and link. Blood's release is the one in
+      # package.blood, checked against scripts/blood.sha256.
+      - name: Install Blood
         run: |
-          cargo run --locked --quiet -- openapi -o openapi.json
-          git diff --exit-code openapi.json
-      - run: cargo build --locked
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          sh scripts/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: make lint-blood
+      # src/embedded/ holds the dashboard, openapi.json, the CLI guide and the
+      # skill as the binary carries them.
+      - name: Embedded files are up to date
+        run: make embed-check
+      - run: make build
+      - run: make test
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: chibitempo-debug
-          path: target/debug/chibitempo
+          name: chibitempo-build
+          path: build/chibitempo
           retention-days: 1
-
-  msrv:
-    name: Rust MSRV (rust-version in Cargo.toml)
-    runs-on: ubuntu-latest
-    # The question here is only whether chibitempo compiles with that release:
-    # older compilers warn differently (e.g. unknown_lints for lints added
-    # later), so warnings are not errors (no -D warnings from the workflow's
-    # RUSTFLAGS). The rust job checks the warnings with the pinned toolchain.
-    env:
-      RUSTFLAGS: ""
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - name: Install the rust-version toolchain
-        run: |
-          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
-          rustup toolchain install "$msrv" --profile minimal --no-self-update
-          # Overrides rust-toolchain.toml for the steps below.
-          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo check --all-targets --all-features --locked
-
-  # The released binary is built with `tls`: run the tests whose behaviour
-  # depends on it (library and CLI) in that configuration too, next to the
-  # default build's tests in the rust job.
-  tls:
-    name: Rust tests with the tls feature (as released)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo test --locked --features tls --lib --test cli
-
-  deny:
-    name: Dependencies (cargo-deny, cargo-about)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-          # On a pull request, the merge commit and its parents: the first
-          # parent is the base branch (see "Cargo.lock changed" below).
-          fetch-depth: 2
-      # cargo-deny and cargo-about read the dependency graph with `cargo metadata`.
-      - run: rustup toolchain install --no-self-update
-      # Prebuilt binaries, checked against the SHA-256 in the action's
-      # manifest. The versions are CARGO_DENY_VERSION and CARGO_ABOUT_VERSION
-      # in the Makefile (make lint-versions checks them).
-      - uses: taiki-e/install-action@4076c08d76dba979c11a7285295b0716c1d67908 # v2.87.15
-        with:
-          tool: cargo-deny@0.20.2,cargo-about@0.9.2
-      # Licenses, duplicate versions, sources (deny.toml): a change brings
-      # these in, so they fail the job.
-      - name: cargo deny (bans, licenses, sources)
-        run: cargo deny --locked check --hide-inclusion-graph bans licenses sources
-      # The license notices that the release workflow puts next to the binary
-      # (tls build): every crate's license resolves (about.toml), the
-      # clarifications still match their crates, and every crate has its own
-      # notice rather than a license template (the script fails otherwise).
-      - name: License notices (cargo-about)
-        run: |
-          mkdir -p "$RUNNER_TEMP/licenses"
-          scripts/third-party-licenses.sh "$RUNNER_TEMP/licenses/THIRD_PARTY_LICENSES" --features tls
-      - name: Cargo.lock changed
-        id: lockfile
-        if: github.event_name == 'pull_request'
-        run: |
-          # The checkout is the pull request's merge commit; HEAD^1 is the
-          # base branch. Without it, count the lock file as changed.
-          if git rev-parse --verify --quiet 'HEAD^1' >/dev/null &&
-            git diff --quiet 'HEAD^1' HEAD -- Cargo.lock; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-      # RustSec advisories, last so that the steps above run either way. A
-      # new advisory is news about a dependency, not about the change under
-      # review: on a pull request that leaves Cargo.lock alone it is reported
-      # (a warning on the pull request; the job and the checks stay green)
-      # instead of blocking every open pull request. A pull request that
-      # changes Cargo.lock (it may add or bump the vulnerable crate) and a
-      # push to main fail the job.
-      - name: cargo deny (advisories)
-        id: advisories
-        continue-on-error: ${{ github.event_name == 'pull_request' && steps.lockfile.outputs.changed != 'true' }}
-        run: cargo deny --locked check --hide-inclusion-graph advisories
-      - name: Report advisories that do not block
-        if: steps.advisories.outcome == 'failure'
-        run: |
-          echo "::warning title=RustSec advisories::cargo deny check advisories failed for dependencies that this pull request does not change (see the step 'cargo deny (advisories)'). It fails the build on main: update the crate or add an exception to deny.toml."
 
   biome:
     name: Biome (SDK, Web UI, JSON)
@@ -168,14 +69,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      # The versions below (and those of cargo-deny, cargo-about, the Rust
-      # image) match the Makefile, Dockerfile and rust-toolchain.toml. After
-      # Dependabot bumped crate-ci/typos or hadolint-action, it says which
-      # Makefile variable to bump.
+      # The versions below match the Makefile. After Dependabot bumped
+      # crate-ci/typos or hadolint-action, it says which Makefile variable to
+      # bump.
       - name: Tool versions agree
         run: sh scripts/check-tool-versions.sh
-      # check-tool-versions.sh and third-party-licenses.sh on fixtures, and
-      # the settings of deploy/ that the documentation relies on.
+      # The shell scripts on fixtures, and the settings of deploy/ that the
+      # documentation relies on.
       - name: Tests of scripts/
         run: sh scripts/test-scripts.sh
       # actionlint runs shellcheck (preinstalled on the runner) on every
@@ -217,7 +117,7 @@ jobs:
   sdk:
     name: TypeScript SDK on Node.js ${{ matrix.node }} (generate, typecheck, test, e2e)
     runs-on: ubuntu-latest
-    needs: rust
+    needs: blood
     strategy:
       fail-fast: false
       matrix:
@@ -238,7 +138,7 @@ jobs:
           cache-dependency-path: sdk/typescript/package-lock.json
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: chibitempo-debug
+          name: chibitempo-build
           path: ${{ runner.temp }}/bin
       - run: chmod +x "$RUNNER_TEMP/bin/chibitempo"
       - run: npm ci
@@ -253,31 +153,34 @@ jobs:
         env:
           CHIBITEMPO_BIN: ${{ runner.temp }}/bin/chibitempo
       # The harness keeps the server and worker logs of the files with a
-      # failed end-to-end test in target/e2e-logs (test/e2e/harness.ts).
+      # failed end-to-end test in build/e2e-logs (test/e2e/harness.ts).
       - name: Upload the logs of failed end-to-end tests
-        if: failure() && hashFiles('target/e2e-logs/**') != ''
+        if: failure() && hashFiles('build/e2e-logs/**') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-logs-node-${{ matrix.node }}
-          path: target/e2e-logs/
+          path: build/e2e-logs/
           retention-days: 14
 
   static-build:
-    name: Static release build (x86_64, static glibc)
+    name: Static release build (x86_64, glibc)
     runs-on: ubuntu-latest
-    env:
-      # Static glibc (see Dockerfile): about 1.8x the throughput of musl.
-      RUSTFLAGS: -D warnings -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+      # clang and lld build SQLite and link. Blood's release is the one in
+      # package.blood, checked against scripts/blood.sha256.
+      - name: Install Blood
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libc6-dev lld
+          sh scripts/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: make static
       - name: Check that the binary is static
         run: |
-          bin=target/x86_64-unknown-linux-gnu/release/chibitempo
+          bin=build/static/chibitempo
           file "$bin"
           if readelf --program-headers "$bin" | grep -q INTERP || readelf --dynamic "$bin" | grep -q NEEDED; then
             echo "not statically linked" >&2
@@ -285,3 +188,5 @@ jobs:
           fi
           "$bin" --version
           ls -l "$bin"
+      # The license notices that the release workflow puts next to the binary.
+      - run: make licenses

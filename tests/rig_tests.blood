@@ -1,0 +1,539 @@
+/// What the end-to-end tests stand on: real `chibitempo` processes on
+/// temporary databases, a plain HTTP client, and shorthands for the API and
+/// its JSON.
+///
+/// The binary is `$CHIBITEMPO_BIN` or `build/chibitempo` (`make test` builds
+/// it). JSON is written with `'` for `"` in the tests.
+namespace chibitempo
+
+/// Why a test could not go on.
+struct Broken { why: str }
+
+impl std.Show for Broken { fn show(x: Self, mut s: str) { s.push(x.why) } }
+
+fn broken(what: str, e: std.sys.IoError) -> Broken { Broken { why: "$what: ${e.kind.message()}" } }
+
+bundle Rig = { sqlite.Sqlite, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
+
+// ----- JSON -----------------------------------------------------------------
+
+/// JSON with `'` for `"`.
+fn js(s: str) -> str { s.replace("'", "\"") }
+
+fn doc(s: str) -> cli.Doc { cli.Doc { raw: js(s) } }
+
+fn chibitempo.log.Logger.silent() -> log.Logger { log.Logger { json: false, color: false, level: .Error, quiet: true } }
+
+/// The value at a path such as `runs.0.id`; null if there is none.
+fn chibitempo.cli.Doc.at(d: cli.Doc, path: str) -> cli.Doc {
+    let at = d.clone()
+    if path.len() == 0 { return at }
+    for part in path.split(".") {
+        let digits = std.text.is_ascii_digit(part.byte(0))
+        if digits && at.raw.byte(0) == '[' {
+            let all = at.items()
+            let n = std.num.parse_u64(part) ?? 0
+            at = if n < all.len() { all[n].clone() } else { cli.Doc.null() }
+        } else {
+            at = at.get(part)
+        }
+    }
+    at
+}
+
+/// The string at a path; anything else as `<JSON>`, equal to no expected text.
+fn chibitempo.cli.Doc.s(d: cli.Doc, path: str) -> str {
+    let v = d.at(path)
+    v.as_text() ?? "<${v.compact()}>"
+}
+
+/// The JSON at a path, without spaces.
+fn chibitempo.cli.Doc.j(d: cli.Doc, path: str) -> str { d.at(path).compact() }
+
+/// The integer at a path; `i64` minimum if it is none.
+fn chibitempo.cli.Doc.n(d: cli.Doc, path: str) -> i64 { d.at(path).as_whole() ?? -9223372036854775807 }
+
+/// The list at a path.
+fn chibitempo.cli.Doc.list(d: cli.Doc, path: str) -> Vec<cli.Doc> { d.at(path).items() }
+
+/// The strings at `field` of each item of the list at a path.
+fn chibitempo.cli.Doc.column(d: cli.Doc, path: str, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in d.list(path) { out.push(i.s(field)) }
+    out
+}
+
+/// The time at a path, which must be UTC with a `Z`, in ms; -1 if it is none.
+fn chibitempo.cli.Doc.ms(d: cli.Doc, path: str) -> i64 {
+    if !d.s(path).ends_with("Z") { return -1 }
+    d.at(path).as_time() ?? -1
+}
+
+/// The item whose `field` is `value`; null if there is none.
+fn item_of(all: Vec<cli.Doc>, field: str, value: str) -> cli.Doc {
+    for i in all { if i.s(field) == value { return i.clone() } }
+    cli.Doc.null()
+}
+
+fn how_many(all: Vec<cli.Doc>, field: str, value: str) -> u64 {
+    let n: u64 = 0
+    for i in all { if i.s(field) == value { n += 1 } }
+    n
+}
+
+fn column(all: Vec<cli.Doc>, field: str) -> Vec<str> { cli.list_of(all).column("", field) }
+
+fn between(actual: i64, low: i64, high: i64) -> bool { actual >= low && actual <= high }
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+// ----- HTTP -----------------------------------------------------------------
+
+struct Answer {
+    status: u16
+    /// The header lines, names in lower case.
+    head: Vec<(str, str)>
+    body: str
+}
+
+fn Answer.header(a: Answer, name: str) -> str {
+    for (k, v) in a.head { if k == name { return v.clone() } }
+    ""
+}
+
+fn Answer.has(a: Answer, name: str) -> bool {
+    for (k, _) in a.head { if k == name { return true } }
+    false
+}
+
+/// The JSON of the body, for the status that must be `status`.
+fn Answer.json(a: Answer, status: u16) -> cli.Doc fails { Broken } {
+    if a.status != status { fail Broken { why: "expected $status, got ${a.status}: ${a.body}" } }
+    cli.Doc.parse(a.body) catch { _ => fail Broken { why: "not JSON: ${a.body}" } }
+}
+
+/// Fails unless the status is `status`.
+fn Answer.ok(a: Answer, status: u16) fails { Broken } {
+    if a.status != status { fail Broken { why: "expected $status, got ${a.status}: ${a.body}" } }
+}
+
+/// An RFC 9457 problem with this status and code.
+fn Answer.problem(a: Answer, status: u16, code: str) -> cli.Doc fails { Broken } {
+    let p = a.json(status)?
+    let ok = a.header("content-type") == "application/problem+json" && p.s("code") == code && p.n("status") == status.to_i64()
+    if !ok || !p.s("type").ends_with(code) || !p.at("title").is_text() || !p.at("detail").is_text() {
+        fail Broken { why: "expected the problem $status $code, got ${p.raw}" }
+    }
+    p
+}
+
+/// A request sent whose answer has not been read yet.
+linear struct Pending { fd: std.os.Fd }
+
+fn dial(port: u16) -> std.os.Fd needs { std.sys.Net } fails { Broken } {
+    std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port), .None) catch { e => fail broken("connecting", e) }
+}
+
+/// Sends raw bytes on a new connection.
+fn send_raw(port: u16, bytes: [u8]) -> Pending needs { std.sys.Net } fails { Broken } {
+    let fd = dial(port)?
+    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, bytes)
+    if sent is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail broken("sending", e)
+    }
+    Pending { fd: move fd }
+}
+
+fn Pending.send(p: Pending, bytes: [u8]) -> bool needs { std.sys.Net } { (try std.sys.Net.send(p.fd, bytes)).is_ok() }
+
+/// Closes the connection without reading the answer.
+fn Pending.abandon(move p: Pending) needs { std.sys.Net } {
+    let Pending { fd } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Whether something has arrived (or the server has closed) within `ms`.
+fn Pending.is_answered(p: Pending, ms: i64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let until = cli.mono_ms() + ms
+    loop {
+        if (std.sys.Net.readable(p.fd) ?? 1) > 0 { return true }
+        if cli.mono_ms() >= until { return false }
+        nap(5)
+    }
+}
+
+/// Reads until the server closes the connection.
+fn Pending.bytes(p: Pending) -> std.bytes.Bytes needs { std.sys.Net } {
+    let all = std.bytes.Bytes.with_capacity(4096)
+    while (std.sys.Net.recv_upto(p.fd, mut all, 65536) ?? 0) > 0 { }
+    all
+}
+
+fn Pending.rest(move p: Pending) -> std.bytes.Bytes needs { std.sys.Net } {
+    let all = p.bytes()
+    (move p).abandon()
+    all
+}
+
+fn Pending.answer(move p: Pending) -> Answer needs { std.sys.Net } fails { Broken } { read_answer((move p).rest())? }
+
+/// Splits a response into its parts; bodies must have a length or end with the
+/// connection.
+fn read_answer(bytes: std.bytes.Bytes) -> Answer fails { Broken } {
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let end = text.find("\r\n\r\n") catch { _ => fail Broken { why: "no response: ${cli.quote(text)}" } }
+    let start = text[..end].clone()
+    let lines = start.split("\r\n")
+    let head: Vec<(str, str)> = []
+    let status: u16 = 0
+    for l in lines {
+        if status == 0 {
+            status = (std.num.parse_u64(l[9..12]) ?? 0).to_u16()
+            continue
+        }
+        let colon = l.find(":") ?? l.len()
+        if colon < l.len() { head.push((std.text.ascii_lower_str(l[..colon].clone()), l[colon + 1..].clone().trim().clone())) }
+    }
+    Answer { status, head, body: text[end + 4..].clone() }
+}
+
+/// A request as text. Header lines end with CRLF; `Host` is added unless given.
+fn request_text(method: str, uri: str, headers: str, body: Option<str>) -> str {
+    let out = "$method $uri HTTP/1.1\r\nConnection: close\r\n$headers"
+    if !std.text.ascii_lower_str(headers).contains("host:") { out.push("Host: 127.0.0.1\r\n") }
+    if body is .Some(b) {
+        if !std.text.ascii_lower_str(headers).contains("content-type:") { out.push("Content-Type: application/json\r\n") }
+        out.push("Content-Length: ${b.len()}\r\n\r\n$b")
+    } else {
+        out.push("\r\n")
+    }
+    out
+}
+
+// ----- processes ------------------------------------------------------------
+
+fn binary() -> str needs { std.sys.Env } { std.sys.Env.var("CHIBITEMPO_BIN") ?? "build/chibitempo" }
+
+/// A new empty directory.
+fn temp_dir() -> str needs { std.sys.Fs, std.sys.Random } fails { Broken } {
+    let name = ""
+    for b in std.sys.Random.bytes(8) catch { _ => fail Broken { why: "no random bytes" } } { name.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    let dir = "/tmp/chibitempo-test-$name"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail broken("creating $dir", e) }
+    dir
+}
+
+fn free_port() -> u16 needs { std.sys.Net } fails { Broken } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), 0), std.sys.ListenOptions { backlog: 1 }) catch { e => fail broken("listening", e) }
+    let port = std.sys.Net.local_port(l) ?? 0
+    std.sys.Net.close_quiet(move l)
+    port
+}
+
+/// The variables of this process without `CHIBITEMPO_*` and the like, and with
+/// `extra`.
+fn clean_env(extra: [str]) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["PATH=${std.sys.Env.var("PATH") ?? ""}", "HOME=/nonexistent"]
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+/// Whether a process still runs (a zombie does not).
+fn is_running(pid: u64) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
+    let at = std.text.rfind(stat, ")") ?? 0
+    stat.len() > at + 2 && stat.byte(at + 2) != 'Z'
+}
+
+/// A child process with pipes for stdin, stdout and stderr, or without.
+fn spawn_command(args: [str], env: [str], stdin: std.sys.StdinMode, stdout: std.sys.Stream, stderr: std.sys.Stream, detached: bool) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { Broken } {
+    let c = std.sys.command(binary())
+    for a in args { c.args.push(a.clone()) }
+    c.env = .Some(clean_env(env))
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin, stdout: stdout.clone(), stderr: stderr.clone(), own_group: false, reset_sigpipe: true, detached }) catch { e => fail broken("starting ${c.program}", e) }
+}
+
+/// Options of a server under test beyond the defaults of the tests: no disk
+/// check, no retention and a small cache.
+struct Setup {
+    token: str = ""
+    /// Further options of `serve`; they replace the tests' own.
+    args: Vec<str> = []
+    /// An existing database; a new one in a temporary directory otherwise.
+    db: str = ""
+    /// Where standard output goes instead of nowhere.
+    log: str = ""
+}
+
+/// A running server.
+struct App { port: u16, pid: u64, token: str, db: str, dir: str }
+
+/// Starts a server on a new database.
+fn App.new() -> App needs { Rig } fails { Broken } { App.with(Setup {})? }
+
+fn App.with(o: Setup) -> App needs { Rig } fails { Broken } {
+    let dir = temp_dir()?
+    let db = if o.db.len() > 0 { o.db.clone() } else { "$dir/test.db" }
+    let port = free_port()?
+    let args: Vec<str> = ["serve", "--listen", "127.0.0.1:$port", "--db", db.clone()]
+    let own: Vec<(str, str)> = [("--log", "warn"), ("--cache-size-kib", "1024"), ("--min-free-disk", "0"), ("--retention", "0")]
+    for (k, v) in own {
+        let given = false
+        for a in o.args { if a == k { given = true } }
+        if !given {
+            args.push(k.clone())
+            args.push(v.clone())
+        }
+    }
+    for a in o.args { args.push(a.clone()) }
+    let env: Vec<str> = []
+    if o.token.len() > 0 { env.push("CHIBITEMPO_AUTH_TOKEN=${o.token}") }
+    let out: std.sys.Stream = if o.log.len() > 0 { .File { path: o.log.clone() } } else { .Null }
+    let child = spawn_command(args, env, .Null, out, .Inherit, true)?
+    let pid = match move child.detach() {
+        .Ok(p) => p.to_u64()
+        .Err(e) => {
+            let std.sys.IoDetachError { child: c, error } = move e
+            (move c).abort()
+            fail broken("detaching the server", error)
+        }
+    }
+    let app = App { port, pid, token: o.token.clone(), db, dir }
+    let until = cli.mono_ms() + 20000
+    loop {
+        match try send_raw(port, request_text("GET", "/readyz", "", .None)) {
+            .Ok(p) => {
+                let a: Result<Answer, Broken> = try (move p).answer()
+                if a is .Ok(r) && r.status == 200 { return app }
+            }
+            .Err(_) => ()
+        }
+        if !is_running(pid) { fail Broken { why: "the server exited early" } }
+        if cli.mono_ms() > until { fail Broken { why: "the server did not become ready" } }
+        nap(5)
+    }
+}
+
+/// Another server on the same database, with other options.
+fn App.again(a: App, o: Setup) -> App needs { Rig } fails { Broken } {
+    let next = o.clone()
+    next.db = a.db.clone()
+    next.token = a.token.clone()
+    App.with(next)?
+}
+
+fn App.signal(a: App, number: i32) needs { std.sys.Process } { let _ = try std.sys.Process.kill(a.pid, number) }
+
+/// Waits for the server to exit; false after 20 s.
+fn App.is_down(a: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = cli.mono_ms() + 20000
+    while is_running(a.pid) {
+        if cli.mono_ms() > until { return false }
+        nap(5)
+    }
+    true
+}
+
+/// Shuts the server down as an operator would.
+fn App.shut_down(a: App) needs { Rig } fails { Broken } {
+    a.signal(15)
+    if !a.is_down() { fail Broken { why: "the server did not exit after SIGTERM" } }
+}
+
+/// Kills the server without letting it clean up.
+fn App.kill(a: App) needs { Rig } {
+    a.signal(9)
+    let _ = a.is_down()
+}
+
+/// Ends the server and deletes its files; for `defer`.
+fn App.drop(a: App) needs { Rig } {
+    a.kill()
+    let _ = try std.sys.Fs.remove_tree(a.dir)
+}
+
+fn App.auth(a: App) -> str { if a.token.len() > 0 { "Authorization: Bearer ${a.token}\r\n" } else { "" } }
+
+/// Sends a request and returns without waiting for the answer.
+fn App.begin(a: App, method: str, uri: str, body: Option<str>) -> Pending needs { Rig } fails { Broken } {
+    send_raw(a.port, request_text(method, uri, a.auth(), match body { .Some(b) => .Some(js(b)), .None => .None }))?
+}
+
+/// Sends a request with these header lines and exactly this body.
+fn App.send(a: App, method: str, uri: str, headers: str, body: Option<str>) -> Answer needs { Rig } fails { Broken } {
+    send_raw(a.port, request_text(method, uri, headers, body))?.answer()?
+}
+
+fn App.call(a: App, method: str, uri: str, body: Option<str>) -> Answer needs { Rig } fails { Broken } { a.begin(method, uri, body)?.answer()? }
+fn App.get(a: App, uri: str) -> Answer needs { Rig } fails { Broken } { a.call("GET", uri, .None)? }
+fn App.post(a: App, uri: str, body: str) -> Answer needs { Rig } fails { Broken } { a.call("POST", uri, .Some(body.clone()))? }
+fn App.post_empty(a: App, uri: str) -> Answer needs { Rig } fails { Broken } { a.call("POST", uri, .None)? }
+fn App.put(a: App, uri: str, body: str) -> Answer needs { Rig } fails { Broken } { a.call("PUT", uri, .Some(body.clone()))? }
+fn App.delete(a: App, uri: str) -> Answer needs { Rig } fails { Broken } { a.call("DELETE", uri, .None)? }
+
+/// The value of a metric, given its name with labels and without the prefix.
+fn App.metric(a: App, name: str) -> i64 needs { Rig } fails { Broken } {
+    for l in a.get("/metrics")?.body.split("\n") {
+        if l.starts_with("chibitempo_$name ") { return std.num.parse_i64(l[12 + name.len()..].trim()) ?? -1 }
+    }
+    fail Broken { why: "no metric $name" }
+}
+
+// ----- the API --------------------------------------------------------------
+
+/// Starts a run; returns it.
+fn App.start(a: App, body: str) -> cli.Doc needs { Rig } fails { Broken } { a.post("/v1/runs", body)?.json(201)?.get("run") }
+
+/// Starts a run of `workflow` with no other options; returns its id.
+fn App.start_simple(a: App, workflow: str) -> str needs { Rig } fails { Broken } { a.start("{'workflow':'$workflow'}")?.s("id") }
+
+fn App.run(a: App, id: str) -> cli.Doc needs { Rig } fails { Broken } { a.get("/v1/runs/$id")?.json(200)? }
+
+fn App.steps(a: App, id: str) -> Vec<cli.Doc> needs { Rig } fails { Broken } { a.get("/v1/runs/$id/steps")?.json(200)?.list("items") }
+
+fn App.step(a: App, id: str, key: str) -> cli.Doc needs { Rig } fails { Broken } { item_of(a.steps(id)?, "key", key) }
+
+/// Child runs of `id` (newest first).
+fn App.children(a: App, id: str) -> Vec<cli.Doc> needs { Rig } fails { Broken } { a.get("/v1/runs?parent_run_id=$id")?.json(200)?.list("items") }
+
+/// All events of a run.
+fn App.events(a: App, id: str) -> Vec<cli.Doc> needs { Rig } fails { Broken } {
+    let all: Vec<cli.Doc> = []
+    let after = ""
+    loop {
+        let page = a.get("/v1/runs/$id/events?limit=1000$after")?.json(200)?
+        for e in page.list("items") { all.push(e.clone()) }
+        if page.at("next_after").is_null() { return all }
+        after = "&after=${page.j("next_after")}"
+    }
+}
+
+fn App.event_types(a: App, id: str) -> str needs { Rig } fails { Broken } { std.text.join(column(a.events(id)?, "type"), " ") }
+
+/// Polls for tasks of `workflows` as worker `w1` without waiting, unless the
+/// fields in `extra` (such as `'wait_ms':200`) say otherwise.
+fn App.poll(a: App, workflows: [str], extra: str) -> Vec<cli.Doc> needs { Rig } fails { Broken } {
+    let names: Vec<str> = []
+    for w in workflows { names.push("{'name':'$w'}") }
+    let d = doc("{'worker_id':'w1','workflows':[${std.text.join(names, ",")}],'wait_ms':0}")
+    for (k, v) in doc("{$extra}").members() { d = d.set(k, v) }
+    a.post("/v1/worker/poll", d.raw)?.json(200)?.list("tasks")
+}
+
+/// Whether there is no task for `workflow` now.
+fn App.is_idle(a: App, workflow: str) -> bool needs { Rig } fails { Broken } { a.poll([workflow.clone()], "")?.len() == 0 }
+
+/// The task a poll for `workflow` gets at once.
+fn App.task(a: App, workflow: str) -> cli.Doc needs { Rig } fails { Broken } {
+    let all = a.poll([workflow.clone()], "")?
+    if all.len() != 1 { fail Broken { why: "expected a task for $workflow, got ${all.len()}" } }
+    all[0].clone()
+}
+
+/// Polls until a task for the run `id` shows up; gives other tasks back.
+fn App.task_of(a: App, workflow: str, id: str, wait: i64) -> cli.Doc needs { Rig } fails { Broken } {
+    let until = cli.mono_ms() + wait
+    loop {
+        let found: Option<cli.Doc> = .None
+        for t in a.poll([workflow.clone()], "'wait_ms':200,'max_tasks':100")? {
+            if t.s("run.id") == id { found = .Some(t.clone()) } else { a.post("/v1/runs/${t.s("run.id")}/release", "{'lease_id':'${t.s("lease_id")}'}")?.json(200)? }
+        }
+        if found is .Some(t) { return t }
+        if cli.mono_ms() > until { fail Broken { why: "run $id was not handed out within $wait ms" } }
+    }
+}
+
+/// A request of a lease holder: `op` such as `steps/sleep`, `fields` such as
+/// `'key':'nap','duration_ms':5`.
+fn App.lease(a: App, task: cli.Doc, op: str, fields: str) -> Answer needs { Rig } fails { Broken } {
+    let more = if fields.len() > 0 { ",$fields" } else { "" }
+    a.post("/v1/runs/${task.s("run.id")}/$op", "{'lease_id':'${task.s("lease_id")}'$more}")?
+}
+
+fn App.complete_step(a: App, task: cli.Doc, key: str, output: str) -> Answer needs { Rig } fails { Broken } { a.lease(task, "steps/complete", "'key':'$key','output':$output")? }
+
+fn App.complete(a: App, task: cli.Doc, output: str) -> Answer needs { Rig } fails { Broken } { a.lease(task, "complete", "'output':$output")? }
+
+fn App.suspend(a: App, task: cli.Doc) -> Answer needs { Rig } fails { Broken } { a.lease(task, "suspend", "")? }
+
+fn is_final(run: cli.Doc) -> bool { cli.one_of(run.s("status"), ["completed", "failed", "cancelled"]) }
+
+/// Waits until the run is final and returns it.
+fn App.finished(a: App, id: str, wait: i64) -> cli.Doc needs { Rig } fails { Broken } {
+    let until = cli.mono_ms() + wait
+    loop {
+        let run = a.get("/v1/runs/$id/wait?timeout_ms=500")?.json(200)?
+        if is_final(run) { return run }
+        if cli.mono_ms() > until { fail Broken { why: "run $id did not finish within $wait ms: ${run.raw}" } }
+    }
+}
+
+/// Invariants of the database (DESIGN §2) as queries that return the rows
+/// violating them.
+const INVARIANTS: [(str, str); 21] = [
+    ("pending runs are claimable and not leased", "SELECT id FROM runs WHERE status = 'pending' AND (wake_at IS NULL OR lease_id IS NOT NULL OR lease_ms IS NOT NULL OR lease_expires_at IS NOT NULL OR completed_at IS NOT NULL)"),
+    ("running runs hold a lease and are not claimable", "SELECT id FROM runs WHERE status = 'running' AND (wake_at IS NOT NULL OR lease_id IS NULL OR lease_ms IS NULL OR lease_expires_at IS NULL OR worker_id IS NULL OR started_at IS NULL OR completed_at IS NOT NULL OR attempt < 1)"),
+    ("suspended runs are not leased", "SELECT id FROM runs WHERE status = 'suspended' AND (lease_id IS NOT NULL OR lease_ms IS NOT NULL OR lease_expires_at IS NOT NULL OR completed_at IS NOT NULL)"),
+    ("terminal runs have no timers or leases", "SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled') AND (wake_at IS NOT NULL OR lease_id IS NOT NULL OR lease_expires_at IS NOT NULL OR completed_at IS NULL OR deadline_at IS NOT NULL OR wake_pending <> 0)"),
+    ("failed and cancelled runs carry an error, completed ones do not", "SELECT id FROM runs WHERE (status IN ('failed', 'cancelled') AND error IS NULL) OR (status = 'completed' AND error IS NOT NULL)"),
+    ("only running runs have a pending wake-up", "SELECT id FROM runs WHERE wake_pending <> 0 AND status <> 'running'"),
+    ("known statuses only", "SELECT id FROM runs WHERE status NOT IN ('pending', 'running', 'suspended', 'completed', 'failed', 'cancelled')"),
+    ("a deadline exists only with a timeout", "SELECT id FROM runs WHERE deadline_at IS NOT NULL AND timeout_ms IS NULL"),
+    ("steps have a valid kind / status combination", "SELECT run_id || '/' || key FROM steps WHERE NOT ( (kind = 'run' AND status IN ('completed', 'failed', 'retrying')) OR (kind = 'sleep' AND status IN ('waiting', 'completed') AND wake_at IS NOT NULL) OR (kind = 'signal' AND status IN ('waiting', 'completed', 'timed_out') AND signal IS NOT NULL) OR (kind = 'invoke' AND status IN ('waiting', 'completed', 'failed') AND child_run_id IS NOT NULL))"),
+    ("finished steps have completed_at, open ones do not", "SELECT run_id || '/' || key FROM steps WHERE (status IN ('completed', 'failed', 'timed_out') AND completed_at IS NULL) OR (status IN ('waiting', 'retrying') AND completed_at IS NOT NULL) OR (status = 'retrying' AND wake_at IS NULL)"),
+    ("failed and retrying steps carry an error", "SELECT run_id || '/' || key FROM steps WHERE status IN ('failed', 'retrying') AND error IS NULL"),
+    ("invoke steps point at a child of their run", "SELECT s.run_id || '/' || s.key FROM steps s JOIN runs c ON c.id = s.child_run_id WHERE s.kind = 'invoke' AND (c.parent_run_id IS NOT s.run_id OR c.parent_step_key IS NOT s.key)"),
+    ("waiting invoke steps wait for a non-terminal child", "SELECT s.run_id || '/' || s.key FROM steps s JOIN runs c ON c.id = s.child_run_id WHERE s.kind = 'invoke' AND s.status = 'waiting' AND c.status IN ('completed', 'failed', 'cancelled')"),
+    ("consumed signals belong to a completed signal step of the same name", "SELECT CAST(g.id AS TEXT) FROM signals g WHERE g.consumed_by_step IS NOT NULL AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.run_id = g.run_id AND s.key = g.consumed_by_step AND s.kind = 'signal' AND s.status = 'completed' AND s.signal = g.name)"),
+    ("active runs have no terminal parent", "SELECT c.id FROM runs c JOIN runs p ON p.id = c.parent_run_id WHERE c.status IN ('pending', 'running', 'suspended') AND p.status IN ('completed', 'failed', 'cancelled')"),
+    ("run_counts matches the runs table", "SELECT workflow || '/' || status FROM ( SELECT workflow, status, n FROM run_counts WHERE n <> 0 EXCEPT SELECT workflow, status, COUNT(*) FROM runs GROUP BY 1, 2) UNION ALL SELECT workflow || '/' || status FROM ( SELECT workflow, status, COUNT(*) FROM runs GROUP BY 1, 2 EXCEPT SELECT workflow, status, n FROM run_counts WHERE n <> 0)"),
+    ("history_bytes matches the steps of the run", "SELECT r.id FROM runs r WHERE r.history_bytes <> COALESCE((SELECT SUM(256 + octet_length(key) + COALESCE(octet_length(output), 0) + COALESCE(octet_length(error), 0)) FROM steps WHERE run_id = r.id), 0)"),
+    ("resolved steps have a seq, open ones do not", "SELECT run_id || '/' || key FROM steps WHERE (status IN ('completed', 'failed', 'timed_out')) <> (seq IS NOT NULL)"),
+    ("the seqs of a run's steps are exactly 1..step_seq", "SELECT r.id FROM runs r LEFT JOIN (SELECT run_id, COUNT(seq) AS n, COUNT(DISTINCT seq) AS distinct_n, MIN(seq) AS lo, MAX(seq) AS hi FROM steps GROUP BY run_id) s ON s.run_id = r.id WHERE r.step_seq <> COALESCE(s.n, 0) OR r.step_seq <> COALESCE(s.distinct_n, 0) OR r.step_seq <> COALESCE(s.hi, 0) OR COALESCE(s.lo, 1) < 1"),
+    ("inputs belong to existing runs", "SELECT run_id FROM run_inputs WHERE run_id NOT IN (SELECT id FROM runs)"),
+    ("outputs belong to terminal runs", "SELECT o.run_id FROM run_outputs o LEFT JOIN runs r ON r.id = o.run_id WHERE r.id IS NULL OR r.status NOT IN ('completed', 'failed', 'cancelled')"),
+]
+
+/// What is wrong with the database at `path`, read through a connection of its
+/// own; empty if all is well.
+fn violations(path: str) -> str needs { sqlite.Sqlite } fails { Error } {
+    let c = sqlite.Conn.open(path, sqlite.OPEN_READONLY | sqlite.OPEN_NOMUTEX)?
+    let found = try list_violations(mut c)
+    (move c).close()
+    found?
+}
+
+fn list_violations(mut c: sqlite.Conn) -> str needs { sqlite.Sqlite } fails { Error } {
+    let out = ""
+    for (what, sql) in INVARIANTS {
+        let q = c.prepare(sql)?
+        while q.step()? { out.push("$what: ${q.get_text(0)?}\n") }
+    }
+    out
+}
+
+/// Fails if the server's database violates an invariant.
+fn App.check_database(a: App) needs { Rig } fails { Broken } {
+    let wrong = violations(a.db) catch { e => fail Broken { why: "checking the database: ${e.message()}" } }
+    if wrong.len() > 0 { fail Broken { why: wrong } }
+}
+
+test "a server for the tests starts and stops" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("w")?
+        let t = app.task("w")?
+        assert t.s("run.id") == id
+        app.complete(t, "{'a':1}")?.json(200)?
+        assert app.run(id)?.j("output") == js("{'a':1}")
+        assert app.event_types(id)? == "run.created run.started run.completed"
+        app.check_database()?
+        app.get("/v1/runs/nope")?.problem(404, "not_found")?
+        assert app.metric("runs_created_total")? == 1
+        app.shut_down()?
+    }
+}

@@ -1,0 +1,186 @@
+/// Group commit: jobs of many threads share a transaction, each with its own outcome.
+namespace chibitempo
+
+/// A row to insert, and whether the job fails after that.
+@derive(Copy)
+struct Insert { n: i64, failing: bool }
+
+/// What the thread of one job needs.
+linear struct Inserting { engine: Shared<Engine>, job: Insert }
+
+/// Returns the number of the row if it could not be inserted, otherwise -1.
+fn Inserting.run(move i: Inserting) -> i64 needs { Host } {
+    let Inserting { engine, job } = move i
+    let result = Shared.with(engine, { e => try e.write({ mut tx => try {
+        tx.conn.run("INSERT INTO t (v) VALUES (${job.n})")?
+        if job.failing { fail Error.invalid("boom") }
+    } }) })
+    Shared.release_with(move engine, { move e => e.close() })
+    if result is .Err(_) { job.n } else { -1 }
+}
+
+/// Runs `jobs` on a thread each, all waiting before the first one starts, and
+/// returns those that failed, in order.
+fn insert_at_once(e: Shared<Engine>, jobs: Vec<Insert>) -> str needs { Host, std.sys.Threads } fails { Broken } {
+    let threads: Vec<std.sys.Thread<i64>> = Vec.new_linear<std.sys.Thread<i64>>()
+    let missing = false
+    Shared.with(e, { x => std.sync.Mutex.with(x.writer, { mut _ =>
+        for j in jobs {
+            let inserting = Inserting { engine: Shared.share(e), job: j }
+            match move std.sys.Thread.spawn(move inserting, std.sys.Thread.Options { name: .Some("job"), stack_bytes: .Some(1048576) }, { move i => i.run() }) {
+                .Ok(t) => threads.push_linear(move t)
+                .Err(failed) => {
+                    let std.sys.Thread.SpawnError { arg, error: _ } = move failed
+                    let Inserting { engine, job: _ } = move arg
+                    Shared.release_with(move engine, { move x => x.close() })
+                    missing = true
+                }
+            }
+        }
+        while !missing && x.waiting.load(.SeqCst) < jobs.len().to_i64() { nap(1) }
+    }) })
+    let failed: Vec<str> = []
+    threads.drain_with({ move t =>
+        let n = std.sys.Thread.join(move t)
+        if n >= 0 { failed.push("$n") }
+    })
+    if missing { fail Broken { why: "a thread did not start" } }
+    std.text.join(failed, " ")
+}
+
+/// Runs `body` with an engine that threads share, and a table `t`.
+fn with_shared(body: (Shared<Engine>) -> Result<(), Broken> from {}) needs { Host } fails { Broken } {
+    let dir = temp_dir()?
+    let e = Engine.open(EngineConfig.new("$dir/test.db"), log.Logger.silent()) catch { why => fail lab_error(why) }
+    let made = try e.batch("CREATE TABLE t (v INTEGER NOT NULL UNIQUE)")
+    let shared = Shared.new(move e)
+    let result = if made is .Ok(_) { body(shared) } else { made }
+    Shared.release_with(move shared, { move x => x.close() })
+    let _ = try std.sys.Fs.remove_tree(dir)
+    result?
+}
+
+test "jobs that wait together are committed together" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, std.sys.Threads.Live } {
+        with_shared({ s => try {
+            let jobs: Vec<Insert> = []
+            for n in 0i64..40 { jobs.push(Insert { n, failing: false }) }
+            let batches = Shared.with(s, { e => e.metrics.db_write_batches.get() })
+            let written = Shared.with(s, { e => e.metrics.db_write_jobs.get() })
+            assert insert_at_once(s, jobs)? == ""
+            let checked: Result<(), Broken> = Shared.with(s, { e => try {
+                assert e.sql("SELECT COUNT(*) FROM t")? == "40"
+                assert e.metrics.db_write_batches.get() - batches == 1
+                assert e.metrics.db_write_jobs.get() - written == 40
+            } })
+            checked?
+        } })?
+    }
+}
+
+test "a failing job leaves the others of its batch alone" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, std.sys.Threads.Live } {
+        with_shared({ s => try {
+            let jobs: Vec<Insert> = []
+            for n in 0i64..12 { jobs.push(Insert { n, failing: n % 3 == 0 }) }
+            let written = Shared.with(s, { e => e.metrics.db_write_jobs.get() })
+            assert insert_at_once(s, jobs)? == "0 3 6 9"
+            let checked: Result<(), Broken> = Shared.with(s, { e => try {
+                // What the failed ones had written before is undone.
+                assert e.sql("SELECT group_concat(v, ' ') FROM (SELECT v FROM t ORDER BY v)")? == "1 2 4 5 7 8 10 11"
+                assert e.metrics.db_write_jobs.get() - written == 8
+            } })
+            checked?
+        } })?
+    }
+}
+
+test "effects are applied only for committed jobs" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ _ => () }, { e => try {
+            let before = e.metrics.runs_created.get()
+            let refused = try e.write({ mut tx =>
+                tx.count(.RunsCreated)
+                Result<(), Error>.Err(Error.invalid("no"))
+            })
+            assert refused is .Err(_)
+            assert e.metrics.runs_created.get() == before
+            e.write({ mut tx =>
+                tx.count(.RunsCreated)
+                Result<(), Error>.Ok(())
+            }) catch { why => fail lab_error(why) }
+            assert e.metrics.runs_created.get() == before + 1
+        } })?
+    }
+}
+
+test "a closed engine is unavailable" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ _ => () }, { e => try {
+            e.batch("SELECT 1")?
+            e.closed.store(true, .SeqCst)
+            let write = try e.write({ mut tx => try tx.conn.batch("SELECT 1") })
+            assert write is .Err(.Unavailable)
+            let read = try e.read({ mut c => try c.scalar("SELECT 1") })
+            assert read is .Err(.Unavailable)
+            e.closed.store(false, .SeqCst)
+        } })?
+    }
+}
+
+fn Engine.insert(e: Engine, n: i64, failing: bool) -> Result<(), Error> needs { Host } {
+    try e.write({ mut tx => try {
+        tx.conn.run("INSERT INTO t (v) VALUES ($n)")?
+        tx.count(.RunsCreated)
+        if failing { fail Error.invalid("boom") }
+    } })
+}
+
+test "jobs done together share one commit, whichever of them fail" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ _ => () }, { e => try {
+            e.batch("CREATE TABLE t (v INTEGER NOT NULL UNIQUE)")?
+            for failing in [[false, false, false], [true, false, true], [false, true, false], [true, true, false]] {
+                let batches = e.metrics.db_write_batches.get()
+                let counted = e.metrics.runs_created.get()
+                let wrong: u64 = 0
+                let kept = e.together({ =>
+                    for i in 0..3u64 { if e.insert(i.to_i64(), failing[i]).is_ok() == failing[i] { wrong += 1 } }
+                    // Neither visible to others nor counted before the commit.
+                    if e.metrics.runs_created.get() != counted { wrong += 1 }
+                })
+                assert kept
+                assert wrong == 0
+                let good: Vec<str> = []
+                for i in 0..3u64 { if !failing[i] { good.push("$i") } }
+                assert e.sql("SELECT group_concat(v, ' ') FROM (SELECT v FROM t ORDER BY v)")? == std.text.join(good, " ")
+                assert e.metrics.runs_created.get() - counted == good.len()
+                assert e.metrics.db_write_batches.get() - batches == 1
+                e.batch("DELETE FROM t")?
+            }
+        } })?
+    }
+}
+
+test "a failed commit takes back everything done together" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        in_lab({ _ => () }, { e => try {
+            e.batch("CREATE TABLE t (v INTEGER NOT NULL UNIQUE)")?
+            let counted = e.metrics.runs_created.get()
+            let kept = e.together({ =>
+                let _ = e.insert(1, false)
+                // Violates a foreign key, which is checked by the commit.
+                let _ = try e.write({ mut tx => try {
+                    tx.conn.run("PRAGMA defer_foreign_keys = ON")?
+                    tx.conn.run("INSERT INTO run_inputs (run_id, input) VALUES ('nobody', '1')")?
+                } })
+            })
+            assert !kept
+            assert e.metrics.runs_created.get() == counted
+            assert e.sql("SELECT COUNT(*) FROM t")? == "0"
+            // The next ones are not affected.
+            assert e.together({ => let _ = e.insert(2, false) })
+            assert e.sql("SELECT v FROM t")? == "2"
+        } })?
+    }
+}

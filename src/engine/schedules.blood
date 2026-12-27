@@ -1,0 +1,206 @@
+/// Cron schedules (docs/DESIGN.md §4.5): upserts, pausing and resuming, manual
+/// triggers, and firing from the timer loop.
+namespace chibitempo
+
+fn missing_schedule(id: str) -> Error { Error.not_found("schedule", id) }
+
+/// A validated `upsert_schedule` request.
+struct ScheduleDef {
+    spec: cron.Spec
+    cron: str
+    timezone: str
+    workflow: str
+    queue: str
+    input: Option<str>
+    timeout_ms: Option<i64>
+    metadata: Option<str>
+    overlap_policy: str
+    catchup_window_ms: i64
+    paused: Option<bool>
+}
+
+pub struct Upserted { pub schedule: Schedule, pub created: bool }
+
+/// `upsert_schedule`. `next_fire_at` is recomputed only for a new schedule, a
+/// changed cron expression or time zone, or a schedule being unpaused, so
+/// declaring an unchanged schedule again neither skips nor repeats a firing.
+fn upsert_schedule(mut tx: Tx, id: str, def: ScheduleDef) -> Upserted needs { Host } fails { Error } {
+    let q = tx.conn.prepare("SELECT cron, timezone, paused, next_fire_at FROM schedules WHERE id = ?1")?
+    q.text(1, id)?
+    let created = !q.step()?
+    let paused = def.paused ?? false
+    let keep: Option<i64> = .None
+    if !created {
+        let was_paused = q.get_bool(2)
+        paused = def.paused ?? was_paused
+        if q.get_text(0)? == def.cron && q.get_text(1)? == def.timezone && !was_paused { keep = q.get_opt_int(3) }
+    }
+    q.done()
+    let next: Option<i64> = if paused {
+        .None
+    } else if keep is .Some(_) {
+        keep
+    } else {
+        def.spec.next_after(tx.now)
+    }
+    let q = tx.conn.prepare("INSERT INTO schedules (id, cron, timezone, workflow, queue, input, timeout_ms, metadata, overlap_policy, catchup_window_ms, paused, next_fire_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13) ON CONFLICT (id) DO UPDATE SET cron = excluded.cron, timezone = excluded.timezone, workflow = excluded.workflow, queue = excluded.queue, input = excluded.input, timeout_ms = excluded.timeout_ms, metadata = excluded.metadata, overlap_policy = excluded.overlap_policy, catchup_window_ms = excluded.catchup_window_ms, paused = excluded.paused, paused_reason = CASE WHEN excluded.paused THEN paused_reason END, next_fire_at = excluded.next_fire_at, updated_at = excluded.updated_at RETURNING ${SCHEDULE_COLS}")?
+    q.text(1, id)?
+    q.text(2, def.cron)?
+    q.text(3, def.timezone)?
+    q.text(4, def.workflow)?
+    q.text(5, def.queue)?
+    q.opt_text(6, def.input)?
+    q.opt_int(7, def.timeout_ms)?
+    q.opt_text(8, def.metadata)?
+    q.text(9, def.overlap_policy)?
+    q.int(10, def.catchup_window_ms)?
+    q.int(11, if paused { 1 } else { 0 })?
+    q.opt_int(12, next)?
+    q.int(13, tx.now)?
+    let _ = q.step()?
+    let schedule = Schedule.read(q)?
+    q.done()
+    if next is .Some(at) { tx.timer_at(at) }
+    Upserted { schedule, created }
+}
+
+/// `pause_schedule`: idempotent. A reason replaces the stored one; without
+/// one, an already paused schedule keeps its reason.
+fn pause_schedule(mut tx: Tx, id: str, reason: Option<str>) -> Schedule needs { Host } fails { Error } {
+    let q = tx.conn.prepare("UPDATE schedules SET paused = 1, next_fire_at = NULL, paused_reason = COALESCE(?3, paused_reason), updated_at = CASE WHEN paused = 1 AND (?3 IS NULL OR paused_reason IS ?3) THEN updated_at ELSE ?2 END WHERE id = ?1")?
+    q.text(1, id)?
+    q.int(2, tx.now)?
+    q.opt_text(3, reason)?
+    let _ = q.exec()?
+    load_schedule(mut tx.conn, id)?
+}
+
+/// `resume_schedule`: idempotent; the next firing is the next occurrence after
+/// now (firings missed while paused are not caught up).
+fn resume_schedule(mut tx: Tx, id: str) -> Schedule needs { Host } fails { Error } {
+    let s = load_schedule(mut tx.conn, id)?
+    if !s.paused && s.next_fire_at is .Some(_) { return s }
+    let next = cron.parse(s.cron, s.timezone)?.next_after(tx.now)
+    let q = tx.conn.prepare("UPDATE schedules SET paused = 0, paused_reason = NULL, next_fire_at = ?2, updated_at = ?3 WHERE id = ?1")?
+    q.text(1, id)?
+    q.opt_int(2, next)?
+    q.int(3, tx.now)?
+    let _ = q.exec()?
+    if next is .Some(at) { tx.timer_at(at) }
+    load_schedule(mut tx.conn, id)?
+}
+
+/// `delete_schedule`. Runs it started keep their `schedule_id`.
+fn delete_schedule(mut tx: Tx, id: str) needs { Host } fails { Error } {
+    let q = tx.conn.prepare("DELETE FROM schedules WHERE id = ?1")?
+    q.text(1, id)?
+    if q.exec()? == 0 { fail missing_schedule(id) }
+}
+
+fn scheduled_run(s: Schedule, key: Option<str>) -> NewRun {
+    NewRun {
+        workflow: s.workflow.clone()
+        queue: s.queue.clone()
+        input: s.input.clone()
+        metadata: s.metadata.clone()
+        idempotency_key: key.clone()
+        parent_run_id: .None
+        parent_step_key: .None
+        schedule_id: .Some(s.id.clone())
+        start: .Now
+        timeout_ms: s.timeout_ms
+    }
+}
+
+/// `trigger_schedule`: starts a run now, ignoring cron, paused state and
+/// overlap policy. Only `last_run_id` is updated.
+fn trigger_schedule(mut tx: Tx, id: str) -> Started needs { Host } fails { Error } {
+    let s = load_schedule(mut tx.conn, id)?
+    let run = insert_run(mut tx, scheduled_run(s, .None))?
+    let q = tx.conn.prepare("UPDATE schedules SET last_run_id = ?2, updated_at = ?3 WHERE id = ?1")?
+    q.text(1, id)?
+    q.text(2, run.summary.id)?
+    q.int(3, tx.now)?
+    let _ = q.exec()?
+    Started { run, created: true }
+}
+
+/// Occurrences are never skipped for being less late than this. The timer loop
+/// always wakes up a little after an occurrence; that latency is not downtime.
+/// So `catchup_window_ms: 0` means "do not catch up after an outage", not
+/// "never fire".
+const MIN_CATCHUP_WINDOW_MS: i64 = 60000
+
+/// Whether a schedule has a run that is not finished yet (the partial index
+/// `runs_schedule_active` holds exactly those runs).
+pub const ACTIVE_SCHEDULE_RUN: str = "SELECT 1 FROM runs WHERE schedule_id = ?1 AND status IN ('pending', 'running', 'suspended')"
+
+/// Fires one due schedule (§4.5). Everything happens in one write job, so a
+/// crash cannot fire twice; the idempotency key `schedule:<id>:<ms>` guards
+/// against the rest. Nothing happens if it is not due (any more).
+fn fire_schedule(mut tx: Tx, id: str) needs { Host } fails { Error } {
+    let now = tx.now
+    let s = load_schedule(mut tx.conn, id) catch {
+        Error.NotFound { .. } => return
+        e => fail e
+    }
+    let due = s.next_fire_at ?? now + 1
+    if due > now || s.paused { return }
+    let spec = cron.parse(s.cron, s.timezone) catch {
+        e => {
+            // Stored definitions were validated on upsert; never fire again
+            // rather than failing the timer loop over and over.
+            tx.log.error("stored schedule is invalid; disabling it", [.Str("schedule", id), .Str("error", e.message())])
+            let q = tx.conn.prepare("UPDATE schedules SET next_fire_at = NULL WHERE id = ?1")?
+            q.text(1, id)?
+            let _ = q.exec()?
+            return
+        }
+    }
+    let latest = spec.latest_at_or_before(now) ?? due
+    if latest < due { latest = due }
+    let window = if s.catchup_window_ms > MIN_CATCHUP_WINDOW_MS { s.catchup_window_ms } else { MIN_CATCHUP_WINDOW_MS }
+    let skip = now - latest > window
+    // Any unfinished run of the schedule counts, whether it was fired,
+    // triggered by hand or started before a policy change. `last_run_id` alone
+    // would miss a running fired run once a manual trigger replaced it there.
+    if !skip && s.overlap_policy == "skip" {
+        let q = tx.conn.prepare(ACTIVE_SCHEDULE_RUN)?
+        q.text(1, id)?
+        skip = q.exists()?
+    }
+    let started: Option<str> = .None
+    if !skip {
+        let attempt = try start_run(mut tx, scheduled_run(s, .Some("schedule:$id:$latest")))
+        match move attempt {
+            .Ok(r) => {
+                if r.created { tx.count(.ScheduleFires) }
+                started = .Some(r.run.summary.id.clone())
+            }
+            .Err(e) => {
+                // The occurrence's key is taken by a run of another workflow
+                // (started by hand with that key, or the schedule's workflow
+                // changed), or the run cannot be built from the stored
+                // definition: skip the occurrence instead of failing the timer
+                // loop forever.
+                match e {
+                    .IdempotencyConflict { .. } => {}
+                    .InvalidRequest(_) => {}
+                    _ => fail e
+                }
+                tx.log.warn("schedule occurrence skipped", [.Str("schedule", id), .Str("reason", e.message())])
+                skip = true
+            }
+        }
+    }
+    if skip { tx.count(.ScheduleSkips) }
+    let next = spec.next_after(now)
+    let q = tx.conn.prepare("UPDATE schedules SET next_fire_at = ?2, last_fire_at = CASE WHEN ?3 IS NULL THEN last_fire_at ELSE ?4 END, last_run_id = COALESCE(?3, last_run_id), updated_at = ?5 WHERE id = ?1")?
+    q.text(1, id)?
+    q.opt_int(2, next)?
+    q.opt_text(3, started)?
+    q.int(4, latest)?
+    q.int(5, now)?
+    let _ = q.exec()?
+    if next is .Some(at) { tx.timer_at(at) }
+}

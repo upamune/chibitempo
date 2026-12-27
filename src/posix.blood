@@ -1,0 +1,84 @@
+/// The few system calls the server needs that the standard library does not
+/// offer in this form.
+namespace chibitempo
+
+pub shareable extern service Posix {
+    /// `fds` holds `struct pollfd` values, 8 bytes each.
+    fn poll(@ptr mut fds: [u64], count: u64, timeout_ms: i32) -> i32 = "poll";
+    fn eventfd(initial: u32, flags: i32) -> i32 = "eventfd";
+    fn write(fd: i32, @ptr buf: [u64], count: u64) -> i64 = "write";
+    /// `limit` is `struct rlimit`: the soft, then the hard limit.
+    fn getrlimit(resource: i32, @ptr mut limit: [u64]) -> i32 = "getrlimit";
+    fn setrlimit(resource: i32, @ptr limit: [u64]) -> i32 = "setrlimit";
+    fn fchown(fd: i32, user: u32, group: u32) -> i32 = "fchown";
+    fn fchmod(fd: i32, mode: u32) -> i32 = "fchmod";
+    /// Of glibc; musl has none.
+    fn mallopt(option: i32, value: i32) -> i32 = "mallopt";
+}
+
+const POLL_IN: u64 = 1
+const POLL_OUT: u64 = 4
+const EFD_NONBLOCK_CLOEXEC: i32 = 0x80800
+const RLIMIT_NOFILE: i32 = 7
+
+/// A flag that waits on file descriptors can watch. It stays raised; a watcher
+/// for edges (epoll) sees every time it is raised.
+@derive(Copy)
+pub struct Alarm { fd: i32 }
+
+pub fn Alarm.new() -> Alarm needs { Posix } { Alarm { fd: Posix.eventfd(0, EFD_NONBLOCK_CLOEXEC) } }
+
+pub fn Alarm.raise(a: Alarm) needs { Posix } {
+    let one: [u64; 1] = [1]
+    let _ = Posix.write(a.fd, one, 8)
+}
+
+/// Waits until `fd` is ready for `events` or `until` (monotonic ms) has passed;
+/// whether it is ready. A closed or broken connection counts as ready.
+fn wait_ready(fd: i32, events: u64, until: i64) -> bool needs { Posix, std.sys.Clock } {
+    loop {
+        let left = until - mono_ms()
+        if left <= 0 { left = 0 }
+        if left > 60000 { left = 60000 }
+        let fds: [u64; 1] = [fd.to_u64() | events << 32]
+        let n = Posix.poll(mut fds, 1, left.to_i32())
+        if n > 0 { return true }
+        if n < 0 || mono_ms() < until { continue }
+        return false
+    }
+}
+
+/// Raises the soft limit of open files to the hard limit, so that the limit on
+/// connections, not the often small default, bounds the sockets. The limit in
+/// effect, `.None` if it is unknown.
+pub fn raise_fd_limit() -> Option<u64> needs { Posix } {
+    let limit: [u64; 2] = [0, 0]
+    if Posix.getrlimit(RLIMIT_NOFILE, mut limit) != 0 { return .None }
+    if limit[0] < limit[1] {
+        let raised: [u64; 2] = [limit[1], limit[1]]
+        if Posix.setrlimit(RLIMIT_NOFILE, raised) == 0 { return .Some(limit[1]) }
+    }
+    .Some(limit[0])
+}
+
+/// Has glibc return the memory of large request bodies to the system when they
+/// are freed. Blood sets thresholds of 32 MiB and more, below which each of the many
+/// threads keeps what it once used. To be called while there is one thread.
+pub fn return_large_blocks() needs { Posix } {
+    // Blood sets its thresholds at the first large allocation: have that behind us.
+    let large: Vec<u8> = Vec.with_capacity(1048576)
+    large.push(0)
+    let mmap_threshold: i32 = -3
+    let _ = Posix.mallopt(mmap_threshold, 262144)
+    let trim_threshold: i32 = -1
+    let _ = Posix.mallopt(trim_threshold, 131072)
+}
+
+@derive(Copy, Eq)
+pub struct Owner { pub user: u32, pub group: u32 }
+
+/// Who owns the file at `path` (a symbolic link is not followed).
+pub fn owner_of(path: str) -> Option<Owner> needs { std.os.Libc } {
+    let .Ok(s) = (try std.os.lstat_bytes(std.bytes.of_str(path))) else { return .None }
+    .Some(Owner { user: std.sys.stat_uid(s), group: std.sys.stat_gid(s) })
+}

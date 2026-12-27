@@ -1,0 +1,685 @@
+/// The commands of the program. The parser, `--help`, the usage errors and
+/// `chibitempo commands` all read these definitions.
+namespace chibitempo.cli
+
+fn joined(lists: Vec<Vec<Arg>>) -> Vec<Arg> {
+    let all: Vec<Arg> = []
+    for list in lists {
+        for a in list { all.push(a.clone()) }
+    }
+    all
+}
+
+/// How to reach the server.
+fn connection() -> Vec<Arg> {
+    [
+        Arg { id: "address", alias: "url", value: "URL", env: "CHIBITEMPO_URL", heading: "Connection options", shared: true, help: "Server URL [default: http://127.0.0.1:7777]. A token from --env or the variables is sent to it only if it is that token's own URL" },
+        Arg { id: "token", value: "TOKEN", env: "CHIBITEMPO_AUTH_TOKEN", secret: true, heading: "Connection options", shared: true, help: "Bearer token. Other local users can see it in the process list; prefer --token-file" },
+        Arg { id: "token_file", value: "PATH", env: "CHIBITEMPO_AUTH_TOKEN_FILE", heading: "Connection options", shared: true, help: "File holding the bearer token (e.g. a systemd credential)" },
+        Arg { id: "env", value: "NAME", env: "CHIBITEMPO_ENV", heading: "Connection options", shared: true, help: "Use a named environment from the CLI config file (see `chibitempo env`) instead of the CHIBITEMPO_URL / CHIBITEMPO_AUTH_TOKEN* variables" },
+        Arg { id: "command_timeout", value: "DURATION", env: "CHIBITEMPO_COMMAND_TIMEOUT", check: .Duration, heading: "Connection options", shared: true, help: "Give up after this long overall and exit 124 (e.g. 30s, 10m)" }
+    ]
+}
+
+/// The connection options of `chibitempo mcp`.
+fn mcp_connection() -> Vec<Arg> {
+    let args = connection()
+    for i in 0..args.len() {
+        if args[i].id == "command_timeout" {
+            args[i].help = "Bound each tool call to this long (e.g. 30s, 10m): a longer call fails with command_timeout, a wait ends just before it with the runs still unfinished. Not a limit on the server, which runs until stdin closes"
+        }
+    }
+    args
+}
+
+fn output() -> Vec<Arg> {
+    [
+        Arg { id: "output", short: "o", value: "FORMAT", env: "CHIBITEMPO_OUTPUT", preset: "auto", choices: [Choice { name: "auto", help: "text on a terminal, json otherwise" }, Choice { name: "text", help: "tables and cards for people" }, Choice { name: "json", help: "the API's JSON, pretty-printed" }, Choice { name: "jsonl", help: "one compact JSON value per line (list items, stream events)" }, Choice { name: "none", help: "no output; use the exit code" }], heading: "Output options", shared: true, help: "Output format" },
+        Arg { id: "time_format", value: "FORMAT", env: "CHIBITEMPO_TIME_FORMAT", preset: "relative", choices: [Choice { name: "relative", help: "\"5m ago\", \"in 2h\" (histories: time since the run was created)" }, Choice { name: "iso", help: "RFC 3339 in the local time zone" }, Choice { name: "raw", help: "exactly as the API returns it (RFC 3339 UTC with milliseconds)" }], heading: "Output options", shared: true, help: "How text output shows times" },
+        Arg { id: "color", value: "WHEN", env: "CHIBITEMPO_COLOR", preset: "auto", choices: [Choice { name: "auto", help: "on a terminal, unless NO_COLOR is set" }, Choice { name: "always" }, Choice { name: "never" }], heading: "Output options", shared: true, help: "When to color text output (NO_COLOR is honoured with auto)" }
+    ]
+}
+
+fn serve_command() -> Command {
+    Command {
+        name: "serve"
+        about: "Run the server"
+        args: [
+            Arg { id: "listen", value: "LISTEN", env: "CHIBITEMPO_LISTEN", preset: "127.0.0.1:7777", check: .Address, help: "Address to listen on" },
+            Arg { id: "db", value: "DB", env: "CHIBITEMPO_DB", preset: "chibitempo.db", help: "SQLite database file (created if missing)" },
+            Arg { id: "auth_token", value: "AUTH_TOKEN", env: "CHIBITEMPO_AUTH_TOKEN", secret: true, help: "Require `Authorization: Bearer <token>` on the API" },
+            Arg { id: "auth_token_file", value: "AUTH_TOKEN_FILE", env: "CHIBITEMPO_AUTH_TOKEN_FILE", clashes: ["auth_token"], help: "Read the auth token from a file (e.g. a systemd credential)" },
+            Arg { id: "insecure_no_auth", env: "CHIBITEMPO_INSECURE_NO_AUTH", help: "Allow listening on a non-loopback address without an auth token. Anyone who can reach the port then controls the server (reads every payload, starts, cancels and deletes runs, creates schedules)" },
+            Arg { id: "allowed_hosts", value: "ALLOWED_HOSTS", many: true, commas: true, env: "CHIBITEMPO_ALLOWED_HOSTS", help: "Without an auth token, requests must name the server by IP address or `localhost` in their `Host` header (protection against DNS rebinding). Additional host names to accept, comma separated" },
+            Arg { id: "max_connections", value: "MAX_CONNECTIONS", env: "CHIBITEMPO_MAX_CONNECTIONS", preset: "256", check: .Whole { min: 1, max: 65536 }, help: "Maximum number of simultaneously open HTTP connections; further connections wait for a slot (meanwhile responses close their connections to hand slots over, and long-polls answer early). Each costs a file descriptor and kernel socket buffers, and while it long-polls also a thread: about 90 KiB of server memory. Clients wait for any number of runs over a few `POST /v1/runs/wait` long-polls and a worker needs about one connection per concurrently executing run plus its polls, so 256 serves several busy workers and clients while bounding memory on a small host. Lowered automatically to the open file limit minus 64 (the server raises its soft limit to the hard limit at startup)" },
+            Arg { id: "synchronous", value: "SYNCHRONOUS", env: "CHIBITEMPO_SYNCHRONOUS", preset: "full", choices: [Choice { name: "full", help: "fsync on every commit (default). Committed data survives power loss" }, Choice { name: "normal", help: "fsync only at checkpoints. Faster; a power loss (not a process crash) may roll back the most recent commits" }], help: "SQLite `synchronous` mode: `full` survives power loss, `normal` is faster" },
+            Arg { id: "cache_size_kib", value: "CACHE_SIZE_KIB", env: "CHIBITEMPO_CACHE_SIZE_KIB", preset: "4096", check: .Whole { min: 0, max: 4294967295 }, help: "SQLite page cache per connection, in KiB" },
+            Arg { id: "mmap_size_mib", value: "MMAP_SIZE_MIB", env: "CHIBITEMPO_MMAP_SIZE_MIB", preset: "0", check: .Whole { min: 0, max: std.i64.MAX }, help: "SQLite memory-mapped I/O size in MiB (0 disables)" },
+            Arg { id: "read_connections", value: "READ_CONNECTIONS", env: "CHIBITEMPO_READ_CONNECTIONS", preset: "2", check: .Whole { min: 1, max: 64 }, help: "Number of read-only SQLite connections" },
+            Arg { id: "threads", value: "THREADS", env: "CHIBITEMPO_THREADS", preset: "2", check: .Whole { min: 1, max: 256 }, help: "Accepted for compatibility and ignored: the server starts as many threads as it needs" },
+            Arg { id: "lease_timeout", value: "LEASE_TIMEOUT", env: "CHIBITEMPO_LEASE_TIMEOUT", preset: "30s", check: .LooseDuration, help: "Default lease duration handed to workers (e.g. `30s`)" },
+            Arg { id: "retention", value: "RETENTION", env: "CHIBITEMPO_RETENTION", preset: "30d", check: .LooseDuration, help: "Delete terminal runs older than this (e.g. `30d`, `12h`); `0` keeps them forever" },
+            Arg { id: "max_body_bytes", value: "MAX_BODY_BYTES", env: "CHIBITEMPO_MAX_BODY_BYTES", preset: "4194304", check: .Whole { min: 0, max: std.i64.MAX }, help: "Maximum HTTP request body size in bytes" },
+            Arg { id: "max_inflight_body_bytes", value: "MAX_INFLIGHT_BODY_BYTES", env: "CHIBITEMPO_MAX_INFLIGHT_BODY_BYTES", preset: "33554432", check: .Whole { min: 0, max: std.i64.MAX }, help: "Server-wide budget in bytes for request bodies being received and processed. A request with a body of 64 KiB or more (or of unknown length, counted as --max-body-bytes) waits for room, up to 10 s, and is then answered 503 with Retry-After; smaller ones (heartbeats, polls) never wait. A body takes about four times its size in memory while it is handled, so the default keeps a burst of large payloads well within a 256 MiB memory limit. 0 disables the budget" },
+            Arg { id: "body_deadline", value: "BODY_DEADLINE", env: "CHIBITEMPO_BODY_DEADLINE", preset: "60s", check: .LooseDuration, help: "A request body must have arrived completely this long after its request head (408 otherwise), however steadily it trickles in; a pause of 30 s between two chunks ends it anyway. 0 disables it" },
+            Arg { id: "min_free_disk", value: "SIZE", env: "CHIBITEMPO_MIN_FREE_DISK", preset: "256MiB", check: .Size, help: "Free space on the database's file system below which new work is refused with 507 insufficient_storage: starting runs, sending signals and triggering schedules; schedules do not fire. Finishing, cancelling and deleting runs (and the retention purge) go on, so that space can be freed. Sampled every 10 s. Bytes, or with K, M, G, T (powers of 1024, e.g. 256M); 0 disables the check" },
+            Arg { id: "max_history_bytes", value: "MAX_HISTORY_BYTES", env: "CHIBITEMPO_MAX_HISTORY_BYTES", preset: "33554432", check: .Whole { min: 65536, max: std.i64.MAX }, help: "Maximum size in bytes of a run's step history (step outputs, errors and keys plus 256 bytes per step). Every claim loads and ships the whole history, so this bounds the memory one run can take (tasks handed out at once share a 32 MiB budget; a run above that goes out alone). Step results beyond it are rejected (413); a run exceeding it by other means fails" },
+            Arg { id: "max_lease_expiries", value: "MAX_LEASE_EXPIRIES", env: "CHIBITEMPO_MAX_LEASE_EXPIRIES", preset: "5", check: .Whole { min: 0, max: 4294967295 }, help: "Fail a run (`LeaseExpiredRepeatedly`) whose lease expired this many times in a row without progress in between: the workers executing it keep dying (a run that crashes its worker). Every expiry after the first delays the next claim (5 s, 10 s, 20 s, ... up to 5 minutes), and from the second a worker gets such runs one at a time, so that the runs that only shared its process make progress apart from the one that crashes it. `0`: never fail, only delay" },
+            Arg { id: "no_lease_grace", env: "CHIBITEMPO_NO_LEASE_GRACE", help: "Expire leases strictly, even right after a start or a stall. By default the leases of running runs are extended by their lease duration when the server starts and when it notices that it (or the machine) was stopped or frozen for a while, so that live workers can reconnect instead of having their work discarded" },
+            Arg { id: "dispatch_order", value: "DISPATCH_ORDER", env: "CHIBITEMPO_DISPATCH_ORDER", preset: "fair", choices: [Choice { name: "fair", help: "The workflow with the fewest running runs (counting those this poll already picked) goes first; oldest first within a workflow. A backlog of one workflow does not hold up the others on the same queue (default)" }, Choice { name: "fifo", help: "Oldest first (`wake_at`, then id) across all workflows" }], help: "How a poll picks among the ready runs of several workflows: `fair` hands out the workflow with the fewest running runs first (oldest first within a workflow), so a backlog of one workflow does not hold up the others; `fifo` takes the oldest runs across all workflows" },
+            Arg { id: "min_retry_delay", value: "MIN_RETRY_DELAY", env: "CHIBITEMPO_MIN_RETRY_DELAY", preset: "1s", check: .LooseDuration, help: "Schedule a failed step's retry at least this long after the failure (e.g. `1s`, `500ms`), whatever delay the worker asks for; `0` disables the floor" },
+            Arg { id: "no_ui", env: "CHIBITEMPO_NO_UI", help: "Disable the embedded web UI" },
+            Arg { id: "log_format", value: "LOG_FORMAT", env: "CHIBITEMPO_LOG_FORMAT", preset: "text", choices: [Choice { name: "text" }, Choice { name: "json" }], help: "Log format" },
+            Arg { id: "log", value: "LOG", env: "CHIBITEMPO_LOG", help: "Log filter (tracing `EnvFilter` syntax, e.g. `info` or `chibitempo=debug`). Takes precedence over `RUST_LOG`; defaults to `RUST_LOG`, then `info`" }
+        ]
+    }
+}
+
+fn run_start_command() -> Command {
+    Command {
+        name: "start"
+        about: "Start a run and print its id and dashboard link (does not wait)"
+        args: [
+            Arg { id: "workflow", short: "w", value: "NAME", needed: true, help: "Workflow (job type) to run; workers register their code under this name" },
+            Arg { id: "queue", short: "q", value: "NAME", help: "Queue to dispatch the run on [default: default]" },
+            Arg { id: "input", short: "i", value: "JSON", help: "Input: inline JSON, @file or - (stdin)" },
+            Arg { id: "input_file", value: "PATH", clashes: ["input"], help: "Read the input from this JSON file" },
+            Arg { id: "idempotency_key", alias: "id", value: "KEY", help: "Start at most one run per key: the same command again returns the existing run instead of starting another (safe to retry). Plays the part of Temporal's workflow id; the run id is assigned by the server" },
+            Arg { id: "delay", value: "DURATION", check: .Duration, help: "Do not start before this delay has passed (e.g. 5m)" },
+            Arg { id: "start_at", value: "TIMESTAMP", check: .Timestamp, clashes: ["delay"], help: "Do not start before this time (RFC 3339, e.g. 2026-09-25T09:00:00Z)" },
+            Arg { id: "timeout", value: "DURATION", check: .Duration, help: "Fail the run (RunTimedOut) unless it finishes within this long of its start; 0 for none" },
+            Arg { id: "metadata", value: "JSON", help: "Metadata stored with the run: inline JSON, @file or -" }
+        ]
+    }
+}
+
+fn run_execute_command() -> Command {
+    Command {
+        name: "execute"
+        about: "Start a run and follow it to the end: its history as it happens, then the result. Exits 1 if the run fails or is cancelled"
+        args: [
+            Arg { id: "workflow", short: "w", value: "NAME", needed: true, help: "Workflow (job type) to run; workers register their code under this name" },
+            Arg { id: "queue", short: "q", value: "NAME", help: "Queue to dispatch the run on [default: default]" },
+            Arg { id: "input", short: "i", value: "JSON", help: "Input: inline JSON, @file or - (stdin)" },
+            Arg { id: "input_file", value: "PATH", clashes: ["input"], help: "Read the input from this JSON file" },
+            Arg { id: "idempotency_key", alias: "id", value: "KEY", help: "Start at most one run per key: the same command again returns the existing run instead of starting another (safe to retry). Plays the part of Temporal's workflow id; the run id is assigned by the server" },
+            Arg { id: "delay", value: "DURATION", check: .Duration, help: "Do not start before this delay has passed (e.g. 5m)" },
+            Arg { id: "start_at", value: "TIMESTAMP", check: .Timestamp, clashes: ["delay"], help: "Do not start before this time (RFC 3339, e.g. 2026-09-25T09:00:00Z)" },
+            Arg { id: "timeout", value: "DURATION", check: .Duration, help: "Fail the run (RunTimedOut) unless it finishes within this long of its start; 0 for none" },
+            Arg { id: "metadata", value: "JSON", help: "Metadata stored with the run: inline JSON, @file or -" }
+        ]
+    }
+}
+
+fn run_describe_command() -> Command {
+    Command {
+        name: "describe"
+        about: "Show a run"
+        hidden: ["get"]
+        args: [
+            Arg { id: "run_id", positional: true, value: "RUN_ID", needed: true, help: "Run id" },
+            Arg { id: "raw", help: "Print the API's JSON even in text mode" },
+            Arg { id: "summary", help: "Leave out input and output (cheap for large payloads)" }
+        ]
+    }
+}
+
+fn run_list_command() -> Command {
+    Command {
+        name: "list"
+        about: "List runs, newest first"
+        aliases: ["ls"]
+        args: [
+            Arg { id: "status", short: "s", value: "STATUS", many: true, commas: true, choices: [Choice { name: "pending" }, Choice { name: "running" }, Choice { name: "suspended" }, Choice { name: "completed" }, Choice { name: "failed" }, Choice { name: "cancelled" }], help: "Only runs in one of these statuses: repeat the option or separate them with commas (-s pending,suspended)" },
+            Arg { id: "unfinished", clashes: ["status", "finished"], help: "Only unfinished runs: pending, running or suspended" },
+            Arg { id: "finished", clashes: ["status"], help: "Only finished runs: completed, failed or cancelled" },
+            Arg { id: "workflow", short: "w", value: "NAME", help: "Only runs of this workflow" },
+            Arg { id: "queue", short: "q", value: "NAME", help: "Only runs on this queue" },
+            Arg { id: "schedule", value: "SCHEDULE_ID", help: "Only runs started by this schedule" },
+            Arg { id: "parent", value: "RUN_ID", help: "Only child runs of this run" },
+            Arg { id: "limit", value: "N", preset: "50", check: .Whole { min: 1, max: 10000 }, help: "Print at most this many runs (fetched in pages of up to 500)" },
+            Arg { id: "cursor", value: "CURSOR", help: "Continue a listing where it stopped (its next_cursor)" },
+            Arg { id: "all", clashes: ["limit"], help: "Every matching run (at most 10000; next_cursor says where to go on)" }
+        ]
+    }
+}
+
+fn run_count_command() -> Command {
+    Command {
+        name: "count"
+        about: "Count runs per status"
+        args: [
+            Arg { id: "workflow", short: "w", value: "NAME", help: "Count only the runs of this workflow" },
+            Arg { id: "by_workflow", clashes: ["workflow"], help: "Break the counts down by workflow" }
+        ]
+    }
+}
+
+fn run_show_command() -> Command {
+    Command {
+        name: "show"
+        about: "Show the history (events) of a run; --follow keeps printing until it finishes"
+        hidden: ["events"]
+        args: [
+            Arg { id: "run_id", positional: true, value: "RUN_ID", needed: true, help: "Run id" },
+            Arg { id: "follow", short: "f", help: "Keep printing new events until the run finishes" },
+            Arg { id: "after", value: "N", check: .Whole { min: std.i64.MIN, max: std.i64.MAX }, help: "Only events after this event id" },
+            Arg { id: "limit", value: "N", check: .Whole { min: 1, max: 10000 }, clashes: ["follow"], help: "Print at most this many events (1-10000; default: all, up to 10000)" }
+        ]
+    }
+}
+
+fn run_result_command() -> Command {
+    Command {
+        name: "result"
+        about: "Wait for a run and print its output. Exits 1 if it failed or was cancelled, 124 on --timeout"
+        args: [
+            Arg { id: "run_id", positional: true, value: "RUN_ID", needed: true, help: "Run id" },
+            Arg { id: "timeout", value: "DURATION", check: .Duration, help: "Stop waiting after this long (exit 124; the run keeps going)" }
+        ]
+    }
+}
+
+fn run_wait_command() -> Command {
+    Command {
+        name: "wait"
+        about: "Wait for one or more runs to finish (one connection for all)"
+        args: [
+            Arg { id: "run_ids", positional: true, value: "RUN_ID", needed: true, many: true, help: "Runs to wait for (1-1000)" },
+            Arg { id: "timeout", value: "DURATION", check: .Duration, help: "Stop waiting after this long (exit 124; the runs keep going)" }
+        ]
+    }
+}
+
+fn run_cancel_command() -> Command {
+    Command {
+        name: "cancel"
+        about: "Cancel runs (and their child runs), by id or by filters with --yes. Stops them at once, like Temporal's terminate"
+        hidden: ["terminate"]
+        args: [
+            Arg { id: "run_ids", positional: true, value: "RUN_ID", many: true, help: "Runs to act on. Without ids, the filters select the runs (batch mode; needs --yes)" },
+            Arg { id: "reason", value: "TEXT", help: "Reason, stored in the run's error message (cancelling a cancelled run changes nothing, its reason included)" },
+            Arg { id: "status", short: "s", value: "STATUS", many: true, commas: true, choices: [Choice { name: "pending" }, Choice { name: "running" }, Choice { name: "suspended" }, Choice { name: "completed" }, Choice { name: "failed" }, Choice { name: "cancelled" }], heading: "Batch selection", help: "Only runs in one of these statuses: repeat the option or separate them with commas (-s pending,suspended)" },
+            Arg { id: "unfinished", clashes: ["status", "finished"], heading: "Batch selection", help: "Only unfinished runs: pending, running or suspended" },
+            Arg { id: "finished", clashes: ["status"], heading: "Batch selection", help: "Only finished runs: completed, failed or cancelled" },
+            Arg { id: "workflow", short: "w", value: "NAME", heading: "Batch selection", help: "Only runs of this workflow" },
+            Arg { id: "queue", short: "q", value: "NAME", heading: "Batch selection", help: "Only runs on this queue" },
+            Arg { id: "schedule", value: "SCHEDULE_ID", heading: "Batch selection", help: "Only runs started by this schedule" },
+            Arg { id: "parent", value: "RUN_ID", heading: "Batch selection", help: "Only child runs of this run" },
+            Arg { id: "yes", short: "y", heading: "Batch selection", help: "Confirm a batch operation selected by filters (there is no prompt)" },
+            Arg { id: "dry_run", heading: "Batch selection", help: "Only list the runs a batch operation would affect" }
+        ]
+    }
+}
+
+fn run_retry_command() -> Command {
+    Command {
+        name: "retry"
+        about: "Resume failed or cancelled runs from their last completed step, by id or by filters with --yes"
+        args: [
+            Arg { id: "run_ids", positional: true, value: "RUN_ID", many: true, help: "Runs to act on. Without ids, the filters select the runs (batch mode; needs --yes)" },
+            Arg { id: "status", short: "s", value: "STATUS", many: true, commas: true, choices: [Choice { name: "pending" }, Choice { name: "running" }, Choice { name: "suspended" }, Choice { name: "completed" }, Choice { name: "failed" }, Choice { name: "cancelled" }], heading: "Batch selection", help: "Only runs in one of these statuses: repeat the option or separate them with commas (-s pending,suspended)" },
+            Arg { id: "unfinished", clashes: ["status", "finished"], heading: "Batch selection", help: "Only unfinished runs: pending, running or suspended" },
+            Arg { id: "finished", clashes: ["status"], heading: "Batch selection", help: "Only finished runs: completed, failed or cancelled" },
+            Arg { id: "workflow", short: "w", value: "NAME", heading: "Batch selection", help: "Only runs of this workflow" },
+            Arg { id: "queue", short: "q", value: "NAME", heading: "Batch selection", help: "Only runs on this queue" },
+            Arg { id: "schedule", value: "SCHEDULE_ID", heading: "Batch selection", help: "Only runs started by this schedule" },
+            Arg { id: "parent", value: "RUN_ID", heading: "Batch selection", help: "Only child runs of this run" },
+            Arg { id: "yes", short: "y", heading: "Batch selection", help: "Confirm a batch operation selected by filters (there is no prompt)" },
+            Arg { id: "dry_run", heading: "Batch selection", help: "Only list the runs a batch operation would affect" }
+        ]
+    }
+}
+
+fn run_delete_command() -> Command {
+    Command {
+        name: "delete"
+        about: "Delete finished runs with their history, by id or by filters with --yes"
+        args: [
+            Arg { id: "run_ids", positional: true, value: "RUN_ID", many: true, help: "Runs to act on. Without ids, the filters select the runs (batch mode; needs --yes)" },
+            Arg { id: "status", short: "s", value: "STATUS", many: true, commas: true, choices: [Choice { name: "pending" }, Choice { name: "running" }, Choice { name: "suspended" }, Choice { name: "completed" }, Choice { name: "failed" }, Choice { name: "cancelled" }], heading: "Batch selection", help: "Only runs in one of these statuses: repeat the option or separate them with commas (-s pending,suspended)" },
+            Arg { id: "unfinished", clashes: ["status", "finished"], heading: "Batch selection", help: "Only unfinished runs: pending, running or suspended" },
+            Arg { id: "finished", clashes: ["status"], heading: "Batch selection", help: "Only finished runs: completed, failed or cancelled" },
+            Arg { id: "workflow", short: "w", value: "NAME", heading: "Batch selection", help: "Only runs of this workflow" },
+            Arg { id: "queue", short: "q", value: "NAME", heading: "Batch selection", help: "Only runs on this queue" },
+            Arg { id: "schedule", value: "SCHEDULE_ID", heading: "Batch selection", help: "Only runs started by this schedule" },
+            Arg { id: "parent", value: "RUN_ID", heading: "Batch selection", help: "Only child runs of this run" },
+            Arg { id: "yes", short: "y", heading: "Batch selection", help: "Confirm a batch operation selected by filters (there is no prompt)" },
+            Arg { id: "dry_run", heading: "Batch selection", help: "Only list the runs a batch operation would affect" }
+        ]
+    }
+}
+
+fn run_signal_command() -> Command {
+    Command {
+        name: "signal"
+        about: "Send a signal to a run"
+        args: [
+            Arg { id: "run_id", positional: true, value: "RUN_ID", needed: true, help: "Run id" },
+            Arg { id: "name", short: "n", value: "NAME", needed: true, help: "Signal name the workflow waits for" },
+            Arg { id: "input", short: "i", value: "JSON", help: "Payload: inline JSON, @file or - (stdin)" },
+            Arg { id: "input_file", value: "PATH", clashes: ["input"], help: "Read the payload from this JSON file" },
+            Arg { id: "idempotency_key", value: "KEY", help: "Deliver at most one signal per key to this run (safe to retry)" }
+        ]
+    }
+}
+
+fn run_steps_command() -> Command {
+    Command {
+        name: "steps"
+        about: "List the steps (checkpoints) of a run"
+        args: [
+            Arg { id: "run_id", positional: true, value: "RUN_ID", needed: true, help: "Run id" },
+            Arg { id: "after_seq", value: "N", check: .Whole { min: std.i64.MIN, max: std.i64.MAX }, help: "Only steps resolved after this seq, in seq order" },
+            Arg { id: "status", short: "s", value: "STATUS", many: true, commas: true, choices: [Choice { name: "completed" }, Choice { name: "failed" }, Choice { name: "retrying" }, Choice { name: "waiting" }, Choice { name: "timed_out" }], help: "Only steps in one of these statuses: repeat the option or separate them with commas (-s waiting,retrying: the open steps, what a suspended run waits for)" }
+        ]
+    }
+}
+
+fn run_trace_command() -> Command {
+    Command {
+        name: "trace"
+        about: "Show a run and its child runs as a tree; --follow redraws it until all have finished"
+        args: [
+            Arg { id: "run_id", positional: true, value: "RUN_ID", needed: true, help: "Run id" },
+            Arg { id: "follow", short: "f", help: "Redraw the tree as it changes until every run in it has finished" },
+            Arg { id: "depth", value: "N", preset: "20", check: .Whole { min: 0, max: std.i64.MAX }, help: "Levels of child runs to show" }
+        ]
+    }
+}
+
+fn run_command() -> Command {
+    Command {
+        name: "run"
+        about: "Start, inspect and control runs"
+        aliases: ["runs"]
+        args: joined([connection(), output()])
+        subs: [run_start_command(), run_execute_command(), run_describe_command(), run_list_command(), run_count_command(), run_show_command(), run_result_command(), run_wait_command(), run_cancel_command(), run_retry_command(), run_delete_command(), run_signal_command(), run_steps_command(), run_trace_command()]
+        epilog: r#"Examples:
+  chibitempo run start -w send-report -i '{"userId":"u-1"}' --idempotency-key report:u-1
+  chibitempo run execute -w nightly-backup --command-timeout 30m
+  chibitempo run list --status failed -o json
+  chibitempo run describe <run-id>
+  chibitempo run result <run-id> --timeout 5m
+  chibitempo run cancel --workflow send-report --status pending --yes"#
+    }
+}
+
+fn schedule_create_command() -> Command {
+    Command {
+        name: "create"
+        about: "Create a schedule; fails (exit 4) if one with this id exists"
+        args: [
+            Arg { id: "schedule_id", positional: true, value: "SCHEDULE_ID", needed: true, help: "Schedule id (1-128 characters of A-Z a-z 0-9 . _ : -)" },
+            Arg { id: "cron", value: "CRON", needed: true, help: "Cron expression: 5 fields, 6 with seconds, or @hourly / @daily / ..." },
+            Arg { id: "workflow", short: "w", value: "NAME", needed: true, help: "Workflow to start" },
+            Arg { id: "timezone", alias: "tz", value: "ZONE", help: "IANA time zone of the cron expression [default: UTC]" },
+            Arg { id: "queue", short: "q", value: "NAME", help: "Queue of started runs [default: default]" },
+            Arg { id: "input", short: "i", value: "JSON", help: "Input of started runs: inline JSON, @file or -" },
+            Arg { id: "input_file", value: "PATH", clashes: ["input"], help: "Read the input of started runs from this JSON file" },
+            Arg { id: "timeout", value: "DURATION", check: .Duration, help: "Timeout of started runs; 0 for none" },
+            Arg { id: "metadata", value: "JSON", help: "Metadata of started runs: inline JSON, @file or -" },
+            Arg { id: "overlap", value: "POLICY", choices: [Choice { name: "skip", help: "skip the occurrence while a run of the schedule is unfinished" }, Choice { name: "allow", help: "start another run anyway" }], help: "When it fires while an earlier run of it is unfinished: skip or allow [default: skip]" },
+            Arg { id: "catchup_window", value: "DURATION", check: .Duration, help: "After downtime, still fire a missed occurrence at most this old [default: 1d]" },
+            Arg { id: "paused", help: "Create the schedule paused. With upsert: pause it; without --paused an existing schedule keeps its paused state and paused_reason (`schedule unpause` resumes it)" }
+        ]
+    }
+}
+
+fn schedule_update_command() -> Command {
+    Command {
+        name: "update"
+        about: "Change settings of an existing schedule (others are kept); fails (exit 3) if it does not exist"
+        args: [
+            Arg { id: "schedule_id", positional: true, value: "SCHEDULE_ID", needed: true, help: "Schedule id" },
+            Arg { id: "cron", value: "CRON", help: "New cron expression" },
+            Arg { id: "workflow", short: "w", value: "NAME", help: "New workflow to start" },
+            Arg { id: "timezone", alias: "tz", value: "ZONE", help: "New IANA time zone of the cron expression" },
+            Arg { id: "queue", short: "q", value: "NAME", help: "New queue of started runs" },
+            Arg { id: "input", short: "i", value: "JSON", help: "New input of started runs: inline JSON, @file or - (null for none)" },
+            Arg { id: "input_file", value: "PATH", clashes: ["input"], help: "Read the new input of started runs from this JSON file" },
+            Arg { id: "timeout", value: "DURATION", check: .Duration, help: "New timeout of started runs; 0 for none" },
+            Arg { id: "metadata", value: "JSON", help: "New metadata of started runs: inline JSON, @file or -" },
+            Arg { id: "overlap", value: "POLICY", choices: [Choice { name: "skip", help: "skip the occurrence while a run of the schedule is unfinished" }, Choice { name: "allow", help: "start another run anyway" }], help: "New overlap policy: skip or allow" },
+            Arg { id: "catchup_window", value: "DURATION", check: .Duration, help: "New catch-up window" },
+            Arg { id: "paused", clashes: ["unpaused"], help: "Pause the schedule" },
+            Arg { id: "unpaused", help: "Unpause the schedule (missed occurrences are not caught up)" }
+        ]
+    }
+}
+
+fn schedule_upsert_command() -> Command {
+    Command {
+        name: "upsert"
+        about: "Create a schedule or replace its whole definition (idempotent): options not given get their defaults, but the paused state is kept unless --paused is given"
+        args: [
+            Arg { id: "schedule_id", positional: true, value: "SCHEDULE_ID", needed: true, help: "Schedule id (1-128 characters of A-Z a-z 0-9 . _ : -)" },
+            Arg { id: "cron", value: "CRON", needed: true, help: "Cron expression: 5 fields, 6 with seconds, or @hourly / @daily / ..." },
+            Arg { id: "workflow", short: "w", value: "NAME", needed: true, help: "Workflow to start" },
+            Arg { id: "timezone", alias: "tz", value: "ZONE", help: "IANA time zone of the cron expression [default: UTC]" },
+            Arg { id: "queue", short: "q", value: "NAME", help: "Queue of started runs [default: default]" },
+            Arg { id: "input", short: "i", value: "JSON", help: "Input of started runs: inline JSON, @file or -" },
+            Arg { id: "input_file", value: "PATH", clashes: ["input"], help: "Read the input of started runs from this JSON file" },
+            Arg { id: "timeout", value: "DURATION", check: .Duration, help: "Timeout of started runs; 0 for none" },
+            Arg { id: "metadata", value: "JSON", help: "Metadata of started runs: inline JSON, @file or -" },
+            Arg { id: "overlap", value: "POLICY", choices: [Choice { name: "skip", help: "skip the occurrence while a run of the schedule is unfinished" }, Choice { name: "allow", help: "start another run anyway" }], help: "When it fires while an earlier run of it is unfinished: skip or allow [default: skip]" },
+            Arg { id: "catchup_window", value: "DURATION", check: .Duration, help: "After downtime, still fire a missed occurrence at most this old [default: 1d]" },
+            Arg { id: "paused", help: "Create the schedule paused. With upsert: pause it; without --paused an existing schedule keeps its paused state and paused_reason (`schedule unpause` resumes it)" }
+        ]
+    }
+}
+
+fn schedule_describe_command() -> Command {
+    Command {
+        name: "describe"
+        about: "Show a schedule"
+        hidden: ["get"]
+        args: [
+            Arg { id: "schedule_id", positional: true, value: "SCHEDULE_ID", needed: true, help: "Schedule id" }
+        ]
+    }
+}
+
+fn schedule_list_command() -> Command {
+    Command {
+        name: "list"
+        about: "List schedules"
+        aliases: ["ls"]
+    }
+}
+
+fn schedule_delete_command() -> Command {
+    Command {
+        name: "delete"
+        about: "Delete a schedule (runs it started are kept)"
+        args: [
+            Arg { id: "schedule_id", positional: true, value: "SCHEDULE_ID", needed: true, help: "Schedule id" }
+        ]
+    }
+}
+
+fn schedule_toggle_command() -> Command {
+    Command {
+        name: "toggle"
+        about: "Pause or unpause a schedule"
+        args: [
+            Arg { id: "schedule_id", positional: true, value: "SCHEDULE_ID", needed: true, help: "Schedule id" },
+            Arg { id: "pause", help: "Pause the schedule" },
+            Arg { id: "unpause", help: "Resume the schedule (missed occurrences are not caught up); clears its paused_reason" },
+            Arg { id: "reason", value: "TEXT", help: "With --pause: why, stored as the schedule's paused_reason until it is unpaused" }
+        ]
+        one_of: ["pause", "unpause"]
+    }
+}
+
+fn schedule_pause_command() -> Command {
+    Command {
+        name: "pause"
+        about: "Pause a schedule (the same as toggle --pause)"
+        args: [
+            Arg { id: "schedule_id", positional: true, value: "SCHEDULE_ID", needed: true, help: "Schedule id" },
+            Arg { id: "reason", value: "TEXT", help: "Why, stored as the schedule's paused_reason until it is unpaused (without --reason, a paused schedule keeps the one it has)" }
+        ]
+    }
+}
+
+fn schedule_unpause_command() -> Command {
+    Command {
+        name: "unpause"
+        about: "Unpause a schedule; occurrences missed while paused are not caught up (the same as toggle --unpause)"
+        hidden: ["resume"]
+        args: [
+            Arg { id: "schedule_id", positional: true, value: "SCHEDULE_ID", needed: true, help: "Schedule id" }
+        ]
+    }
+}
+
+fn schedule_trigger_command() -> Command {
+    Command {
+        name: "trigger"
+        about: "Start a run from the schedule now (ignores paused and overlap)"
+        args: [
+            Arg { id: "schedule_id", positional: true, value: "SCHEDULE_ID", needed: true, help: "Schedule id" }
+        ]
+    }
+}
+
+fn schedule_command() -> Command {
+    Command {
+        name: "schedule"
+        about: "Manage cron schedules that start runs"
+        aliases: ["schedules"]
+        args: joined([connection(), output()])
+        subs: [schedule_create_command(), schedule_update_command(), schedule_upsert_command(), schedule_describe_command(), schedule_list_command(), schedule_delete_command(), schedule_toggle_command(), schedule_pause_command(), schedule_unpause_command(), schedule_trigger_command()]
+        epilog: r#"Examples:
+  chibitempo schedule create nightly-backup --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
+  chibitempo schedule update nightly-backup --cron '0 4 * * *'
+  chibitempo schedule pause nightly-backup
+  chibitempo schedule unpause nightly-backup
+  chibitempo schedule trigger nightly-backup"#
+    }
+}
+
+fn worker_list_command() -> Command {
+    Command {
+        name: "list"
+        about: "List workers seen in the last few minutes"
+        aliases: ["ls"]
+    }
+}
+
+fn worker_deregister_command() -> Command {
+    Command {
+        name: "deregister"
+        about: "Release every run a worker still holds, at once: for a worker that died (killed, crashed, its machine gone) whose runs would otherwise wait for their leases to expire. The runs become pending and another worker resumes them from their last completed step. A worker that is still alive loses those runs (its next call about them fails with lease_lost), and a step it is executing may overlap with the new attempt. An unknown worker id releases nothing (exit 0)"
+        args: [
+            Arg { id: "worker_id", positional: true, value: "WORKER_ID", needed: true, help: "Worker id, as `worker list` shows it" }
+        ]
+    }
+}
+
+fn worker_command() -> Command {
+    Command {
+        name: "worker"
+        about: "Inspect workers, or release the runs of a worker that died"
+        aliases: ["workers"]
+        args: joined([connection(), output()])
+        subs: [worker_list_command(), worker_deregister_command()]
+    }
+}
+
+fn server_status_command() -> Command {
+    Command {
+        name: "status"
+        about: "Is the server reachable and ready, is the token accepted; version and run counts"
+        args: joined([connection(), output()])
+    }
+}
+
+fn server_start_dev_command() -> Command {
+    Command {
+        name: "start-dev"
+        about: "Run a server for development: loopback, dashboard on, a temporary database unless --db is given"
+        args: [
+            Arg { id: "db", value: "PATH", help: "Keep the data in this database file [default: a temporary one, deleted on exit]" },
+            Arg { id: "port", value: "N", preset: "7777", check: .Whole { min: 0, max: 65535 }, help: "Port to listen on; 0 picks a free one" },
+            Arg { id: "ip", value: "IP", preset: "127.0.0.1", check: .Ip, help: "Address to listen on" },
+            Arg { id: "headless", help: "Do not serve the dashboard" },
+            Arg { id: "log", value: "FILTER", preset: "warn", help: "Log filter (tracing EnvFilter syntax)" }
+        ]
+    }
+}
+
+fn server_command() -> Command {
+    Command {
+        name: "server"
+        about: "Check a server (`status`), or run one for development (`start-dev`)"
+        subs: [server_status_command(), server_start_dev_command()]
+    }
+}
+
+fn api_command() -> Command {
+    Command {
+        name: "api"
+        about: "Send any request to the API (an escape hatch)"
+        args: joined([[
+            Arg { id: "method", positional: true, value: "METHOD", needed: true, help: "HTTP method: GET, POST, PUT, PATCH, DELETE or HEAD" },
+            Arg { id: "path", positional: true, value: "PATH", needed: true, help: "Path and query string, e.g. /v1/runs?status=failed" },
+            Arg { id: "data", short: "d", value: "JSON", help: "Request body: inline JSON, @file or - (stdin)" },
+            Arg { id: "include", help: "Print {status, content_type, body} instead of the body alone" }
+        ], connection(), output()])
+        epilog: r#"Examples:
+  chibitempo api GET /v1/stats
+  chibitempo api GET '/v1/runs?status=failed&limit=5'
+  chibitempo api POST /v1/runs -d '{"workflow":"send-report"}'
+  chibitempo api PUT /v1/schedules/nightly -d @schedule.json"#
+    }
+}
+
+fn env_list_command() -> Command {
+    Command {
+        name: "list"
+        about: "List environments"
+        aliases: ["ls"]
+    }
+}
+
+fn env_get_command() -> Command {
+    Command {
+        name: "get"
+        about: "Show an environment (never its token)"
+        args: [
+            Arg { id: "name", positional: true, value: "NAME", needed: true, help: "Environment name" }
+        ]
+    }
+}
+
+fn env_set_command() -> Command {
+    Command {
+        name: "set"
+        about: "Create an environment or change its settings"
+        args: [
+            Arg { id: "name", positional: true, value: "NAME", needed: true, help: "Environment name (A-Z a-z 0-9 . _ -)" },
+            Arg { id: "url", alias: "address", value: "URL", help: "Server URL" },
+            Arg { id: "token_file", value: "PATH", help: "File holding the token (stored as an absolute path)" },
+            Arg { id: "token", value: "TOKEN", clashes: ["token_file"], help: "The token itself, stored in plain text in the config file (mode 0600); prefer --token-file" }
+        ]
+    }
+}
+
+fn env_delete_command() -> Command {
+    Command {
+        name: "delete"
+        about: "Delete an environment, or one of its settings with --key"
+        args: [
+            Arg { id: "name", positional: true, value: "NAME", needed: true, help: "Environment name" },
+            Arg { id: "key", value: "KEY", choices: [Choice { name: "url" }, Choice { name: "token-file" }, Choice { name: "token" }], help: "Remove only this setting" }
+        ]
+    }
+}
+
+fn env_command() -> Command {
+    Command {
+        name: "env"
+        about: "Manage named environments (server URL and token file per name)"
+        args: output()
+        subs: [env_list_command(), env_get_command(), env_set_command(), env_delete_command()]
+        epilog: r#"Examples:
+  chibitempo env set prod --url http://10.0.0.5:7777 --token-file /etc/chibitempo/token
+  chibitempo run list --env prod
+  CHIBITEMPO_ENV=prod chibitempo run list
+
+An environment's token is sent only to its own URL (not to another --address).
+https:// URLs are checked against the certificate store of the operating system.
+The file is $CHIBITEMPO_CONFIG_FILE, else $XDG_CONFIG_HOME/chibitempo/cli.json,
+else ~/.config/chibitempo/cli.json (mode 0600)."#
+    }
+}
+
+fn mcp_command() -> Command {
+    Command {
+        name: "mcp"
+        about: "Serve the Model Context Protocol over stdio, for AI agents"
+        args: joined([[
+            Arg { id: "read_only", help: "Offer only the tools that do not change anything" }
+        ], mcp_connection()])
+        epilog: r#"The server runs until stdin closes; --command-timeout bounds each tool call, not the server.
+
+Register it with Claude Code:
+  claude mcp add chibitempo -- chibitempo mcp
+  claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 -- chibitempo mcp --read-only"#
+    }
+}
+
+fn guide_command() -> Command {
+    Command {
+        name: "guide"
+        about: "Print a guide to the client commands for AI agents and scripts"
+        args: [
+            Arg { id: "skill", help: "Print the Claude Code skill (SKILL.md) instead" }
+        ]
+    }
+}
+
+fn commands_command() -> Command {
+    Command {
+        name: "commands"
+        about: "List every command with its arguments (--json: machine readable)"
+        args: joined([[
+            Arg { id: "json", help: "Same as -o json" }
+        ], output()])
+    }
+}
+
+fn openapi_command() -> Command {
+    Command {
+        name: "openapi"
+        about: "Print the OpenAPI document (JSON) to stdout or a file"
+        args: [
+            Arg { id: "output", short: "o", value: "OUTPUT", help: "Write to this file instead of stdout" }
+        ]
+    }
+}
+
+fn healthcheck_command() -> Command {
+    Command {
+        name: "healthcheck"
+        about: "Probe a running server's `/readyz` endpoint; exits non-zero when it is not ready. Useful as a container health check (the image has no curl)"
+        args: [
+            Arg { id: "addr", value: "ADDR", env: "CHIBITEMPO_LISTEN", preset: "127.0.0.1:7777", check: .Address, help: "Server address. `0.0.0.0` / `[::]` are probed via loopback" },
+            Arg { id: "timeout", value: "TIMEOUT", preset: "3s", check: .LooseDuration, help: "Give up after this long" }
+        ]
+    }
+}
+
+fn backup_command() -> Command {
+    Command {
+        name: "backup"
+        about: "Write a consistent snapshot of the database (safe while the server runs)"
+        args: [
+            Arg { id: "dest", positional: true, value: "DEST", needed: true, help: "Destination file (must not exist; created readable by its owner only)" },
+            Arg { id: "db", value: "DB", env: "CHIBITEMPO_DB", preset: "chibitempo.db", help: "Database file to back up" }
+        ]
+    }
+}
+
+fn restore_command() -> Command {
+    Command {
+        name: "restore"
+        about: "Replace the database with a backup. The server must be stopped. Checks the backup, removes stale `-wal` / `-shm` files (which SQLite would otherwise replay onto the restored file, corrupting it), keeps the previous database as `<db>.pre-restore` (refusing to replace one kept by an earlier restore) and gives the restored file the owner and mode of the one it replaces"
+        args: [
+            Arg { id: "backup", positional: true, value: "BACKUP", needed: true, help: "Backup written by `chibitempo backup`" },
+            Arg { id: "db", value: "DB", env: "CHIBITEMPO_DB", preset: "chibitempo.db", help: "Database file to replace" }
+        ]
+    }
+}
+
+/// The whole program.
+pub fn program() -> Command {
+    Command {
+        name: "chibitempo"
+        about: "A tiny, single-node durable execution engine backed by SQLite"
+        subs: [serve_command(), run_command(), schedule_command(), worker_command(), server_command(), api_command(), env_command(), mcp_command(), guide_command(), commands_command(), openapi_command(), healthcheck_command(), backup_command(), restore_command()]
+        epilog: "Run `chibitempo guide` for a guide to the client commands (written for AI agents and scripts), `chibitempo commands --json` for a machine-readable list."
+    }
+}

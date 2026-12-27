@@ -824,8 +824,8 @@ new Worker({ client, workflows, logger });
 **手で編集しないでください。** サーバーの API を変更したら次を実行します。
 
 ```sh
-# リポジトリルートで OpenAPI ドキュメントを更新
-cargo run -- openapi -o openapi.json
+# リポジトリルートの openapi.json を編集してから、サーバーに埋め込む
+make embed
 # SDK を再生成
 cd sdk/typescript
 npm run generate
@@ -846,14 +846,14 @@ npm run format      # Biome で整形と安全な自動修正(設定はリポジ
 
 - ユニットテスト(`test/unit/`)は HTTP API のインメモリ実装(`test/support/fake-server.ts`)に対して動き、
   サーバーは不要です。
-- E2E テスト(`test/e2e/`)は `CHIBITEMPO_BIN`(既定 `../../target/debug/chibitempo`)のバイナリを空きポートと
+- E2E テスト(`test/e2e/`)は `CHIBITEMPO_BIN`(既定 `../../build/chibitempo`)のバイナリを空きポートと
   一時 DB で起動し、ワーカーの `kill -9`、サーバーの再起動(SIGTERM / SIGKILL)、durable sleep、
   `Promise.all` による並列ステップ、シグナル、リトライ、キャンセル、子ワークフロー、cron スケジュール、
   同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズとステップ履歴の上限、
   `chibitempo-shell`(リトライ、`kill -9` からの再開、cron、`start --wait` の終了コード)などを検証します。
-  バイナリが無い場合はスキップされます。先に `cargo build` してください。
+  バイナリが無い場合はスキップされます。先にリポジトリルートで `make build` してください。
   テストが失敗すると、そのファイルのサーバーのログ(既定で 1 リクエスト 1 行。`CHIBITEMPO_E2E_SERVER_LOG` で変えられる)と
-  ワーカーのログを `CHIBITEMPO_E2E_LOG_DIR`(既定はリポジトリの `target/e2e-logs/`)に残します。
+  ワーカーのログを `CHIBITEMPO_E2E_LOG_DIR`(既定はリポジトリの `build/e2e-logs/`)に残します。
 
 ## ライセンス
 

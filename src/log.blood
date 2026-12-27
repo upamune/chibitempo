@@ -1,0 +1,176 @@
+/// The server's log: one line per event on standard output.
+namespace chibitempo.log
+
+/// The services the engine, the server and the command line run on.
+pub bundle chibitempo.Host = { chibitempo.sqlite.Sqlite, chibitempo.disk.Statvfs, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+
+/// Where the log goes, how it looks, and from which level on.
+@derive(Copy)
+pub struct Logger {
+    pub json: bool
+    pub color: bool
+    pub level: std.log.Level
+    /// Drops everything (tests, client commands, the filter `off`).
+    pub quiet: bool
+    /// Logs every request, at DEBUG.
+    pub requests: bool = false
+}
+
+fn name(level: std.log.Level) -> str {
+    match level {
+        .Trace => "TRACE"
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+    }
+}
+
+fn paint(level: std.log.Level) -> str {
+    match level {
+        .Trace => "35"
+        .Debug => "34"
+        .Info => "32"
+        .Warn => "33"
+        .Error => "31"
+    }
+}
+
+fn shown(f: std.log.Field) -> str {
+    match f {
+        .Str(_, v) => v.to_owned()
+        .Int(_, v) => "$v"
+        .Uint(_, v) => "$v"
+        .Float(_, v) => "$v"
+        .Bool(_, v) => if v { "true" } else { "false" }
+    }
+}
+
+fn Logger.line(l: Logger, at: i64, level: std.log.Level, message: str, fields: [std.log.Field]) -> str {
+    let time = chibitempo.json.format_time(at)
+    if l.json {
+        let o = chibitempo.json.Object.new()
+        o.text("timestamp", time)
+        o.text("level", name(level))
+        o.text("message", message)
+        for f in fields {
+            let key = f.key().to_owned()
+            if f is .Str(_, _) { o.text(key, shown(f)) } else { o.raw(key, shown(f)) }
+        }
+        return "${o.finish()}\n"
+    }
+    let label = name(level)
+    if label.len() < 5 { label = " $label" }
+    if l.color { label = "\u{1b}[${paint(level)}m$label\u{1b}[0m" }
+    let out = "$time $label $message"
+    for f in fields { out.push(" ${f.key()}=${shown(f)}") }
+    out.push("\n")
+    out
+}
+
+pub fn Logger.write(l: Logger, level: std.log.Level, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } {
+    if l.quiet || level < l.level { return }
+    let _ = try std.sys.Stdio.write_out(l.line(std.sys.Clock.wall().ns / 1000000, level, message, fields))
+}
+
+/// A request that was answered, whatever the level of other events is.
+pub fn Logger.request(l: Logger, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } {
+    let all = l
+    all.level = .Debug
+    all.write(.Debug, "request", fields)
+}
+
+pub fn Logger.debug(l: Logger, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Debug, message, fields) }
+pub fn Logger.info(l: Logger, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Info, message, fields) }
+pub fn Logger.warn(l: Logger, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Warn, message, fields) }
+pub fn Logger.error(l: Logger, message: str, fields: [std.log.Field]) needs { std.sys.Clock, std.sys.Stdio } { l.write(.Error, message, fields) }
+
+/// The levels a filter such as `info` or `warn,chibitempo=debug` sets.
+@derive(Copy)
+pub struct Filter {
+    /// Of the server's own events; `.None` for `off`.
+    pub level: Option<std.log.Level>
+    /// Whether requests are logged: `tower_http=debug`, the name this had in
+    /// earlier versions, `http=debug`, or `debug` for everything.
+    pub requests: bool
+}
+
+/// Applies a filter to a logger.
+pub fn Logger.apply(mut l: Logger, f: Filter) {
+    match f.level {
+        .Some(level) => l.level = level
+        .None => l.quiet = !f.requests
+    }
+    l.requests = f.requests
+}
+
+/// The level of one directive: `.None` if it is not valid, `.Some(.None)` for
+/// `off`.
+fn directive_level(word: str) -> Option<Option<std.log.Level>> {
+    match word {
+        "trace" => .Some(.Some(.Trace))
+        "debug" => .Some(.Some(.Debug))
+        "info" => .Some(.Some(.Info))
+        "warn" => .Some(.Some(.Warn))
+        "error" => .Some(.Some(.Error))
+        "off" => .Some(.None)
+        _ => .None
+    }
+}
+
+/// Reads a filter: comma-separated `level`, `target=level` and `target` (all of
+/// its events); the longest target that fits counts. `.None` if it is invalid.
+pub fn parse_filter(filter: str) -> Option<Filter> {
+    let own: Option<std.log.Level> = .None
+    let requests: Option<std.log.Level> = .None
+    // How specific the directives applied so far were.
+    let own_rank: u64 = 0
+    let requests_rank: u64 = 0
+    for piece in filter.split(",") {
+        let part = std.text.ascii_lower_str(piece.trim())
+        if part.len() == 0 { continue }
+        let at = part.find("=") ?? part.len()
+        let target = part[..at].clone()
+        let level: Option<std.log.Level> = .Some(.Trace)
+        if at < part.len() {
+            match directive_level(part[at + 1..]) {
+                .Some(v) => level = v
+                .None => return .None
+            }
+        } else if directive_level(part) is .Some(v) {
+            level = v
+            target = ""
+        }
+        for i in 0..target.len() {
+            let c = target.byte(i)
+            if !(std.text.is_ascii_alnum(c) || c == '_' || c == ':' || c == '-') { return .None }
+        }
+        if (target.len() == 0 || target.starts_with("chibitempo")) && target.len() >= own_rank {
+            own = level
+            own_rank = target.len()
+        }
+        if (target.len() == 0 || target == "http" || target.starts_with("tower_http")) && target.len() >= requests_rank {
+            requests = level
+            requests_rank = target.len()
+        }
+    }
+    .Some(Filter { level: own, requests: requests is .Some(.Debug) || requests is .Some(.Trace) })
+}
+
+test "filters" {
+    assert parse_filter("info") is .Some(Filter { level: .Some(.Info), requests: false })
+    assert parse_filter("debug") is .Some(Filter { level: .Some(.Debug), requests: true })
+    assert parse_filter("chibitempo=debug,warn") is .Some(Filter { level: .Some(.Debug), requests: false })
+    assert parse_filter("info,tower_http=debug") is .Some(Filter { level: .Some(.Info), requests: true })
+    assert parse_filter("hyper=trace") is .Some(Filter { level: .None, requests: false })
+    assert parse_filter("off") is .Some(Filter { level: .None, requests: false })
+    assert parse_filter("info,x=loud") is .None
+    assert parse_filter("what is this") is .None
+}
+test "lines" {
+    let l = Logger { json: false, color: false, level: .Info, quiet: false }
+    let fields: [std.log.Field; 2] = [.Str("run_id", "r1"), .Int("n", 3)]
+    assert l.line(0, .Warn, "hello", fields) == "1970-01-01T00:00:00.000Z  WARN hello run_id=r1 n=3\n"
+    l.json = true
+    assert l.line(0, .Info, "hello", fields) == "{\"timestamp\":\"1970-01-01T00:00:00.000Z\",\"level\":\"INFO\",\"message\":\"hello\",\"run_id\":\"r1\",\"n\":3}\n"
+}

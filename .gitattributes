@@ -3,14 +3,14 @@
 * text=auto eol=lf
 
 # Function and section names in `git diff` hunk headers.
-*.rs diff=rust
 *.md diff=markdown
 
 # Generated (`make openapi`): collapsed in GitHub diffs, left out of the
-# language statistics. GitHub already treats Cargo.lock and package-lock.json
-# this way; their diffs stay visible to review dependency changes.
-openapi.json linguist-generated
+# language statistics. GitHub already treats package-lock.json this way; its
+# diffs stay visible to review dependency changes.
 sdk/typescript/src/gen/** linguist-generated
+src/embedded/** linguist-generated
+vendor/** linguist-vendored
 
 # Never converted or diffed as text.
 *.png binary

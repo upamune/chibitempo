@@ -1,0 +1,310 @@
+/// The tools of the MCP server as `tools/list` sends them.
+namespace chibitempo.cli
+
+pub struct Tool {
+    pub name: str
+    pub read_only: bool
+    /// Its description, input schema and hints.
+    pub json: str
+}
+
+pub fn all_tools() -> Vec<Tool> {
+    [
+        Tool { name: "list_runs", read_only: true, json: r#"{
+  "name": "list_runs",
+  "title": "List runs",
+  "description": "List runs, newest first, optionally filtered (filters combine with AND; status takes several statuses, e.g. [\"pending\", \"running\", \"suspended\"] for everything still in flight). Returns {items, next_cursor}: items are run summaries (without input, output and the stack traces in error; get_run has them); pass next_cursor as cursor to get the next page (null when there are no more).",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "status": {"type": "array", "items": {"type": "string", "enum": ["pending", "running", "suspended", "completed", "failed", "cancelled"]}, "minItems": 1, "examples": [["failed"], ["pending", "running", "suspended"]], "description": "Only runs in one of these statuses, e.g. [\"failed\"], or [\"pending\", \"running\", \"suspended\"] for all unfinished runs. A single status string such as \"failed\" is accepted too."},
+      "workflow": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Only runs of this workflow."},
+      "queue": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Only runs on this queue."},
+      "schedule_id": {"type": "string", "description": "Only runs started by this schedule."},
+      "parent_run_id": {"type": "string", "description": "Only child runs of this run."},
+      "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Page size."},
+      "cursor": {"type": "string", "description": "next_cursor of the previous page."}
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "List runs", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "get_run", read_only: true, json: r#"{
+  "name": "get_run",
+  "title": "Get a run",
+  "description": "Get one run: status, attempt, timestamps, error (with stack traces), input and output. With summary=true, input, output and the stack traces are left out (use it for large payloads). A pending run carries a hint when no worker serves its workflow on its queue.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "run_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Run id (a UUID)."},
+      "summary": {"type": "boolean", "default": false, "description": "Leave out input, output and the stack traces in error."}
+    },
+    "required": ["run_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Get a run", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "start_run", read_only: false, json: r#"{
+  "name": "start_run",
+  "title": "Start a run",
+  "description": "Start a run of a workflow. Returns {run, created, dashboard_url}; run leaves out the input. With idempotency_key, starting again with the same key returns the existing run (created=false) instead of a second one, so retrying is safe; always pass one when a duplicate would do harm. With wait=true, waits up to wait_timeout (default 30s) and returns the run in its final state with its output or error (check run.status: completed, failed or cancelled); if it is still pending, running or suspended, the wait ended first, the run keeps going and a note says so. If waiting fails, the result still has run.id and created, plus wait_error: the run exists, so do not start it again (use wait_runs or get_run). A pending run comes with a hint when no worker serves its workflow on its queue. To learn the input a workflow expects, look at the input of a recent run of it (list_runs with workflow and limit 1, then get_run).",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "workflow": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Workflow (job type) to run."},
+      "input": {"description": "Input of the run, as the workflow expects it. Any JSON value (usually an object); do not JSON-encode it into a string."},
+      "queue": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Queue to dispatch the run on (default: default)."},
+      "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 512, "description": "De-duplication key, unique across all runs."},
+      "delay": {"type": "string", "examples": ["30s", "5m"], "description": "Do not start before this delay has passed. A duration such as \"30s\", \"5m\" or \"1h30m\" (units ms, s, m, h, d)."},
+      "start_at": {"type": "string", "format": "date-time", "description": "Do not start before this time (RFC 3339). Not together with delay."},
+      "timeout": {"type": "string", "examples": ["30s", "5m"], "description": "Fail the run (RunTimedOut) unless it finishes within this long of its start. A duration such as \"30s\", \"5m\" or \"1h30m\" (units ms, s, m, h, d)."},
+      "metadata": {"description": "Metadata stored with the run. Any JSON value (usually an object); do not JSON-encode it into a string."},
+      "wait": {"type": "boolean", "default": false, "description": "Wait for the run to finish."},
+      "wait_timeout": {"type": "string", "examples": ["30s", "5m"], "description": "With wait: how long to wait at most (default 30s, 0s to 1h). A duration such as \"30s\", \"5m\" or \"1h30m\" (units ms, s, m, h, d)."}
+    },
+    "required": ["workflow"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Start a run", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
+}"# },
+        Tool { name: "wait_runs", read_only: true, json: r#"{
+  "name": "wait_runs",
+  "title": "Wait for runs",
+  "description": "Wait until the given runs finish (completed, failed or cancelled), at most timeout (default 30s, 0s to 1h). Returns {runs, missing, pending}: finished runs with their output or error (without input and stack traces; get_run has them), ids that do not exist, and ids still unfinished when the wait ended (call again to keep waiting); a note says when the wait was cut short before its timeout (the server's per-call time limit, or the client closing stdin), and a hint is added when unfinished runs are pending with no worker to execute them. Prefer this to polling get_run.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "run_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}, "minItems": 1, "maxItems": 1000, "description": "Runs to wait for."},
+      "timeout": {"type": "string", "examples": ["30s", "5m"], "description": "How long to wait at most (default 30s, 0s to 1h). A duration such as \"30s\", \"5m\" or \"1h30m\" (units ms, s, m, h, d)."}
+    },
+    "required": ["run_ids"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Wait for runs", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "cancel_run", read_only: false, json: r#"{
+  "name": "cancel_run",
+  "title": "Cancel a run",
+  "description": "DESTRUCTIVE: cancel a run immediately, together with its unfinished child runs. The worker executing it is told to stop; work in progress is abandoned. Cancelling an already cancelled run changes nothing; a completed or failed run cannot be cancelled (error invalid_state). A cancelled run can be resumed with retry_run. Returns the run.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "run_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Run id (a UUID)."},
+      "reason": {"type": "string", "description": "Why; stored in the run's error message."}
+    },
+    "required": ["run_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Cancel a run", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "retry_run", read_only: false, json: r#"{
+  "name": "retry_run",
+  "title": "Retry a run",
+  "description": "Resume a failed or cancelled run from its last completed step: steps that failed run again, completed steps are kept (not re-executed). Only failed or cancelled runs (error invalid_state otherwise); child runs are retried through their parent. Returns the re-queued run, with a hint when no worker serves its workflow on its queue.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "run_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Run id (a UUID)."}
+    },
+    "required": ["run_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Retry a run", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
+}"# },
+        Tool { name: "delete_run", read_only: false, json: r#"{
+  "name": "delete_run",
+  "title": "Delete a run",
+  "description": "DESTRUCTIVE, cannot be undone: permanently delete a finished run with its steps, signals and history. Unfinished runs must be cancelled first (error invalid_state). Returns {deleted: true, run_id}.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "run_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Run id (a UUID)."}
+    },
+    "required": ["run_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Delete a run", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "send_signal", read_only: false, json: r#"{
+  "name": "send_signal",
+  "title": "Send a signal",
+  "description": "Send a signal (a named event with an optional JSON payload) to an unfinished run. It is delivered at once if the run waits for this signal name, otherwise buffered until it does. With idempotency_key, sending again is ignored (duplicate=true; the first payload wins); the key names that one signal, so using it for a signal of another name is error idempotency_conflict. Returns {signal_id, delivered_to_step, duplicate}.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "run_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Run id (a UUID)."},
+      "name": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Signal name the workflow waits for."},
+      "payload": {"description": "Payload of the signal. Any JSON value (usually an object); do not JSON-encode it into a string."},
+      "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 512, "description": "De-duplication key, unique per run."}
+    },
+    "required": ["run_id", "name"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Send a signal", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
+}"# },
+        Tool { name: "list_steps", read_only: true, json: r#"{
+  "name": "list_steps",
+  "title": "List the steps of a run",
+  "description": "List a run's steps (durable checkpoints): key, kind (run, sleep, signal, invoke), status (completed, failed, retrying, waiting, timed_out), attempts, output, error. All steps in creation order, or with after_seq only those resolved later, in resolution order; with status only those in the statuses given ([\"waiting\", \"retrying\"]: the open steps, what a suspended run waits for, without the outputs of the others). Returns {items}.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "run_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Run id (a UUID)."},
+      "after_seq": {"type": "integer", "minimum": 0, "description": "Only steps with a greater seq (resolved later; open steps have none)."},
+      "status": {"type": "array", "items": {"type": "string", "enum": ["completed", "failed", "retrying", "waiting", "timed_out"]}, "minItems": 1, "examples": [["waiting", "retrying"]], "description": "Only steps in one of these statuses, e.g. [\"waiting\", \"retrying\"] for the open ones. A single status string is accepted too."}
+    },
+    "required": ["run_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "List the steps of a run", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "list_events", read_only: true, json: r#"{
+  "name": "list_events",
+  "title": "List the history of a run",
+  "description": "List a run's history events, oldest first (run.created, run.started, step.completed, step.retry_scheduled, signal.received, run.failed, ...). Returns {items, next_after}; pass next_after as after to continue.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "run_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Run id (a UUID)."},
+      "after": {"type": "integer", "minimum": 0, "description": "Only events with a greater id."},
+      "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100, "description": "Page size."}
+    },
+    "required": ["run_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "List the history of a run", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "list_schedules", read_only: true, json: r#"{
+  "name": "list_schedules",
+  "title": "List schedules",
+  "description": "List all cron schedules, ordered by id. Returns {items}.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "List schedules", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "get_schedule", read_only: true, json: r#"{
+  "name": "get_schedule",
+  "title": "Get a schedule",
+  "description": "Get one cron schedule with its next and last fire times.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "schedule_id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$", "description": "Schedule id (1-128 characters of A-Z a-z 0-9 . _ : -)."}
+    },
+    "required": ["schedule_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Get a schedule", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "upsert_schedule", read_only: false, json: r#"{
+  "name": "upsert_schedule",
+  "title": "Create or replace a schedule",
+  "description": "Create a cron schedule that starts runs of a workflow, or REPLACE the definition of the existing schedule with this id (settings not given fall back to their defaults; paused, when omitted, keeps the current state). Returns {schedule, created}.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "schedule_id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$", "description": "Schedule id (1-128 characters of A-Z a-z 0-9 . _ : -)."},
+      "cron": {"type": "string", "description": "Cron expression: 5 fields (minute hour day month weekday), 6 with leading seconds, or @hourly, @daily, @weekly, @monthly, @yearly."},
+      "workflow": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Workflow to start."},
+      "timezone": {"type": "string", "description": "IANA time zone of the cron expression, e.g. Asia/Tokyo (default UTC)."},
+      "queue": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Queue of started runs (default: default)."},
+      "input": {"description": "Input of started runs. Any JSON value (usually an object); do not JSON-encode it into a string."},
+      "timeout": {"type": "string", "examples": ["30s", "5m"], "description": "Timeout of started runs. A duration such as \"30s\", \"5m\" or \"1h30m\" (units ms, s, m, h, d)."},
+      "metadata": {"description": "Metadata of started runs. Any JSON value (usually an object); do not JSON-encode it into a string."},
+      "overlap_policy": {"type": "string", "enum": ["skip", "allow"], "default": "skip", "description": "When the schedule fires while an earlier run of it is unfinished: skip that occurrence, or start another run anyway."},
+      "catchup_window": {"type": "string", "examples": ["30s", "5m"], "description": "After downtime, still fire a missed occurrence at most this old (default 1 day). A duration such as \"30s\", \"5m\" or \"1h30m\" (units ms, s, m, h, d)."},
+      "paused": {"type": "boolean", "description": "true: create or keep the schedule paused (keeping its paused_reason); false: active (clears paused_reason)."}
+    },
+    "required": ["schedule_id", "cron", "workflow"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Create or replace a schedule", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "pause_schedule", read_only: false, json: r#"{
+  "name": "pause_schedule",
+  "title": "Pause a schedule",
+  "description": "Pause a schedule: it stops firing until resumed. The reason, if given, is stored as the schedule's paused_reason (shown by get_schedule, list_schedules and the dashboard) until it is resumed; pausing again without one keeps it. Returns the schedule.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "schedule_id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$", "description": "Schedule id (1-128 characters of A-Z a-z 0-9 . _ : -)."},
+      "reason": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "Why it is paused (no control characters), e.g. \"disk migration\"."}
+    },
+    "required": ["schedule_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Pause a schedule", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "resume_schedule", read_only: false, json: r#"{
+  "name": "resume_schedule",
+  "title": "Resume a schedule",
+  "description": "Resume a paused schedule and clear its paused_reason. Occurrences missed while paused are not caught up. Returns the schedule.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "schedule_id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$", "description": "Schedule id (1-128 characters of A-Z a-z 0-9 . _ : -)."}
+    },
+    "required": ["schedule_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Resume a schedule", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "trigger_schedule", read_only: false, json: r#"{
+  "name": "trigger_schedule",
+  "title": "Trigger a schedule now",
+  "description": "Start a run from a schedule's definition right now, whatever its cron expression, paused state or overlap policy. Returns {run, created, dashboard_url}; run leaves out the input. A pending run comes with a hint when no worker serves its workflow on its queue.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "schedule_id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$", "description": "Schedule id (1-128 characters of A-Z a-z 0-9 . _ : -)."}
+    },
+    "required": ["schedule_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Trigger a schedule now", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
+}"# },
+        Tool { name: "delete_schedule", read_only: false, json: r#"{
+  "name": "delete_schedule",
+  "title": "Delete a schedule",
+  "description": "DESTRUCTIVE: delete a schedule so it never fires again (runs it already started are kept). Returns {deleted: true, schedule_id}.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "schedule_id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$", "description": "Schedule id (1-128 characters of A-Z a-z 0-9 . _ : -)."}
+    },
+    "required": ["schedule_id"],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Delete a schedule", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "list_workers", read_only: true, json: r#"{
+  "name": "list_workers",
+  "title": "List workers",
+  "description": "List the workers seen in the last few minutes: id, queue, workflows they execute (names only; to learn the input a workflow expects, get_run a recent run of it), active leases. No worker for a workflow on a queue means its runs there stay pending. Returns {items}.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "List workers", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+        Tool { name: "get_stats", read_only: true, json: r#"{
+  "name": "get_stats",
+  "title": "Server statistics",
+  "description": "Server version, uptime, run counts per status overall and per workflow, and the numbers of schedules and workers.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+  },
+  "annotations": {"title": "Server statistics", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+}"# },
+    ]
+}

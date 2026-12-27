@@ -29,7 +29,7 @@ export const nightlyBackup = defineWorkflow({
 - **HTTP API + OpenAPI 3.1。** SDK の低レベルの HTTP クライアントはそこから自動生成([HTTP API](docs/http-api.md))
 - **Web UI 組み込み。** run の一覧・詳細・履歴、キャンセル / リトライ / シグナル送信、スケジュール管理、マスコット「Chibi」([Web UI](docs/web-ui.md))
 - **運用しやすい。** Prometheus メトリクス、ヘルスチェック、オンラインバックアップ、保持期間での自動削除、systemd ユニット、Docker イメージ([運用ガイド](docs/operations.md))
-- **速い。** Rust (tokio + axum)、SQLite WAL、グループコミットする単一ライタースレッド。サーバー単体で約 1,700 runs/s([パフォーマンス](docs/performance.md))
+- **軽い。** [Blood](https://github.com/anomalyco/blood) で書いた単一バイナリ(静的リンク版で約 5.5 MB)。SQLite WAL とグループコミットで、SDK のワーカー 1 つでも毎秒 500 本以上の run を処理([パフォーマンス](docs/performance.md))
 
 > 複数ノードのクラスタリングはしません(意図的に 1 台用です)。1 台の中なら、ワーカーはいくつ動かしても構いません。
 
@@ -37,28 +37,28 @@ export const nightlyBackup = defineWorkflow({
 
 ## クイックスタート
 
-必要なもの: サーバーのビルドに Rust、TypeScript SDK と `chibitempo-shell` に Node.js 22 以上(このクイックスタートの `.ts` をそのまま `node` で実行するには 22.18 以上)。
+必要なもの: サーバーのビルドに [Blood](https://github.com/anomalyco/blood) と clang(16 以上)・lld、TypeScript SDK と `chibitempo-shell` に Node.js 22 以上(このクイックスタートの `.ts` をそのまま `node` で実行するには 22.18 以上)。
 
-Rust のバージョン: [rustup](https://rustup.rs/) を使っていれば、リポジトリの `rust-toolchain.toml` で固定したリリース
-(CI、リリース、Docker イメージのビルドと同じ)を初回のビルド時に自動で入れて使います。
-rustup を使わない場合は、Rust 1.89 以降(`Cargo.toml` の `rust-version`)ならどれでもビルドできます。
+Blood のバージョンは `package.blood` の `toolchain` で固定しています。`make blood` は、そのリリースを `~/.blood` に入れます
+(配布物は `scripts/blood.sha256` のチェックサムと照合します)。clang と lld は OS のパッケージで入れてください(Debian / Ubuntu なら `sudo apt install clang lld`)。
 
 ### 1. サーバーを起動する
 
 ```sh
-# ビルド(Rust のバージョンは上記)
-cargo build --release
-# あるいは完全静的リンク版(どの x86_64 Linux でも動く単一バイナリ。追加のツールは不要)
-make static   # => target/x86_64-unknown-linux-gnu/release/chibitempo
+# Blood を入れてビルド
+make blood
+make build    # => build/chibitempo
+# あるいは完全静的リンク版(どの x86_64 Linux でも動く単一バイナリ)
+make static   # => build/static/chibitempo
 
-./target/release/chibitempo serve --db ./chibitempo.db
+./build/chibitempo serve --db ./chibitempo.db
 # => ... chibitempo listening listen=127.0.0.1:7777 ...
 ```
 
 ブラウザで <http://127.0.0.1:7777/> を開くと Web UI が表示されます。API リファレンスは <http://127.0.0.1:7777/docs> にあります。
 
 以降の手順は別の端末で `chibitempo` コマンドを使うので、PATH の通った場所に置いておきます
-(例: `sudo install -m 0755 target/release/chibitempo /usr/local/bin/`)。
+(例: `sudo install -m 0755 build/static/chibitempo /usr/local/bin/`)。
 
 試すだけなら `chibitempo server start-dev` が便利です(ループバックで待ち受け、一時的な DB を使い、終了時に削除。`--db` で残せます)。
 
@@ -196,8 +196,6 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
 [@hey-api/openapi-ts](https://github.com/hey-api/openapi-ts) からコピーする HTTP クライアントのランタイムで、
 © Hey API(MIT License)です。ライセンス全文は [sdk/typescript/THIRD_PARTY_NOTICES.md](sdk/typescript/THIRD_PARTY_NOTICES.md) にあり、npm パッケージにも含まれます。
 
-バイナリに静的リンクされている crate(MIT、Apache-2.0、ISC、BSD-3-Clause など)と Rust の標準ライブラリのライセンス表示は
-[cargo-about](https://github.com/EmbarkStudios/cargo-about) でビルド時に生成し、リリースのアーカイブには `THIRD_PARTY_LICENSES` として、
-Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として同梱しています。リリースのバイナリと Docker イメージは
-GNU C Library(glibc、LGPL-2.1-or-later)を静的リンクしています。その表示(バージョン、ソースの入手先、再リンクの方法)も `THIRD_PARTY_LICENSES` にあり、
-LGPL の全文と glibc の著作権ファイルを `LGPL-2.1` と `glibc-copyright` として隣に同梱しています(詳しくは [開発](docs/development.md#サードパーティのライセンス表示))。
+バイナリには Blood のランタイムとパッケージ(MIT)、SQLite とタイムゾーンデータベース(パブリックドメイン)が含まれ、リリースのバイナリと Docker イメージには
+GNU C Library(glibc、LGPL-2.1-or-later)も静的リンクしています。それらのライセンス表示は、リリースのアーカイブには `THIRD_PARTY_LICENSES` として、
+Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として、LGPL の全文と glibc の著作権ファイルと一緒に同梱しています(詳しくは [開発](docs/development.md#サードパーティのライセンス表示))。
