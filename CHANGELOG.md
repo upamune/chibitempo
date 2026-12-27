@@ -1,0 +1,18 @@
+# Changelog
+
+## [v0.1.0](https://github.com/upamune/chibitempo/commits/v0.1.0) - 2026-12-27
+
+### Other Changes
+- Move GitHub Actions workflows into .github/workflows by @upamune in https://github.com/upamune/chibitempo/pull/3
+- Grant actions: read so Trivy SARIF upload can read the workflow run by @upamune in https://github.com/upamune/chibitempo/pull/4
+- Publish Docker images as JST YYYYMMDDHHmm-<shortsha> by @upamune in https://github.com/upamune/chibitempo/pull/5
+- Upload the Trivy SARIF report as a workflow artifact by @upamune in https://github.com/upamune/chibitempo/pull/6
+- README: pasteable agent setup for Docker Compose by @upamune in https://github.com/upamune/chibitempo/pull/7
+- CI: elle のワークフロー更新を適用する by @upamune in https://github.com/upamune/chibitempo/pull/10
+- Rewrite the server, CLI and MCP server in Blood by @upamune in https://github.com/upamune/chibitempo/pull/31
+- Fix CI: fetch Blood's packages, SDK tests on current Node.js by @upamune in https://github.com/upamune/chibitempo/pull/33
+- Make CI faster by @upamune in https://github.com/upamune/chibitempo/pull/34
+- Manage the development tools with a Nix flake by @upamune in https://github.com/upamune/chibitempo/pull/36
+- Tune the server and the SDK by @upamune in https://github.com/upamune/chibitempo/pull/38
+- Automate chibitempo releases with tagpr by @upamune in https://github.com/upamune/chibitempo/pull/39
+- README: バイナリと npm の SDK で始めるクイックスタートに書き換え by @upamune in https://github.com/upamune/chibitempo/pull/42
