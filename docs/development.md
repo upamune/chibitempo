@@ -4,9 +4,14 @@
 
 chibitempo 自体を開発するためのタスク、リポジトリの構成、CI、フォーマッタとリンタをまとめます。
 
+必要なツールは [Nix](https://nixos.org/) の flake(`flake.nix`)で揃います。`nix develop` で、Blood、clang、lld、Node.js、Python 3 と、下記のリンタが
+PATH に入ったシェルが開きます([direnv](https://direnv.net/) を使うなら `.envrc` に `use flake` と書いてください)。バージョンは `flake.lock` で固定していて、`nix flake update` で上がります。
+例外は 2 つです。Blood のバージョンは `package.blood` で、SDK の npm の依存は `sdk/typescript/package-lock.json` で決まります。
+Nix を使わないときは、`make blood` で Blood を入れ、clang、lld、Node.js は OS のパッケージで入れてください。
+
 ```sh
 make help           # タスク一覧(それぞれが実行する内容)
-make blood          # package.blood に書いた Blood を ~/.blood に入れる
+make blood          # package.blood に書いた Blood を ~/.blood に入れる(nix develop の中では不要)
 make build          # build/chibitempo をビルド
 make test           # サーバー、CLI、MCP サーバーのテスト(先に make build の対象をビルドする)
 make fmt            # フォーマット: SDK と JSON(Biome)。Blood にはまだフォーマッタがありません
@@ -19,7 +24,7 @@ make test-scripts   # scripts/ のシェルスクリプトと、deploy/ の設�
 make openapi        # openapi.json を編集した後に、埋め込みと TypeScript クライアント(src/gen)を更新
 make openapi-check  # 埋め込みの openapi.json と src/gen が最新か(build/ に生成して比較)
 make check          # Blood、Python 3、npm だけで動く一式: lint、test、test-scripts、openapi-check、sdk、sdk-test、e2e
-make check-all      # check に加えて lint-all、static、licenses(別途インストールするツールを使う。下記)
+make check-all      # check に加えて lint-all、static、licenses(nix develop に入っているツールを使う。下記)
 ```
 
 1 つのテストだけを動かすには `CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/api_runs_tests.blood -k 名前の一部` を使います。
@@ -40,6 +45,7 @@ E2E テストが失敗すると、そのテストファイルのサーバーの�
 
 | パス | 内容 |
 |---|---|
+| `flake.nix`、`flake.lock` | 開発に使うツールと、そのバージョンの固定(Nix) |
 | `package.blood`、`package.lock` | パッケージの定義(コンパイラのバージョン、依存、C の関数)と、依存の固定 |
 | `src/engine/` | エンジン本体(run / ステップ / ワーカープロトコル / スケジュール / タイマー、グループコミットと読み取りプール) |
 | `src/db.blood`、`src/migrations.blood`、`src/sqlite.blood` | SQLite の接続、マイグレーション、SQLite の C API の呼び出し |
@@ -73,18 +79,16 @@ CI、リリース、Docker イメージの GitHub Actions ワークフローは 
 - TypeScript SDK、Web UI、JSON: [Biome](https://biomejs.dev/)(設定はルートの `biome.jsonc`)。`ui/index.html` は埋め込みの `<script>` / `<style>` も lint しますが、整形はしません(`tests/dashboard_tests.blood`がソースの文字列を照合するため)。`openapi.json` と生成物の `sdk/typescript/src/gen/` は対象外です(CI が `src/gen/` を再生成して差分がないことを確かめます)。
 - 文字コード、改行、末尾の空白、インデントの種類は [.editorconfig](../.editorconfig) に従います。
 
-次の検査は別途インストールするツールを使います(`lint-versions` は sh だけ)。`make check-all` でまとめて実行でき(`lint-` で始まるものは `make lint-all` でも)、
-ツールが無ければインストール方法を表示します。
-ツールのバージョンは Makefile の先頭の変数にあります。CI は Makefile を読まず、ワークフローに同じバージョンを書いています(Action の入力や、Action を固定したリリース。
-例えば `crate-ci/typos` の v1.50.2 は typos 1.50.2 を実行します)。両者が一致していることは `make lint-versions`(CI の lint ジョブでも実行)が確かめ、
-Dependabot が Action を更新してツールのバージョンが変わったときは、更新すべき Makefile の変数を表示します。
+次の検査は `nix develop` に入っているツールを使います(`lint-versions` は sh だけ)。`make check-all` でまとめて実行できます(`lint-` で始まるものは `make lint-all` でも)。
+CI の lint ジョブも同じ flake のツール(`nix develop .#lint`)を使うので、手元と CI でバージョンが揃います。
 
 | make | ツール | 対象 |
 |---|---|---|
 | `lint-actions` | [actionlint](https://github.com/rhysd/actionlint)([shellcheck](https://www.shellcheck.net/) を使用)、[zizmor](https://docs.zizmor.sh/) | ワークフローとその `run:` のスクリプト、ワークフローと Dependabot 設定のセキュリティ監査 |
 | `lint-docker` | [hadolint](https://github.com/hadolint/hadolint) | Dockerfile |
+| `lint-nix` | [nixfmt](https://github.com/NixOS/nixfmt) | `flake.nix` の整形 |
 | `lint-text` | [typos](https://github.com/crate-ci/typos)、[editorconfig-checker](https://github.com/editorconfig-checker/editorconfig-checker) | スペルミス(意図した綴りは `.typos.toml`)、`.editorconfig` の規則、`sdk/typescript/LICENSE` がルートの `LICENSE` と同じこと |
-| `lint-versions` | POSIX sh | Makefile とワークフローに書いたツールのバージョン、`package.blood`、`package.lock`、`scripts/blood.sha256` の Blood のバージョンが一致すること(`scripts/check-tool-versions.sh`) |
+| `lint-versions` | POSIX sh | `package.blood`、`package.lock`、`scripts/blood.sha256` の Blood のバージョンが一致すること(`scripts/check-tool-versions.sh`) |
 | `licenses` | POSIX sh | 静的バイナリのライセンス表示を `build/licenses/` に生成(下記。Debian か Ubuntu で実行する) |
 
 ## サードパーティのライセンス表示
