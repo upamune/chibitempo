@@ -160,8 +160,8 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](../deploy/docker/com
 | | |
 |---|---|
 | ベース | `scratch`(シェル、libc、パッケージマネージャー無し) |
-| サイズ | 圧縮 約 3.2 MB / 展開 約 7 MB |
-| メモリ | アイドル時 約 6 MB(RSS) |
+| サイズ | 圧縮 約 3.4 MB / 展開 約 7 MB |
+| メモリ | アイドル時 約 2 MiB(`docker stats`) |
 | ユーザー | 非 root(UID/GID 65532)。書き込めるのは `/data` だけなので `--read-only` で動く |
 | ヘルスチェック | `HEALTHCHECK`(`chibitempo healthcheck` が `/readyz` を確認) |
 | 脆弱性スキャン | Trivy で設定の問題と秘密情報の混入を検査する。Blood のパッケージを知るスキャナはまだ無いので、バイナリの中身の脆弱性は検査できない(更新は Blood と SQLite のリリースを追う) |
