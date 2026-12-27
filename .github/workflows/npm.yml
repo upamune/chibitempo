@@ -48,7 +48,16 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm pack
-      - run: npm publish chibitempo-*.tgz --ignore-scripts --access public --dry-run
+      - name: Verify the packed SDK and CLI
+        run: |
+          dir=$(mktemp -d)
+          mkdir -p "$dir/node_modules/chibitempo"
+          tar -xzf chibitempo-*.tgz --strip-components=1 -C "$dir/node_modules/chibitempo"
+          cd "$dir"
+          node --input-type=module -e "import 'chibitempo'; import 'chibitempo/api'; import 'chibitempo/shell'"
+          node node_modules/chibitempo/dist/bin/chibitempo-shell.js --version
+      - if: steps.version.outputs.publish == 'true'
+        run: npm publish chibitempo-*.tgz --ignore-scripts --access public --dry-run
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sdk
