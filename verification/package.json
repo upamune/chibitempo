@@ -1,0 +1,11 @@
+{
+  "name": "chibitempo-verification",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@informalsystems/quint": "0.35.1"
+  },
+  "overrides": {
+    "tar": "8.2.2"
+  }
+}

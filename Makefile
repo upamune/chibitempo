@@ -4,7 +4,7 @@
 #                   tests, drift checks, SDK, e2e
 #   make check-all  check, the other linters, the static build and licenses:
 #                   what ci.yml checks (CI also runs the SDK on two Node.js
-#                   versions and zizmor's online audits)
+#                   versions, make verify and online audits)
 #
 # `nix develop` gives a shell with everything they need (flake.nix).
 
@@ -32,7 +32,7 @@ WORKFLOWS := $(wildcard .github/workflows/*.yml)
 # $(call tool,COMMAND): stops with a hint when COMMAND is missing.
 tool = @command -v $(1) >/dev/null 2>&1 || { echo "$(1) is not installed. nix develop has it, at the version that CI uses (flake.nix)." >&2; exit 1; }
 
-.PHONY: help blood build static docker docker-run test test-scripts lint lint-blood lint-biome fmt \
+.PHONY: help blood build static docker docker-run test verify test-scripts lint lint-blood lint-biome fmt \
 	lint-actions lint-docker lint-nix lint-text lint-versions lint-all licenses \
 	embed embed-check openapi openapi-check \
 	sdk sdk-build sdk-test e2e check check-all run clean
@@ -74,6 +74,11 @@ docker-run: ## Run the image hardened on 127.0.0.1:7777 (needs CHIBITEMPO_AUTH_T
 # Many tests drive the binary: they start servers and run commands.
 test: $(BIN) ## Tests of the server, the CLI and the MCP server
 	CHIBITEMPO_BIN=$(CURDIR)/$(BIN) BLOOD='$(BLOOD)' sh scripts/test.sh
+
+verify: $(NODE_MODULES) ## Recovery proofs, model-based engine tests and SDK properties (Linux, Lean 4)
+	cd verification && npm ci --ignore-scripts
+	BLOOD='$(BLOOD)' python3 verification/verify.py
+	cd $(SDK_DIR) && npm test -- test/unit/recovery.test.ts
 
 test-scripts: ## Tests of scripts/ and of the settings in deploy/ that the docs rely on (needs only sh)
 	sh scripts/test-scripts.sh
@@ -164,7 +169,7 @@ e2e: $(BIN) sdk-build ## SDK end-to-end tests against the server binary
 
 check: lint test test-scripts openapi-check sdk sdk-test e2e ## lint, test, test-scripts, openapi-check, sdk, sdk-test, e2e
 
-check-all: check lint-all static licenses ## check, lint-all, static, licenses: ci.yml's checks
+check-all: check lint-all static licenses ## check, lint-all, static, licenses (run verify separately)
 
 run: $(BIN) ## Run a development server on 127.0.0.1:7777
 	$(BIN) serve --db chibitempo.db

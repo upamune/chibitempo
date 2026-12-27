@@ -57,6 +57,32 @@ jobs:
           BLOOD_NO_VERDICT_CACHE: "1"
       - run: sh scripts/trim-cache.sh
 
+  recovery:
+    name: Recovery (Lean, Quint, engine and SDK properties)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - uses: ./.github/actions/blood # zizmor: ignore[self-repository] actionlint does not know $/ yet
+        with:
+          cache: test-1
+      - name: Install Lean
+        env:
+          LEAN_SHA256: 320f18e7d58271d95fced740522b5a5ed41b85b2af5bf0e8ab9a8dbc380e450a
+        run: |
+          version=$(sed 's|^leanprover/lean4:v||' verification/lean-toolchain)
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o lean.tar.zst "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst"
+          echo "$LEAN_SHA256  lean.tar.zst" | sha256sum --check --strict -
+          mkdir lean
+          tar --zstd -xf lean.tar.zst -C lean --strip-components=1
+      # Lean also ships clang and lld. Keep Blood on the runner's LLVM.
+      - run: LEAN="$RUNNER_TEMP/lean/bin/lean" make verify
+
   biome:
     name: Biome (SDK, Web UI, JSON)
     runs-on: ubuntu-latest

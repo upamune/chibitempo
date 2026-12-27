@@ -25,6 +25,7 @@ updates:
   - package-ecosystem: npm
     directories:
       - /sdk/typescript
+      - /verification
       - /website
     schedule:
       interval: weekly

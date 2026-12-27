@@ -1,0 +1,115 @@
+/// Replay the reference models against the real routes and a fresh SQLite
+/// database. The lease IDs come from poll responses, never from the model.
+namespace chibitempo
+
+test "recovery matches the reference model" {
+    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+        let file = std.sys.Env.var("CHIBITEMPO_TRACES")
+        // Keep a crash/reclaim example in the ordinary Blood suite too.
+        let traces = match file {
+            .Some(path) => std.sys.Fs.read_text(path) catch { _ => fail Broken { why: "cannot read $path" } }
+            .None => std.text.join([
+                "start pending 0 0 0 0 0",
+                "poll running 1 0 1000 0 0",
+                "one running 1 0 1000 1 0",
+                "age running 1 0 1000 1 1000",
+                "tick pending 1 1 1000 1 1000",
+                "poll running 2 1 2000 1 1000",
+                "stale running 2 1 2000 1 1000",
+                "two running 2 0 2000 1 1000",
+                "finish completed 2 0 0 1 1000"
+            ], ",")
+        }
+        let count = 0u64
+        for line in traces.split("\n") {
+            if line == "" { continue }
+            in_lab({ mut _ => }, { e => try e.replay_trace(line) }) catch { err => {
+                std.sys.Stdio.eprintln("trace $count: ${err.why}\n$line")
+                fail err
+            } }
+            count += 1
+        }
+        assert count > 0
+        if file is .Some(path) { write_file("$path.checked", "$count")? }
+    }
+}
+
+/// Each row is: operation status attempt consecutive-expiries deadline result time.
+/// Times are offsets from T0. A result of 0 means no step has been recorded.
+fn Engine.replay_trace(e: Engine, line: str) needs { Host } fails { Broken } {
+    let id = e.start("wf")?
+    let task = cli.Doc.null()
+    let previous = cli.Doc.null()
+    let snapshot = e.run(id)?
+    for row in line.split(",") {
+        let fields = row.split(" ")
+        if fields.len() != 7 { fail Broken { why: "invalid model state $row" } }
+        let op = fields[0].clone()
+        match op {
+            "start" => {}
+            "poll" => {
+                let tasks = e.tasks("wf", "'lease_ms':1000")?
+                if tasks.len() > 0 {
+                    previous = task.clone()
+                    task = tasks[0].clone()
+                    if tasks.len() != 1 || task.s("run.id") != id || task.s("lease_id") == previous.s("lease_id") {
+                        fail Broken { why: "invalid claim: ${task.raw}" }
+                    }
+                    check_saved(task.list("steps"), fields[5])?
+                } else if snapshot.s("status") == "pending" && snapshot.ms("wake_at") <= e.time() {
+                    fail Broken { why: "poll missed a ready run" }
+                }
+            }
+            "age" => e.advance(1000)
+            "almost" => e.advance(999)
+            "ms" => e.advance(1)
+            "wait" => e.advance(snapshot.ms("wake_at") - e.time())
+            "tick" => e.tick()?
+            "one" | "two" => {
+                let result = e.record(task, "archive", if op == "one" { "1" } else { "2" })?
+                if result.j("output") != fields[5] { fail Broken { why: "unexpected reply: ${result.raw}" } }
+            }
+            "beat" => {
+                if e.beat(task)?.j("ok") != "true" { fail Broken { why: "heartbeat rejected" } }
+            }
+            "stale" => {
+                let old = if snapshot.s("status") == "running" { previous.clone() } else { task.clone() }
+                if old.j("lease_id") == "null" || e.beat(old)?.j("ok") != "false" {
+                    fail Broken { why: "expected a revoked lease" }
+                }
+                let _ = e.holds_not(old, "steps/complete", "'key':'archive','output':9", "lease_lost")?
+                let _ = e.holds_not(old, "complete", "'output':9", "lease_lost")?
+            }
+            "release" => { let _ = e.hold(task, "release", "")? }
+            "finish" => { let _ = e.hold(task, "complete", "'output':7")? }
+            "cancel" => { let _ = e.cancel(id)? }
+            _ => fail Broken { why: "unknown operation $op" }
+        }
+        snapshot = e.run(id)?
+        let status = snapshot.s("status")
+        if status == "completed" && snapshot.j("output") != "7" {
+            fail Broken { why: "wrong run output: ${snapshot.raw}" }
+        }
+        let due = match status {
+            "running" => snapshot.ms("lease_expires_at") - T0
+            "pending" => snapshot.ms("wake_at") - T0
+            _ => 0
+        }
+        if (status != "running" && snapshot.j("lease_expires_at") != "null") || (status != "pending" && snapshot.j("wake_at") != "null") {
+            fail Broken { why: "unexpected deadline: ${snapshot.raw}" }
+        }
+        let items = e.ok("GET /v1/runs/$id/steps", "")?.list("items")
+        check_saved(items, fields[5])?
+        let actual = "$op $status ${snapshot.n("attempt")} ${snapshot.n("lease_expiries")} $due ${fields[5]} ${e.time() - T0}"
+        if actual != row { fail Broken { why: "expected $row, got $actual" } }
+    }
+    e.check()?
+}
+
+fn check_saved(steps: Vec<cli.Doc>, saved: str) fails { Broken } {
+    if saved == "0" {
+        if steps.len() != 0 { fail Broken { why: "unexpected recorded step" } }
+    } else if steps.len() != 1 || steps[0].s("key") != "archive" || steps[0].s("status") != "completed" || steps[0].j("output") != saved {
+        fail Broken { why: "expected exactly one completed archive step with output $saved" }
+    }
+}

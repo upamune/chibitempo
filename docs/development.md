@@ -4,9 +4,9 @@
 
 chibitempo 自体を開発するためのタスク、リポジトリの構成、CI、フォーマッタとリンタをまとめます。
 
-必要なツールは [Nix](https://nixos.org/) の flake(`flake.nix`)で揃います。`nix develop` で、Blood、clang、lld、Node.js、Python 3 と、下記のリンタが
+通常の開発に必要なツールは [Nix](https://nixos.org/) の flake(`flake.nix`)で揃います。`nix develop` で、Blood、clang、lld、Node.js、Python 3 と、下記のリンタが
 PATH に入ったシェルが開きます([direnv](https://direnv.net/) を使うなら `.envrc` に `use flake` と書いてください)。バージョンは `flake.lock` で固定していて、`nix flake update` で上がります。
-例外は 2 つです。Blood のバージョンは `package.blood` で、SDK の npm の依存は `sdk/typescript/package-lock.json` で決まります。
+Blood のバージョンは `package.blood` で、SDK の npm の依存は `sdk/typescript/package-lock.json` で決まります。
 Nix を使わないときは、`make blood` で Blood を入れ、clang、lld、Node.js は OS のパッケージで入れてください。
 
 ```sh
@@ -14,6 +14,7 @@ make help           # タスク一覧(それぞれが実行する内容)
 make blood          # package.blood に書いた Blood を ~/.blood に入れる(nix develop の中では不要)
 make build          # build/chibitempo をビルド
 make test           # サーバー、CLI、MCP サーバーのテスト(先に make build の対象をビルドする)
+make verify         # 復旧モデルの証明、エンジンとの照合、SDK のプロパティテスト(Linux、Lean 4 が必要)
 make fmt            # フォーマット: SDK と JSON(Biome)。Blood にはまだフォーマッタがありません
 make lint           # lint-blood(型と所有権の検査、lint)、embed-check、lint-biome(Biome)
 make embed          # ui/、openapi.json、CLI ガイド、スキルを src/embedded/ に書き込む
@@ -35,8 +36,8 @@ CI は、サーバーのソースが変わっていなければ、前回ビル�
 サーバーを起動するテストはビルド済みのバイナリを使うので、`src/` を変えたら先に `make build` を実行してください。
 言語とコマンドの説明は `blood guide` で読めます。
 
-`make check-all` は CI(`ci.yml`)と同じ検査を実行します
-(CI はさらに SDK を Node.js 22 と 24 で動かし、zizmor のオンラインの監査も行います)。
+CI では `make check-all` の検査に加え、[復旧時の検証](../verification/README.md)を `make verify` で実行します。
+SDK は Node.js 22 と 24 で動かし、zizmor のオンライン監査も行います。
 SDK の npm の依存(Biome を含む)は、`package.json` か `package-lock.json` が前回の `npm ci` より新しいときに入れ直します。
 SDK の E2E テストは並列に動きます。テストを足すときは、`test/e2e/suite.ts` の `isolated()` を使うと、テストごとに専用のサーバーが付きます。
 E2E テストが失敗すると、そのテストファイルのサーバーのログを `build/e2e-logs/` に残します(CI では artifact になります)。
@@ -58,6 +59,7 @@ E2E テストが失敗すると、そのテストファイルのサーバーの�
 | `openapi.json` | API の定義(手で編集し、`make openapi` で埋め込みと SDK に反映する) |
 | `skills/chibitempo/` | Claude Code のスキル(バイナリにも埋め込まれる) |
 | `tests/` | HTTP 経由の適合テスト、CLI と MCP の E2E テスト、クラッシュ耐性テスト、ストレステスト、ベンチマーク |
+| `verification/` | リース失効と再開の Lean モデル、Quint 仕様、照合スクリプト |
 | `sdk/typescript/` | TypeScript SDK(生成クライアント + ワーカーランタイム) |
 | `ui/index.html` | Web UI(サーバーに埋め込まれる単一ファイル) |
 | `scripts/embed.py` | `src/embedded/` を生成する(Web UI は gzip 圧縮した写しと、内容のハッシュから作る ETag も) |
