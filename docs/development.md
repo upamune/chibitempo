@@ -67,8 +67,19 @@ E2E テストが失敗すると、そのテストファイルのサーバーの�
 
 ## CI
 
-CI、リリース、Docker イメージの GitHub Actions ワークフローは [.github/workflows/](../.github/workflows/) にあります(`ci.yml`、`release.yml`、`docker.yml`)。
+CI、リリース、Docker イメージの GitHub Actions ワークフローは [.github/workflows/](../.github/workflows/) にあります。
 `ci.yml` のジョブは互いを待たず、Blood と SQLite のコンパイル結果を `.github/actions/blood` のキャッシュから戻して、それぞれがサーバーをビルドします。
+
+## サーバーのリリース
+
+`main` への push で [tagpr](../.github/workflows/tagpr.yml) がリリース PR を作成・更新します。
+`package.blood` のバージョンと `CHANGELOG.md` を確認し、merge commit または squash でマージすると、`vX.Y.Z` タグが付きます。
+このタグで [Release](../.github/workflows/release.yml) が Linux x86_64 の静的バイナリと SHA-256 を [GitHub Releases](https://github.com/upamune/chibitempo/releases) に、[Docker image](../.github/workflows/docker.yml) がイメージを GHCR に公開します。
+バイナリの公開を再試行する場合は、未公開のタグを指定して `gh workflow run release.yml --ref vX.Y.Z` を実行します。
+
+初回設定では GitHub App をこのリポジトリにインストールします。Contents と Pull requests は読み書き、Issues は読み取りを許可します。
+`main` のみに制限した Environment `release-automation` に Secret `TAGPR_APP_PRIVATE_KEY` を登録し、最後にリポジトリ変数 `TAGPR_APP_CLIENT_ID` を設定します。
+変数が未設定の間はジョブをスキップします。設定後は `main` から手動でも起動できます。
 
 ## フォーマッタとリンタ
 
