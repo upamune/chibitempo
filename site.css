@@ -158,13 +158,6 @@ h1 span {
   line-height: 1.18;
   letter-spacing: -0.06em;
 }
-:where(:lang(ja)) h1 span {
-  font-size: 0;
-}
-:where(:lang(ja)) h1 span::after {
-  content: "。";
-  font-size: clamp(60px, 6.6vw, 104px);
-}
 .copy p {
   font-size: clamp(16px, 1.26vw, 20px);
   max-width: min(38vw, 490px);
@@ -430,9 +423,6 @@ footer.nav img {
   }
 }
 @media (max-width: 760px) {
-  .nav nav {
-    display: none;
-  }
   .nav {
     height: 70px;
     font-size: 13px;
@@ -493,9 +483,6 @@ footer.nav img {
   h1 {
     font-size: clamp(48px, 12vw, 72px);
     margin: 22px 0;
-  }
-  :where(:lang(ja)) h1 span::after {
-    font-size: clamp(48px, 12vw, 72px);
   }
   .split,
   .resources {
@@ -568,5 +555,37 @@ footer.nav img {
   }
   .kicker {
     letter-spacing: 0;
+  }
+}
+@media (max-width: 760px) {
+  .top .nav nav {
+    display: flex;
+    margin: 0;
+  }
+  .nav nav a:not(:last-child) {
+    display: none;
+  }
+  .top .nav {
+    gap: 14px;
+  }
+  .nav .name > img {
+    width: 120px;
+  }
+}
+@media (max-width: 380px) {
+  .top .nav {
+    gap: 10px;
+  }
+  .nav .name > img {
+    width: 98px;
+  }
+}
+@media (max-width: 345px) {
+  .top .nav {
+    font-size: 12px;
+    gap: 8px;
+  }
+  .top .name > img {
+    width: 88px;
   }
 }
