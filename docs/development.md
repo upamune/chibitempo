@@ -24,7 +24,9 @@ make check-all      # check に加えて lint-all、static、licenses(別途イ�
 
 1 つのテストだけを動かすには `CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/api_runs_tests.blood -k 名前の一部` を使います。
 `make test` は、待ち時間の長いテストを同時に多く動かすために、テストを分けて `blood test` を並べて実行します(`scripts/test.sh`)。
+`TEST_SHARD=1/2 make test` は前半だけを実行します。CI はこれで 2 台に分けています。
 SQLite のコンパイル結果は `build/cc-cache/` に残し、2 回目からは使い回します(`scripts/cc.sh`)。
+CI は、サーバーのソースが変わっていなければ、前回ビルドしたバイナリもそのまま使います(`.github/actions/blood`)。
 サーバーを起動するテストはビルド済みのバイナリを使うので、`src/` を変えたら先に `make build` を実行してください。
 言語とコマンドの説明は `blood guide` で読めます。
 
