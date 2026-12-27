@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the release of Blood that package.blood names into ~/.blood (or
 # $BLOOD_HOME), laid out as Blood's own installer does (`make blood`, CI, the
-# Dockerfile). The archive must match its checksum in scripts/blood.sha256,
+# Dockerfile), and fetches the packages of package.lock. The archive must match its checksum in scripts/blood.sha256,
 # copied from the release's SHA256SUMS.txt when the version was chosen: a
 # release that is replaced later does not get in. Run it from the repository
 # root; put ~/.blood/bin on PATH afterwards.
@@ -47,3 +47,5 @@ mkdir -p "$home/bin"
 ln -sfn "toolchains/v$version" "$home/default"
 ln -sfn ../default/blood "$home/bin/blood"
 "$home/bin/blood" --version
+# The packages of package.lock: Blood never fetches them by itself.
+"$home/bin/blood" pkg fetch

@@ -51,8 +51,7 @@ WORKDIR /src
 COPY package.blood package.lock ./
 COPY scripts/blood.sha256 scripts/install-blood.sh scripts/
 ENV PATH="/root/.blood/bin:${PATH}"
-RUN sh scripts/install-blood.sh \
- && blood pkg fetch
+RUN sh scripts/install-blood.sh
 
 COPY vendor ./vendor
 COPY src ./src
