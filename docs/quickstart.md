@@ -81,6 +81,6 @@ node client.ts
 
 ## 次に試すこと
 
-- [サンプル](../sdk/typescript/examples/)の `basic.ts` を [README の手順](../README.md#クイックスタート)で実行し、待機中に止めて再実行すると、最初のステップの結果が再利用されます。
+- [README のクイックスタート](../README.md#クイックスタート)の `welcome.ts` を実行し、待機中に止めて再実行すると、最初のステップの結果が再利用されます。ほかの例は[サンプル](../sdk/typescript/examples/)にあります。
 - [実行の保証](concepts.md#保証とセマンティクス)を確認してください。処理後、結果が保存される前にワーカーが落ちた場合、そのステップは再実行されることがあります。外部への書き込みには `idempotencyKey` を使います。
 - サーバーを常駐させる場合は [systemd](operations.md#systemd) または [Docker](operations.md#docker) の手順を参照してください。
