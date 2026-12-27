@@ -22,3 +22,4 @@
 - [Development and CI](development.md) · [Design specification](DESIGN.md)
 - [Logo and mascot](../assets/brand/README.md)
 - [MIT license](../LICENSE) · [Third-party notices](development.md#third-party-notices)
+- [Security policy](../SECURITY.md)

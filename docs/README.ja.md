@@ -24,3 +24,4 @@
 - [開発環境と CI](development.ja.md) · [設計仕様](DESIGN.md)
 - [ロゴとマスコット](../assets/brand/README.ja.md)
 - [MIT ライセンス](../LICENSE) · [サードパーティのライセンス表示](development.ja.md#サードパーティのライセンス表示)
+- [セキュリティポリシー](../SECURITY.ja.md)
