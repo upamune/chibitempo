@@ -609,9 +609,6 @@ details [data-state="error"] {
     width: 148px;
     height: auto;
   }
-  .nav nav a:nth-child(3) {
-    display: none;
-  }
   .demo-top {
     grid-template-columns: 1fr;
     gap: 22px;

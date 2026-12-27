@@ -1,6 +1,6 @@
 # chibitempo on GitHub Pages
 
-The site uses local assets and plain HTML, JavaScript and CSS. It needs Python 3.9+ to build. The recovery example and the brand page operate on samples in the browser. They never call a chibitempo server.
+The site uses local assets and plain HTML, JavaScript and CSS. It needs Python 3.9+ to build. The recovery example runs on sample data in the browser. It never calls a chibitempo server.
 
 From the repository root, build into a fresh directory and serve the output.
 
@@ -14,11 +14,9 @@ python3 -m http.server --bind 127.0.0.1 --directory "$site" 8080
 | --- | --- |
 | `/` | `website/template.html` and `website/en.json` |
 | `/ja/` | The same template with `website/ja.json` |
-| `/brand/` | `website/brand.html`, `website/brand.js` and [the design system](../assets/brand/) |
-| `/chibitempo-brand.zip` | The contents of `assets/brand/` |
 
 The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonical and social URLs in the templates in sync if you move the site. The download command takes its version from `package.blood`. Only the contents of the build output belong at the Pages root.
-The landing pages and brand guide share `turntable.html`, `turntable.css` and `turntable.js`. The still image loads first. Rotating Chibi loads a single 8 × 6 WebP sheet rendered in Blender. The full Blender and GLB files are downloads only. See the [model instructions](../assets/brand/README.md#3d-モデルの編集) for re-exporting the assets.
+The landing pages share `turntable.html`, `turntable.css` and `turntable.js`. The still image loads first. Rotating Chibi loads a single 8 × 6 WebP sheet rendered in Blender. The Blender and GLB files stay in the repository and are not published. See the [model instructions](../assets/brand/README.md#3d-モデルの編集) for re-exporting the assets.
 
 
 ## Publish
