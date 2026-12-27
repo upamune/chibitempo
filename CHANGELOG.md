@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.1.1](https://github.com/upamune/chibitempo/compare/v0.1.0...v0.1.1) - 2026-12-27
+
+### Other Changes
+- Web サイト: バイナリと npm の SDK で始めるクイックスタートに書き換え by @upamune in https://github.com/upamune/chibitempo/pull/43
+- 導入ガイド: バイナリと npm の SDK で始める手順に書き換え by @upamune in https://github.com/upamune/chibitempo/pull/45
+- Web サイト: ブランドページを削除 by @upamune in https://github.com/upamune/chibitempo/pull/46
+- Web サイト: 再開の仕組みの図にアニメーションを追加 by @upamune in https://github.com/upamune/chibitempo/pull/47
+
 ## [v0.1.0](https://github.com/upamune/chibitempo/commits/v0.1.0) - 2026-12-27
 
 ### Other Changes
