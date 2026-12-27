@@ -15,8 +15,6 @@ await ctx.sleep('wait', '10s');
 await ctx.step('send-mail', ({ idempotencyKey }) => sendMail(user, { idempotencyKey }));
 ```
 
-[再開デモ](https://upamune.github.io/chibitempo/ja/#workflow) · [ドキュメント](docs/README.md) · [English](https://upamune.github.io/chibitempo/) · [MIT](LICENSE)
-
 ## クイックスタート
 
 Clang 16 以上、LLD、Node.js 22.18 以上を用意し、リポジトリのルートで実行します。
@@ -29,4 +27,6 @@ make blood && make run
 make sdk-build && node sdk/typescript/examples/basic.ts
 ```
 
-10 秒の待機中にサンプルを止めて再実行しても、[実行履歴](http://127.0.0.1:7777/)には `create-user` が 1 回だけ記録されます。
+10 秒の待機中にサンプルを止めて再実行しても、実行履歴には `create-user` が 1 回だけ記録されます。
+
+[ドキュメント](docs/README.md)
