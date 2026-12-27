@@ -73,60 +73,42 @@ jobs:
       # repository (biome.jsonc); on GitHub it annotates the diff.
       - run: make lint-biome
 
-  # `make lint-actions lint-docker lint-text lint-versions test-scripts`. The
-  # tool versions are those of the Makefile; the first step checks that they
-  # agree.
+  # `make test-scripts lint-versions lint-actions lint-docker lint-nix
+  # lint-text`, with the tools of flake.nix.
   lint:
-    name: Lint (tool versions, workflows, Dockerfile, spelling, EditorConfig)
+    name: Lint (Nix, versions, workflows, Dockerfile, spelling, EditorConfig)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      # The versions below match the Makefile. After Dependabot bumped
-      # crate-ci/typos or hadolint-action, it says which Makefile variable to
-      # bump.
-      - name: Tool versions agree
-        run: sh scripts/check-tool-versions.sh
       # The shell scripts on fixtures, and the settings of deploy/ that the
       # documentation relies on.
-      - name: Tests of scripts/
-        run: sh scripts/test-scripts.sh
-      # actionlint runs shellcheck (preinstalled on the runner) on every
-      # `run:` script. It has no official action: the release archive is
-      # checked against its published SHA-256.
-      - name: actionlint
+      - run: make test-scripts lint-versions
+      # Nix for this user alone: no daemon to set up. The archive is checked
+      # against its published SHA-256.
+      - name: Install Nix
         env:
-          ACTIONLINT_VERSION: 1.7.12
-          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          NIX_VERSION: 2.35.4
+          NIX_SHA256: ff66236d2f7e2a21f3350e73668e021ac6a8881ef277a38e16e952bfb22718c3
         run: |
-          archive="$RUNNER_TEMP/actionlint.tar.gz"
-          curl -fsSL -o "$archive" \
-            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum --check --strict -
-          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
-          "$RUNNER_TEMP/actionlint" -color
-      # Workflow security audit, including the online audits (known
-      # vulnerable actions, impostor commits) with the job's read-only token.
-      - name: zizmor
-        uses: zizmorcore/zizmor-action@cc914d7f3750a2d13d75c7f184a1060aa0e9d482 # v0.6.4
-        with:
-          version: 1.30.1
-          # Fail the job with annotations instead of uploading the findings to
-          # code scanning (which needs security-events: write).
-          advanced-security: false
-          annotations: true
-      # hadolint-action v3.5.0 runs hadolint 2.15.1 (FROM in its Dockerfile).
-      - uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
-        with:
-          dockerfile: Dockerfile
-      - uses: crate-ci/typos@512fc24f32f44ab01972217aaaf3dc86ec234d53 # v1.50.2
-      - uses: editorconfig-checker/action-editorconfig-checker@51f63319f592f97930c73d9c46184d20bd206393 # v3.0.0
-        with:
-          version: v4.0.1
-      - run: editorconfig-checker
-      - name: sdk/typescript/LICENSE is a copy of LICENSE
-        run: cmp LICENSE sdk/typescript/LICENSE
+          name="nix-$NIX_VERSION-x86_64-linux"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o nix.tar.xz "https://releases.nixos.org/nix/nix-$NIX_VERSION/$name.tar.xz"
+          echo "$NIX_SHA256  nix.tar.xz" | sha256sum --check --strict -
+          tar -xJf nix.tar.xz
+          sudo install -d -o "$(id -u)" /nix
+          mkdir -p ~/.config/nix
+          echo 'experimental-features = nix-command flakes' > ~/.config/nix/nix.conf
+          "$name/install" --no-daemon --yes --no-channel-add --no-modify-profile
+          sudo ln -s "$HOME/.nix-profile/bin/nix" /usr/local/bin/
+      # Evaluates the shells for all systems and builds the linters' one.
+      - run: nix flake check --all-systems --no-build
+      # With the token zizmor also makes its online audits (known vulnerable
+      # actions, impostor commits).
+      - run: nix develop .#lint -c make lint-actions lint-docker lint-nix lint-text
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   sdk:
     name: TypeScript SDK on Node.js ${{ matrix.node }} (generate, typecheck, test)

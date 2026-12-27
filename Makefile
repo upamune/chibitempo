@@ -2,9 +2,11 @@
 #
 #   make check      needs only Blood (with clang), Python 3 and npm: lint,
 #                   tests, drift checks, SDK, e2e
-#   make check-all  check, the separately installed linters, the static build
-#                   and licenses: what ci.yml checks (CI also runs the SDK on
-#                   two Node.js versions and zizmor's online audits)
+#   make check-all  check, the other linters, the static build and licenses:
+#                   what ci.yml checks (CI also runs the SDK on two Node.js
+#                   versions and zizmor's online audits)
+#
+# `nix develop` gives a shell with everything they need (flake.nix).
 
 # The compiler; package.blood names its version (`make blood` installs it).
 BLOOD ?= $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
@@ -27,23 +29,11 @@ SOURCES := package.blood package.lock $(shell find src vendor -type f)
 # GitHub Actions workflows.
 WORKFLOWS := $(wildcard .github/workflows/*.yml)
 
-# Tools that are installed separately (`make lint-all`). CI cannot read these:
-# its workflows name the same versions themselves (as action inputs, or as the
-# release an action is pinned to). `make lint-versions`, which CI runs too,
-# fails when they disagree and says what to bump.
-ACTIONLINT_VERSION := 1.7.12
-ZIZMOR_VERSION := 1.30.1
-HADOLINT_VERSION := 2.15.1
-TYPOS_VERSION := 1.50.2
-EDITORCONFIG_CHECKER_VERSION := 4.0.1
-
-# $(call tool,COMMAND,VERSION,HOW TO INSTALL): stops with the install hint when
-# COMMAND is missing, and notes when its version is not the one CI uses.
-tool = @command -v $(1) >/dev/null 2>&1 || { echo "$(1) is not installed (CI uses $(2)). $(3)" >&2; exit 1; }; \
-	$(1) --version 2>&1 | grep -qF '$(2)' || echo "note: CI uses $(1) $(2), found: $$($(1) --version 2>&1 | head -n 1)" >&2
+# $(call tool,COMMAND): stops with a hint when COMMAND is missing.
+tool = @command -v $(1) >/dev/null 2>&1 || { echo "$(1) is not installed. nix develop has it, at the version that CI uses (flake.nix)." >&2; exit 1; }
 
 .PHONY: help blood build static docker docker-run test test-scripts lint lint-blood lint-biome fmt \
-	lint-actions lint-docker lint-text lint-versions lint-all licenses \
+	lint-actions lint-docker lint-nix lint-text lint-versions lint-all licenses \
 	embed embed-check openapi openapi-check \
 	sdk sdk-build sdk-test e2e check check-all run clean
 
@@ -107,28 +97,32 @@ $(NODE_MODULES): $(SDK_DIR)/package.json $(SDK_DIR)/package-lock.json
 	cd $(SDK_DIR) && npm ci
 	@touch $@
 
-lint-actions: ## GitHub Actions workflows: actionlint (runs shellcheck) and zizmor (offline audits)
-	$(call tool,actionlint,$(ACTIONLINT_VERSION),Install it with: go install github.com/rhysd/actionlint/cmd/actionlint@v$(ACTIONLINT_VERSION) (or brew install actionlint))
-	$(call tool,zizmor,$(ZIZMOR_VERSION),Install it with: pipx install zizmor==$(ZIZMOR_VERSION) (or brew install zizmor))
+lint-actions: ## GitHub Actions workflows: actionlint (runs shellcheck) and zizmor (offline audits; all of them with GH_TOKEN)
+	$(call tool,actionlint)
+	$(call tool,zizmor)
 	@command -v shellcheck >/dev/null 2>&1 || echo "note: shellcheck is not installed, so actionlint skips the run: scripts (CI checks them)" >&2
 	actionlint $(WORKFLOWS)
-	zizmor --offline --quiet $(WORKFLOWS) $(wildcard .github/actions/*/action.yml) .github/dependabot.yml
+	zizmor $(if $(GH_TOKEN)$(GITHUB_TOKEN),,--offline) --quiet $(WORKFLOWS) $(wildcard .github/actions/*/action.yml) .github/dependabot.yml
+
+lint-nix: ## flake.nix (nixfmt)
+	$(call tool,nixfmt)
+	nixfmt --check flake.nix
 
 lint-docker: ## Dockerfile (hadolint)
-	$(call tool,hadolint,$(HADOLINT_VERSION),Install it with: brew install hadolint (or docker run --rm -i ghcr.io/hadolint/hadolint:v$(HADOLINT_VERSION) < Dockerfile))
+	$(call tool,hadolint)
 	hadolint Dockerfile
 
 lint-text: ## Spelling (typos), .editorconfig rules, the SDK's copy of LICENSE
-	$(call tool,typos,$(TYPOS_VERSION),Install it with: pipx install typos==$(TYPOS_VERSION) (or brew install typos-cli))
-	$(call tool,editorconfig-checker,$(EDITORCONFIG_CHECKER_VERSION),Install it with: go install github.com/editorconfig-checker/editorconfig-checker/v4/cmd/editorconfig-checker@v$(EDITORCONFIG_CHECKER_VERSION) (or brew install editorconfig-checker))
+	$(call tool,typos)
+	$(call tool,editorconfig-checker)
 	typos
 	editorconfig-checker
 	@cmp -s LICENSE $(SDK_DIR)/LICENSE || { echo "$(SDK_DIR)/LICENSE differs from LICENSE: copy it over" >&2; exit 1; }
 
-lint-versions: ## The tool versions in the Makefile, workflows, package.blood and package.lock agree
+lint-versions: ## The versions of Blood in package.blood, package.lock and scripts/blood.sha256 agree
 	sh scripts/check-tool-versions.sh
 
-lint-all: lint lint-actions lint-docker lint-text lint-versions ## lint, lint-actions, lint-docker, lint-text, lint-versions
+lint-all: lint lint-actions lint-docker lint-nix lint-text lint-versions ## lint, lint-actions, lint-docker, lint-nix, lint-text, lint-versions
 
 licenses: ## License notices of the static binary (on Debian or Ubuntu) -> build/licenses/
 	@mkdir -p $(BUILD)/licenses

@@ -39,7 +39,9 @@ export const nightlyBackup = defineWorkflow({
 
 必要なもの: サーバーのビルドに [Blood](https://github.com/anomalyco/blood) と clang(16 以上)・lld、TypeScript SDK と `chibitempo-shell` に Node.js 22 以上(このクイックスタートの `.ts` をそのまま `node` で実行するには 22.18 以上)。
 
-Blood のバージョンは `package.blood` の `toolchain` で固定しています。`make blood` は、そのリリースを `~/.blood` に入れます
+[Nix](https://nixos.org/) があれば、`nix develop` でこれらが全部入ったシェルが開きます(`flake.nix`)。この場合、下の `make blood` は要りません。
+
+Nix を使わない場合: Blood のバージョンは `package.blood` の `toolchain` で固定しています。`make blood` は、そのリリースを `~/.blood` に入れます
 (配布物は `scripts/blood.sha256` のチェックサムと照合します)。clang と lld は OS のパッケージで入れてください(Debian / Ubuntu なら `sudo apt install clang lld`)。
 
 ### 1. サーバーを起動する

@@ -64,37 +64,13 @@ expect_no_output() {
 
 # ---- check-tool-versions.sh ----
 
-# versions_fixture DIR: a repository whose tool versions agree.
+# versions_fixture DIR: a repository whose versions of Blood agree.
 versions_fixture() {
   rm -rf "$1"
-  mkdir -p "$1/.github/workflows"
-  cat >"$1/Makefile" <<'EOF'
-ACTIONLINT_VERSION := 1.7.12
-ZIZMOR_VERSION := 1.30.1
-HADOLINT_VERSION := 2.15.1
-TYPOS_VERSION := 1.50.2
-EDITORCONFIG_CHECKER_VERSION := 4.0.1
-EOF
-  mkdir "$1/scripts"
+  mkdir -p "$1/scripts"
   printf 'Package {\n    name: "x"\n    version: "0.1.0"\n    toolchain: "1.2.3"\n}\n' >"$1/package.blood"
   printf '      ref: "refs/tags/v1.2.3"\n      ref: "refs/tags/v1.2.3"\n' >"$1/package.lock"
   printf '0a1b  blood-1.2.3-linux-x86_64.tar.gz\n2c3d  blood-1.2.3-linux-arm64.tar.gz\n' >"$1/scripts/blood.sha256"
-  cat >"$1/.github/workflows/ci.yml" <<'EOF'
-env:
-  ACTIONLINT_VERSION: 1.7.12
-jobs:
-  lint:
-    steps:
-      - uses: zizmorcore/zizmor-action@0000000000000000000000000000000000000000 # v0.3.0
-        with:
-          version: 1.30.1
-      - uses: editorconfig-checker/action-editorconfig-checker@0000000000000000000000000000000000000000 # v2
-        with:
-          version: v4.0.1
-      - uses: crate-ci/typos@0000000000000000000000000000000000000000 # v1.50.2
-      # hadolint-action v3.3.0 runs hadolint 2.15.1 (FROM in its Dockerfile).
-      - uses: hadolint/hadolint-action@0000000000000000000000000000000000000000 # v3.3.0
-EOF
 }
 
 versions() {
@@ -112,28 +88,12 @@ expect_status "versions: new Blood release" nonzero &&
   expect_output "versions: new Blood release" "(blood-X.Y.Z-...) is 1.2.3, but 1.2.4 is expected" &&
   expect_output "versions: new Blood release" "the tag of Blood's packages in package.lock is 1.2.3, but 1.2.4 is expected" && pass
 
-# Makefile variables assigned with =, ?= and ::= (and trailing comments).
+# A file whose format changed: said so.
 versions_fixture "$work/v"
-sed -i.bak -e 's/^ACTIONLINT_VERSION := /ACTIONLINT_VERSION = /' \
-  -e 's/^TYPOS_VERSION := \(.*\)/TYPOS_VERSION ?= \1  # comment/' \
-  -e 's/^ZIZMOR_VERSION := /ZIZMOR_VERSION::=/' "$work/v/Makefile"
+: >"$work/v/package.lock"
 run versions
-expect_status "versions: =, ?= and ::= in the Makefile" 0 && pass
-
-# A Makefile variable that is missing: named as such.
-versions_fixture "$work/v"
-sed -i.bak '/^HADOLINT_VERSION/d' "$work/v/Makefile"
-run versions
-expect_status "versions: missing Makefile variable" nonzero &&
-  expect_output "versions: missing Makefile variable" "Makefile: variable HADOLINT_VERSION not found" &&
-  expect_no_output "versions: missing Makefile variable" "but  is expected" && pass
-
-# A version that differs.
-versions_fixture "$work/v"
-sed -i.bak 's/version: 1.30.1/version: 1.31.0/' "$work/v/.github/workflows/ci.yml"
-run versions
-expect_status "versions: zizmor differs" nonzero &&
-  expect_output "versions: zizmor differs" "zizmor in .github/workflows/ci.yml (zizmor-action's version:) is 1.31.0, but 1.30.1 is expected" && pass
+expect_status "versions: no tag in package.lock" nonzero &&
+  expect_output "versions: no tag in package.lock" "package.lock: not found" && pass
 
 # ---- install-blood.sh ----
 
