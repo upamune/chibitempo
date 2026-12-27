@@ -38,6 +38,7 @@ def render(source, values):
 chibi = (assets / "system/chibi.html").read_text().strip().split(">", 1)[1].removesuffix("</template>")
 chibi = chibi.replace('class="chibi ct-chibi"', 'class="chibi ct-chibi" data-mood="awake"')
 turntable = (web / "turntable.html").read_text().strip()
+external_icon = (web / "external-link.svg").read_text().strip()
 template = (web / "template.html").read_text()
 version = re.search(r'^    version: "([^"]+)"$', (root / "package.blood").read_text(), re.M)[1]
 for lang in ("en", "ja"):
@@ -49,6 +50,7 @@ for lang in ("en", "ja"):
     values.update(
         repo="https://github.com/upamune/chibitempo",
         version=version,
+        externalIcon=external_icon,
         chibi=chibi, base="../" if jp else "./",
         locale="ja/" if jp else "", otherLang="en" if jp else "ja",
         otherLink="../" if jp else "./ja/",
