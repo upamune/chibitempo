@@ -23,7 +23,7 @@
     <link rel="stylesheet" href="{{base}}site.css?v=6" />
     <link rel="stylesheet" href="{{base}}turntable.css" />
     <script src="{{base}}turntable.js" type="module"></script>
-    <script src="{{base}}site.js?v=4" defer></script>
+    <script src="{{base}}site.js?v=5" defer></script>
   </head>
   <body>
     <a class="skip" href="#main">{{skip}}</a>
@@ -71,7 +71,20 @@
         <div class="runner">
           <div class="runhead">
             <div><b>nightly-backup</b></div>
-            <code class="example">{{example}}</code>
+            <div class="run-tools">
+              <code class="example">{{example}}</code>
+              <button hidden type="button" id="play" data-play="{{play}}" data-pause="{{pause}}">{{pause}}</button>
+            </div>
+          </div>
+          <div class="stage" aria-hidden="true" data-lease="a" hidden>
+            <div class="node" data-worker="a"><b>A</b><span>{{workerA}}</span><small>{{working}}</small></div>
+            <div class="wire" data-wire="a"><small>{{lease}}</small><i></i></div>
+            <div class="store">
+              <span>SQLite</span>
+              <div><i>01</i><i>02</i><i>03</i><i>04</i></div>
+            </div>
+            <div class="wire" data-wire="b"><small>{{lease}}</small><i></i></div>
+            <div class="node" data-worker="b"><b>B</b><span>{{workerB}}</span><small>{{idle}}</small></div>
           </div>
           <ol class="steps">
             <li data-step="archive"><span>01</span><code>archive</code><small>{{saved}}</small></li>
@@ -95,7 +108,7 @@
                 <h3>{{frame3}}</h3><p>{{msg3}}</p>
               </article>
             </div>
-            <button hidden class="button" type="button" id="next" data-labels="{{labels}}" data-states="{{states}}">{{stop}}</button>
+            <button hidden class="button" type="button" id="next" data-labels="{{labels}}" data-states="{{states}}" data-workers="{{working}}|{{down}}|{{idle}}">{{stop}}</button>
           </div>
           <details>
             <summary>{{codeTitle}}</summary>

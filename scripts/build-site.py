@@ -34,7 +34,7 @@ for lang in ("en", "ja"):
     jp = lang == "ja"
     strings = json.loads((web / f"{lang}.json").read_text())
     assert len(strings["labels"].split("|")) == 4
-    assert len(strings["states"].split("|")) == 7
+    assert len(strings["states"].split("|")) == 9
     values = {k: html.escape(v) for k, v in strings.items()}
     values.update(
         repo="https://github.com/upamune/chibitempo",

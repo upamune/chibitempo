@@ -2,6 +2,8 @@
 
 The site uses local assets and plain HTML, JavaScript and CSS. It needs Python 3.9+ to build. The recovery example runs on sample data in the browser. It never calls a chibitempo server.
 
+The recovery example plays by itself while it is on screen. `scenes` in `site.js` lists what each beat of the diagram shows. Picking a scene or pausing stops the loop, and with reduced motion it shows only the end of each scene.
+
 From the repository root, build into a fresh directory and serve the output.
 
 ```sh
