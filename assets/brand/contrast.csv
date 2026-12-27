@@ -1,0 +1,71 @@
+theme,pair,fg,bg,ratio,minimum
+light,fg on bg,#171417,#F8F5EF,16.80,4.5
+light,fg on surface,#171417,#FFFFFF,18.28,4.5
+light,fg on subtle,#171417,#F4F0EB,16.11,4.5
+light,fg on selected,#171417,#EEE8FA,15.28,4.5
+light,muted on bg,#635D68,#F8F5EF,5.85,4.5
+light,muted on surface,#635D68,#FFFFFF,6.37,4.5
+light,muted on subtle,#635D68,#F4F0EB,5.62,4.5
+light,muted on selected,#635D68,#EEE8FA,5.33,4.5
+light,action on bg,#604C88,#F8F5EF,6.69,4.5
+light,action on surface,#604C88,#FFFFFF,7.27,4.5
+light,action on subtle,#604C88,#F4F0EB,6.41,4.5
+light,action on selected,#604C88,#EEE8FA,6.08,4.5
+light,danger on bg,#B62936,#F8F5EF,5.74,4.5
+light,danger on surface,#B62936,#FFFFFF,6.25,4.5
+light,danger on subtle,#B62936,#F4F0EB,5.51,4.5
+light,danger on selected,#B62936,#EEE8FA,5.23,4.5
+light,outline on bg,#867E88,#F8F5EF,3.60,3
+light,outline on surface,#867E88,#FFFFFF,3.92,3
+light,outline on subtle,#867E88,#F4F0EB,3.46,3
+light,outline on selected,#867E88,#EEE8FA,3.28,3
+light,focus on bg,#6744A1,#F8F5EF,6.61,3
+light,focus on surface,#6744A1,#FFFFFF,7.20,3
+light,focus on subtle,#6744A1,#F4F0EB,6.34,3
+light,focus on selected,#6744A1,#EEE8FA,6.02,3
+light,onAction on action,#FFFFFF,#604C88,7.27,4.5
+light,onAction on hover,#FFFFFF,#4B396E,9.95,4.5
+light,onDanger on danger,#FFFFFF,#B62936,6.25,4.5
+light,onDanger on dangerHover,#FFFFFF,#961D2A,8.38,4.5
+light,pending,#534F5A,#ECE9EE,6.63,4.5
+light,running,#1F519C,#E4EEFF,6.62,4.5
+light,suspended,#644299,#EFE6FF,6.27,4.5
+light,completed,#146345,#DBF4E7,6.24,4.5
+light,failed,#A72032,#FFE6E7,6.12,4.5
+light,cancelled,#774A0E,#FFF0CD,6.71,4.5
+light,retrying,#913D17,#FFE9D7,6.20,4.5
+dark,fg on bg,#F4EDE3,#141218,16.00,4.5
+dark,fg on surface,#F4EDE3,#1D1A22,14.77,4.5
+dark,fg on subtle,#F4EDE3,#26222D,13.39,4.5
+dark,fg on selected,#F4EDE3,#392E50,10.75,4.5
+dark,muted on bg,#BFB7CA,#141218,9.60,4.5
+dark,muted on surface,#BFB7CA,#1D1A22,8.86,4.5
+dark,muted on subtle,#BFB7CA,#26222D,8.04,4.5
+dark,muted on selected,#BFB7CA,#392E50,6.45,4.5
+dark,action on bg,#CEC1ED,#141218,11.05,4.5
+dark,action on surface,#CEC1ED,#1D1A22,10.20,4.5
+dark,action on subtle,#CEC1ED,#26222D,9.25,4.5
+dark,action on selected,#CEC1ED,#392E50,7.42,4.5
+dark,danger on bg,#FF919B,#141218,8.66,4.5
+dark,danger on surface,#FF919B,#1D1A22,7.99,4.5
+dark,danger on subtle,#FF919B,#26222D,7.25,4.5
+dark,danger on selected,#FF919B,#392E50,5.82,4.5
+dark,outline on bg,#8E869B,#141218,5.34,3
+dark,outline on surface,#8E869B,#1D1A22,4.93,3
+dark,outline on subtle,#8E869B,#26222D,4.47,3
+dark,outline on selected,#8E869B,#392E50,3.59,3
+dark,focus on bg,#D2BCFF,#141218,10.96,3
+dark,focus on surface,#D2BCFF,#1D1A22,10.12,3
+dark,focus on subtle,#D2BCFF,#26222D,9.17,3
+dark,focus on selected,#D2BCFF,#392E50,7.36,3
+dark,onAction on action,#211733,#CEC1ED,10.10,4.5
+dark,onAction on hover,#211733,#E1D5FF,12.28,4.5
+dark,onDanger on danger,#360910,#FF919B,8.12,4.5
+dark,onDanger on dangerHover,#360910,#FFB0B7,10.09,4.5
+dark,pending,#DFDBE4,#393540,8.76,4.5
+dark,running,#A3CBFF,#1D3555,7.41,4.5
+dark,suspended,#DCBDFF,#403055,7.20,4.5
+dark,completed,#8CE2BC,#193F35,7.61,4.5
+dark,failed,#FFA2AE,#502531,6.69,4.5
+dark,cancelled,#FED089,#48371C,7.94,4.5
+dark,retrying,#FFB889,#512F22,7.01,4.5

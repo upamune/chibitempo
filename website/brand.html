@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ja" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'" />
+    <title>chibitempo / Brand &amp; design system</title>
+    <meta name="description" content="黒うさぎの Chibi と chibitempo のロゴ、配色、書体、コンポーネント、状態と動きの使い方。" />
+    <link rel="icon" href="../assets/icons/favicon.svg" />
+    <link rel="stylesheet" href="../assets/system/tokens.css" />
+    <link rel="stylesheet" href="../assets/system/components.css" />
+    <link rel="stylesheet" href="../assets/system/chibi.css" />
+    <link rel="stylesheet" href="../brand.css" />
+    <script src="../brand.js" defer></script>
+  </head>
+  <body class="ct-ui">
+    <header>
+      <div class="wrap row">
+        <a href="../ja/" class="home">← chibitempo</a>
+        <nav><a href="#logo">Logo</a><a href="#chibi">Chibi</a><a href="#tokens">Tokens</a><a href="#components">UI</a></nav>
+        <button type="button" class="ct-btn" id="theme" aria-pressed="false">Dark mode</button>
+      </div>
+    </header>
+    <main class="wrap">
+      <section class="cover">
+        <div>
+          <small>Brand &amp; design system &nbsp; / &nbsp; 01</small>
+          <h1><img src="../assets/logo/wordmark-classic.svg" alt="chibitempo" /></h1>
+          <h2>止まっても、続きから。</h2>
+          <p>1台で動く小さなワークフローエンジン。<br />黒うさぎの Chibi が、耳で実行のテンポを刻みます。</p>
+          <a href="../chibitempo-brand.zip" class="ct-btn" data-kind="primary" download>ブランド素材をまとめて入手 ↓</a>
+        </div>
+        <img src="../assets/chibi/chibi-walk.svg" alt="切れ込みのある耳に白い仮面をかけ、紫のマフラーをなびかせて歩く Chibi" />
+      </section>
+      <section id="logo">
+        <small>01 / Identity</small>
+        <h2>ロゴの使い分け</h2>
+        <p>名前は小文字で chibitempo。横組みの周囲には、マークの高さの4分の1以上の余白を取ります。耳のおもりは必ず画面右に置き、左右反転や文字の打ち直しは避けます。</p>
+        <div class="pair">
+          <a class="logo paper" href="../assets/logo/lockup-classic.svg" download><img src="../assets/logo/lockup-classic.svg" alt="明るい背景用ロゴ" /><code>Classic · SVG ↓</code></a>
+          <a class="logo night" href="../assets/logo/lockup-reverse.svg" download><img src="../assets/logo/lockup-reverse.svg" alt="暗い背景用ロゴ" /><code>Reverse · SVG ↓</code></a>
+        </div>
+        <div class="pair sizes">
+          <div><h3>横組み 128 px 以上</h3><p>README やナビゲーションに。背景に応じて黒と生成りを切り替えます。単色印刷には black / white 版を使います。</p></div>
+          <div><h3>単体 24 px 以上</h3><p>16〜23 px では目とおもりを太くした <a href="../assets/icons/favicon.svg" download>favicon.svg</a> を使用。全身は高さ 96 px 以上で表示します。</p></div>
+        </div>
+      </section>
+      <section id="chibi">
+        <small>02 / Character &amp; motion</small>
+        <h2>耳でテンポを伝える。</h2>
+        <p>左耳の切れ込みと右耳の赤いおもりが目印です。小さい表示では仮面とマフラーを外し、目と耳で状況を伝えます。ジョブごとの正確な状態は一覧のバッジで確認できます。</p>
+        <div class="ct-card lab">
+          <div class="stage">{{chibi}}</div>
+          <div>
+            <div class="ct-row" id="moods">{{moods}}</div>
+            <p id="meaning" aria-live="polite">通常。実行数に応じて右耳が振れます。</p>
+            <label for="tempo" class="row">実行中の run <output id="count">10</output></label>
+            <input type="range" id="tempo" min="0" max="200" value="10" />
+            <div class="row"><code id="rate"></code><button class="ct-btn" id="pause" type="button" aria-pressed="false">動きを止める</button></div>
+          </div>
+        </div>
+        <p>片道 420〜1,150 ms。実行数が0件のとき、睡眠中、タブが非表示のときは静止します。OS の視差効果を減らす設定を優先します。</p>
+      </section>
+      <section id="tokens">
+        <small>03 / Foundations</small><h2>色に役割を持たせる。</h2>
+        <p>赤は耳の目印。主操作はマフラー由来の紫を使います。失敗や削除にはテーマ別の danger と具体的な文言を組み合わせます。</p>
+        <div class="swatches">{{palette}}</div>
+        <div class="pair sizes">
+          <div><h3>文字</h3><p>UI は OS 標準のサンセリフ。ID、時刻、実行時間は等幅と等幅数字を使います。小さな画面では表の列を潰さず横にスクロールできます。</p>
+            <div class="type"><strong>Runs</strong> <code>24 / 1.2</code></div><div class="type">ワークフローの履歴 <code>14 / 1.5</code></div><div class="type"><code>run_8dcf · 427 ms</code> <code>13 / 1.5</code></div>
+          </div>
+          <div><h3>余白と角丸</h3><p>基本単位は 4 px。ラベルと入力の間は 4、ボタン間は 8、カード内は 16〜24、セクション間は 48〜64 px。</p>
+            <div class="ct-row radii"><span>6 px</span><span>10 px</span><span>16 px</span><span>pill</span></div>
+            <p><a href="../assets/system/tokens.css" download>CSS ↓</a>　<a href="../assets/system/tokens.json" download>JSON ↓</a>　<a href="../assets/contrast.csv" download>コントラスト検証表 ↓</a></p>
+          </div>
+        </div>
+      </section>
+      <section id="components">
+        <small>04 / Interface</small><h2>状態と、次にできること。</h2>
+        <p>色、形、テキストで状態を示します。下の実行例はブラウザ内のサンプルです。実際のジョブは操作しません。</p>
+        <div class="ct-card panel">
+          <div class="row"><h3>Runs <output id="total"></output></h3><button type="button" class="ct-btn" data-kind="primary" id="add">＋ Start run</button></div>
+          <div class="ct-row filters">
+            <label class="ct-label">Status<select class="ct-field" id="status"><option value="">All statuses</option>{{options}}</select></label>
+            <label class="ct-label">Workflow<input type="search" id="search" class="ct-field" placeholder="nightly-backup" /></label>
+            <button class="ct-btn" type="button" id="clear">Reset</button>
+          </div>
+          <div class="ct-scroll">
+            <table class="ct-table"><thead><tr><th scope="col">Run ID</th><th scope="col">Workflow</th><th scope="col">Status</th><th scope="col">Attempt</th><th scope="col">Duration</th></tr></thead>
+              <tbody>{{rows}}</tbody>
+            </table>
+          </div>
+          <p hidden id="empty">一致する run がありません。フィルターをリセットしてください。</p>
+        </div>
+        <p class="ct-row">{{retry}} ステップの再試行を示します。run のステータスは上の6種類です。</p>
+        <div class="ct-notice" data-kind="error">
+          <div><strong>アップロードに失敗しました。</strong><br />archive の結果は保存済みです。認証情報を確認して upload を再試行してください。</div>
+        </div>
+        <div class="pair sizes">
+          <div><h3>操作</h3><p>主操作は領域ごとに1つ。赤いボタンは取り消せない操作の最終確認で使います。通常の高さは 36 px、タッチ操作は 44 px 以上です。</p>
+            <div class="ct-row"><button type="button" class="ct-btn" id="confirm">削除の確認例</button><button class="ct-btn" type="button" disabled>実行中</button></div>
+          </div>
+          <div><h3>メッセージ</h3><p>何が起きたか、どこまで保存されたか、次に何をするかの順で伝えます。障害の説明は Chibi の表情だけに頼りません。</p></div>
+        </div>
+      </section>
+      <dialog aria-labelledby="prompt"><h3 id="prompt">サンプルの履歴を削除しますか？</h3><p>この画面の表示例です。実データには影響しません。</p>
+        <div id="modal-actions" class="ct-row"><button id="cancel" type="button" class="ct-btn">キャンセル</button><button type="button" id="remove" data-kind="danger" class="ct-btn">サンプル履歴を削除</button></div>
+      </dialog>
+    </main>
+    <footer class="wrap row"><a href="https://github.com/upamune/chibitempo/tree/main/assets/brand">GitHub / assets/brand ↗</a><a href="../ja/">chibitempo ↗</a></footer>
+  </body>
+</html>

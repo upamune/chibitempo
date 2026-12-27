@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#1B101E" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'" />
+    <title>chibitempo — {{title}}</title>
+    <meta name="description" content="{{intro}}" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="chibitempo — {{title}}" />
+    <meta property="og:description" content="{{intro}}" />
+    <meta property="og:image" content="https://upamune.github.io/chibitempo/assets/artwork/social-1280x640.png" />
+    <meta property="og:url" content="https://upamune.github.io/chibitempo/{{locale}}" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://upamune.github.io/chibitempo/{{locale}}" />
+    <link rel="alternate" hreflang="en" href="https://upamune.github.io/chibitempo/" />
+    <link rel="alternate" hreflang="ja" href="https://upamune.github.io/chibitempo/ja/" />
+    <link rel="alternate" hreflang="x-default" href="https://upamune.github.io/chibitempo/" />
+    <link rel="icon" href="{{base}}assets/icons/favicon.svg" />
+    <link rel="stylesheet" href="{{base}}assets/system/tokens.css" />
+    <link rel="stylesheet" href="{{base}}assets/system/chibi.css" />
+    <link rel="stylesheet" href="{{base}}site.css" />
+    <script src="{{base}}site.js" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">{{skip}}</a>
+    <header class="top">
+      <div class="wrap nav">
+        <a href="./" class="name"><img src="{{base}}assets/logo/lockup-reverse.svg" width="160" height="36" alt="chibitempo" /></a>
+        <nav aria-label="{{menu}}">
+          <a href="#workflow">{{demo}}</a>
+          <a href="#setup">{{setup}}</a>
+          <a href="{{base}}brand/">{{brand}}</a>
+        </nav>
+        <a href="{{otherLink}}" lang="{{otherLang}}" hreflang="{{otherLang}}">{{other}}</a>
+        <a class="git" href="{{repo}}">GitHub ↗</a>
+      </div>
+    </header>
+    <main id="main">
+      <section class="hero">
+        <picture><img fetchpriority="high" src="{{base}}assets/artwork/checkpoints.webp" width="1774" height="887" alt="{{alt}}" /></picture>
+        <div class="wrap">
+          <div class="copy">
+            <div class="kicker"><i></i> Durable execution &nbsp; / &nbsp; Blood + SQLite</div>
+            <h1>{{first}}<br />{{last}}<span>.</span></h1>
+            <p>{{intro}}</p>
+            <div class="actions">
+              <a class="button primary" href="#workflow">{{try}} <span>↓</span></a>
+              <a class="textlink" href="{{repo}}#クイックスタート">{{docs}} ↗</a>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="workflow" class="wrap section">
+        <div class="kicker"><i></i>01 &nbsp; / &nbsp; {{demo}}</div>
+        <h2>{{demoTitle}}</h2>
+        <p class="intro">{{demoIntro}}</p>
+        <div class="runner">
+          <div class="runhead">
+            <div>{{chibi}}<b>nightly-backup</b></div>
+            <code class="example">{{example}}</code>
+          </div>
+          <ol class="steps">
+            <li data-step="archive"><span>01</span><code>archive</code><small>{{saved}}</small></li>
+            <li data-step="upload"><span>02</span><code>upload</code><small>{{sending}}</small></li>
+            <li data-step="settle"><span>03</span><code>sleep</code><small>{{pending}}</small></li>
+            <li data-step="verify"><span>04</span><code>verify</code><small>{{pending}}</small></li>
+          </ol>
+          <div class="console">
+            <div aria-live="polite" aria-atomic="true">
+              <article data-frame="0">
+                <h3>{{frame0}}</h3><p>{{msg0}}</p>
+              </article>
+              <article data-frame="1" hidden>
+                <h3>{{frame1}}</h3><p>{{msg1}}</p>
+              </article>
+              <article data-frame="2" hidden>
+                <h3>{{frame2}}</h3><p>{{msg2}}</p>
+              </article>
+              <article data-frame="3" hidden>
+                <h3>{{frame3}}</h3><p>{{msg3}}</p>
+              </article>
+            </div>
+            <button class="button" type="button" id="next" data-labels="{{labels}}" data-states="{{states}}">{{stop}}</button>
+          </div>
+        </div>
+        <p class="fine">{{caution}} <a href="{{repo}}/blob/main/docs/concepts.md">{{concepts}} ↗</a></p>
+      </section>
+      <div class="setup" id="setup">
+        <section class="wrap section split">
+          <div>
+            <div class="kicker"><i></i>02 &nbsp; / &nbsp; {{setup}}</div>
+            <h2>{{install}}</h2>
+            <p class="intro">{{installText}}</p>
+            <a class="textlink" href="{{repo}}#クイックスタート">{{docs}} ↗</a>
+          </div>
+          <div class="code">
+            <small>01 &nbsp; / &nbsp; {{server}}</small>
+            <pre><code>git clone https://github.com/upamune/chibitempo.git
+cd chibitempo
+make blood &amp;&amp; make build
+./build/chibitempo serve --db ./chibitempo.db</code></pre>
+            <small>02 &nbsp; / &nbsp; {{sdk}}</small>
+            <pre><code>npm install chibitempo</code></pre>
+          </div>
+        </section>
+      </div>
+      <section class="wrap resources">
+        <div><h3>{{workflows}}</h3><p>{{write}}</p><a href="{{repo}}/blob/main/sdk/typescript/README.md">TypeScript SDK ↗</a></div>
+        <div><h3>{{observe}}</h3><p>{{inspect}}</p><a href="{{repo}}/blob/main/docs/web-ui.md">Web UI ↗</a></div>
+        <div><h3>{{host}}</h3><p>{{backup}}</p><a href="{{repo}}/blob/main/docs/operations.md">{{operations}} ↗</a></div>
+      </section>
+    </main>
+    <footer class="wrap nav">
+      <img src="{{base}}assets/logo/lockup-classic.svg" alt="chibitempo" width="145" height="33" />
+      <a href="{{base}}brand/">{{brand}}</a><a href="{{repo}}/blob/main/LICENSE">MIT</a><a href="{{repo}}">GitHub ↗</a>
+    </footer>
+  </body>
+</html>

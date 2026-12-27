@@ -1,4 +1,11 @@
-# chibitempo
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo/lockup-reverse.svg">
+    <img src="assets/brand/logo/lockup-classic.svg" alt="chibitempo" width="420">
+  </picture>
+</h1>
+
+[Webサイト](https://upamune.github.io/chibitempo/ja/) · [English](https://upamune.github.io/chibitempo/) · [再開デモ](https://upamune.github.io/chibitempo/ja/#workflow) · [ブランドガイド](https://upamune.github.io/chibitempo/brand/) · [ロゴ・マスコット素材](assets/brand/)
 
 **1 台のマシンで動く、小さな Temporal 風 durable execution エンジン。**
 
