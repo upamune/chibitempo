@@ -121,11 +121,11 @@ test "upgrading from version 10 starts without lease expiries and cascades" {
 test "a database of a newer version is refused" {
     provide { std.sys.Host, chibitempo.sqlite.Sqlite } {
         let c = chibitempo.sqlite.Conn.open(":memory:", 6) catch { why => fail Broken { why: why.message() } }
-        let _ = try c.batch("PRAGMA user_version = 13")
+        let _ = try c.batch("PRAGMA user_version = 14")
         let result = try migrate(mut c, SCHEMA_VERSION, chibitempo.log.Logger.silent())
         c.finish()
         c.close()
         let .Err(why) = result else { fail Broken { why: "accepted" } }
-        assert why.message().contains("database schema version 13 is newer than this binary supports (12)")
+        assert why.message().contains("database schema version 14 is newer than this binary supports (13)")
     }
 }

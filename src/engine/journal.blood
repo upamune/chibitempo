@@ -1,0 +1,76 @@
+/// Making commits durable (`--synchronous full`).
+///
+/// SQLite would sync the write-ahead log within each `COMMIT`, while nobody
+/// else gets to write. Here it only writes the log (`synchronous = NORMAL`),
+/// and whoever is about to tell a client about a commit, be it their own or
+/// one they have read, first syncs the log up to it. So the next transaction
+/// is under way meanwhile, and one sync covers every commit made before it.
+///
+/// A sync that fails leaves open whether its commits last: whoever waited for
+/// them reports an error, as for a failed `COMMIT`. They stay visible.
+namespace chibitempo
+
+struct Journal {
+    /// The log, or none if commits need no sync of ours. Held during a sync.
+    file: std.sync.Mutex<Vec<std.os.Fd>>
+    active: bool
+    /// The number of the last commit.
+    made: std.sync.Atomic<u64>
+    /// The number of the last one that will survive a power loss.
+    safe: std.sync.Atomic<u64>
+}
+
+/// Takes the syncs of the write connection `c` over. If that fails, they stay
+/// with SQLite.
+fn Journal.new(c: sqlite.Conn, o: db.Options, log: log.Logger) -> Journal needs { Host } {
+    let file: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    if o.full_sync {
+        match move (try std.sys.Fs.open(c.log_path(), .Read)) {
+            .Ok(fd) => {
+                let changed = try c.batch("PRAGMA synchronous = NORMAL")
+                if changed is .Ok(_) { file.push_linear(move fd) } else { std.sys.Fs.close_quiet(move fd) }
+            }
+            .Err(e) => {
+                let why = "$e"
+                log.warn("opening the write-ahead log failed; every commit syncs it by itself", [.Str("error", why)])
+            }
+        }
+    }
+    let active = file.len_linear() > 0
+    Journal { file: std.sync.Mutex.new(move file), active, made: std.sync.Atomic.new(0u64), safe: std.sync.Atomic.new(0u64) }
+}
+
+fn Journal.close(move j: Journal) needs { std.sys.Fs } {
+    let Journal { file, active: _, made: _, safe: _ } = move j
+    std.sync.Mutex.into_inner(move file).drain_with({ move fd => std.sys.Fs.close_quiet(move fd) })
+}
+
+/// Counts a commit. Called while the write connection is held.
+fn Journal.commit(j: Journal) { let _ = j.made.fetch_add(1, .SeqCst) }
+
+/// The number of the last commit.
+fn Journal.last(j: Journal) -> u64 { j.made.load(.SeqCst) }
+
+/// Whether the commits up to number `n` are durable already.
+fn Journal.is_safe(j: Journal, n: u64) -> bool { !j.active || j.safe.load(.SeqCst) >= n }
+
+/// Makes the commits up to number `n` durable; whether that worked.
+fn Journal.sync(j: Journal, n: u64, log: log.Logger) -> bool needs { Host } {
+    if j.is_safe(n) { return true }
+    std.sync.Mutex.with(j.file, { mut file =>
+        // Whoever held the file before may have done it.
+        if j.is_safe(n) { return true }
+        let last = j.last()
+        match try std.sys.Fs.sync(file.view_linear()[0], .Ordered) {
+            .Ok(_) => {
+                j.safe.store(last, .SeqCst)
+                true
+            }
+            .Err(e) => {
+                let why = "$e"
+                log.error("syncing the write-ahead log failed", [.Str("error", why)])
+                false
+            }
+        }
+    })
+}

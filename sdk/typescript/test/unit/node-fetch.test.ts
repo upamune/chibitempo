@@ -49,6 +49,31 @@ function json(res: http.ServerResponse, status: number, body: unknown, contentTy
 const stats = { runs: { pending: 1 }, queues: [], workers: 0, version: 'test' };
 
 describe('the default transport on Node.js (node:http)', () => {
+  it('keeps the path of the server URL and the authorization the caller chose', async () => {
+    handler = (_req, _body, res) => json(res, 200, stats);
+    const client = new Client({
+      baseUrl: `${baseUrl}/behind/proxy/`,
+      token: 'secret',
+      headers: { Authorization: 'Basic abc' },
+    });
+    await client.stats();
+    await client.runs.list({ workflow: 'a b&c' });
+    expect(requests.map((r) => r.url)).toEqual(['/behind/proxy/v1/stats', '/behind/proxy/v1/runs?workflow=a%20b%26c']);
+    expect(requests.map((r) => r.headers.authorization)).toEqual(['Basic abc', 'Basic abc']);
+    expect(requests[0]?.headers['content-type']).toBeUndefined();
+  });
+
+  it('gives users of the generated SDK real Request and Response objects', async () => {
+    handler = (_req, _body, res) => json(res, 200, stats);
+    const client = new Client({ baseUrl, token: 'secret' });
+    const { data, request, response } = await client.api.getStats();
+    expect(data).toEqual(stats);
+    expect(request).toBeInstanceOf(Request);
+    expect(response).toBeInstanceOf(Response);
+    expect(response?.headers.get('content-type')).toBe('application/json');
+    expect(requests[0]?.headers.authorization).toBe('Bearer secret');
+  });
+
   it('sends requests with headers and body and reads JSON responses', async () => {
     handler = (req, body, res) =>
       req.url === '/v1/stats'

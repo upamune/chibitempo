@@ -7,6 +7,8 @@ pub shareable extern service Posix {
     fn poll(@ptr mut fds: [u64], count: u64, timeout_ms: i32) -> i32 = "poll";
     fn eventfd(initial: u32, flags: i32) -> i32 = "eventfd";
     fn write(fd: i32, @ptr buf: [u64], count: u64) -> i64 = "write";
+    fn send(fd: i32, @ptr buf: [u8], count: u64, flags: i32) -> i64 = "send";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
     /// `limit` is `struct rlimit`: the soft, then the hard limit.
     fn getrlimit(resource: i32, @ptr mut limit: [u64]) -> i32 = "getrlimit";
     fn setrlimit(resource: i32, @ptr limit: [u64]) -> i32 = "setrlimit";
@@ -18,6 +20,9 @@ pub shareable extern service Posix {
 
 const POLL_IN: u64 = 1
 const POLL_OUT: u64 = 4
+/// `MSG_DONTWAIT | MSG_NOSIGNAL`.
+const SEND_AT_ONCE: i32 = 0x4040
+const SHUT_BOTH: i32 = 2
 const EFD_NONBLOCK_CLOEXEC: i32 = 0x80800
 const RLIMIT_NOFILE: i32 = 7
 

@@ -1,8 +1,9 @@
 /// The thread that owns the connections. It accepts them, reads their requests
 /// and answers the short ones itself: everything that has arrived by the time
 /// it looks is one round, whose writes share one commit (group commit), before
-/// any of the round's responses is sent. So a request costs neither a thread
-/// of its own nor a switch between threads, and the busier the server is, the
+/// any of the round's responses is sent. If there are several, another thread
+/// syncs that commit and sends them (post.blood) while the next round begins.
+/// So a request costs no thread of its own, and the busier the server is, the
 /// larger the rounds and the fewer the commits per request get.
 ///
 /// Whatever may have to wait goes to a thread (crew.blood) with its connection,
@@ -44,6 +45,8 @@ struct Seat {
     since: i64
     /// When the wait is over.
     until: i64
+    /// The last parcel with a response for it.
+    parcel: u64
 }
 
 /// What becomes of a connection after a look at it.
@@ -80,6 +83,11 @@ struct Reactor {
     /// What the threads do.
     errands: std.sync.Sink<Errand>
     threads: Vec<std.sys.Thread<u8>>
+    parcels: std.sync.Sink<Parcel>
+    /// How many parcels the post has got.
+    posted: u64
+    /// Whether there is somebody to send them.
+    staffed: bool
 }
 
 /// The services of the reactor.
@@ -100,14 +108,14 @@ fn Reactor.seat(mut r: Reactor, s: Server, move p: Peer) needs { Reacting } {
     let until = mono_ms() + s.config.head_timeout_ms
     let fd = p.raw()
     let more = p.input.len() > 0
-    let key = r.seats.insert(Seat { peer: move p, ahead: .None, since: 0, until })
+    let key = r.seats.insert(Seat { peer: move p, ahead: .None, since: 0, until, parcel: 0 })
     if until < r.sweep_at { r.sweep_at = until }
     let watched = try std.sys.Poll.register(mut r.poller, fd, std.sys.Token { raw: key.raw() }, readable())
     if watched is .Err(e) {
         let why = "$e"
         s.engine.log.warn("watching a connection failed", [.Str("error", why)])
         if move r.seats.remove(key) is .Some(seat) {
-            let Seat { peer, ahead: _, since: _, until: _ } = move seat
+            let Seat { peer, ahead: _, since: _, until: _, parcel: _ } = move seat
             r.shut(move peer)
         }
         return
@@ -116,9 +124,10 @@ fn Reactor.seat(mut r: Reactor, s: Server, move p: Peer) needs { Reacting } {
 }
 
 /// Gives a connection up to be closed or served by a thread.
-fn Reactor.unseat(mut r: Reactor, key: std.SlotMap.Key<Seat>) -> Option<Peer> needs { std.sys.Poll } {
+fn Reactor.unseat(mut r: Reactor, server: Shared<Server>, key: std.SlotMap.Key<Seat>) -> Option<Peer> needs { std.sys.Poll, std.sys.Clock } {
     let .Some(seat) = move r.seats.remove(key) else { return .None }
-    let Seat { peer, ahead: _, since: _, until: _ } = move seat
+    let Seat { peer, ahead: _, since: _, until: _, parcel } = move seat
+    Shared.with(server, { s => s.post.wait(parcel) })
     let _ = try std.sys.Poll.deregister(mut r.poller, peer.raw())
     .Some(move peer)
 }
@@ -302,25 +311,69 @@ fn Reactor.round(mut r: Reactor, server: Shared<Server>, keys: Vec<std.SlotMap.K
             }
         }
     }) })
-    for a in answered { r.send(server, a, kept) }
-    for (key, request, since) in handed {
-        if move r.unseat(key) is .Some(p) { r.hand(server, move p, .Answer { request: request.clone(), since }) }
+    let rest = if kept { r.mail(server, move answered) } else { answered }
+    if rest.len() > 0 {
+        let safe = kept && Shared.with(server, { s => s.engine.make_durable(s.engine.last_commit()) })
+        for a in rest { r.send(server, a, safe) }
     }
-    for key in over { if move r.unseat(key) is .Some(p) { r.shut(move p) } }
+    for (key, request, since) in handed {
+        if move r.unseat(server, key) is .Some(p) { r.hand(server, move p, .Answer { request: request.clone(), since }) }
+    }
+    for key in over { if move r.unseat(server, key) is .Some(p) { r.shut(move p) } }
 }
 
-/// Sends a response of the round; `kept`: its writes were committed.
+/// Gives the post the responses it can send; the others are returned. A single
+/// one is quicker sent than passed on, unless the post is busy anyway.
+fn Reactor.mail(mut r: Reactor, server: Shared<Server>, move answered: Vec<Answered>) -> Vec<Answered> needs { Reacting } {
+    let idle = Shared.with(server, { s => s.post.done.load(.SeqCst) == r.posted })
+    if !r.staffed || (answered.len() < 2 && idle) { return answered }
+    let rest: Vec<Answered> = []
+    let letters: Vec<Letter> = []
+    let number = r.posted + 1
+    let until = mono_ms() + Shared.with(server, { s => s.config.head_timeout_ms })
+    for a in move answered {
+        // Where it can be sent, if the post can do that.
+        let fd: i32 = -1
+        if a.outcome.request is .Some(q) {
+            if a.outcome.reply.body.len() <= LETTER_BYTES {
+                let _ = try r.seats.update(a.key, { mut seat =>
+                    if seat.peer.input.len() == 0 && Shared.with(server, { s => s.keeps(q, a.outcome.reply, seat.peer) }) {
+                        seat.until = until
+                        seat.parcel = number
+                        fd = seat.peer.raw()
+                    }
+                })
+            }
+        }
+        if fd < 0 {
+            rest.push(a)
+            continue
+        }
+        let Answered { key: _, outcome } = a
+        let Outcome { reply, request, since } = outcome
+        if request is .Some(q) { letters.push(Letter { fd, reply, request: q, since }) }
+    }
+    if letters.len() > 0 {
+        let commit = Shared.with(server, { s => s.engine.last_commit() })
+        r.posted = number
+        pass_on(r.parcels, Parcel { letters, commit, number }, { move _p => () })
+    }
+    rest
+}
+
+/// Sends a response of the round; `kept`: its writes are durable.
 fn Reactor.send(mut r: Reactor, server: Shared<Server>, a: Answered, kept: bool) needs { Reacting } {
     let after: Option<Chore> = .None
     let done = false
     let more = false
     Shared.with(server, { s =>
-        let lost = if kept || a.outcome.reply.status >= 400 { Option<Reply>.None } else { Option.Some(Problem.of(Error.internal("committing write transaction failed")).reply()) }
+        let lost = if kept || a.outcome.reply.status >= 400 { Option<Reply>.None } else { Option.Some(lost_commit()) }
         let reply = lost ?? a.outcome.reply
         let old = false
         let bare = false
         let _ = try r.seats.update(a.key, { mut seat =>
             let keep = false
+            s.post.wait(seat.parcel)
             if a.outcome.request is .Some(q) {
                 s.record(q, reply.status, a.outcome.since)
                 old = q.old
@@ -345,7 +398,7 @@ fn Reactor.send(mut r: Reactor, server: Shared<Server>, a: Answered, kept: bool)
     })
     if more { r.unread.push(a.key) }
     if done || after is .Some(_) {
-        let .Some(p) = move r.unseat(a.key) else { return }
+        let .Some(p) = move r.unseat(server, a.key) else { return }
         match move after {
             .Some(chore) => r.hand(server, move p, move chore)
             .None => r.shut(move p)
@@ -367,7 +420,7 @@ fn Reactor.sweep(mut r: Reactor, server: Shared<Server>, now: i64, stopping: boo
         }
     }
     for (key, ahead, since) in late {
-        let .Some(p) = move r.unseat(key) else { continue }
+        let .Some(p) = move r.unseat(server, key) else { continue }
         // The thread finds the same and tells the client.
         match ahead {
             .Some(request) => r.hand(server, move p, .Answer { request: request.clone(), since })
@@ -383,6 +436,26 @@ pub fn serve_http(server: Shared<Server>, listener: std.os.Fd, stop: i32, stoppe
     provide { std.sys.Poll.Live } { react(server, listener, stop, stopped)? }
 }
 
+/// Starts the thread of the post; none if that fails.
+fn hire(server: Shared<Server>) -> Vec<std.sys.Thread<u8>> needs { Host, Wire, std.sys.Threads } {
+    let out = Vec.new_linear<std.sys.Thread<u8>>()
+    let options = std.sys.Thread.Options { name: .Some("post"), stack_bytes: .Some(STACK_BYTES) }
+    match move std.sys.Thread.spawn(Shared.share(server), options, { move s =>
+        Shared.with(s, { s => s.deliver() })
+        Shared.release_with(move s, { move s => s.close() })
+        0u8
+    }) {
+        .Ok(t) => out.push_linear(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            Shared.release_with(move arg, { move s => s.close() })
+            let why = "$error"
+            Shared.with(server, { s => s.engine.log.warn("starting the thread that sends responses failed", [.Str("error", why)]) })
+        }
+    }
+    out
+}
+
 fn react(server: Shared<Server>, listener: std.os.Fd, stop: i32, stopped: () -> () from { stopped }) needs { Reacting } fails { Error } {
     let log = Shared.with(server, { s => s.engine.log })
     // A client may be gone again before it is accepted.
@@ -391,7 +464,10 @@ fn react(server: Shared<Server>, listener: std.os.Fd, stop: i32, stopped: () -> 
     let r = Reactor {
         poller, seats: std.SlotMap.new<Seat>(), opened: 0, closed: 0, waiting: Vec.new_linear<std.os.Fd>(), listening: false, accept_at: NEVER
         unread: [], sweep_at: NEVER, errands: Shared.with(server, { s => s.crew.errands.sink() }), threads: Vec.new_linear<std.sys.Thread<u8>>()
+        parcels: Shared.with(server, { s => s.post.parcels.sink() }), posted: 0, staffed: false
     }
+    let post = hire(server)
+    r.staffed = post.len_linear() > 0
     let bell = Shared.with(server, { s => s.crew.bell.fd })
     let edges = readable().with(.Edge)
     let _ = try std.sys.Poll.register(mut r.poller, bell, std.sys.Token { raw: BELL }, edges)
@@ -452,12 +528,15 @@ fn react(server: Shared<Server>, listener: std.os.Fd, stop: i32, stopped: () -> 
         std.sys.Process.exit(0)
     }
     Shared.with(server, { s => s.crew.errands.close() })
-    let Reactor { poller, seats, opened: _, closed: _, waiting, listening: _, accept_at: _, unread: _, sweep_at: _, errands, threads } = move r
+    Shared.with(server, { s => s.post.parcels.close() })
+    post.drain_with({ move t => let _ = std.sys.Thread.join(move t) })
+    let Reactor { poller, seats, opened: _, closed: _, waiting, listening: _, accept_at: _, unread: _, sweep_at: _, errands, threads, parcels, posted: _, staffed: _ } = move r
     waiting.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
     std.sync.Sink.release(move errands)
+    std.sync.Sink.release(move parcels)
     let _ = try std.sys.Poll.close(mut poller)
     seats.into_values().drain_with({ move seat =>
-        let Seat { peer, ahead: _, since: _, until: _ } = move seat
+        let Seat { peer, ahead: _, since: _, until: _, parcel: _ } = move seat
         peer.close()
     })
     threads.drain_with({ move t => let _ = std.sys.Thread.join(move t) })

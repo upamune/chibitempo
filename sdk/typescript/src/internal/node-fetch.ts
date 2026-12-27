@@ -99,39 +99,54 @@ export function isNode(): boolean {
   return typeof versions?.['node'] === 'string' && versions['bun'] === undefined && !('Deno' in globalThis);
 }
 
+/** A request for {@link NodeHttp.send}. */
+export interface RawRequest {
+  readonly method: string;
+  readonly headers: Record<string, string>;
+  readonly body: Uint8Array | string | undefined;
+  readonly signal: AbortSignal | undefined;
+}
+
+/** A complete response. */
+export interface RawResponse {
+  readonly status: number;
+  readonly statusText: string;
+  /** Names and values in turn. */
+  readonly rawHeaders: readonly string[];
+  readonly body: Buffer;
+}
+
 /**
- * A minimal `fetch` over `node:http` / `node:https` with keep-alive agents,
- * used by `Client` on Node.js unless a `fetch` is passed.
- *
- * Node's built-in `fetch` (undici, WHATWG streams) costs about four times the
- * CPU per request, and much more short-lived memory, than `node:http`: for a
- * worker, whose every step is a request, that is most of its CPU time and
- * peak memory. This adapter covers exactly what the SDK needs: the request
- * method, headers, a buffered body and the abort signal, and a response whose
- * body has been read completely (a connection that breaks mid-body rejects,
- * like one that breaks earlier). It does not follow redirects, decompress
- * or use proxies.
+ * `node:http` / `node:https` with keep-alive agents: sends requests with a
+ * buffered body and reads responses completely (a connection that breaks
+ * mid-body rejects, like one that breaks earlier). It does not follow
+ * redirects, decompress or use proxies.
  */
-export function createNodeFetch(options: NodeFetchOptions): typeof fetch {
-  const agentOptions = { keepAlive: true, maxSockets: options.maxSockets, timeout: options.idleSocketMs };
-  const agents = { 'http:': new http.Agent(agentOptions), 'https:': new https.Agent(agentOptions) };
-  return (async (input: Request | string | URL, init?: RequestInit): Promise<Response> => {
-    const request = input instanceof Request && init === undefined ? input : new Request(input, init);
-    const url = new URL(request.url);
-    const agent = url.protocol === 'https:' ? agents['https:'] : url.protocol === 'http:' ? agents['http:'] : undefined;
-    if (agent === undefined) {
-      throw new TypeError(`fetch failed: unsupported protocol ${url.protocol}`);
+export class NodeHttp {
+  private readonly agents: { readonly 'http:': http.Agent; readonly 'https:': https.Agent };
+
+  constructor(options: NodeFetchOptions) {
+    const agentOptions = { keepAlive: true, maxSockets: options.maxSockets, timeout: options.idleSocketMs };
+    this.agents = { 'http:': new http.Agent(agentOptions), 'https:': new https.Agent(agentOptions) };
+  }
+
+  /**
+   * @param target The URL, or its parts as `node:http` takes them.
+   * @throws the reason of `signal` once it is aborted, a `TypeError` when no
+   *   complete response was received.
+   */
+  send(target: URL | http.RequestOptions, request: RawRequest): Promise<RawResponse> {
+    const { body, signal } = request;
+    const secure = target.protocol === 'https:';
+    if (!secure && target.protocol !== 'http:') {
+      return Promise.reject(new TypeError(`fetch failed: unsupported protocol ${target.protocol}`));
     }
-    const body = request.body === null ? undefined : Buffer.from(await request.arrayBuffer());
-    request.signal.throwIfAborted();
-    const headers: Record<string, string> = {};
-    request.headers.forEach((value, name) => {
-      headers[name] = value;
-    });
-    if (body !== undefined) {
-      headers['content-length'] = String(body.byteLength);
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason);
     }
-    return new Promise<Response>((resolve, reject) => {
+    const headers =
+      body === undefined ? request.headers : { ...request.headers, 'content-length': String(Buffer.byteLength(body)) };
+    return new Promise<RawResponse>((resolve, reject) => {
       let socket: Socket | undefined;
       /** The connection broke while the request was being written (see guardSocket). */
       const writeFailed = (): boolean => socket !== undefined && writeFailures.has(socket);
@@ -139,54 +154,49 @@ export function createNodeFetch(options: NodeFetchOptions): typeof fetch {
         // Without a response, a write error that guardSocket held back is
         // the reason, not how the connection ended afterwards.
         const cause = (socket && writeFailures.get(socket)) ?? err;
-        reject(request.signal.aborted ? request.signal.reason : new TypeError('fetch failed', { cause }));
+        reject(signal?.aborted ? signal.reason : new TypeError('fetch failed', { cause }));
       };
-      const req = (url.protocol === 'https:' ? https : http).request(
-        url,
-        { method: request.method, headers, agent, signal: request.signal },
-        (res) => {
-          // A response that arrives before the request body was sent completely
-          // (e.g. a 413 for a body over the server's limit), or that rejects the
-          // body unread (413 / 408), leaves the connection unusable: the server
-          // closes it without reading the rest of the body, often without
-          // saying so (`Connection: close`). Do not hand such a connection back
-          // to the pool, where the next request would be written onto it.
-          if (!req.writableFinished || writeFailed() || res.statusCode === 413 || res.statusCode === 408) {
-            req.shouldKeepAlive = false;
+      const options = {
+        method: request.method,
+        headers,
+        agent: this.agents[secure ? 'https:' : 'http:'],
+        ...(signal ? { signal } : {}),
+      };
+      const onResponse = (res: http.IncomingMessage): void => {
+        // A response that arrives before the request body was sent completely
+        // (e.g. a 413 for a body over the server's limit), or that rejects the
+        // body unread (413 / 408), leaves the connection unusable: the server
+        // closes it without reading the rest of the body, often without
+        // saying so (`Connection: close`). Do not hand such a connection back
+        // to the pool, where the next request would be written onto it.
+        if (!req.writableFinished || writeFailed() || res.statusCode === 413 || res.statusCode === 408) {
+          req.shouldKeepAlive = false;
+        }
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('error', fail);
+        res.on('close', () => {
+          if (!res.complete) {
+            fail(new Error('the connection closed before the response body was complete'));
           }
-          const chunks: Buffer[] = [];
-          res.on('data', (chunk: Buffer) => chunks.push(chunk));
-          res.on('error', fail);
-          res.on('close', () => {
-            if (!res.complete) {
-              fail(new Error('the connection closed before the response body was complete'));
-            }
+        });
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            statusText: res.statusMessage ?? '',
+            rawHeaders: res.rawHeaders,
+            body: chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks),
           });
-          res.on('end', () => {
-            const status = res.statusCode ?? 0;
-            const responseHeaders = new Headers();
-            for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) {
-              responseHeaders.append(res.rawHeaders[i] as string, res.rawHeaders[i + 1] as string);
-            }
-            try {
-              resolve(
-                new Response(NULL_BODY_STATUSES.has(status) ? null : Buffer.concat(chunks), {
-                  status,
-                  statusText: res.statusMessage ?? '',
-                  headers: responseHeaders,
-                }),
-              );
-            } catch (err) {
-              fail(err);
-            }
-            if (!req.writableFinished || writeFailed()) {
-              // Stop sending the rest of a body nobody reads, and close a
-              // connection that the server has closed.
-              req.destroy();
-            }
-          });
-        },
-      );
+          if (!req.writableFinished || writeFailed()) {
+            // Stop sending the rest of a body nobody reads, and close a
+            // connection that the server has closed.
+            req.destroy();
+          }
+        });
+      };
+      const { request: open } = secure ? https : http;
+      const req =
+        target instanceof URL ? open(target, options, onResponse) : open({ ...target, ...options }, onResponse);
       req.on('error', fail);
       req.on('socket', (s) => {
         socket = s;
@@ -194,5 +204,42 @@ export function createNodeFetch(options: NodeFetchOptions): typeof fetch {
       });
       req.end(body);
     });
+  }
+}
+
+/**
+ * A minimal `fetch` over {@link NodeHttp}, for the generated client on Node.js
+ * unless a `fetch` is passed.
+ *
+ * Node's built-in `fetch` (undici, WHATWG streams) costs about four times the
+ * CPU per request, and much more short-lived memory, than `node:http`. This
+ * adapter covers exactly what the SDK needs: the request method, headers, a
+ * buffered body and the abort signal.
+ */
+export function createNodeFetch(options: NodeFetchOptions | NodeHttp): typeof fetch {
+  const connections = options instanceof NodeHttp ? options : new NodeHttp(options);
+  return (async (input: Request | string | URL, init?: RequestInit): Promise<Response> => {
+    const request = input instanceof Request && init === undefined ? input : new Request(input, init);
+    const body = request.body === null ? undefined : Buffer.from(await request.arrayBuffer());
+    const response = await connections.send(new URL(request.url), {
+      method: request.method,
+      headers: Object.fromEntries(request.headers),
+      body,
+      signal: request.signal,
+    });
+    const headers = new Headers();
+    for (let i = 0; i + 1 < response.rawHeaders.length; i += 2) {
+      headers.append(response.rawHeaders[i] as string, response.rawHeaders[i + 1] as string);
+    }
+    const { status, statusText } = response;
+    try {
+      return new Response(NULL_BODY_STATUSES.has(status) ? null : new Uint8Array(response.body), {
+        status,
+        statusText,
+        headers,
+      });
+    } catch (err) {
+      throw new TypeError('fetch failed', { cause: err });
+    }
   }) as typeof fetch;
 }

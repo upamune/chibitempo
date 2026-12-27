@@ -5,7 +5,8 @@ import type { Problem } from '../gen/types.gen.js';
 import type { Logger } from '../logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from '../retry.js';
 import { linkSignals, setLongTimeout, sleep } from './async.js';
-import { createNodeFetch, DEFAULT_IDLE_SOCKET_MS, DEFAULT_MAX_SOCKETS, isNode } from './node-fetch.js';
+import { createNodeClient } from './node-client.js';
+import { createNodeFetch, DEFAULT_IDLE_SOCKET_MS, DEFAULT_MAX_SOCKETS, isNode, NodeHttp } from './node-fetch.js';
 
 /** Options of {@link Transport}. */
 export interface TransportOptions {
@@ -54,8 +55,10 @@ export interface CallOptions {
  * results into typed exceptions ({@link ApiError} / {@link ConnectionError}).
  */
 export class Transport {
-  /** The generated SDK bound to this transport's client. */
+  /** The generated SDK for this transport's own calls (only `data`, `error` and part of `response` are there). */
   readonly api: ChibitempoApi;
+  /** The generated SDK for users, with everything it documents. */
+  readonly publicApi: ChibitempoApi;
   /** The server URL (without trailing slashes). */
   readonly baseUrl: string;
   /**
@@ -70,14 +73,14 @@ export class Transport {
 
   constructor(options: TransportOptions) {
     // On Node.js, requests go through `node:http` keep-alive agents rather
-    // than the built-in `fetch` (see createNodeFetch).
-    const fetchImpl =
-      options.fetch ??
-      (isNode()
-        ? createNodeFetch({ maxSockets: DEFAULT_MAX_SOCKETS, idleSocketMs: DEFAULT_IDLE_SOCKET_MS })
-        : undefined);
-    this.connection =
+    // than the built-in `fetch` (see createNodeFetch and createNodeClient).
+    const connections =
       options.fetch === undefined && isNode()
+        ? new NodeHttp({ maxSockets: DEFAULT_MAX_SOCKETS, idleSocketMs: DEFAULT_IDLE_SOCKET_MS })
+        : undefined;
+    const fetchImpl = options.fetch ?? (connections && createNodeFetch(connections));
+    this.connection =
+      connections !== undefined
         ? { baseUrl: options.baseUrl, token: options.token, headers: options.headers }
         : undefined;
     this.unprocessedRetryMs = options.unprocessedRetryMs ?? DEFAULT_UNPROCESSED_RETRY_MS;
@@ -89,7 +92,10 @@ export class Transport {
         ...(options.token ? { auth: options.token } : {}),
       }),
     );
-    this.api = new ChibitempoApi({ client });
+    this.publicApi = new ChibitempoApi({ client });
+    this.api = connections
+      ? new ChibitempoApi({ client: createNodeClient(client, connections, options.token) })
+      : this.publicApi;
     this.baseUrl = options.baseUrl;
     this.requestTimeoutMs = options.requestTimeoutMs;
   }

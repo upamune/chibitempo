@@ -434,7 +434,7 @@ export class Worker {
             async () => {
               try {
                 return await this.transport.call(
-                  (s) => this.client.api.upsertSchedule({ path: { schedule_id: schedule.id }, body, signal: s }),
+                  (s) => this.transport.api.upsertSchedule({ path: { schedule_id: schedule.id }, body, signal: s }),
                   { signal },
                 );
               } catch (err) {
@@ -486,7 +486,7 @@ export class Worker {
       retryTransient(() => fn(signal), { signal, logger: this.logger, what });
     try {
       const list = await call('listing schedules', (s) =>
-        this.transport.call((sig) => this.client.api.listSchedules({ signal: sig }), { signal: s }),
+        this.transport.call((sig) => this.transport.api.listSchedules({ signal: sig }), { signal: s }),
       );
       for (const schedule of list.items) {
         if (declared.has(schedule.id) || schedule.queue !== this.queue || !this.workflows.has(schedule.workflow)) {
@@ -494,7 +494,7 @@ export class Worker {
         }
         await call(`deleting schedule "${schedule.id}"`, (s) =>
           this.transport.call(
-            (sig) => this.client.api.deleteSchedule({ path: { schedule_id: schedule.id }, signal: sig }),
+            (sig) => this.transport.api.deleteSchedule({ path: { schedule_id: schedule.id }, signal: sig }),
             { signal: s },
           ),
         ).catch((err: unknown) => {
@@ -711,7 +711,7 @@ export class Worker {
    */
   private async sendPoll(request: PollRequest, signal: AbortSignal): Promise<PollResponse> {
     const send = (body: PollRequest): Promise<PollResponse> =>
-      this.transport.call((s) => this.client.api.pollTasks({ body, signal: s }), {
+      this.transport.call((s) => this.transport.api.pollTasks({ body, signal: s }), {
         signal,
         timeoutMs: this.pollWaitMs + POLL_TIMEOUT_MARGIN_MS,
       });
@@ -749,7 +749,7 @@ export class Worker {
     try {
       const response = await this.transport.call(
         (signal) =>
-          this.client.api.heartbeat({
+          this.transport.api.heartbeat({
             body: { worker_id: this.workerId, leases: tasks.map((t) => ({ run_id: t.run.id, lease_id: t.lease_id })) },
             signal,
           }),
@@ -830,7 +830,7 @@ export class Worker {
       log.error('received a run of an unknown workflow; releasing it');
       void this.transport
         .call((signal) =>
-          this.client.api.releaseRun({ path: { run_id: runId }, body: { lease_id: task.lease_id }, signal }),
+          this.transport.api.releaseRun({ path: { run_id: runId }, body: { lease_id: task.lease_id }, signal }),
         )
         .catch((err: unknown) => log.debug('releaseRun failed', { error: err }));
       return undefined;
@@ -1051,7 +1051,7 @@ export class Worker {
       try {
         const response = await this.transport.call(
           (s) =>
-            this.client.api.heartbeat({
+            this.transport.api.heartbeat({
               body: { worker_id: this.workerId, leases: sent.map((e) => ({ run_id: e.runId, lease_id: e.leaseId })) },
               signal: s,
             }),
@@ -1167,7 +1167,7 @@ export class Worker {
   private async deregister(): Promise<void> {
     try {
       const response = await this.transport.call(
-        (signal) => this.client.api.deregisterWorker({ body: { worker_id: this.workerId }, signal }),
+        (signal) => this.transport.api.deregisterWorker({ body: { worker_id: this.workerId }, signal }),
         { timeoutMs: DEREGISTER_TIMEOUT_MS },
       );
       if (response.released.length > 0) {

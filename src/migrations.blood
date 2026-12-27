@@ -6,7 +6,7 @@
 namespace chibitempo.db
 
 /// `MIGRATIONS[i]` upgrades version `i` to `i + 1`.
-const MIGRATIONS: [str; 12] = [
+const MIGRATIONS: [str; 13] = [
     // 1: initial schema (docs/DESIGN.md §2).
     r#"
 CREATE TABLE runs (
@@ -241,10 +241,17 @@ CREATE TABLE cascade_pending (
   created_at INTEGER NOT NULL
 ) STRICT;
 "#,
+    // 13: whoever inserts a step adds its size to `history_bytes` in the one
+    // update of the run that also extends the lease and takes the next `seq`
+    // (`touch` in src/engine/worker.blood), instead of a trigger with an
+    // update of its own.
+    r#"
+DROP TRIGGER steps_history_insert;
+"#,
 ]
 
 /// Schema version of a fully migrated database.
-pub const SCHEMA_VERSION: i64 = 12
+pub const SCHEMA_VERSION: i64 = 13
 
 /// Applies the pending migrations up to `target`; fails on a database written
 /// by a newer version of chibitempo.

@@ -389,7 +389,7 @@ fn release_worker(mut tx: Tx, worker_id: str, limit: i64) -> Vec<str> needs { Ho
 pub struct Lease { pub run_id: str, pub lease_id: str }
 
 /// A valid lease after it has been extended.
-struct Held { queue: str, wake_pending: bool, lease_expires_at: i64, history_bytes: i64 }
+struct Held { row: i64, queue: str, wake_pending: bool, lease_expires_at: i64, history_bytes: i64, step_seq: i64 }
 
 enum LeaseCheck {
     Held(Held)
@@ -402,44 +402,69 @@ enum LeaseCheck {
 @derive(Copy)
 enum LeaseUse {
     Heartbeat
+    /// The job calls `touch` for the run once it knows what else changes.
     Progress
     /// Progress that ends the lease in the same job, so extending it first
     /// would only be a wasted write.
     Finish
 }
 
-/// Checks a lease and, if it is valid and not about to end, extends it to
-/// `max(lease_expires_at, now + lease_ms)`. An expired lease that has not been
-/// reaped yet is still valid. For every use but a heartbeat the run's consecutive lease expiries start over, which also
-/// wakes the queue's long-polls: a worker that held a suspect may take the
-/// next one now.
+/// Checks a lease. A valid one is extended to `max(lease_expires_at, now +
+/// lease_ms)`: at once for a heartbeat, by `touch` for progress. An expired
+/// lease that has not been reaped yet is still valid. For every use but a
+/// heartbeat the run's consecutive lease expiries start over, which also wakes
+/// the queue's long-polls: a worker that held a suspect may take the next one
+/// now.
 fn check_lease(mut tx: Tx, run_id: str, lease_id: str, use: LeaseUse) -> LeaseCheck needs { Host } fails { Error } {
-    let q = tx.conn.prepare("SELECT status, lease_id = ?2, queue, wake_pending, lease_expires_at, history_bytes, lease_expiries, lease_ms, rowid FROM runs WHERE id = ?1")?
+    let q = tx.conn.prepare("SELECT status, lease_id = ?2, queue, wake_pending, lease_expires_at, history_bytes, lease_expiries, lease_ms, rowid, step_seq FROM runs WHERE id = ?1")?
     q.text(1, run_id)?
     q.text(2, lease_id)?
     if !q.step()? { return .Missing }
     let status = q.get_text(0)?
     if status != "running" || !q.get_bool(1) { return .Lost(status) }
-    let held = Held { queue: q.get_text(2)?, wake_pending: q.get_bool(3), lease_expires_at: q.get_int(4), history_bytes: q.get_int(5) }
+    let held = Held { row: q.get_int(8), queue: q.get_text(2)?, wake_pending: q.get_bool(3), lease_expires_at: q.get_int(4), history_bytes: q.get_int(5), step_seq: q.get_int(9) }
     let expiries = q.get_int(6)
     let extended = tx.now + q.get_int(7)
-    let row = q.get_int(8)
     q.done()
-    if !(use is .Finish) {
-        if extended > held.lease_expires_at { held.lease_expires_at = extended }
+    if !(use is .Finish) && extended > held.lease_expires_at { held.lease_expires_at = extended }
+    if use is .Heartbeat {
         let q = tx.conn.prepare("UPDATE runs SET lease_expires_at = ?2, updated_at = ?3 WHERE rowid = ?1")?
-        q.int(1, row)?
+        q.int(1, held.row)?
         q.int(2, held.lease_expires_at)?
         q.int(3, tx.now)?
         let _ = q.exec()?
     }
     if !(use is .Heartbeat) && expiries > 0 {
-        let q = tx.conn.prepare("UPDATE runs SET lease_expiries = 0 WHERE id = ?1")?
-        q.text(1, run_id)?
-        let _ = q.exec()?
+        if use is .Finish {
+            let q = tx.conn.prepare("UPDATE runs SET lease_expiries = 0 WHERE rowid = ?1")?
+            q.int(1, held.row)?
+            let _ = q.exec()?
+        }
         tx.notify_queue(held.queue)
     }
     .Held(held)
+}
+
+/// Writes what a job with `.Progress` changes in its run, in one update: the
+/// extended lease, the `seq` of the step it resolves, if any (docs/DESIGN.md
+/// §2), and the size of the step it inserts, if any (`step_bytes`; the size of
+/// a step that is updated is kept by a trigger). That `seq`, or 0.
+fn touch(mut tx: Tx, held: Held, resolves: bool, inserted: i64) -> i64 needs { Host } fails { Error } {
+    let q = tx.conn.prepare("UPDATE runs SET lease_expires_at = ?2, updated_at = ?3, lease_expiries = 0, step_seq = step_seq + ?4, history_bytes = history_bytes + ?5 WHERE rowid = ?1")?
+    q.int(1, held.row)?
+    q.int(2, held.lease_expires_at)?
+    q.int(3, tx.now)?
+    q.int(4, if resolves { 1 } else { 0 })?
+    q.int(5, inserted)?
+    let _ = q.exec()?
+    if resolves { held.step_seq + 1 } else { 0 }
+}
+
+/// What a step with this key and this output or error adds to its run's
+/// `history_bytes`.
+fn step_bytes(key: str, result: Option<str>) -> i64 {
+    let bytes = if result is .Some(r) { r.len() } else { 0 }
+    STEP_OVERHEAD_BYTES + (key.len() + bytes).to_i64()
 }
 
 /// `check_lease` with progress, as an error: 404 for a missing run, 409
@@ -536,11 +561,11 @@ fn stored_step(mut tx: Tx, write: sqlite.Stmt, run_id: str, key: str) -> Step ne
     }
 }
 
-/// Inserts a waiting or completed step; a completed one gets the run's next
-/// `seq`.
-fn insert_step(mut tx: Tx, run_id: str, move s: NewStep) -> Step needs { Host } fails { Error } {
+/// Inserts a waiting or completed step and touches the run; a completed step
+/// gets the run's next `seq`.
+fn insert_step(mut tx: Tx, run_id: str, held: Held, move s: NewStep) -> Step needs { Host } fails { Error } {
     let done = s.status == "completed"
-    let seq = if done { next_step_seq(mut tx, run_id)? } else { 0 }
+    let seq = touch(mut tx, held, done, step_bytes(s.key, s.output))?
     let q = tx.conn.prepare("INSERT INTO steps (run_id, key, kind, status, attempts, output, wake_at, signal, child_run_id, created_at, updated_at, completed_at, seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)")?
     q.text(1, run_id)?
     q.text(2, s.key)?
@@ -582,8 +607,7 @@ fn complete_step(mut tx: Tx, run_id: str, lease_id: str, key: str, output: Optio
     let existing = find_step(mut tx, run_id, key)?
     let resolved = if existing is .Some(s) { s.status == "completed" } else { false }
     if !resolved {
-        let bytes = if output is .Some(o) { o.len() } else { 0 }
-        let total = held.history_bytes + STEP_OVERHEAD_BYTES + (key.len() + bytes).to_i64()
+        let total = held.history_bytes + step_bytes(key, output)
         if total > max_history {
             fail Error.PayloadTooLarge("step ${quoted(key)}: storing this output would grow the run's step history to $total bytes, beyond the server limit of $max_history bytes (--max-history-bytes)")
         }
@@ -594,15 +618,18 @@ fn complete_step(mut tx: Tx, run_id: str, lease_id: str, key: str, output: Optio
             new.status = "completed"
             new.attempts = 1
             new.output = output.clone()
-            insert_step(mut tx, run_id, move new)?
+            insert_step(mut tx, run_id, held, move new)?
         }
         .Some(s) => {
             expect_kind(s, "run")?
-            if s.status == "completed" { return s }
+            if s.status == "completed" {
+                let _ = touch(mut tx, held, false, 0)?
+                return s
+            }
             if s.status != "retrying" {
                 fail Error.InvalidState("step ${quoted(key)} is ${s.status}")
             }
-            let seq = next_step_seq(mut tx, run_id)?
+            let seq = touch(mut tx, held, true, 0)?
             let q = tx.conn.prepare("UPDATE steps SET status = 'completed', attempts = attempts + 1, output = ?3, error = NULL, wake_at = NULL, completed_at = ?4, updated_at = ?4, seq = ?5 WHERE run_id = ?1 AND key = ?2")?
             q.text(1, run_id)?
             q.text(2, key)?
@@ -636,7 +663,7 @@ fn truncated(s: str, max: u64) -> str {
 /// or failing the step for good. Reports of attempts that were already
 /// recorded return the stored step unchanged.
 fn fail_step(mut tx: Tx, run_id: str, lease_id: str, key: str, attempt: i64, error: ErrorInfo, retry_delay: Option<i64>) -> Step needs { Host } fails { Error } {
-    let _ = lease(mut tx, run_id, lease_id)?
+    let held = lease(mut tx, run_id, lease_id)?
     let existing = find_step(mut tx, run_id, key)?
     if existing is .Some(s) {
         expect_kind(s, "run")?
@@ -646,7 +673,10 @@ fn fail_step(mut tx: Tx, run_id: str, lease_id: str, key: str, attempt: i64, err
         if s.status == "completed" || (s.status == "failed" && !duplicate) {
             fail Error.InvalidState("step ${quoted(key)} is already ${s.status}")
         }
-        if duplicate { return s.clone() }
+        if duplicate {
+            let _ = touch(mut tx, held, false, 0)?
+            return s.clone()
+        }
     }
     let text = error.encode()
     let now = tx.now
@@ -655,7 +685,8 @@ fn fail_step(mut tx: Tx, run_id: str, lease_id: str, key: str, attempt: i64, err
         .None => .None
     }
     let retry = retry_delay is .Some(_)
-    let seq = if retry { 0 } else { next_step_seq(mut tx, run_id)? }
+    let inserted = if existing is .None { step_bytes(key, .Some(text.clone())) } else { 0 }
+    let seq = touch(mut tx, held, !retry, inserted)?
     let q = tx.conn.prepare("INSERT INTO steps (run_id, key, kind, status, attempts, error, wake_at, created_at, updated_at, completed_at, seq) VALUES (?1, ?2, 'run', ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9) ON CONFLICT (run_id, key) DO UPDATE SET status = excluded.status, attempts = excluded.attempts, error = excluded.error, wake_at = excluded.wake_at, updated_at = excluded.updated_at, completed_at = excluded.completed_at, seq = excluded.seq")?
     q.text(1, run_id)?
     q.text(2, key)?
@@ -691,10 +722,11 @@ fn fail_step(mut tx: Tx, run_id: str, lease_id: str, key: str, attempt: i64, err
 /// `sleep_step`: a durable timer, for `duration` or until `until`; completes
 /// at once if already due.
 fn sleep_step(mut tx: Tx, run_id: str, lease_id: str, key: str, duration: Option<i64>, until: i64) -> Step needs { Host } fails { Error } {
-    let _ = lease(mut tx, run_id, lease_id)?
+    let held = lease(mut tx, run_id, lease_id)?
     let existing = find_step(mut tx, run_id, key)?
     if existing is .Some(s) {
         expect_kind(s, "sleep")?
+        let _ = touch(mut tx, held, false, 0)?
         return s.clone()
     }
     let wake_at = match duration {
@@ -705,11 +737,11 @@ fn sleep_step(mut tx: Tx, run_id: str, lease_id: str, key: str, duration: Option
     new.wake_at = .Some(wake_at)
     if wake_at <= tx.now {
         new.status = "completed"
-        let step = insert_step(mut tx, run_id, move new)?
+        let step = insert_step(mut tx, run_id, held, move new)?
         tx.event(run_id, "step.completed", key, "")?
         return step
     }
-    let step = insert_step(mut tx, run_id, move new)?
+    let step = insert_step(mut tx, run_id, held, move new)?
     tx.event(run_id, "step.sleeping", key, wake_data(.Some(wake_at)))?
     step
 }
@@ -723,10 +755,11 @@ fn wake_data(at: Option<i64>) -> str {
 /// `wait_signal_step`: consumes the oldest buffered signal of that name, or
 /// starts waiting for one.
 fn wait_signal_step(mut tx: Tx, run_id: str, lease_id: str, key: str, signal: str, timeout: Option<i64>) -> Step needs { Host } fails { Error } {
-    let _ = lease(mut tx, run_id, lease_id)?
+    let held = lease(mut tx, run_id, lease_id)?
     let existing = find_step(mut tx, run_id, key)?
     if existing is .Some(s) {
         expect_kind(s, "signal")?
+        let _ = touch(mut tx, held, false, 0)?
         return s.clone()
     }
     let new = NewStep.waiting(key, "signal")
@@ -746,12 +779,12 @@ fn wait_signal_step(mut tx: Tx, run_id: str, lease_id: str, key: str, signal: st
         q.text(2, key)?
         q.int(3, tx.now)?
         let _ = q.exec()?
-        let step = insert_step(mut tx, run_id, move new)?
+        let step = insert_step(mut tx, run_id, held, move new)?
         tx.event(run_id, "step.completed", key, data.finish())?
         return step
     }
     if timeout is .Some(t) { new.wake_at = .Some(add_ms(tx.now, t, "the signal timeout")?) }
-    let step = insert_step(mut tx, run_id, move new)?
+    let step = insert_step(mut tx, run_id, held, move new)?
     data.time("timeout_at", step.wake_at)
     tx.event(run_id, "step.waiting_signal", key, data.finish())?
     step
@@ -759,16 +792,17 @@ fn wait_signal_step(mut tx: Tx, run_id: str, lease_id: str, key: str, signal: st
 
 /// `invoke_step`: starts a child run and waits for it.
 fn invoke_step(mut tx: Tx, run_id: str, lease_id: str, key: str, child: NewRun) -> Step needs { Host } fails { Error } {
-    let _ = lease(mut tx, run_id, lease_id)?
+    let held = lease(mut tx, run_id, lease_id)?
     let existing = find_step(mut tx, run_id, key)?
     if existing is .Some(s) {
         expect_kind(s, "invoke")?
+        let _ = touch(mut tx, held, false, 0)?
         return s.clone()
     }
     let started = insert_run(mut tx, child)?
     let new = NewStep.waiting(key, "invoke")
     new.child_run_id = .Some(started.summary.id.clone())
-    let step = insert_step(mut tx, run_id, move new)?
+    let step = insert_step(mut tx, run_id, held, move new)?
     let data = json.Object.new()
     data.text("child_run_id", started.summary.id)
     data.text("workflow", child.workflow)

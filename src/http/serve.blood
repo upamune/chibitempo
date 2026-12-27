@@ -74,6 +74,7 @@ pub struct Server {
     /// withdrawn once that got its slot).
     tickets: std.sync.Atomic<i64>
     crew: Crew
+    post: Post
 }
 
 fn kib(bytes: u64) -> u64 { bytes / 1024 + (if bytes % 1024 > 0 { 1 } else { 0 }) }
@@ -88,13 +89,15 @@ pub fn Server.new(move engine: Engine, config: HttpConfig) -> Server needs { Pos
         waiting: std.sync.Atomic.new(0i64)
         tickets: std.sync.Atomic.new(0i64)
         crew: Crew.new()
+        post: Post.new()
     }
 }
 
 /// Closes the engine.
 pub fn Server.close(move s: Server) needs { Host, Wire } {
-    let Server { engine, config: _, room: _, room_total: _, waiting: _, tickets: _, crew } = move s
+    let Server { engine, config: _, room: _, room_total: _, waiting: _, tickets: _, crew, post } = move s
     crew.close()
+    post.close()
     engine.close()
 }
 
