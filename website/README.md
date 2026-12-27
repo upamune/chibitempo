@@ -21,17 +21,6 @@ The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonic
 
 ## Publish
 
-GitHub Pages serves the root of the `gh-pages` branch. The repository keeps editable sources on `main`. To publish an update, start with the clean build above and use a separate worktree. Review the staged changes before committing.
+[Project website](../.github/workflows/pages.yml) builds the site on pull requests that change the website, brand assets, build script or workflow. Pushing those changes to `main` publishes the same build output to GitHub Pages. To rebuild manually, run the workflow on `main`.
 
-```sh
-git fetch origin gh-pages:refs/remotes/origin/gh-pages
-pages=$(mktemp -d)
-git worktree add --detach "$pages" origin/gh-pages
-git -C "$pages" rm -r --quiet .
-cp -R "$site"/. "$pages"/
-git -C "$pages" add -A
-git -C "$pages" diff --cached --stat
-git -C "$pages" commit -m "Publish the chibitempo project site"
-git -C "$pages" push origin HEAD:gh-pages
-git worktree remove "$pages"
-```
+The repository's Pages source is GitHub Actions. Only the deployment job uses the `github-pages` environment and receives Pages and OIDC write permissions. Leave the environment restricted to the `main` branch. The old `gh-pages` branch is a snapshot and no longer needs updates.

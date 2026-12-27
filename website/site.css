@@ -59,24 +59,26 @@ button:focus-visible {
   align-items: center;
 }
 .nav {
-  height: 86px;
+  height: 80px;
   font-size: 14px;
   font-weight: 600;
   gap: 32px;
 }
 .nav nav {
-  gap: 32px;
+  margin-left: 36px;
+  gap: 28px;
+  color: #e5dce7;
   margin-right: auto;
 }
 .nav img {
   display: block;
 }
-.name {
+footer .name {
   margin-right: auto;
 }
 .git {
   border: 1px solid #7a6e80;
-  border-radius: 30px;
+  border-radius: 12px;
   padding: 8px 18px;
 }
 .hero {
@@ -96,7 +98,7 @@ button:focus-visible {
   height: 100%;
   width: 100%;
   object-fit: cover;
-  object-position: 70% 56%;
+  object-position: 70% 60%;
 }
 .hero::before {
   content: "";
@@ -105,11 +107,10 @@ button:focus-visible {
   z-index: -1;
   background: linear-gradient(
     90deg,
-    var(--forest) 0%,
-    var(--forest) 35%,
-    rgba(27, 16, 30, 0.96) 39%,
-    rgba(27, 16, 30, 0.51) 49%,
-    transparent 62%
+    var(--forest) 34%,
+    rgba(27, 16, 30, 0.96) 40%,
+    rgba(27, 16, 30, 0.54) 50%,
+    transparent 64%
   );
 }
 .copy {
@@ -117,8 +118,8 @@ button:focus-visible {
   align-items: flex-start;
   justify-content: center;
   flex-direction: column;
-  min-height: clamp(520px, 48vw, 805px);
-  padding: 52px 0 76px;
+  min-height: clamp(510px, 45.5vw, 745px);
+  padding: 56px 0 70px;
 }
 .kicker,
 .runhead .example,
@@ -146,10 +147,11 @@ pre {
   margin: 0;
 }
 h1 {
-  font-size: clamp(62px, 6.6vw, 106px);
+  font-size: clamp(55px, 6.2vw, 92px);
+  font-weight: 660;
   line-height: 1.02;
-  letter-spacing: -0.072em;
-  margin: 30px 0 26px;
+  letter-spacing: -0.046em;
+  margin: 22px 0 24px;
 }
 h1 span {
   color: var(--blood);
@@ -159,14 +161,15 @@ h1 span {
   letter-spacing: -0.06em;
 }
 .copy p {
-  font-size: clamp(16px, 1.26vw, 20px);
+  font-size: clamp(16px, 1.28vw, 19px);
   max-width: min(38vw, 490px);
   color: #e5dce7;
-  line-height: 1.8;
+  text-wrap: pretty;
+  line-height: 1.7;
 }
 .actions {
   gap: 28px;
-  margin-top: 36px;
+  margin-top: 30px;
 }
 .textlink,
 .resources a,
@@ -182,8 +185,8 @@ h1 span {
   gap: 18px;
   align-items: center;
   justify-content: center;
-  border-radius: 100px;
-  padding: 14px 25px;
+  border-radius: 12px;
+  padding: 13px 24px;
   min-height: 48px;
   border: 0;
   cursor: pointer;
@@ -208,19 +211,21 @@ h1 span {
   outline-color: var(--cream);
 }
 .section {
-  padding-block: 92px;
+  padding-block: clamp(56px, 5vw, 84px);
 }
 h2 {
-  font-size: clamp(32px, 4vw, 62px);
+  text-wrap: balance;
+  font-size: clamp(32px, 3.7vw, 54px);
   line-height: 1.15;
-  letter-spacing: -0.055em;
-  margin: 22px 0;
+  letter-spacing: -0.04em;
+  margin: 18px 0 14px;
 }
 :lang(ja) h2 {
   line-height: 1.4;
-  letter-spacing: -0.045em;
+  letter-spacing: -0.04em;
 }
 .intro {
+  text-wrap: pretty;
   max-width: 740px;
   font-size: 17px;
   color: var(--ct-muted);
@@ -228,23 +233,27 @@ h2 {
 .runner {
   background: #fffcf7;
   border: 1px solid #d2c7ba;
-  border-radius: 20px;
+  border-radius: 18px;
+  overflow: hidden;
   margin: 36px 0 18px;
 }
 .runhead,
 .console {
   justify-content: space-between;
-  padding: 21px 32px;
+  padding: 18px 30px;
   gap: 18px;
 }
 .runhead {
   border-bottom: 1px solid var(--ct-line);
 }
-.runhead > div {
-  gap: 15px;
+.runhead {
+  font: 600 15px / 1.5 var(--mono);
 }
-.runhead .ct-chibi {
-  --size: 40px;
+.console .ct-chibi {
+  --size: 66px;
+}
+.narration {
+  flex: 1;
 }
 .runhead .example,
 .fine,
@@ -255,7 +264,7 @@ h2 {
 .steps {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  padding: 48px 0;
+  padding: 32px 0;
   list-style: none;
   margin: 0;
 }
@@ -319,6 +328,7 @@ code {
   flex: none;
 }
 h3 {
+  text-wrap: balance;
   font-size: 20px;
   line-height: 1.4;
   letter-spacing: -0.025em;
@@ -330,12 +340,12 @@ h3 {
 }
 .fine,
 .fine a {
-  font-size: 13px;
+  font-size: 14px;
 }
 .split {
   display: grid;
   align-items: center;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr 1.1fr;
   gap: 64px;
 }
 .split .intro {
@@ -349,17 +359,43 @@ h3 {
   min-width: 0;
   overflow: hidden;
 }
-.code small {
-  display: block;
-  padding: 23px 26px 10px;
+.commands {
+  min-width: 0;
+}
+.commands p {
+  margin-top: 16px;
+  color: #d9cfe2;
+  font-size: 14px;
+}
+.command-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 14px 24px 8px;
   color: #d6c6f0;
 }
+.command-head button {
+  background: transparent;
+  font: 600 13px var(--ct-font-sans);
+  color: var(--cream);
+  border: 1px solid #7a6e80;
+  border-radius: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+.command-head button:hover {
+  background: #4c4156;
+}
 pre {
-  padding: 0 26px 22px;
+  padding: 0 24px 22px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   overflow: auto;
   line-height: 1.85;
 }
-pre:first-of-type {
+.code pre:first-of-type {
   border-bottom: 1px solid #4c4156;
 }
 pre code {
@@ -370,7 +406,7 @@ pre code {
   grid-template-columns: repeat(3, 1fr);
   gap: 56px;
   padding-block: 70px;
-  border-bottom: 1px solid #cfc6bd;
+  border-top: 1px solid #cfc6bd;
 }
 .resources p {
   margin: 14px 0;
@@ -380,8 +416,142 @@ pre code {
 .fine a {
   color: var(--ct-action);
 }
-footer.nav img {
-  margin-right: auto;
+.resources img {
+  display: block;
+  margin: 0 0 14px -5px;
+}
+.resources a + a {
+  margin-left: 16px;
+}
+.demo-top {
+  display: grid;
+  grid-template-columns: 1.45fr 1fr;
+  gap: 48px;
+  align-items: center;
+}
+.demo-top p {
+  max-width: 550px;
+}
+.moments {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+.moments:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+.moments button {
+  display: grid;
+  justify-items: center;
+  align-items: end;
+  font: 600 14px / 1.5 var(--ct-font-sans);
+  background: transparent;
+  padding: 14px 2px 10px;
+  gap: 8px;
+  color: var(--ct-muted);
+  border-radius: 14px;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+.moments img {
+  width: clamp(48px, 5.1vw, 75px);
+  height: auto;
+}
+.moments button:hover {
+  background: #ebe0d2;
+}
+.moments [aria-pressed="true"] {
+  background: #fffcf7;
+  color: var(--ct-fg);
+  border-color: #cebfad;
+  box-shadow: 0 3px 0 #dbcaba;
+}
+details {
+  border-top: 1px solid var(--ct-line);
+}
+summary {
+  padding: 16px 30px;
+  width: fit-content;
+  cursor: pointer;
+  font-size: 14px;
+  color: var(--ct-action);
+  font-weight: 650;
+}
+summary:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+details pre {
+  padding: 20px 30px;
+  background: var(--forest);
+  color: var(--cream);
+}
+details em {
+  color: #d3c2fc;
+  font-style: normal;
+}
+details strong {
+  color: #ffc696;
+  font-weight: 500;
+}
+details [data-state="current"] {
+  background: #503773;
+}
+details [data-state="error"] {
+  background: #802131;
+}
+.runner :where(details) p {
+  color: var(--ct-muted);
+  font-size: 14px;
+  padding: 16px 30px;
+}
+.button[hidden] {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+  .copy {
+    animation: arrive 450ms ease-out;
+  }
+  .narration article:not([hidden]) {
+    animation: arrive 220ms ease-out;
+  }
+  @keyframes arrive {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+  }
+  .moments img,
+  .button,
+  .steps span,
+  .steps li::before {
+    transition:
+      background-color 200ms,
+      transform 200ms,
+      box-shadow 200ms;
+  }
+  .moments :where(button:hover) img {
+    transform: translateY(-4px) rotate(-5deg);
+  }
+  .button:active {
+    transform: translateY(2px);
+  }
+  .resources img {
+    animation: peek linear both;
+    animation-timeline: view();
+    animation-range: entry 0% entry 100%;
+  }
+  @keyframes peek {
+    from {
+      transform: translateY(8px) rotate(-8deg);
+    }
+  }
 }
 @media (min-width: 1650px) {
   .hero img {
@@ -392,22 +562,32 @@ footer.nav img {
     background: linear-gradient(90deg, var(--forest) 0%, var(--forest) 42%, transparent 63%);
   }
 }
-@media (max-width: 1000px) {
+@media (max-width: 1050px) {
   .wrap {
     width: 90%;
   }
   .nav,
   .nav nav {
-    gap: 20px;
+    gap: 18px;
   }
-  .split {
-    gap: 32px;
+  .nav nav {
+    margin-left: 8px;
+  }
+  .split,
+  .demo-top {
+    gap: 28px;
+  }
+  .demo-top {
+    grid-template-columns: 1.25fr 1fr;
+  }
+  .moments button {
+    font-size: 13px;
   }
   .copy p {
-    max-width: 44vw;
+    max-width: 43vw;
   }
   .hero::before {
-    background: linear-gradient(90deg, var(--forest) 39%, transparent 68%);
+    background: linear-gradient(90deg, var(--forest) 40%, transparent 70%);
   }
   .hero img {
     object-position: 65% 50%;
@@ -418,19 +598,43 @@ footer.nav img {
   .resources {
     gap: 24px;
   }
-  .hero .textlink {
-    font-size: 14px;
+}
+@media (max-width: 865px) {
+  .nav nav {
+    margin-left: 0;
+  }
+  .name img {
+    width: 148px;
+    height: auto;
+  }
+  .nav nav a:nth-child(3) {
+    display: none;
+  }
+  .demo-top {
+    grid-template-columns: 1fr;
+    gap: 22px;
+  }
+  .moments {
+    max-width: 440px;
   }
 }
 @media (max-width: 760px) {
   .nav {
-    height: 70px;
+    height: 68px;
     font-size: 13px;
-    gap: 16px;
+    gap: 14px;
   }
-  .nav img {
-    width: 129px;
-    height: auto;
+  .name img {
+    width: 132px;
+  }
+  .name {
+    margin-right: auto;
+  }
+  .nav nav {
+    margin: 0;
+  }
+  .nav nav a:not(:last-child) {
+    display: none;
   }
   .git {
     border: 0;
@@ -445,8 +649,9 @@ footer.nav img {
     z-index: 0;
   }
   .hero img {
-    object-fit: contain;
-    height: auto;
+    object-fit: cover;
+    height: clamp(248px, 62vw, 380px);
+    object-position: 90% 50%;
   }
   .hero::before {
     display: none;
@@ -455,34 +660,37 @@ footer.nav img {
     content: "";
     position: absolute;
     inset: 0;
-    background: linear-gradient(var(--forest), transparent 27%);
+    background: linear-gradient(var(--forest), transparent 30%);
   }
   .copy {
     min-height: 0;
-    padding: 36px 0 5px;
+    padding: 28px 0 14px;
   }
   .copy p {
-    max-width: 440px;
+    max-width: 480px;
     font-size: 16px;
   }
   .actions {
-    margin-top: 22px;
-    gap: 20px;
+    margin-top: 24px;
+    gap: 22px;
   }
   .kicker {
-    font-size: 10.5px;
+    font-size: 11px;
   }
   .button {
     padding: 12px 18px;
-    gap: 9px;
+    gap: 12px;
     font-size: 14px;
   }
   .section {
-    padding-block: 54px;
+    padding-block: 44px;
   }
   h1 {
-    font-size: clamp(48px, 12vw, 72px);
-    margin: 22px 0;
+    font-size: clamp(43px, 12.4vw, 68px);
+    margin: 20px 0;
+  }
+  :lang(ja) h1 {
+    font-size: clamp(46px, 13.4vw, 68px);
   }
   .split,
   .resources {
@@ -490,17 +698,41 @@ footer.nav img {
   }
   .resources {
     padding-block: 44px;
-    gap: 36px;
+    gap: 38px;
+  }
+  .resources img {
+    float: left;
+    margin: 0 12px 0 -4px;
+    width: 40px;
+    height: 40px;
+  }
+  h3 {
+    font-size: 18px;
+  }
+  .resources h3 {
+    min-height: 40px;
+    display: flex;
+    align-items: center;
+  }
+  .resources p {
+    margin: 8px 0;
   }
   .console {
     display: grid;
-    padding: 22px;
+    padding: 20px 16px;
+    grid-template-columns: auto 1fr;
+    gap: 14px;
+  }
+  .console .ct-chibi {
+    --size: 48px;
+    align-self: start;
+  }
+  .console button {
+    grid-column: 1 / -1;
   }
   .runhead {
-    padding: 16px;
-  }
-  .runhead > div {
-    gap: 6px;
+    padding: 14px 16px;
+    font-size: 14px;
   }
   .runhead .example {
     font-size: 10px;
@@ -509,7 +741,7 @@ footer.nav img {
     margin-top: 24px;
   }
   .steps {
-    padding: 28px 4px;
+    padding: 22px 4px;
   }
   .steps code {
     font-size: 12px;
@@ -525,67 +757,65 @@ footer.nav img {
   .steps li:not(:last-child)::before {
     top: 16px;
   }
-  h3 {
-    font-size: 18px;
+  .command-head,
+  pre,
+  summary,
+  details pre,
+  .runner :where(details) p {
+    padding-inline: 16px;
+  }
+  .code pre {
+    line-height: 1.65;
+  }
+  .code code {
+    font-size: clamp(11px, 3.2vw, 14px);
+    overflow-wrap: anywhere;
+  }
+  .command-head button {
+    min-height: 44px;
+  }
+  .narration p,
+  .fine,
+  .fine a {
+    font-size: 13px;
   }
   .intro {
     font-size: 15px;
   }
-  .nav:has(> img) {
+  footer.nav {
     flex-wrap: wrap;
     min-height: 82px;
     height: auto;
     padding-block: 18px;
-    column-gap: 12px;
+    column-gap: 16px;
   }
 }
-@media (max-width: 370px) {
+@media (max-width: 420px) {
   .nav {
     gap: 12px;
   }
-  .nav img {
-    width: 104px;
+  footer.nav .name {
+    width: 100%;
+  }
+}
+@media (max-width: 370px) {
+  .top .nav nav {
+    display: none;
   }
   .actions {
-    gap: 12px;
+    gap: 14px;
     flex-wrap: wrap;
+  }
+  .moments:not([hidden]) {
+    gap: 2px;
+  }
+  .moments button {
+    font-size: 12px;
+  }
+  .steps small {
+    font-size: 10px;
   }
   .runhead .example {
     display: none;
-  }
-  .kicker {
-    letter-spacing: 0;
-  }
-}
-@media (max-width: 760px) {
-  .top .nav nav {
-    display: flex;
-    margin: 0;
-  }
-  .nav nav a:not(:last-child) {
-    display: none;
-  }
-  .top .nav {
-    gap: 14px;
-  }
-  .nav .name > img {
-    width: 120px;
-  }
-}
-@media (max-width: 380px) {
-  .top .nav {
-    gap: 10px;
-  }
-  .nav .name > img {
-    width: 98px;
-  }
-}
-@media (max-width: 345px) {
-  .top .nav {
-    font-size: 12px;
-    gap: 8px;
-  }
-  .top .name > img {
-    width: 88px;
   }
 }

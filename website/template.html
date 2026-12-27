@@ -20,17 +20,18 @@
     <link rel="icon" href="{{base}}assets/icons/favicon.svg" />
     <link rel="stylesheet" href="{{base}}assets/system/tokens.css" />
     <link rel="stylesheet" href="{{base}}assets/system/chibi.css?v=2" />
-    <link rel="stylesheet" href="{{base}}site.css?v=2" />
-    <script src="{{base}}site.js" defer></script>
+    <link rel="stylesheet" href="{{base}}site.css?v=3" />
+    <script src="{{base}}site.js?v=3" defer></script>
   </head>
   <body>
     <a class="skip" href="#main">{{skip}}</a>
     <header class="top">
       <div class="wrap nav">
-        <a href="./" class="name"><img src="{{base}}assets/logo/lockup-reverse.svg" width="160" height="36" alt="chibitempo" /></a>
+        <a href="./" class="name"><img src="{{base}}assets/logo/lockup-reverse.svg" width="182" height="41" alt="chibitempo" /></a>
         <nav aria-label="{{menu}}">
           <a href="#workflow">{{demo}}</a>
           <a href="#setup">{{setup}}</a>
+          <a href="{{repo}}/tree/main/docs">{{docs}}</a>
           <a href="{{base}}brand/">{{brand}}</a>
         </nav>
         <a href="{{otherLink}}" lang="{{otherLang}}" hreflang="{{otherLang}}">{{other}}</a>
@@ -42,23 +43,33 @@
         <picture><img fetchpriority="high" src="{{base}}assets/artwork/checkpoints.webp" width="1774" height="887" alt="{{alt}}" /></picture>
         <div class="wrap">
           <div class="copy">
-            <div class="kicker"><i></i> Durable execution &nbsp; / &nbsp; Blood + SQLite</div>
+            <div class="kicker"><i></i> {{eyebrow}}</div>
             <h1>{{first}}<br />{{last}}<span>{{punctuation}}</span></h1>
             <p>{{intro}}</p>
             <div class="actions">
-              <a class="button primary" href="#workflow">{{try}} <span aria-hidden="true">↓</span></a>
-              <a class="textlink" href="{{repo}}#クイックスタート">{{docs}} ↗</a>
+              <a class="button primary" href="#workflow">{{tryDemo}} <span aria-hidden="true">↓</span></a>
+              <a class="textlink" href="#setup">{{setup}} <span aria-hidden="true">↓</span></a>
             </div>
           </div>
         </div>
       </section>
       <section id="workflow" class="wrap section">
-        <div class="kicker"><i></i>01 &nbsp; / &nbsp; {{demo}}</div>
-        <h2>{{demoTitle}}</h2>
-        <p class="intro">{{demoIntro}}</p>
+        <div class="demo-top">
+          <div>
+            <div class="kicker"><i></i>{{demo}}</div>
+            <h2>{{demoTitle}}</h2>
+            <p class="intro">{{demoIntro}}</p>
+          </div>
+          <fieldset class="moments" aria-label="{{moments}}" hidden>
+            <button type="button" aria-pressed="true"><img src="{{base}}assets/chibi/awake-classic.svg" alt="" width="66" height="66" />{{running}}</button>
+            <button type="button" aria-pressed="false"><img src="{{base}}assets/chibi/worried-classic.svg" alt="" width="66" height="66" />{{stopped}}</button>
+            <button type="button" aria-pressed="false"><img src="{{base}}assets/chibi/sleep-classic.svg" alt="" width="66" height="66" />{{asleep}}</button>
+            <button type="button" aria-pressed="false"><img src="{{base}}assets/chibi/happy-classic.svg" alt="" width="66" height="66" />{{success}}</button>
+          </fieldset>
+        </div>
         <div class="runner">
           <div class="runhead">
-            <div>{{chibi}}<b>nightly-backup</b></div>
+            <div><b>nightly-backup</b></div>
             <code class="example">{{example}}</code>
           </div>
           <ol class="steps">
@@ -68,7 +79,8 @@
             <li data-step="verify"><span>04</span><code>verify</code><small>{{pending}}</small></li>
           </ol>
           <div class="console">
-            <div aria-live="polite" aria-atomic="true">
+            {{chibi}}
+            <div class="narration" aria-live="polite" aria-atomic="true">
               <article data-frame="0">
                 <h3>{{frame0}}</h3><p>{{msg0}}</p>
               </article>
@@ -82,39 +94,66 @@
                 <h3>{{frame3}}</h3><p>{{msg3}}</p>
               </article>
             </div>
-            <button class="button" type="button" id="next" data-labels="{{labels}}" data-states="{{states}}">{{stop}}</button>
+            <button hidden class="button" type="button" id="next" data-labels="{{labels}}" data-states="{{states}}">{{stop}}</button>
           </div>
+          <details>
+            <summary>{{codeTitle}}</summary>
+            <pre dir="ltr"><code><span data-line="archive"><em>const</em> file = <em>await</em> ctx.step(<strong>'archive'</strong>, buildArchive);</span>
+<span data-line="upload"><em>await</em> ctx.step(<strong>'upload'</strong>, ({ idempotencyKey }) =&gt; upload(file, idempotencyKey));</span>
+<span data-line="settle"><em>await</em> ctx.sleep(<strong>'settle'</strong>, <strong>'10m'</strong>);</span>
+<span data-line="verify"><em>await</em> ctx.step(<strong>'verify'</strong>, () =&gt; verify(file));</span></code></pre>
+            <p>{{codeNote}}</p>
+          </details>
         </div>
         <p class="fine">{{caution}} <a href="{{repo}}/blob/main/docs/concepts.md">{{concepts}} ↗</a></p>
+      </section>
+      <section class="wrap resources" aria-label="{{resources}}">
+        <div>
+          <img src="{{base}}assets/chibi/awake-classic.svg" width="52" height="52" alt="" />
+          <h3>{{workflows}}</h3><p>{{write}}</p>
+          <a href="{{repo}}/blob/main/sdk/typescript/README.md">TypeScript SDK ↗</a>
+          <a href="{{repo}}/blob/main/docs/shell-jobs.md">Shell ↗</a>
+        </div>
+        <div>
+          <img src="{{base}}assets/chibi/confused-classic.svg" width="52" height="52" alt="" />
+          <h3>{{observe}}</h3><p>{{inspect}}</p>
+          <a href="{{repo}}/blob/main/docs/web-ui.md">Web UI ↗</a>
+        </div>
+        <div>
+          <img src="{{base}}assets/chibi/guard-classic.svg" width="52" height="52" alt="" />
+          <h3>{{host}}</h3><p>{{backup}}</p>
+          <a href="{{repo}}/blob/main/docs/operations.md">{{operations}} ↗</a>
+        </div>
       </section>
       <div class="setup" id="setup">
         <section class="wrap section split">
           <div>
-            <div class="kicker"><i></i>02 &nbsp; / &nbsp; {{setup}}</div>
+            <div class="kicker"><i></i>{{setup}}</div>
             <h2>{{install}}</h2>
             <p class="intro">{{installText}}</p>
-            <a class="textlink" href="{{repo}}#クイックスタート">{{docs}} ↗</a>
+            <a class="textlink" href="{{repo}}/blob/main/docs/quickstart.md">{{guide}} ↗</a>
           </div>
-          <div class="code">
-            <small>01 &nbsp; / &nbsp; {{server}}</small>
-            <pre><code>git clone https://github.com/upamune/chibitempo.git
+          <div class="commands">
+            <div class="code" data-copied="{{copied}}" data-manual="{{manual}}">
+              <div class="command-head"><small>{{server}}</small><button hidden type="button" aria-live="polite">{{copy}}</button></div>
+              <pre><code>git clone https://github.com/upamune/chibitempo
 cd chibitempo
-make blood &amp;&amp; make build
-./build/chibitempo serve --db ./chibitempo.db</code></pre>
-            <small>02 &nbsp; / &nbsp; {{sdk}}</small>
-            <pre><code>npm install chibitempo</code></pre>
+make blood &amp;&amp; make run</code></pre>
+              <div class="command-head"><small>{{sdk}}</small><button hidden type="button" aria-live="polite">{{copy}}</button></div>
+              <pre><code>make sdk-build
+node sdk/typescript/examples/basic.ts</code></pre>
+            </div>
+            <p>{{needs}}</p>
           </div>
         </section>
       </div>
-      <section class="wrap resources">
-        <div><h3>{{workflows}}</h3><p>{{write}}</p><a href="{{repo}}/blob/main/sdk/typescript/README.md">TypeScript SDK ↗</a></div>
-        <div><h3>{{observe}}</h3><p>{{inspect}}</p><a href="{{repo}}/blob/main/docs/web-ui.md">Web UI ↗</a></div>
-        <div><h3>{{host}}</h3><p>{{backup}}</p><a href="{{repo}}/blob/main/docs/operations.md">{{operations}} ↗</a></div>
-      </section>
     </main>
     <footer class="wrap nav">
-      <img src="{{base}}assets/logo/lockup-classic.svg" alt="chibitempo" width="145" height="33" />
-      <a href="{{base}}brand/">{{brand}}</a><a href="{{repo}}/blob/main/LICENSE">MIT</a><a href="{{repo}}">GitHub ↗</a>
+      <a class="name" href="./"><img src="{{base}}assets/logo/lockup-classic.svg" alt="chibitempo" width="145" height="33" /></a>
+      <a href="{{base}}brand/">{{brand}}</a>
+      <a href="{{repo}}/blob/main/LICENSE">MIT</a>
+      <a href="https://www.npmjs.com/package/chibitempo">npm ↗</a>
+      <a href="{{repo}}">GitHub ↗</a>
     </footer>
   </body>
 </html>
