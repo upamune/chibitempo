@@ -58,13 +58,14 @@ ENV BLOOD_CPU=generic BLOOD_CC=/src/scripts/static-cc.sh
 
 # SQLite takes longer to compile than all the rest. An empty program with the
 # same package.blood leaves it in the cache of scripts/cc.sh, in a layer that
-# changes of src/ do not touch.
+# changes of src/ do not touch. Blood's own state (v1/ws) goes: it renames
+# directories, which overlayfs refuses for those of an earlier layer.
 COPY vendor ./vendor
 COPY scripts/cc.sh scripts/static-cc.sh scripts/
 RUN mkdir src \
  && printf 'namespace chibitempo\n\nfn main() {}\n' > src/main.blood \
  && blood build -o /tmp/empty \
- && rm -r src /tmp/empty
+ && rm -r src /tmp/empty /root/.cache/blood/v1/ws
 
 COPY src ./src
 RUN blood build -o /chibitempo \
