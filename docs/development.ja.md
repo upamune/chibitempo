@@ -72,11 +72,20 @@ E2E テストが失敗すると、そのテストファイルのサーバーの�
 CI、リリース、Docker イメージの GitHub Actions ワークフローは [.github/workflows/](../.github/workflows/) にあります。
 `ci.yml` のジョブは互いを待たず、Blood と SQLite のコンパイル結果を `.github/actions/blood` のキャッシュから戻して、それぞれがサーバーをビルドします。
 
+[ARM64 builds](../.github/workflows/arm64.yml) では Linux ARM64 と Apple Silicon でサーバーをビルドし、配布用のアーカイブを作ります。
+成功した実行から対応するファイルをダウンロードできます。手元でビルドする場合は `make blood`、`export PATH="$HOME/.blood/bin:$PATH"`、`make build` を順に実行します。
+macOS ではサーバーの稼働中にリストアできないように、データベースと同じ場所に `.chibitempo-lock` ファイルを作ります。このファイルは削除せずに残してください。
+`python3 scripts/test-install.py --binary build/chibitempo` で公開済みの npm SDK と日英の README のサンプルを使って、停止したワーカーが処理を再開できるか確認します。
+[毎日のインストールテスト](../.github/workflows/install.yml) では、公開済みの Linux x86_64 版をダウンロードして SHA-256 を照合し、同じテストを実行します。
+
+ドキュメントをプレビューするには `npm ci --prefix website --ignore-scripts` の後に、空の出力先を指定して `python3 scripts/build-site.py build/preview` を実行します。
+`python3 -m http.server --bind 127.0.0.1 --directory build/preview` で表示を確認できます。ビルド時にリンクを検査し、日英のガイドから検索データと `llms.txt`、`llms-full.txt` を生成します。
+
 ## サーバーのリリース
 
 `main` への push で [tagpr](../.github/workflows/tagpr.yml) がリリース PR を作成・更新します。
 `package.blood` のバージョンと `CHANGELOG.md` を確認し、merge commit または squash でマージすると、`vX.Y.Z` タグが付きます。
-このタグで [Release](../.github/workflows/release.yml) が Linux x86_64 の静的バイナリと SHA-256 を [GitHub Releases](https://github.com/upamune/chibitempo/releases) に、[Docker image](../.github/workflows/docker.yml) がイメージを GHCR に公開します。
+このタグで [Release](../.github/workflows/release.yml) が Linux x86_64 と ARM64 の静的バイナリ、Apple Silicon 向けの macOS バイナリ、各アーカイブの SHA-256 を [GitHub Releases](https://github.com/upamune/chibitempo/releases) に、[Docker image](../.github/workflows/docker.yml) がイメージを GHCR に公開します。
 バイナリの公開を再試行する場合は、未公開のタグを指定して `gh workflow run release.yml --ref vX.Y.Z` を実行します。
 
 初回設定では GitHub App をこのリポジトリにインストールします。Contents と Pull requests は読み書き、Issues は読み取りを許可します。

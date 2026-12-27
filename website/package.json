@@ -4,6 +4,8 @@
   "type": "module",
   "devDependencies": {
     "esbuild": "0.28.2",
+    "github-slugger": "2.0.0",
+    "marked": "18.4.4",
     "three": "0.188.0"
   }
 }

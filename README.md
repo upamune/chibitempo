@@ -107,4 +107,4 @@ Run `node welcome.ts` again. The worker reuses the saved user ID and logs the em
 
 A step can run again if the worker stops before its result is saved. Use the step's idempotency key for external writes.
 
-[Documentation](docs/README.md) · [Design](docs/DESIGN.md) · [MIT license](LICENSE)
+[Documentation](https://upamune.github.io/chibitempo/docs/) · [Markdown](docs/README.md) · [Design](docs/DESIGN.md) · [MIT license](LICENSE)

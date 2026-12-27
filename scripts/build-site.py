@@ -1,12 +1,14 @@
 """Build the bilingual project pages with Python 3 and esbuild."""
 
 import html
+from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from urllib.parse import unquote, urljoin, urlsplit
 
 root = Path(__file__).resolve().parents[1]
 assets = root / "assets/brand"
@@ -55,7 +57,7 @@ for lang in ("en", "ja"):
     if len(prompts) != 1 or not prompts[0].endswith("\n" + setup_guide):
         raise SystemExit(f"Expected one setup prompt ending with the guide URL in {readme}")
     values.update(
-        repo=repo, readme=readme, setupGuide=setup_guide, docSuffix=suffix,
+        repo=repo, setupGuide=setup_guide,
         prompt=html.escape(prompts[0].removesuffix("\n" + setup_guide)),
         externalIcon=external_icon,
         chibi=chibi, base="../" if jp else "./",
@@ -69,4 +71,42 @@ for lang in ("en", "ja"):
             raise SystemExit(f"Invalid documentation link on the {lang} page: {path}")
     (out / values["locale"] / "index.html").write_text(page)
 
-print(f"Built {out}")
+subprocess.run(["node", web / "build-docs.mjs", out.resolve()], cwd=root, check=True)
+
+# Check every generated page, including links from search results and the landing pages.
+site = 'https://upamune.github.io/chibitempo/'
+
+class Links(HTMLParser):
+    def __init__(self, path):
+        super().__init__()
+        self.targets = []
+        self.ids = set()
+        self.feed(path.read_text())
+
+    def handle_starttag(self, tag, attrs):
+        for name, value in attrs:
+            if name == "id":
+                self.ids.add(value)
+            if name in ("href", "src") and value:
+                self.targets.append(value)
+
+
+pages = {path.relative_to(out).as_posix(): Links(path) for path in out.rglob("index.html")}
+for name, page in pages.items():
+    if name in ("docs/index.html", "ja/docs/index.html"):
+        entries = json.loads((out / name).with_name("search.json").read_text())
+        page.targets.extend(row["href"] for row in entries)
+    for target in page.targets:
+        url = urljoin(site + name, target)
+        if not url.startswith(site):
+            continue
+        parts = urlsplit(url[len(site):])
+        path = unquote(parts.path)
+        if (out / path).is_dir():
+            path += "index.html"
+        if not (out / path).is_file() or (
+            parts.fragment and path in pages and unquote(parts.fragment) not in pages[path].ids
+        ):
+            raise SystemExit(f"Broken link in {name}: {target}")
+
+print(f"Built {len(pages)} pages in {out}")

@@ -105,4 +105,4 @@ node welcome.ts
 ダッシュボードで `create-user` の完了を確認したら、10 秒の待機中にワーカーを Ctrl+C で止め、もう一度 `node welcome.ts` を実行してください。
 保存済みのユーザー ID を再利用し、待機が終わるとメール送信のログが出ます。実際にメールは送信しません。
 
-[ドキュメント](docs/README.ja.md)
+[ドキュメント](https://upamune.github.io/chibitempo/ja/docs/) · [Markdown](docs/README.ja.md)
