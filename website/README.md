@@ -17,7 +17,7 @@ python3 -m http.server --bind 127.0.0.1 --directory "$site" 8080
 | `/brand/` | `website/brand.html`, `website/brand.js` and [the design system](../assets/brand/) |
 | `/chibitempo-brand.zip` | The contents of `assets/brand/` |
 
-The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonical and social URLs in the templates in sync if you move the site. Only the contents of the build output belong at the Pages root.
+The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonical and social URLs in the templates in sync if you move the site. The download command takes its version from `package.blood`. Only the contents of the build output belong at the Pages root.
 
 ## Publish
 
