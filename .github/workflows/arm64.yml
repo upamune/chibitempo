@@ -1,0 +1,79 @@
+name: ARM64 builds
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "vendor/**"
+      - "package.blood"
+      - "package.lock"
+      - "scripts/*.sh"
+      - "scripts/test-install.py"
+      - ".github/workflows/arm64.yml"
+      - ".github/workflows/release.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "vendor/**"
+      - "package.blood"
+      - "package.lock"
+      - "scripts/*.sh"
+      - "scripts/test-install.py"
+      - ".github/workflows/arm64.yml"
+      - ".github/workflows/release.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Build, test and package on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install tools
+        run: |
+          if [ "$(uname -s)" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang libc6-dev lld
+          fi
+          sh scripts/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build the native binary
+        run: |
+          case "$(uname -sm)" in
+            "Linux aarch64") make static ;;
+            "Darwin arm64") make build ;;
+            *) exit 1 ;;
+          esac
+          sh scripts/package-release.sh
+      - name: Test the packaged executable
+        run: |
+          mkdir build/package
+          tar xzf dist/*.tar.gz -C build/package --strip-components 1
+          export CHIBITEMPO_BIN="$PWD/build/package/chibitempo"
+          file "$CHIBITEMPO_BIN"
+          python3 scripts/test-install.py --binary "$CHIBITEMPO_BIN"
+          blood test tests/backup_tests.blood
+          blood test tests/connections_tests.blood
+          blood test tests/api_runs_tests.blood
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arm64-${{ matrix.runner }}
+          path: dist/chibitempo-*.tar.gz*
+          if-no-files-found: error
+          retention-days: 7

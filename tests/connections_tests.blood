@@ -33,6 +33,7 @@ fn with_http(http: HttpConfig, body: (Local) -> Result<(), Broken> from {}) need
             let result = body(Local { port, run, stop })
             stop.raise()
             let _ = std.sys.Thread.join(move t)
+            stop.close()
             let _ = try std.sys.Fs.remove_tree(dir)
             result?
         }
@@ -41,6 +42,7 @@ fn with_http(http: HttpConfig, body: (Local) -> Result<(), Broken> from {}) need
             let Hosting { server, listener: unused, stop: _ } = move arg
             std.sys.Net.close_quiet(move unused)
             Shared.release_with(move server, { move s => s.close() })
+            stop.close()
             fail Broken { why: "the server's thread did not start" }
         }
     }

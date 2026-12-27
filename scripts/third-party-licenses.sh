@@ -37,19 +37,21 @@ glibc_copyright=${GLIBC_COPYRIGHT_FILE:-/usr/share/doc/libc6-dev/copyright}
 for f in "$blood_dir/LICENSE" "$blood_dir/THIRD-PARTY-NOTICES.md" "$blood_dir/UNICODE-LICENSE.txt"; do
   [ -s "$f" ] || fail "$f not found: is this Blood installed from a release (make blood)?"
 done
-for f in "$lgpl" "$glibc_copyright"; do
-  [ -s "$f" ] || fail "$f not found: run this on Debian or Ubuntu (packages base-files and libc6-dev), or set LGPL_2_1_FILE and GLIBC_COPYRIGHT_FILE"
-done
-glibc_version=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p') || true
-[ -n "$glibc_version" ] || fail "no GNU C Library here (getconf GNU_LIBC_VERSION): run this on the Linux system that builds the static binary"
-glibc_build=
-if [ -r /etc/os-release ]; then
-  # shellcheck source=/dev/null
-  glibc_build=$(. /etc/os-release && echo "${PRETTY_NAME:-${NAME:-}}")
+if [ "$(uname -s)" = Linux ]; then
+  for f in "$lgpl" "$glibc_copyright"; do
+    [ -s "$f" ] || fail "$f not found: run this on Debian or Ubuntu (packages base-files and libc6-dev), or set LGPL_2_1_FILE and GLIBC_COPYRIGHT_FILE"
+  done
+  glibc_version=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p') || true
+  [ -n "$glibc_version" ] || fail "no GNU C Library here (getconf GNU_LIBC_VERSION): run this on the Linux system that builds the static binary"
+  glibc_build=
+  if [ -r /etc/os-release ]; then
+    # shellcheck source=/dev/null
+    glibc_build=$(. /etc/os-release && echo "${PRETTY_NAME:-${NAME:-}}")
+  fi
+  package=$(dpkg-query -W -f '${Version}' libc6-dev 2>/dev/null) || package=
+  [ -z "$package" ] || glibc_build="${glibc_build:+$glibc_build, }package libc6-dev $package"
+  [ -n "$glibc_build" ] || glibc_build="the build system"
 fi
-package=$(dpkg-query -W -f '${Version}' libc6-dev 2>/dev/null) || package=
-[ -z "$package" ] || glibc_build="${glibc_build:+$glibc_build, }package libc6-dev $package"
-[ -n "$glibc_build" ] || glibc_build="the build system"
 sqlite_version=$(sed -n 's/^#define SQLITE_VERSION  *"\(.*\)"/\1/p' vendor/sqlite/sqlite3.h)
 [ -n "$sqlite_version" ] || fail "vendor/sqlite/sqlite3.h names no version"
 tz_version=$(sed -n 's/.*time zone database \([0-9]*[a-z]\);.*/\1/p' src/embedded/tz.blood | head -n 1)
@@ -75,9 +77,10 @@ EOF
   cat "$blood_dir/THIRD-PARTY-NOTICES.md"
   section "Unicode data in Blood's standard library (Unicode License V3)"
   cat "$blood_dir/UNICODE-LICENSE.txt"
-  section "GNU C Library (glibc) (LGPL-2.1-or-later)"
+  if [ "$(uname -s)" = Linux ]; then
+    section "GNU C Library (glibc) (LGPL-2.1-or-later)"
   cat <<EOF
-The chibitempo binaries of the release archives and of the Docker image are
+The Linux release binaries and the binary in the Docker image are
 statically linked with the GNU C Library (glibc):
 
   glibc $glibc_version ($glibc_build)
@@ -110,12 +113,16 @@ Lesser General Public License for more details.
     of the glibc version it was built with (ask at
     https://github.com/upamune/chibitempo/issues).
 EOF
+  fi
   section "SQLite $sqlite_version (public domain)"
   echo "https://www.sqlite.org/copyright.html"
   section "IANA time zone database $tz_version (public domain)"
   echo "https://www.iana.org/time-zones"
 } >"$output.tmp"
-cp "$lgpl" "$dir/LGPL-2.1"
-cp "$glibc_copyright" "$dir/glibc-copyright"
-chmod 0644 "$output.tmp" "$dir/LGPL-2.1" "$dir/glibc-copyright"
+if [ "$(uname -s)" = Linux ]; then
+  cp "$lgpl" "$dir/LGPL-2.1"
+  cp "$glibc_copyright" "$dir/glibc-copyright"
+  chmod 0644 "$dir/LGPL-2.1" "$dir/glibc-copyright"
+fi
+chmod 0644 "$output.tmp"
 mv "$output.tmp" "$output"

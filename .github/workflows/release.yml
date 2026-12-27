@@ -10,7 +10,14 @@ on:
 permissions: {}
 
 jobs:
+  arm64:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/arm64.yml # zizmor: ignore[self-repository] actionlint requires the relative workflow path
+
   release:
+    needs: arm64
     name: Build and publish the release
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -43,22 +50,19 @@ jobs:
             echo "not statically linked" >&2
             exit 1
           fi
-      - name: Package
+      - name: Package x86_64
+        run: sh scripts/package-release.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: arm64-*
+          path: dist
+          merge-multiple: true
+      - name: Verify all three archives before signing
+        working-directory: dist
         run: |
-          name="chibitempo-${GITHUB_REF_NAME}-x86_64-linux-static"
-          mkdir -p "dist/$name"
-          cp build/static/chibitempo LICENSE README.md README.ja.md openapi.json "dist/$name/"
-          # The notices of what is compiled into the binary, as built above;
-          # writes LGPL-2.1 and glibc-copyright next to it.
-          sh scripts/third-party-licenses.sh "dist/$name/THIRD_PARTY_LICENSES"
-          cp -r deploy docs "dist/$name/"
-          # Files that README.md and docs/ link to by relative path.
-          install -D -m 0644 -t "dist/$name/assets/brand/logo" assets/brand/logo/lockup-{classic,reverse}.svg
-          install -D -m 0644 -t "dist/$name/sdk/typescript" sdk/typescript/{README.md,README.ja.md,LICENSE,THIRD_PARTY_NOTICES.md}
-          install -D -m 0644 src/cli/guide.md "dist/$name/src/cli/guide.md"
-          install -D -m 0644 skills/chibitempo/SKILL.md "dist/$name/skills/chibitempo/SKILL.md"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          for target in x86_64-linux-static arm64-linux-static arm64-macos; do
+            sha256sum -c "chibitempo-$GITHUB_REF_NAME-$target.tar.gz.sha256"
+          done
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz

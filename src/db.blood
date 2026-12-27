@@ -25,12 +25,22 @@ pub fn parent(path: str) -> str {
     }
 }
 
-/// Takes the advisory lock (`flock` on the database file itself, independent
-/// of SQLite's own locks) that marks the database as in use by a server,
-/// creating the file and its directory if needed.
+/// Darwin's flock conflicts with SQLite's byte-range locks. The server and
+/// restore command therefore lock the same persistent sidecar on macOS.
+pub fn lock_path(path: str) -> str {
+    if std.os.linux() { path.clone() } else { "$path.chibitempo-lock" }
+}
+
+/// Mark this database as in use, creating its parent directory as needed.
 pub fn lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { chibitempo.Error } {
     std.sys.Fs.make_dir_all(parent(path)) catch { e => fail chibitempo.Error.internal("creating directory ${parent(path)}: $e") }
-    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail chibitempo.Error.internal("opening $path: $e") }
+    if !std.os.linux() {
+        if (try std.sys.Fs.lstat(path)) is .Ok(info) {
+            if info.kind == .Symlink { fail chibitempo.Error.internal("$path is a symbolic link; pass the database path directly") }
+        }
+    }
+    let mode: std.sys.OpenHow = if std.os.linux() { .ReadWriteCreate } else { .ReadWriteCreateNoFollow }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path(path)), mode, 0o666) catch { e => fail chibitempo.Error.internal("opening $path: $e") }
     let taken: Result<(), chibitempo.Error> = try hold(fd, path)
     if taken is .Err(e) {
         std.sys.Fs.close(move fd) ?? ()

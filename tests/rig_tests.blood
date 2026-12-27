@@ -242,7 +242,15 @@ fn clean_env(extra: [str]) -> Vec<str> needs { std.sys.Env } {
 }
 
 /// Whether a process still runs (a zombie does not).
-fn is_running(pid: u64) -> bool needs { std.sys.Fs } {
+fn is_running(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !std.os.linux() {
+        // A detached child may be a zombie until its test process exits.
+        let ps = std.sys.command("/bin/ps")
+        for a in ["-p", "$pid", "-o", "stat="] { ps.args.push(a.clone()) }
+        let result: Option<std.sys.Output> = try std.sys.Process.run(ps)
+        let .Some(out) = result else { return false }
+        return out.stdout.trim().len() > 0 && !out.stdout.trim().starts_with("Z")
+    }
     let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
     let at = std.text.rfind(stat, ")") ?? 0
     stat.len() > at + 2 && stat.byte(at + 2) != 'Z'
@@ -328,7 +336,7 @@ fn App.again(a: App, o: Setup) -> App needs { Rig } fails { Broken } {
 fn App.signal(a: App, number: i32) needs { std.sys.Process } { let _ = try std.sys.Process.kill(a.pid, number) }
 
 /// Waits for the server to exit; false after 20 s.
-fn App.is_down(a: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
+fn App.is_down(a: App) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let until = cli.mono_ms() + 20000
     while is_running(a.pid) {
         if cli.mono_ms() > until { return false }

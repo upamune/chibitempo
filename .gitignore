@@ -17,6 +17,7 @@ coverage/
 *.db-wal
 *.db-shm
 *.db-journal
+*.chibitempo-lock
 *.pre-restore
 *.pre-restore-wal
 *.pre-restore-shm

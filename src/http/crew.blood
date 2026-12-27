@@ -44,7 +44,8 @@ fn Crew.new() -> Crew needs { Posix } {
 
 /// Once its threads have ended.
 fn Crew.close(move c: Crew) needs { Wire } {
-    let Crew { errands, back, idle: _, closed: _, bell: _, rung: _ } = move c
+    let Crew { errands, back, idle: _, closed: _, bell, rung: _ } = move c
+    bell.close()
     std.sync.Channel.close_drain(move errands, { move e =>
         let Errand { peer, chore: _ } = move e
         peer.close()

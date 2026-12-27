@@ -6,6 +6,9 @@ pub shareable extern service Posix {
     /// `fds` holds `struct pollfd` values, 8 bytes each.
     fn poll(@ptr mut fds: [u64], count: u64, timeout_ms: i32) -> i32 = "poll";
     fn eventfd(initial: u32, flags: i32) -> i32 = "eventfd";
+    fn pipe(@ptr mut pair: [i32]) -> i32 = "pipe";
+    fn read(fd: i32, @ptr mut buf: [u64], count: u64) -> i64 = "read";
+    fn close(fd: i32) -> i32 = "close";
     fn write(fd: i32, @ptr buf: [u64], count: u64) -> i64 = "write";
     fn send(fd: i32, @ptr buf: [u8], count: u64, flags: i32) -> i64 = "send";
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
@@ -21,21 +24,41 @@ pub shareable extern service Posix {
 const POLL_IN: u64 = 1
 const POLL_OUT: u64 = 4
 /// `MSG_DONTWAIT | MSG_NOSIGNAL`.
-const SEND_AT_ONCE: i32 = 0x4040
+const SEND_AT_ONCE: i32 = if std.os.linux() { 0x4040 } else { 0x80080 }
 const SHUT_BOTH: i32 = 2
 const EFD_NONBLOCK_CLOEXEC: i32 = 0x80800
-const RLIMIT_NOFILE: i32 = 7
+const RLIMIT_NOFILE: i32 = if std.os.linux() { 7 } else { 8 }
 
-/// A flag that waits on file descriptors can watch. It stays raised; a watcher
-/// for edges (epoll) sees every time it is raised.
+/// Linux signals an edge on each eventfd write. macOS uses a pipe with one
+/// outstanding notification at a time, coalesced by Crew.rung.
 @derive(Copy)
-pub struct Alarm { fd: i32 }
+pub struct Alarm { fd: i32, notify: i32 }
 
-pub fn Alarm.new() -> Alarm needs { Posix } { Alarm { fd: Posix.eventfd(0, EFD_NONBLOCK_CLOEXEC) } }
+pub fn Alarm.new() -> Alarm needs { Posix } {
+    if std.os.linux() {
+        let fd = Posix.eventfd(0, EFD_NONBLOCK_CLOEXEC)
+        return Alarm { fd, notify: fd }
+    }
+    let pair: [i32; 2] = [-1, -1]
+    let _ = Posix.pipe(mut pair)
+    Alarm { fd: pair[0], notify: pair[1] }
+}
+
+pub fn Alarm.consume(a: Alarm) needs { Posix } {
+    if !std.os.linux() {
+        let value: [u64; 1] = [0]
+        let _ = Posix.read(a.fd, mut value, 8)
+    }
+}
+
+pub fn Alarm.close(a: Alarm) needs { Posix } {
+    let _ = Posix.close(a.fd)
+    if a.notify != a.fd { let _ = Posix.close(a.notify) }
+}
 
 pub fn Alarm.raise(a: Alarm) needs { Posix } {
     let one: [u64; 1] = [1]
-    let _ = Posix.write(a.fd, one, 8)
+    let _ = Posix.write(a.notify, one, 8)
 }
 
 /// Waits until `fd` is ready for `events` or `until` (monotonic ms) has passed;
@@ -70,6 +93,7 @@ pub fn raise_fd_limit() -> Option<u64> needs { Posix } {
 /// are freed. Blood sets thresholds of 32 MiB and more, below which each of the many
 /// threads keeps what it once used. To be called while there is one thread.
 pub fn return_large_blocks() needs { Posix } {
+    if !std.os.linux() { return }
     // Blood sets its thresholds at the first large allocation: have that behind us.
     let large: Vec<u8> = Vec.with_capacity(1048576)
     large.push(0)

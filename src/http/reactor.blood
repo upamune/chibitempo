@@ -191,6 +191,7 @@ fn Reactor.listen(mut r: Reactor, listener: std.os.Fd, on: bool) needs { std.sys
 
 /// Takes connections back from the threads.
 fn Reactor.welcome(mut r: Reactor, s: Server) needs { Reacting } {
+    s.crew.bell.consume()
     s.crew.rung.store(false, .SeqCst)
     while move s.crew.back.try_recv() is .Ok(p) {
         if s.engine.is_stopping() && p.input.len() == 0 { r.shut(move p) } else { r.seat(s, move p) }

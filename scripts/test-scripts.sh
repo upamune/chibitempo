@@ -144,6 +144,7 @@ expect_status "install: no checksum" nonzero &&
 
 # ---- third-party-licenses.sh ----
 
+printf '#!/bin/sh\necho Linux\n' >"$bin/uname"
 lic=$work/lic
 mkdir -p "$lic/out" "$lic/toolchain" "$lic/vendor/sqlite" "$lic/src/embedded"
 cp "$work/release/blood" "$lic/toolchain/blood"
@@ -190,6 +191,17 @@ for file in toolchain/THIRD-PARTY-NOTICES.md LGPL-2.1 glibc-copyright; do
   fi
   mv "$lic/away" "$lic/$file"
 done
+
+# macOS links the system libraries dynamically and has no glibc notices.
+printf '#!/bin/sh\necho Darwin\n' >"$bin/uname"
+run licenses
+if expect_status "licenses: macOS" 0; then
+  if grep -q 'GNU C Library' "$lic/out/THIRD_PARTY_LICENSES" || [ -e "$lic/out/LGPL-2.1" ]; then
+    fail_case "licenses: glibc notices included on macOS"
+  else
+    pass
+  fi
+fi
 
 # ---- deploy/ ----
 

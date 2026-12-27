@@ -61,8 +61,8 @@ pub fn restore(source: str, db: str, log: log.Logger) -> Option<str> needs { Hos
         if s.kind != .File { fail Error.internal("$db is not a regular file") }
     }
     // No server may be using the database; its lock is held until done.
-    let how: std.sys.OpenHow = if existing is .Some { .ReadWriteNoFollow } else { .ReadWriteCreateNoFollow }
-    let held = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(db), how, 0o666) catch { e => fail io_error("opening $db", e) }
+    let how: std.sys.OpenHow = if std.os.linux() && existing is .Some { .ReadWriteNoFollow } else { .ReadWriteCreateNoFollow }
+    let held = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(chibitempo.db.lock_path(db)), how, 0o666) catch { e => fail io_error("opening $db", e) }
     let result: Result<Option<str>, Error> = try restore_locked(source, db, held, existing, log)
     std.sys.Fs.close(move held) ?? ()
     result?
@@ -138,7 +138,16 @@ fn restore_locked(source: str, db: str, held: std.os.Fd, existing: Option<std.sy
 /// connection of another process (a `sqlite3` shell, a running backup) blocks
 /// that; it could also still write.
 fn fold_wal(db: str, log: log.Logger) needs { Host } fails { Error } {
-    let blocked: Result<i64, Error> = try with_database(db, sqlite.OPEN_READWRITE | sqlite.OPEN_NOFOLLOW, RESTORE_BUSY_MS, { mut c => try c.scalar("PRAGMA wal_checkpoint(TRUNCATE)") })
+    // SQLite NOFOLLOW rejects symlinks even in parent directories. On Darwin,
+    // /tmp and /var are symlinks. Resolve the directory only, never the file.
+    let path = db.clone()
+    if !std.os.linux() {
+        let dir = chibitempo.db.parent(db)
+        let real = std.sys.pal_watch_darwin_canonical(dir) ?? fail Error.internal("resolving $dir")
+        let start = match (try db.rfind("/")).ok() { .Some(i) => i + 1, .None => 0 }
+        path = "$real/${db[start..]}"
+    }
+    let blocked: Result<i64, Error> = try with_database(path, sqlite.OPEN_READWRITE | sqlite.OPEN_NOFOLLOW, RESTORE_BUSY_MS, { mut c => try c.scalar("PRAGMA wal_checkpoint(TRUNCATE)") })
     match blocked {
         .Ok(0) => ()
         .Ok(_) => fail Error.internal("$db is open in another process (a sqlite3 shell or a running backup?); close it and retry")
