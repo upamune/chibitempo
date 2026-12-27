@@ -18,6 +18,8 @@ python3 -m http.server --bind 127.0.0.1 --directory "$site" 8080
 | `/chibitempo-brand.zip` | The contents of `assets/brand/` |
 
 The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonical and social URLs in the templates in sync if you move the site. The download command takes its version from `package.blood`. Only the contents of the build output belong at the Pages root.
+The landing pages and brand guide share `turntable.html`, `turntable.css` and `turntable.js`. The still image loads first. Rotating Chibi loads a single 8 × 6 WebP sheet rendered in Blender. The full Blender and GLB files are downloads only. See the [model instructions](../assets/brand/README.md#3d-モデルの編集) for re-exporting the assets.
+
 
 ## Publish
 

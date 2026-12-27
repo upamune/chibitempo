@@ -20,6 +20,7 @@
 | タブとアプリアイコン | [favicon](icons/favicon.svg) / [アプリ](icons/app.png) / [アバター](icons/avatar.png) | 16〜23 px は小サイズ専用。favicon はテーマに追従 |
 | 紙、ステッカー | [黒](logo/lockup-black.svg) / [白](logo/lockup-white.svg) | 1色のときは耳のおもりを切れ込みで区切る |
 | キャラクター | [全身 SVG](chibi/chibi-walk.svg) / [透過 PNG](chibi/chibi-walk.png) | 高さ 96 px 以上。生成りの明るい背景で使用 |
+| 3D モデル | [Blender](model/chibi.blend) / [glTF](model/chibi.glb) / [透過 WebP](model/chibi.webp) | [回転プレビュー](https://upamune.github.io/chibitempo/brand/#model) |
 | OGP、リポジトリのソーシャルプレビュー | [1280 × 640 PNG](artwork/social-1280x640.png) | 背景込みのデータ。上に文字やロゴを重ねない |
 
 ロゴの文字はすべてパスです。小文字表記、画面左の耳の切れ込み、右のおもりを維持します。縦横比の変更、左右反転、書体の置き換え、目の周囲の装飾は避けます。
@@ -49,6 +50,19 @@ UI では固定色の代わりに [テーマ別トークン](system/tokens.json)
 | guard | 認証が必要 | [明](chibi/guard-classic.svg) / [暗](chibi/guard-reverse.svg) |
 
 Chibi は画面全体の状況を示します。個々の run は pending、running、suspended、completed、failed、cancelled の6種類で表示します。retrying はステップの再試行です。目と耳は補助表現にとどめ、失敗を本文でも伝えます。動きは OS の設定に従って抑えます。
+
+## 3D モデルの編集
+
+[モデル](model/chibi.blend) は Blender 5.2 LTS で作成した、歩くポーズの Chibi です。仮面、耳、おもり、マフラー、手足を個別に編集できます。
+ルートの `Chibi • turn here` を Z 軸で回すと、ライトやカメラを動かさずに全方向から確認できます。外部テクスチャやアドオンの追加は不要です。
+
+ファイルを保存したら、リポジトリのルートで以下を実行します。Blender 同梱の Python で GLB、正面画像、48 方向の回転用画像を再生成します。
+
+```sh
+blender -b --factory-startup assets/brand/model/chibi.blend --python-exit-code 1 -P scripts/render-chibi.py
+```
+
+[サイトのビルド](../../website/README.md) は書き出し済みの素材を使用します。モデルと一緒に書き出し結果もコミットしてください。
 
 ## 組み込み
 

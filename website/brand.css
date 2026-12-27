@@ -55,9 +55,9 @@ section {
   color: var(--ct-brand-ink);
   gap: 20px;
 }
-.cover > img {
-  width: 35%;
-  max-height: 418px;
+.cover .turntable {
+  width: 48%;
+  flex: none;
 }
 .cover > div > :where(p) {
   color: #574f5c;
@@ -94,6 +94,21 @@ p {
 h3 {
   font-size: 20px;
 }
+.models {
+  margin-block: 26px;
+  font-size: 14px;
+}
+.models a {
+  color: #533e77;
+  display: inline-block;
+  padding-block: 6px;
+  margin-right: 14px;
+}
+.models p {
+  color: #574f5c;
+  margin: 6px 0;
+}
+
 small,
 code,
 output {
@@ -247,9 +262,9 @@ dialog::backdrop {
     align-items: start;
     padding: 8%;
   }
-  .cover > img {
+  .cover .turntable {
     align-self: center;
-    width: 45%;
+    width: min(100%, 362px);
   }
   .cover h1 img {
     width: 100%;

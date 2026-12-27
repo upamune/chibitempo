@@ -20,7 +20,9 @@
     <link rel="icon" href="{{base}}assets/icons/favicon.svg" />
     <link rel="stylesheet" href="{{base}}assets/system/tokens.css" />
     <link rel="stylesheet" href="{{base}}assets/system/chibi.css?v=2" />
-    <link rel="stylesheet" href="{{base}}site.css?v=4" />
+    <link rel="stylesheet" href="{{base}}site.css?v=5" />
+    <link rel="stylesheet" href="{{base}}turntable.css" />
+    <script src="{{base}}turntable.js" type="module"></script>
     <script src="{{base}}site.js?v=4" defer></script>
   </head>
   <body>
@@ -40,7 +42,6 @@
     </header>
     <main id="main">
       <section class="hero">
-        <picture><img fetchpriority="high" src="{{base}}assets/artwork/checkpoints.webp" width="1774" height="887" alt="{{alt}}" /></picture>
         <div class="wrap">
           <div class="copy">
             <div class="kicker"><i></i> {{eyebrow}}</div>
@@ -52,6 +53,7 @@
             </div>
           </div>
         </div>
+        <div class="clearing">{{turntable}}</div>
       </section>
       <section id="workflow" class="wrap section">
         <div class="demo-top">

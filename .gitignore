@@ -46,3 +46,6 @@ coverage/
 # Nix: the result of `nix build`, and direnv.
 /result
 /.direnv/
+
+# Blender's numbered backup files next to the editable Chibi source.
+/assets/brand/model/*.blend[0-9]*

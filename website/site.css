@@ -86,32 +86,29 @@ footer .name {
   isolation: isolate;
   overflow: hidden;
 }
-.hero picture {
+.clearing {
   position: absolute;
-  inset: 0 0 0 auto;
-  z-index: -2;
-  width: 100%;
-  overflow: hidden;
+  inset: 0 0 0 50%;
+  display: grid;
+  justify-items: center;
+  grid-template-rows: 100%;
+  grid-template-columns: 100%;
 }
-.hero img {
-  display: block;
-  height: 100%;
-  width: 100%;
-  object-fit: cover;
-  object-position: 70% 60%;
-}
-.hero::before {
+.clearing::before {
   content: "";
   position: absolute;
-  inset: -1px 0;
   z-index: -1;
-  background: linear-gradient(
-    90deg,
-    var(--forest) 34%,
-    rgba(27, 16, 30, 0.96) 40%,
-    rgba(27, 16, 30, 0.54) 50%,
-    transparent 64%
-  );
+  inset: 0 -30%;
+  background: url("./assets/artwork/moonrise.svg") no-repeat center / auto 100%;
+  mask-image: linear-gradient(to right, transparent, #000 34%);
+}
+.clearing .turntable {
+  height: 100%;
+  max-width: 102%;
+}
+.clearing :where(.turntable img, .turntable canvas) {
+  object-fit: contain;
+  object-position: center bottom;
 }
 .copy {
   display: flex;
@@ -561,13 +558,13 @@ details [data-state="error"] {
     }
   }
 }
-@media (min-width: 1650px) {
-  .hero img {
-    object-fit: contain;
-    object-position: right center;
+@media (min-width: 1750px) {
+  .clearing {
+    right: calc(50% - 875px);
   }
-  .hero::before {
-    background: linear-gradient(90deg, var(--forest) 0%, var(--forest) 42%, transparent 63%);
+  .clearing::before {
+    inset-inline: -26%;
+    mask-image: linear-gradient(to right, transparent, #000 26%, #000 74%, transparent);
   }
 }
 @media (max-width: 1050px) {
@@ -594,11 +591,8 @@ details [data-state="error"] {
   .copy p {
     max-width: 43vw;
   }
-  .hero::before {
-    background: linear-gradient(90deg, var(--forest) 40%, transparent 70%);
-  }
-  .hero img {
-    object-position: 65% 50%;
+  .clearing::before {
+    mask-image: linear-gradient(to right, transparent 15%, #000 40%);
   }
   .actions {
     gap: 18px;
@@ -648,27 +642,15 @@ details [data-state="error"] {
     border: 0;
     padding: 8px 0;
   }
-  .hero {
-    display: flex;
-    flex-direction: column-reverse;
-  }
-  .hero picture {
+  .clearing {
     position: relative;
-    z-index: 0;
+    inset: auto;
+    height: min(84vw, 432px);
+    margin-top: 4px;
   }
-  .hero img {
-    object-fit: cover;
-    height: clamp(248px, 62vw, 380px);
-    object-position: 90% 50%;
-  }
-  .hero::before {
-    display: none;
-  }
-  .hero picture::after {
-    content: "";
-    position: absolute;
+  .clearing::before {
     inset: 0;
-    background: linear-gradient(var(--forest), transparent 30%);
+    mask-image: none;
   }
   .copy {
     min-height: 0;

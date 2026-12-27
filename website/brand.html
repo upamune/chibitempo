@@ -10,7 +10,9 @@
     <link rel="stylesheet" href="../assets/system/tokens.css" />
     <link rel="stylesheet" href="../assets/system/components.css" />
     <link rel="stylesheet" href="../assets/system/chibi.css?v=2" />
-    <link rel="stylesheet" href="../brand.css" />
+    <link rel="stylesheet" href="../brand.css?v=2" />
+    <link rel="stylesheet" href="../turntable.css" />
+    <script src="../turntable.js" type="module"></script>
     <script src="../brand.js" defer></script>
   </head>
   <body class="ct-ui">
@@ -22,15 +24,21 @@
       </div>
     </header>
     <main class="wrap">
-      <section class="cover">
+      <section class="cover" id="model">
         <div>
           <small>Brand &amp; design system &nbsp; / &nbsp; 01</small>
           <h1><img src="../assets/logo/wordmark-classic.svg" alt="chibitempo" /></h1>
           <h2>止まっても、続きから。</h2>
           <p>1台で動く小さなワークフローエンジン。<br />黒うさぎの Chibi が、耳で実行のテンポを刻みます。</p>
+          <div class="models">
+            <h3>Chibi の3Dモデル</h3>
+            <p>ドラッグやタップで回せます。Blender では仮面やマフラーを個別に編集できます。</p>
+            <a href="../assets/model/chibi.blend" download>Blender (.blend) ↓</a>
+            <a href="../assets/model/chibi.glb" download>glTF (.glb) ↓</a>
+          </div>
           <a href="../chibitempo-brand.zip" class="ct-btn" data-kind="primary" download>ブランド素材をまとめて入手 ↓</a>
         </div>
-        <img src="../assets/chibi/chibi-walk.svg" alt="切れ込みのある耳に白い仮面をかけ、紫のマフラーをなびかせて歩く Chibi" />
+        {{turntable}}
       </section>
       <section id="logo">
         <small>01 / Identity</small>

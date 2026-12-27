@@ -18,3 +18,5 @@ vendor/** linguist-vendored
 *.gif binary
 *.ico binary
 *.webp binary
+*.blend binary
+*.glb binary

@@ -19,7 +19,7 @@ out.mkdir(parents=True, exist_ok=True)
 (out / "brand").mkdir()
 (out / ".nojekyll").touch()
 shutil.copytree(assets, out / "assets")
-for name in ("site.js", "site.css", "brand.js", "brand.css"):
+for name in ("site.js", "site.css", "brand.js", "brand.css", "turntable.js", "turntable.css"):
     shutil.copyfile(web / name, out / name)
 
 def render(source, values):
@@ -29,6 +29,7 @@ def render(source, values):
 
 chibi = (assets / "system/chibi.html").read_text().strip().split(">", 1)[1].removesuffix("</template>")
 chibi = chibi.replace('class="chibi ct-chibi"', 'class="chibi ct-chibi" data-mood="awake"')
+turntable = (web / "turntable.html").read_text().strip()
 template = (web / "template.html").read_text()
 version = re.search(r'^    version: "([^"]+)"$', (root / "package.blood").read_text(), re.M)[1]
 for lang in ("en", "ja"):
@@ -44,6 +45,9 @@ for lang in ("en", "ja"):
         locale="ja/" if jp else "", otherLang="en" if jp else "ja",
         otherLink="../" if jp else "./ja/",
     )
+    values["turntable"] = render(turntable, values)
+    if jp:
+        rotate_ja = values["rotate"]
     page = render(template.replace('<html lang="en">', f'<html lang="{lang}">'), values)
     (out / values["locale"] / "index.html").write_text(page)
 
@@ -76,6 +80,7 @@ samples = [
 palette = json.loads((assets / "system/tokens.json").read_text())["foundation"]["brand"]
 guide = render((web / "brand.html").read_text(), dict(
     chibi=chibi,
+    turntable=render(turntable, dict(base="../", rotate=rotate_ja, alt="紫のマフラーと白い仮面を身につけた黒うさぎの Chibi")),
     moods="".join(
         f'<button type="button" class="ct-btn" data-face="{m}" data-meaning="{desc}" '
         f'aria-pressed="{str(m == "awake").lower()}">{m}</button>' for m, desc in moods.items()
