@@ -47,12 +47,13 @@ jobs:
         run: |
           name="chibitempo-${GITHUB_REF_NAME}-x86_64-linux-static"
           mkdir -p "dist/$name"
-          cp build/static/chibitempo LICENSE README.md openapi.json "dist/$name/"
+          cp build/static/chibitempo LICENSE README.md README.ja.md openapi.json "dist/$name/"
           # The notices of what is compiled into the binary, as built above;
           # writes LGPL-2.1 and glibc-copyright next to it.
           sh scripts/third-party-licenses.sh "dist/$name/THIRD_PARTY_LICENSES"
           cp -r deploy docs "dist/$name/"
           # Files that README.md and docs/ link to by relative path.
+          install -D -m 0644 -t "dist/$name/assets/brand/logo" assets/brand/logo/lockup-{classic,reverse}.svg
           install -D -m 0644 sdk/typescript/README.md "dist/$name/sdk/typescript/README.md"
           install -D -m 0644 src/cli/guide.md "dist/$name/src/cli/guide.md"
           install -D -m 0644 skills/chibitempo/SKILL.md "dist/$name/skills/chibitempo/SKILL.md"

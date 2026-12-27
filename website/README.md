@@ -18,7 +18,7 @@ python3 -m http.server --bind 127.0.0.1 --directory "$site" 8080
 | `/` | `website/template.html` and `website/en.json` |
 | `/ja/` | The same template with `website/ja.json` |
 
-The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonical and social URLs in the templates in sync if you move the site. The download command takes its version from `package.blood`. Only the contents of the build output belong at the Pages root.
+The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonical and social URLs in the templates in sync if you move the site. Each locale takes its agent prompt from the single fenced `text` block in `README.md` or `README.ja.md`. The setup link also points to the manual quickstart in that README. Only the contents of the build output belong at the Pages root.
 
 ## Chibi
 
@@ -28,6 +28,6 @@ Drag to rotate, tap to spin, or use the arrow keys and Home. When idle and facin
 
 ## Publish
 
-[Project website](../.github/workflows/pages.yml) builds the site on pull requests that change the website, brand assets, build script or workflow. Pushing those changes to `main` publishes the same build output to GitHub Pages. To rebuild manually, run the workflow on `main`.
+[Project website](../.github/workflows/pages.yml) builds the site on pull requests that change the website, READMEs, brand assets, build script or workflow. Pushing those changes to `main` publishes the same build output to GitHub Pages. To rebuild manually, run the workflow on `main`.
 
 The repository's Pages source is GitHub Actions. Only the deployment job uses the `github-pages` environment and receives Pages and OIDC write permissions. Leave the environment restricted to the `main` branch. The old `gh-pages` branch is a snapshot and no longer needs updates.

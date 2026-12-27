@@ -7,14 +7,16 @@ on:
       - "website/**"
       - "assets/brand/**"
       - "scripts/build-site.py"
-      - "package.blood"
+      - "README.md"
+      - "README.ja.md"
       - ".github/workflows/pages.yml"
   pull_request:
     paths:
       - "website/**"
       - "assets/brand/**"
       - "scripts/build-site.py"
-      - "package.blood"
+      - "README.md"
+      - "README.ja.md"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 

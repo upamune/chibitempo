@@ -214,27 +214,26 @@ if (auto) {
   narrate(first.frame);
 } else show(0, false);
 
-for (const button of document.querySelectorAll('.code button')) {
-  const commands = button.closest('.code');
-  const label = button.textContent;
-  const code = button.parentElement.nextElementSibling.querySelector('code');
-  let reset;
-  button.hidden = false;
-  button.addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(code.textContent);
-      button.textContent = commands.dataset.copied;
-    } catch {
-      const range = document.createRange();
-      range.selectNodeContents(code);
-      const selection = window.getSelection();
-      selection.removeAllRanges();
-      selection.addRange(range);
-      button.textContent = commands.dataset.manual;
-    }
-    clearTimeout(reset);
-    reset = setTimeout(() => {
-      button.textContent = label;
-    }, 2200);
-  });
-}
+const promptText = document.querySelector('#agent-prompt');
+const copy = document.querySelector('.prompt-head button');
+const copyLabel = copy.querySelector('span');
+const originalLabel = copyLabel.textContent;
+let resetCopy;
+copy.hidden = false;
+copy.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(promptText.textContent);
+    copyLabel.textContent = copy.dataset.copied;
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(promptText);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    copyLabel.textContent = copy.dataset.manual;
+  }
+  clearTimeout(resetCopy);
+  resetCopy = setTimeout(() => {
+    copyLabel.textContent = originalLabel;
+  }, 2200);
+});

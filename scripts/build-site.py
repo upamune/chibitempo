@@ -40,16 +40,22 @@ chibi = chibi.replace('class="chibi ct-chibi"', 'class="chibi ct-chibi" data-moo
 turntable = (web / "turntable.html").read_text().strip()
 external_icon = (web / "external-link.svg").read_text().strip()
 template = (web / "template.html").read_text()
-version = re.search(r'^    version: "([^"]+)"$', (root / "package.blood").read_text(), re.M)[1]
+repo = "https://github.com/upamune/chibitempo"
+setup_guide = f"{repo}/blob/main/docs/agent-setup.md"
 for lang in ("en", "ja"):
     jp = lang == "ja"
     strings = json.loads((web / f"{lang}.json").read_text())
     assert len(strings["labels"].split("|")) == 4
     assert len(strings["states"].split("|")) == 9
     values = {k: html.escape(v) for k, v in strings.items()}
+    # Keep the copy button and the README's copyable prompt identical.
+    readme = "README.ja.md" if jp else "README.md"
+    prompts = re.findall(r"^```text\n(.+?)\n```$", (root / readme).read_text(), re.M | re.S)
+    if len(prompts) != 1 or not prompts[0].endswith("\n" + setup_guide):
+        raise SystemExit(f"Expected one setup prompt ending with the guide URL in {readme}")
     values.update(
-        repo="https://github.com/upamune/chibitempo",
-        version=version,
+        repo=repo, readme=readme, setupGuide=setup_guide,
+        prompt=html.escape(prompts[0].removesuffix("\n" + setup_guide)),
         externalIcon=external_icon,
         chibi=chibi, base="../" if jp else "./",
         locale="ja/" if jp else "", otherLang="en" if jp else "ja",
