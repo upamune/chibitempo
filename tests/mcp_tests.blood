@@ -371,13 +371,29 @@ test "MCP: --command-timeout bounds each call" {
         defer { app.drop() }
         let c = app.console()
         let id = app.start_simple("idle")?
-        // As an option, and as the variable an agent may have set for the CLI.
         let flag = c.client("--command-timeout 2s")?
         defer { flag.drop() }
         flag.check_limit(id)?
-        let env = c.with(["CHIBITEMPO_COMMAND_TIMEOUT=2s"]).client("")?
+    }
+}
+
+test "MCP: the variable an agent may have set for the CLI bounds each call" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let id = app.start_simple("idle")?
+        let env = app.console().with(["CHIBITEMPO_COMMAND_TIMEOUT=2s"]).client("")?
         defer { env.drop() }
         env.check_limit(id)?
+    }
+}
+
+test "MCP: a short --command-timeout still waits" {
+    provide { std.sys.Host, sqlite.Sqlite } {
+        let app = App.new()?
+        defer { app.drop() }
+        let c = app.console()
+        let id = app.start_simple("idle")?
         // At or below half a second a call still waits for most of it.
         for limit in [400i64, 200] {
             let short = c.client("--command-timeout ${limit}ms")?

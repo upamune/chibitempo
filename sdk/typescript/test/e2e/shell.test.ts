@@ -1,10 +1,11 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { ApiError, type Client } from '../../src/index.js';
-import { readLines, serverAvailable, TestServer, tempDir, waitFor } from './harness.js';
+import { describe, expect } from 'vitest';
+import { ApiError } from '../../src/index.js';
+import { readLines, serverAvailable, waitFor } from './harness.js';
+import { isolated } from './suite.js';
 
 const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 /** The built command (`npm run test:e2e` builds first). */
@@ -22,7 +23,7 @@ class ShellWorker {
     args: readonly string[] = [],
     env: Readonly<Record<string, string>> = {},
   ) {
-    this.child = spawn(process.execPath, [CLI, '--config', config, '--lease', '1s', ...args], {
+    this.child = spawn(process.execPath, [CLI, '--config', config, '--lease', '2s', ...args], {
       env: { ...process.env, CHIBITEMPO_URL: serverUrl, CHIBITEMPO_LOG_LEVEL: 'info', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -90,52 +91,40 @@ function cli(
   });
 }
 
-describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
-  let server: TestServer;
-  let client: Client;
-  let side: string;
-  const workers: ShellWorker[] = [];
-
-  function worker(
-    config: string,
-    args: readonly string[] = [],
-    env: Readonly<Record<string, string>> = {},
-  ): ShellWorker {
-    const w = new ShellWorker(server.url, config, args, env);
-    workers.push(w);
-    return w;
-  }
-
+const it = isolated()
+  /** Starts `chibitempo-shell` as a worker, which is stopped after the test. */
+  .extend('worker', ({ server }, { onCleanup }) => {
+    const workers: ShellWorker[] = [];
+    onCleanup(async () => {
+      await Promise.all(workers.map((w) => w.kill('SIGTERM')));
+    });
+    return (config: string, args: readonly string[] = [], env: Readonly<Record<string, string>> = {}): ShellWorker => {
+      const w = new ShellWorker(server.url, config, args, env);
+      workers.push(w);
+      return w;
+    };
+  })
   /** Writes a job file into the test's directory; `SIDE` in the jobs' env points there. */
-  function jobFile(jobs: object[], name = 'jobs.json'): string {
+  .extend('jobFile', ({ side }) => (jobs: object[], name = 'jobs.json'): string => {
     const file = join(side, name);
     writeFileSync(file, JSON.stringify({ env: { SIDE: side }, jobs }));
     return file;
-  }
+  })
+  .extend(
+    'lines',
+    ({ side }) =>
+      (): string[] =>
+        readLines(join(side, 'log')),
+  );
 
-  function lines(): string[] {
-    return readLines(join(side, 'log'));
-  }
-
-  beforeAll(async () => {
-    server = await TestServer.start();
-    client = server.client();
-  });
-
-  beforeEach(() => {
-    side = tempDir();
-  });
-
-  afterEach(async () => {
-    await Promise.all(workers.splice(0).map((w) => w.kill('SIGTERM')));
-    rmSync(side, { recursive: true, force: true });
-  });
-
-  afterAll(async () => {
-    await server?.dispose();
-  });
-
-  it('runs a three-step job whose second step fails once and succeeds on its retry', async () => {
+describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', { concurrent: true }, () => {
+  it('runs a three-step job whose second step fails once and succeeds on its retry', async ({
+    server,
+    client,
+    worker,
+    jobFile,
+    lines,
+  }) => {
     const config = jobFile([
       {
         name: 'e2e-three-steps',
@@ -190,7 +179,14 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     expect(w.log).toMatch(/INFO {2}finished .*step=three stream=stdout/);
   });
 
-  it('resumes after the worker is killed with SIGKILL during step two, without re-running step one; the command is stopped first', async () => {
+  it('resumes after the worker is killed with SIGKILL during step two, without re-running step one; the command is stopped first', async ({
+    server,
+    client,
+    side,
+    worker,
+    jobFile,
+    lines,
+  }) => {
     const config = jobFile([
       {
         name: 'e2e-crash',
@@ -231,7 +227,12 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     expect((await handle.describe()).attempt).toBe(2);
   });
 
-  it('fires cron schedules and prunes them once the file no longer declares them', async () => {
+  it('fires cron schedules and prunes them once the file no longer declares them', async ({
+    client,
+    worker,
+    jobFile,
+    lines,
+  }) => {
     const job = {
       name: 'e2e-cron',
       steps: [{ name: 'tick', run: 'echo tick >> "$SIDE/log"' }],
@@ -258,7 +259,7 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     );
   });
 
-  it('start --wait exits with the run result', async () => {
+  it('start --wait exits with the run result', async ({ server, client, side, worker, jobFile }) => {
     const config = jobFile([
       {
         name: 'e2e-greet',
@@ -320,7 +321,13 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     expect(again.stderr).toContain('waiting for existing run');
   });
 
-  it('lets a step start another job of the same file, on its queue, with the connection the worker was given', async () => {
+  it('lets a step start another job of the same file, on its queue, with the connection the worker was given', async ({
+    server,
+    client,
+    worker,
+    jobFile,
+    lines,
+  }) => {
     const config = jobFile([
       {
         name: 'e2e-parent',
@@ -350,7 +357,14 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     expect(children.items.map((r) => [r.queue, r.status])).toEqual([['e2e-shell-queue', 'completed']]);
   });
 
-  it('hands a stopped step to another worker only once its command has exited', async () => {
+  it('hands a stopped step to another worker only once its command has exited', async ({
+    server,
+    client,
+    side,
+    worker,
+    jobFile,
+    lines,
+  }) => {
     const config = jobFile([
       {
         name: 'e2e-overlap',
@@ -380,7 +394,13 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     await expect(handle.result({ timeout: '30s' })).resolves.toMatchObject({ steps: [{ name: 'work', ok: true }] });
   });
 
-  it('starts no new step after SIGTERM: the run is handed back at the step boundary', async () => {
+  it('starts no new step after SIGTERM: the run is handed back at the step boundary', async ({
+    server,
+    client,
+    worker,
+    jobFile,
+    lines,
+  }) => {
     const config = jobFile([
       {
         name: 'e2e-boundary',
@@ -406,7 +426,13 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     expect(lines()).toEqual(['one-start', 'one', 'two']);
   });
 
-  it('kills the commands on a third signal, and shuts down gracefully on SIGHUP', async () => {
+  it('kills the commands on a third signal, and shuts down gracefully on SIGHUP', async ({
+    server,
+    client,
+    side,
+    worker,
+    jobFile,
+  }) => {
     const config = jobFile([
       {
         name: 'e2e-stubborn',
@@ -434,7 +460,8 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     expect(stubborn.log).toContain('killing the commands still running');
     await client.runs.cancel(stubbornRun, 'test over');
 
-    const hangup = worker(config);
+    // The step ignores nothing: it is stopped once the grace period is over.
+    const hangup = worker(config, ['--shutdown-grace', '300ms']);
     await cli(server.url, ['start', 'e2e-hangup']);
     const hangupPid = (): number => Number(readLines(join(side, 'hangup-pid'))[0] ?? 0);
     await waitFor(() => hangupPid() > 0, 20_000, 'the second command to start');
@@ -443,7 +470,14 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', () => {
     expect(isRunning(hangupPid())).toBe(false);
   });
 
-  it('hands a running step back on SIGTERM and finishes it after a restart', async () => {
+  it('hands a running step back on SIGTERM and finishes it after a restart', async ({
+    server,
+    client,
+    side,
+    worker,
+    jobFile,
+    lines,
+  }) => {
     const config = jobFile([
       {
         name: 'e2e-graceful',

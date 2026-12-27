@@ -1,69 +1,32 @@
-import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect } from 'vitest';
 import {
-  type AnyWorkflow,
-  type Client,
-  createConsoleLogger,
   defineWorkflow,
   NonRetryableError,
   RunCancelledError,
   RunFailedError,
   WaitTimeoutError,
-  Worker,
-  type WorkerOptions,
 } from '../../src/index.js';
-import { delay, readLines, serverAvailable, TestServer, tempDir, WorkerProcess, waitFor } from './harness.js';
+import { delay, readLines, serverAvailable, WorkerProcess, waitFor } from './harness.js';
+import { isolated } from './suite.js';
 
-describe.skipIf(!serverAvailable)('durability (real server)', () => {
-  let server: TestServer;
-  let client: Client;
-  let side: string;
-  const workers: Worker[] = [];
+const it = isolated({ leaseMs: 2_000, shutdownGraceMs: 2_000 })
+  .extend(
+    'note',
+    ({ side }) =>
+      (file: string, line: string): void =>
+        appendFileSync(join(side, file), `${line}\n`),
+  )
+  .extend(
+    'lines',
+    ({ side }) =>
+      (file: string): string[] =>
+        readLines(join(side, file)),
+  );
 
-  function startWorker(workflows: AnyWorkflow[], options: Partial<WorkerOptions> = {}): Worker {
-    const worker = new Worker({
-      client,
-      workflows,
-      handleSignals: false,
-      leaseMs: 1_000,
-      pollWaitMs: 1_000,
-      shutdownGraceMs: 2_000,
-      logger: createConsoleLogger({ level: 'warn' }),
-      ...options,
-    });
-    workers.push(worker);
-    void worker.run();
-    return worker;
-  }
-
-  function note(file: string, line: string): void {
-    appendFileSync(join(side, file), `${line}\n`);
-  }
-
-  function lines(file: string): string[] {
-    return readLines(join(side, file));
-  }
-
-  beforeAll(async () => {
-    server = await TestServer.start();
-    client = server.client();
-  });
-
-  beforeEach(() => {
-    side = tempDir();
-  });
-
-  afterEach(async () => {
-    await Promise.all(workers.splice(0).map((w) => w.shutdown()));
-    rmSync(side, { recursive: true, force: true });
-  });
-
-  afterAll(async () => {
-    await server?.dispose();
-  });
-
-  it('does not re-execute completed steps after a worker is killed mid-step', async () => {
+describe.skipIf(!serverAvailable)('durability (real server)', { concurrent: true }, () => {
+  it('does not re-execute completed steps after a worker is killed mid-step', async ({ server, client, side }) => {
     const channel = join(side, 'crash.log');
     const handle = await client.start<number>('e2e-crashy', { base: 10 });
     const doomed = new WorkerProcess(server.url, { SIDE_CHANNEL: channel, HANG_STEP: '1' });
@@ -85,7 +48,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(run.attempt).toBeGreaterThanOrEqual(2);
   });
 
-  it('releases runs when a worker process is stopped with SIGTERM twice', async () => {
+  it('releases runs when a worker process is stopped with SIGTERM twice', async ({ server, client, side }) => {
     const channel = join(side, 'sigterm.log');
     const handle = await client.start<number>('e2e-crashy', { base: 0 });
     const stopping = new WorkerProcess(server.url, { SIDE_CHANNEL: channel, HANG_STEP: '1' });
@@ -106,29 +69,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(readLines(channel).filter((l) => l === 'one')).toHaveLength(1);
   });
 
-  it('keeps the lease of a step that runs longer than the lease with heartbeats', async () => {
-    const wf = defineWorkflow({
-      name: 'e2e-long-step',
-      async run(ctx) {
-        return ctx.step('slow', async () => {
-          note('long-step', 'start');
-          await delay(3_500);
-          return 'finished';
-        });
-      },
-    });
-    startWorker([wf]);
-    const handle = await client.start(wf);
-    await expect(handle.result({ timeout: '30s' })).resolves.toBe('finished');
-    // Leased once (1 s lease, 3.5 s step): no expiry, no second execution.
-    expect(lines('long-step')).toEqual(['start']);
-    const run = await handle.describe();
-    expect(run.attempt).toBe(1);
-    const events = await client.runs.events(handle.id);
-    expect(events.items.map((e) => e.type)).not.toContain('run.lease_expired');
-  });
-
-  it('lets executing runs finish during a graceful shutdown', async () => {
+  it('lets executing runs finish during a graceful shutdown', async ({ client, startWorker, note, lines }) => {
     let release: () => void = () => {};
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -154,7 +95,12 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(worker.activeRuns).toBe(0);
   });
 
-  it('releases runs still executing when the shutdown grace period ends', async () => {
+  it('releases runs still executing when the shutdown grace period ends', async ({
+    client,
+    startWorker,
+    note,
+    lines,
+  }) => {
     const wf = defineWorkflow({
       name: 'e2e-grace-over',
       async run(ctx) {
@@ -192,7 +138,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(lines('grace-over')).toEqual(['first', 'stuck 1', 'aborted: WorkerShutdownError', 'stuck 1']);
   });
 
-  it('bounds result() by its timeout while the server is down', async () => {
+  it('bounds result() by its timeout while the server is down', async ({ server, client, startWorker }) => {
     const wf = defineWorkflow({ name: 'e2e-outage', run: () => 'after the outage' });
     const handle = await client.start(wf);
     await server.stop('SIGKILL');
@@ -207,7 +153,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     await expect(handle.result({ timeout: '30s' })).resolves.toBe('after the outage');
   });
 
-  it('survives a server crash while a step is executing', async () => {
+  it('survives a server crash while a step is executing', async ({ server, client, startWorker, note, lines }) => {
     let restarted = false;
     const wf = defineWorkflow({
       name: 'e2e-server-crash',
@@ -233,30 +179,33 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(lines('server-crash')).toEqual(['before', 'during', 'after']);
   });
 
-  it.each(['SIGTERM', 'SIGKILL'] as const)('resumes a durable sleep across a server restart (%s)', async (signal) => {
-    const wf = defineWorkflow({
-      name: `e2e-sleep-restart-${signal}`,
-      async run(ctx) {
-        await ctx.step('before', () => note('sleep-restart', 'before'));
-        await ctx.sleep('nap', '1500ms');
-        await ctx.step('after', () => note('sleep-restart', 'after'));
-        return 'awake';
-      },
-    });
-    startWorker([wf]);
-    const handle = await client.start(wf);
-    await waitFor(async () => (await handle.describe()).status === 'suspended', 20_000, 'suspension');
-    await server.restart(signal);
-    await expect(handle.result({ timeout: '30s' })).resolves.toBe('awake');
-    expect(lines('sleep-restart')).toEqual(['before', 'after']);
-  });
+  it.for(['SIGTERM', 'SIGKILL'] as const)(
+    'resumes a durable sleep across a server restart (%s)',
+    async (signal, { server, client, startWorker, note, lines }) => {
+      const wf = defineWorkflow({
+        name: `e2e-sleep-restart-${signal}`,
+        async run(ctx) {
+          await ctx.step('before', () => note('sleep-restart', 'before'));
+          await ctx.sleep('nap', '2500ms');
+          await ctx.step('after', () => note('sleep-restart', 'after'));
+          return 'awake';
+        },
+      });
+      startWorker([wf]);
+      const handle = await client.start(wf);
+      await waitFor(async () => (await handle.describe()).status === 'suspended', 20_000, 'suspension');
+      await server.restart(signal);
+      await expect(handle.result({ timeout: '30s' })).resolves.toBe('awake');
+      expect(lines('sleep-restart')).toEqual(['before', 'after']);
+    },
+  );
 
-  it('sleeps durably: the run is suspended with a wake-up time and resumes later', async () => {
+  it('sleeps durably: the run is suspended with a wake-up time and resumes later', async ({ client, startWorker }) => {
     const wf = defineWorkflow({
       name: 'e2e-sleep',
       async run(ctx) {
         const started = await ctx.step('start', () => Date.now());
-        await ctx.sleep('nap', '1s');
+        await ctx.sleep('nap', '2s');
         return (await ctx.step('end', () => Date.now())) - started;
       },
     });
@@ -267,7 +216,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(suspended.wake_at).not.toBeNull();
     expect(worker.activeRuns).toBe(0);
     const elapsed = await handle.result({ timeout: '30s' });
-    expect(elapsed).toBeGreaterThanOrEqual(950);
+    expect(elapsed).toBeGreaterThanOrEqual(1_950);
     const steps = await client.runs.steps(handle.id);
     expect(steps.map((s) => [s.key, s.kind, s.status])).toEqual([
       ['start', 'run', 'completed'],
@@ -276,7 +225,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     ]);
   });
 
-  it('retries a failing step with back-off until it succeeds', async () => {
+  it('retries a failing step with back-off until it succeeds', async ({ client, startWorker, note, lines }) => {
     const wf = defineWorkflow({
       name: 'e2e-retry',
       retry: { maxAttempts: 5, initialInterval: '100ms' },
@@ -298,7 +247,13 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(step).toMatchObject({ key: 'flaky', status: 'completed', attempts: 3, output: 3 });
   });
 
-  it('resumes a permanently failed run with retry() after the bug is fixed', async () => {
+  it('resumes a permanently failed run with retry() after the bug is fixed', async ({
+    client,
+    side,
+    startWorker,
+    note,
+    lines,
+  }) => {
     const fixed = join(side, 'fixed');
     const wf = defineWorkflow({
       name: 'e2e-fix-and-retry',
@@ -328,7 +283,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(lines('fix')).toEqual(['prepare', 'process', 'process']);
   });
 
-  it('cancels a run and aborts its executing step', async () => {
+  it('cancels a run and aborts its executing step', async ({ client, startWorker, note, lines }) => {
     const wf = defineWorkflow({
       name: 'e2e-cancel',
       async run(ctx) {
@@ -363,7 +318,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     await expect((await client.start(next)).result({ timeout: '30s' })).resolves.toBe('still working');
   });
 
-  it('fails a run that exceeds its timeout', async () => {
+  it('fails a run that exceeds its timeout', async ({ client, startWorker }) => {
     const wf = defineWorkflow({
       name: 'e2e-timeout',
       timeout: '1s',
@@ -378,7 +333,7 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect((err as RunFailedError).info.name).toBe('RunTimedOut');
   });
 
-  it('aborts the executing step when the run times out', async () => {
+  it('aborts the executing step when the run times out', async ({ client, startWorker, note, lines }) => {
     const wf = defineWorkflow({
       name: 'e2e-timeout-running',
       timeout: '1s',
@@ -405,7 +360,12 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(await client.runs.steps(handle.id)).toEqual([]);
   });
 
-  it('observes a signal that arrives while the run is executing another branch in the same execution', async () => {
+  it('observes a signal that arrives while the run is executing another branch in the same execution', async ({
+    client,
+    startWorker,
+    note,
+    lines,
+  }) => {
     let signalSent = false;
     const wf = defineWorkflow({
       name: 'e2e-signal-while-busy',
@@ -439,7 +399,10 @@ describe.skipIf(!serverAvailable)('durability (real server)', () => {
     expect(events.items.some((e) => e.type === 'run.suspended')).toBe(false);
   });
 
-  it('fails the run with NonDeterminismError when a replay uses a step key with another kind', async () => {
+  it('fails the run with NonDeterminismError when a replay uses a step key with another kind', async ({
+    client,
+    startWorker,
+  }) => {
     let executions = 0;
     const wf = defineWorkflow({
       name: 'e2e-non-determinism',

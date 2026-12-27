@@ -100,7 +100,7 @@ const client = new Client();
 const worker = new Worker({
   client,
   workflows: [crashy, busy, wait, stubborn],
-  leaseMs: 1_000,
+  leaseMs: 2_000,
   pollWaitMs: 1_000,
   maxEventLoopBlockMs: number('MAX_BLOCK_MS'),
   shutdownGraceMs: number('SHUTDOWN_GRACE_MS'),

@@ -1,0 +1,59 @@
+name: Blood
+description: Installs Blood and restores what earlier runs compiled.
+
+# Blood compiles only the objects that are not in ~/.cache/blood yet, and
+# scripts/cc.sh keeps those of SQLite in build/cc-cache. Both go by contents,
+# not times, so they hold on another machine. When nothing changed that goes
+# into them, the binaries of the earlier run are used as they are.
+inputs:
+  cache:
+    description: Which cache to restore. Jobs that build different things need different ones.
+    required: true
+  save:
+    description: Whether this job saves the cache for later runs ("true"; one job for each cache).
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - id: saved
+      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      if: inputs.save == 'true'
+      with:
+        path: |
+          ~/.cache/blood
+          build/cc-cache
+          build/chibitempo
+          build/static/chibitempo
+        key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'vendor/**', 'Makefile', 'scripts/*cc.sh') }}
+        restore-keys: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-
+    - id: restored
+      uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      if: inputs.save != 'true'
+      with:
+        path: |
+          ~/.cache/blood
+          build/cc-cache
+          build/chibitempo
+          build/static/chibitempo
+        key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'vendor/**', 'Makefile', 'scripts/*cc.sh') }}
+        restore-keys: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-
+    # Clang and lld build SQLite and link. The runner has them, but not on
+    # PATH under these names. The Makefile finds Blood in ~/.blood; its release
+    # is the one in package.blood, checked against scripts/blood.sha256.
+    - name: Install Blood
+      shell: bash
+      run: |
+        llvm="$(find /usr/lib -maxdepth 1 -name 'llvm-*' | sort -V | tail -n 1)/bin"
+        if [ -x "$llvm/clang" ] && [ -x "$llvm/ld.lld" ]; then
+          sudo ln -s "$llvm/clang" "$llvm/ld.lld" /usr/local/bin/
+        else
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libc6-dev lld
+        fi
+        sh scripts/install-blood.sh
+    # `make` goes by times: those of the checkout are newer.
+    - name: Keep the binaries if they are of this source
+      if: steps.saved.outputs.cache-hit == 'true' || steps.restored.outputs.cache-hit == 'true'
+      shell: bash
+      run: find build -name chibitempo -type f -exec touch {} +

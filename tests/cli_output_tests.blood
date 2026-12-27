@@ -316,31 +316,35 @@ fn no_workers(line: str, hang: bool) -> Option<str> {
     answers(run_text("pending", ""))
 }
 
-test "advisory lookups do not delay commands" {
-    provide { std.sys.Host, sqlite.Sqlite, Posix } {
-        let dir = temp_dir()?
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
-        let c = Console.at(dir)
-        for hang in [true, false] {
-            let f = Fake.new()?
-            defer { f.close() }
-            for (line, code, limit) in [
-                ("run describe r1", 0i64, 4000i64), ("run describe r1 -o text", 0, 4000), ("run start -w transcode -q gpu", 0, 4000), ("run list -o text", 0, 4000),
-                ("run result r1 --timeout 1s", 124, 1800), ("run wait r1 --timeout 1s", 124, 1800), ("run result r1 --command-timeout 1s", 124, 1800),
-            ] {
-                let started = cli.mono_ms()
-                let o = f.during(c, line, { l => no_workers(l, hang) })?.must(code)?
-                let took = cli.mono_ms() - started
-                if took >= limit { fail Broken { why: "$line took $took ms" } }
-                assert !o.stderr.contains("no worker has polled")
-                assert !o.stdout.contains("no worker")
-            }
-            // Each lookup was sent once: no retries.
-            let lookups: u64 = 0
-            for s in f.seen { if s.line.starts_with("GET /v1/workers") { lookups += 1 } }
-            assert lookups <= 7
-        }
+/// Commands do not wait for the lookup of workers, nor repeat it.
+fn check_advisory(hang: bool) needs { Rig, Posix } fails { Broken } {
+    let dir = temp_dir()?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let c = Console.at(dir)
+    let f = Fake.new()?
+    defer { f.close() }
+    for (line, code, limit) in [
+        ("run describe r1", 0i64, 4000i64), ("run describe r1 -o text", 0, 4000), ("run start -w transcode -q gpu", 0, 4000), ("run list -o text", 0, 4000),
+        ("run result r1 --timeout 1s", 124, 1800), ("run wait r1 --timeout 1s", 124, 1800), ("run result r1 --command-timeout 1s", 124, 1800),
+    ] {
+        let started = cli.mono_ms()
+        let o = f.during(c, line, { l => no_workers(l, hang) })?.must(code)?
+        let took = cli.mono_ms() - started
+        if took >= limit { fail Broken { why: "$line took $took ms" } }
+        if o.stderr.contains("no worker has polled") || o.stdout.contains("no worker") { fail Broken { why: "$line says that there is no worker" } }
     }
+    // Each lookup was sent once: no retries.
+    let lookups: u64 = 0
+    for s in f.seen { if s.line.starts_with("GET /v1/workers") { lookups += 1 } }
+    if lookups > 7 { fail Broken { why: "$lookups lookups" } }
+}
+
+test "advisory lookups that hang do not delay commands" {
+    provide { std.sys.Host, sqlite.Sqlite, Posix } { check_advisory(true)? }
+}
+
+test "advisory lookups that are refused do not delay commands" {
+    provide { std.sys.Host, sqlite.Sqlite, Posix } { check_advisory(false)? }
 }
 
 test "long polls that are never answered end soon after the timeout" {

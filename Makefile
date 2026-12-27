@@ -8,6 +8,9 @@
 
 # The compiler; package.blood names its version (`make blood` installs it).
 BLOOD ?= $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
+# What Blood compiles C and links with: clang, with a cache for SQLite.
+BLOOD_CC ?= $(CURDIR)/scripts/cc.sh
+export BLOOD_CC
 BUILD := build
 BIN := $(BUILD)/chibitempo
 SDK_DIR := sdk/typescript
@@ -60,7 +63,7 @@ static: $(STATIC_BIN) ## Fully static binary (glibc; runs on any Linux with this
 	@ls -l $(STATIC_BIN)
 
 # BLOOD_CPU: Blood's default needs a CPU with AVX2.
-$(STATIC_BIN): $(SOURCES) scripts/static-cc.sh
+$(STATIC_BIN): $(SOURCES) scripts/static-cc.sh scripts/cc.sh
 	@mkdir -p $(@D)
 	BLOOD_CPU=generic BLOOD_CC=$(CURDIR)/scripts/static-cc.sh $(BLOOD) build -o $@
 
@@ -80,7 +83,7 @@ docker-run: ## Run the image hardened on 127.0.0.1:7777 (needs CHIBITEMPO_AUTH_T
 
 # Many tests drive the binary: they start servers and run commands.
 test: $(BIN) ## Tests of the server, the CLI and the MCP server
-	CHIBITEMPO_BIN=$(CURDIR)/$(BIN) $(BLOOD) test
+	CHIBITEMPO_BIN=$(CURDIR)/$(BIN) BLOOD='$(BLOOD)' sh scripts/test.sh
 
 test-scripts: ## Tests of scripts/ and of the settings in deploy/ that the docs rely on (needs only sh)
 	sh scripts/test-scripts.sh
@@ -109,7 +112,7 @@ lint-actions: ## GitHub Actions workflows: actionlint (runs shellcheck) and zizm
 	$(call tool,zizmor,$(ZIZMOR_VERSION),Install it with: pipx install zizmor==$(ZIZMOR_VERSION) (or brew install zizmor))
 	@command -v shellcheck >/dev/null 2>&1 || echo "note: shellcheck is not installed, so actionlint skips the run: scripts (CI checks them)" >&2
 	actionlint $(WORKFLOWS)
-	zizmor --offline --quiet $(WORKFLOWS) .github/dependabot.yml
+	zizmor --offline --quiet $(WORKFLOWS) $(wildcard .github/actions/*/action.yml) .github/dependabot.yml
 
 lint-docker: ## Dockerfile (hadolint)
 	$(call tool,hadolint,$(HADOLINT_VERSION),Install it with: brew install hadolint (or docker run --rm -i ghcr.io/hadolint/hadolint:v$(HADOLINT_VERSION) < Dockerfile))
