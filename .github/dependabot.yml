@@ -23,7 +23,9 @@ updates:
         patterns: ["*"]
   # Dependabot does not know Blood: package.blood (toolchain) says what to do.
   - package-ecosystem: npm
-    directory: /sdk/typescript
+    directories:
+      - /sdk/typescript
+      - /website
     schedule:
       interval: weekly
     cooldown:

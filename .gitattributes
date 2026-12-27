@@ -20,3 +20,4 @@ vendor/** linguist-vendored
 *.webp binary
 *.blend binary
 *.glb binary
+*.bin binary

@@ -1,10 +1,11 @@
-"""Build the bilingual project pages with Python 3."""
+"""Build the bilingual project pages with Python 3 and esbuild."""
 
 import html
 import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 
 root = Path(__file__).resolve().parents[1]
@@ -16,9 +17,18 @@ if out.exists() and any(out.iterdir()):
 out.mkdir(parents=True, exist_ok=True)
 (out / "ja").mkdir()
 (out / ".nojekyll").touch()
-shutil.copytree(assets, out / "assets", ignore=shutil.ignore_patterns("*.blend", "*.glb"))
+shutil.copytree(assets, out / "assets", ignore=shutil.ignore_patterns("*.blend*", "*.glb", "*.bin"))
 for name in ("site.js", "site.css", "turntable.js", "turntable.css"):
     shutil.copyfile(web / name, out / name)
+
+# Inline the packed mesh in the lazy module so the site needs no fetch or CDN.
+modules = web / "node_modules"
+subprocess.run([
+    modules / ".bin/esbuild", web / "chibi.js", "--bundle", "--minify", "--format=esm",
+    "--loader:.bin=binary", f"--outfile={out / 'chibi.js'}",
+], check=True)
+shutil.copyfile(modules / "three/LICENSE", out / "three-LICENSE.txt")
+
 
 def render(source, values):
     def lookup(match):

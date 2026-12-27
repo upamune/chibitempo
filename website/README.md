@@ -1,12 +1,13 @@
 # chibitempo on GitHub Pages
 
-The site uses local assets and plain HTML, JavaScript and CSS. It needs Python 3.9+ to build. The recovery example runs on sample data in the browser. It never calls a chibitempo server.
+The site uses local assets and plain HTML, JavaScript and CSS. Building it requires Python 3.9+ and Node.js 24 with npm. The recovery example runs on sample data in the browser. It never calls a chibitempo server.
 
 The recovery example plays by itself while it is on screen. `scenes` in `site.js` lists what each beat of the diagram shows. Picking a scene or pausing stops the loop, and with reduced motion it shows only the end of each scene.
 
 From the repository root, build into a fresh directory and serve the output.
 
 ```sh
+npm ci --prefix website --ignore-scripts
 site=$(mktemp -d)
 python3 scripts/build-site.py "$site"
 python3 -m http.server --bind 127.0.0.1 --directory "$site" 8080
@@ -18,8 +19,12 @@ python3 -m http.server --bind 127.0.0.1 --directory "$site" 8080
 | `/ja/` | The same template with `website/ja.json` |
 
 The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonical and social URLs in the templates in sync if you move the site. The download command takes its version from `package.blood`. Only the contents of the build output belong at the Pages root.
-The landing pages share `turntable.html`, `turntable.css` and `turntable.js`. The still image loads first. Rotating Chibi loads a single 8 × 6 WebP sheet rendered in Blender. The Blender and GLB files stay in the repository and are not published. See the [model instructions](../assets/brand/README.md#3d-モデルの編集) for re-exporting the assets.
 
+## Chibi
+
+The hero shows the Blender portrait immediately. When it enters the viewport, `turntable.js` imports the local Three.js module. The build bundles `assets/brand/model/chibi.bin` into that module. The source Blender and GLB files stay in the repository. See the [model instructions](../assets/brand/README.md#3d-モデルの編集) to regenerate the mesh.
+
+Drag to rotate, tap to spin, or use the arrow keys and Home. With reduced motion, tapping turns Chibi a quarter turn. Rendering stops when the pose and viewport are still. Check both languages with WebGL 2 disabled as well. The portrait should remain visible.
 
 ## Publish
 

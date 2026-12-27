@@ -54,11 +54,13 @@ Chibi は画面全体の状況を示します。個々の run は pending、runn
 [モデル](model/chibi.blend) は Blender 5.2 LTS で作成した、歩くポーズの Chibi です。仮面、耳、おもり、マフラー、手足を個別に編集できます。
 ルートの `Chibi • turn here` を Z 軸で回すと、ライトやカメラを動かさずに全方向から確認できます。外部テクスチャやアドオンの追加は不要です。
 
-ファイルを保存したら、リポジトリのルートで以下を実行します。Blender 同梱の Python で GLB、正面画像、48 方向の回転用画像を再生成します。
+ファイルを保存したら、リポジトリのルートで以下を実行します。Blender 同梱の Python で GLB、正面画像、サイト用の軽量メッシュ（`chibi.bin`）を再生成します。
 
 ```sh
 blender -b --factory-startup assets/brand/model/chibi.blend --python-exit-code 1 -P scripts/render-chibi.py
 ```
+
+軽量メッシュには頂点ごとの色と接触部分の影を記録します。[Three.js の描画処理](../../website/chibi.js) はマテリアル名の先頭 2 桁で仮面、目、おもり、マフラーの質感を区別します。編集時はこの番号を維持してください。
 
 [サイトのビルド](../../website/README.md) は書き出し済みの素材を使用します。モデルと一緒に書き出し結果もコミットしてください。
 
