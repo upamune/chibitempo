@@ -39,9 +39,6 @@
 npm install chibitempo
 ```
 
-npm に公開されるまでは、リポジトリの `sdk/typescript` から `npm pack` で作ったパッケージを入れます
-(手順はリポジトリの README の [クイックスタート](https://github.com/upamune/chibitempo#2-ワークフローとワーカーを書く))。
-
 サーバーを起動しておきます(デフォルトは `http://127.0.0.1:7777`)。
 
 ```sh
