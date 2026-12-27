@@ -252,8 +252,146 @@ h2 {
 .console .ct-chibi {
   --size: 66px;
 }
+/* Every message takes the space of the longest, so the page holds still. */
 .narration {
   flex: 1;
+  display: grid;
+}
+.narration article {
+  grid-area: 1 / 1;
+}
+.narration article[hidden] {
+  display: block;
+  visibility: hidden;
+}
+.run-tools {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.run-tools button {
+  font: 600 13px / 1.5 var(--ct-font-sans);
+  min-width: 88px;
+  padding: 6px 12px;
+  color: var(--ct-action);
+  background: transparent;
+  border: 1px solid var(--ct-outline);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.run-tools button:hover {
+  background: var(--ct-selected);
+}
+.stage {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr) auto minmax(0, 1fr) 104px;
+  align-items: center;
+  max-width: 860px;
+  margin-inline: auto;
+  padding: 34px 30px 6px;
+}
+.stage[hidden] {
+  display: none;
+}
+.node {
+  display: grid;
+  justify-items: center;
+  font-weight: 600;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.node b {
+  display: grid;
+  place-items: center;
+  width: 60px;
+  height: 60px;
+  margin-bottom: 8px;
+  border-radius: 16px;
+  border: 2px solid var(--ct-line);
+  background: var(--ct-subtle);
+  color: var(--ct-muted);
+  font: 650 22px var(--mono);
+}
+.node small,
+.wire small {
+  color: var(--ct-muted);
+  font-weight: 500;
+}
+/* The red thread is the lease. It shrinks away when the heartbeats stop. */
+.wire {
+  position: relative;
+  height: 28px;
+  margin: 0 8px 52px;
+  align-self: end;
+  background: linear-gradient(var(--ct-line) 0 0) center / 100% 2px no-repeat;
+}
+.wire small {
+  position: absolute;
+  inset: -20px 0 auto;
+  text-align: center;
+  font-size: 12px;
+  opacity: 0;
+}
+.wire i {
+  position: absolute;
+  inset: 12px 0;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--blood);
+  transform: scaleX(0);
+}
+.wire::after {
+  content: "";
+  position: absolute;
+  top: 9px;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  border-radius: 10px;
+  background: var(--blood);
+  opacity: 0;
+}
+.wire b {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 28px;
+  background: var(--ct-status-completed-fg);
+  color: white;
+  font: 600 12px var(--mono);
+}
+.store {
+  padding: 14px 18px 16px;
+  border-radius: 16px;
+  background: var(--forest);
+  color: var(--cream);
+  text-align: center;
+  font: 600 14px / 1.5 var(--mono);
+}
+.store div {
+  display: grid;
+  grid-template-columns: repeat(4, 32px);
+  gap: 6px;
+  margin-top: 10px;
+}
+.store i {
+  display: grid;
+  place-items: center;
+  height: 32px;
+  border: 1px dashed #7a6e80;
+  border-radius: 8px;
+  color: #b9aebf;
+  font: 500 12px var(--mono);
+}
+.store [data-state="saved"] {
+  border: 0;
+  background: var(--ct-status-completed-fg);
+  color: white;
 }
 .runhead .example,
 .fine,
@@ -314,6 +452,31 @@ h2 {
 .steps small {
   color: var(--ct-muted);
   font-weight: 500;
+}
+.node[data-state="working"] b {
+  border-color: var(--ct-action);
+  background: var(--ct-action);
+  color: white;
+}
+.node[data-state="down"] b {
+  border: 2px dashed var(--ct-danger);
+  background: transparent;
+  color: var(--ct-danger);
+}
+.node[data-state="down"] small {
+  color: var(--ct-danger);
+}
+.wire[data-wire="a"] i {
+  transform-origin: right;
+}
+.wire[data-wire="b"] i {
+  transform-origin: left;
+}
+.stage[data-lease="a"] [data-wire="a"] > :where(i, small),
+.stage[data-lease="b"] [data-wire="b"] > :where(i, small),
+.stage[data-lease="expiring"] [data-wire="a"] > small {
+  transform: none;
+  opacity: 1;
 }
 code {
   font-family: var(--mono);
@@ -544,6 +707,81 @@ details [data-state="error"] {
   .moments :where(button:hover) img {
     transform: translateY(-4px) rotate(-5deg);
   }
+  .node b,
+  .store i {
+    transition:
+      background-color 250ms,
+      border-color 250ms,
+      color 250ms;
+  }
+  .wire :where(i, small) {
+    transition:
+      transform 500ms ease-out,
+      opacity 300ms;
+  }
+  .stage[data-lease="expiring"] [data-wire="a"] i {
+    animation: expire 3s linear both;
+  }
+  @keyframes expire {
+    from {
+      transform: none;
+    }
+  }
+  .node[data-state="down"] b {
+    animation: jolt 360ms ease-out;
+  }
+  @keyframes jolt {
+    25% {
+      transform: translateX(-5px) rotate(-4deg);
+    }
+    60% {
+      transform: translateX(4px) rotate(3deg);
+    }
+  }
+  .store [data-state="saved"] {
+    animation: stored 320ms ease-out;
+  }
+  @keyframes stored {
+    40% {
+      transform: scale(1.25);
+    }
+  }
+  /* Finite, so a scene that someone picked settles within five seconds. */
+  .runner:not([data-still]) {
+    & .stage[data-lease="a"] [data-wire="a"]::after,
+    & .stage[data-lease="b"] [data-wire="b"]::after {
+      animation: heartbeat 1.2s ease-in 4;
+    }
+    & .stage[data-lease="b"] [data-wire="b"]::after {
+      animation-direction: reverse;
+    }
+    & .steps [data-state="current"] span::after {
+      content: "";
+      position: absolute;
+      inset: -6px;
+      border: 3px solid transparent;
+      border-top-color: var(--ct-action);
+      border-radius: 100px;
+      animation: turn 1.2s linear 4;
+    }
+  }
+  @keyframes heartbeat {
+    from {
+      left: 0;
+    }
+    20%,
+    80% {
+      opacity: 0.75;
+    }
+    to {
+      left: calc(100% - 10px);
+    }
+  }
+  @keyframes turn {
+    to {
+      transform: rotate(1turn);
+    }
+  }
   .button:active {
     transform: translateY(2px);
   }
@@ -730,6 +968,33 @@ details [data-state="error"] {
   .runner {
     margin-top: 24px;
   }
+  .stage {
+    grid-template-columns: 68px minmax(0, 1fr) auto minmax(0, 1fr) 68px;
+    padding: 24px 10px 0;
+  }
+  .node {
+    font-size: 12px;
+  }
+  .node b {
+    width: 46px;
+    height: 46px;
+    border-radius: 13px;
+    font-size: 18px;
+  }
+  .wire {
+    margin: 0 2px 44px;
+  }
+  .wire small {
+    font-size: 11px;
+  }
+  .store {
+    padding: 10px 12px 12px;
+    font-size: 12px;
+  }
+  .store div {
+    grid-template-columns: repeat(2, 32px);
+    margin-top: 6px;
+  }
   .steps {
     padding: 22px 4px;
   }
@@ -804,6 +1069,9 @@ details [data-state="error"] {
   }
   .steps small {
     font-size: 10px;
+  }
+  .wire small {
+    display: none;
   }
   .runhead .example {
     display: none;
