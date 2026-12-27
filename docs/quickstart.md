@@ -10,7 +10,7 @@ Use Linux on x86_64, Node.js 22.18 or later, and npm. Download the [release](htt
 or [build from source](development.md).
 
 ```sh
-VERSION=v0.1.0
+VERSION=v0.1.1
 NAME="chibitempo-$VERSION-x86_64-linux-static"
 BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
 curl -fsSLO "$BASE/$NAME.tar.gz"
