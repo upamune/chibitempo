@@ -1,0 +1,9 @@
+[tagpr]
+    releaseBranch = main
+    versionFile = package.blood
+    postVersionCommand = python3 scripts/sync-version.py && make embed
+    vPrefix = true
+    majorLabels = major,breaking
+    minorLabels = minor,enhancement,feature
+    changelog = true
+    release = false

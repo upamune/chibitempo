@@ -119,8 +119,9 @@ lint-text: ## Spelling (typos), .editorconfig rules, the SDK's copy of LICENSE
 	editorconfig-checker
 	@cmp -s LICENSE $(SDK_DIR)/LICENSE || { echo "$(SDK_DIR)/LICENSE differs from LICENSE: copy it over" >&2; exit 1; }
 
-lint-versions: ## The versions of Blood in package.blood, package.lock and scripts/blood.sha256 agree
+lint-versions: ## Check the Blood toolchain and chibitempo release versions
 	sh scripts/check-tool-versions.sh
+	python3 scripts/sync-version.py --check
 
 lint-all: lint lint-actions lint-docker lint-nix lint-text lint-versions ## lint, lint-actions, lint-docker, lint-nix, lint-text, lint-versions
 
