@@ -1,6 +1,6 @@
 {
   "name": "chibitempo",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "TypeScript SDK for chibitempo, a tiny single-node durable execution engine: durable workflows, workers and a typed HTTP client",
   "keywords": [
     "durable-execution",
