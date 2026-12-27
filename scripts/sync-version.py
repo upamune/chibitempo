@@ -1,4 +1,4 @@
-"""Keep the server, API and README versions in sync with package.blood."""
+"""Keep the server, API and quick start versions in sync with package.blood."""
 
 import argparse
 import json
@@ -25,22 +25,26 @@ updated, count = re.subn(
 if count != 1:
     raise SystemExit(f"expected one VERSION in {server}")
 
-readme = Path("README.md")
-readme_source = readme.read_text()
-readme_updated, count = re.subn(r"^VERSION=v\S+$", f"VERSION=v{version}", readme_source, flags=re.M)
-if count != 1:
-    raise SystemExit(f"expected one VERSION in {readme}")
+# The download commands of the quick starts
+guides = {}
+for guide in (Path("README.md"), Path("docs/quickstart.md")):
+    text = guide.read_text()
+    new_text, count = re.subn(r"^VERSION=v\S+$", f"VERSION=v{version}", text, flags=re.M)
+    if count != 1:
+        raise SystemExit(f"expected one VERSION in {guide}")
+    if text != new_text:
+        guides[guide] = new_text
 
 api = Path("openapi.json")
 spec = json.loads(api.read_text())
 if args.check:
-    if source != updated or readme_source != readme_updated or spec["info"]["version"] != version:
+    if source != updated or guides or spec["info"]["version"] != version:
         raise SystemExit("version mismatch: run python3 scripts/sync-version.py && make embed")
 else:
     if source != updated:
         server.write_text(updated)
-    if readme_source != readme_updated:
-        readme.write_text(readme_updated)
+    for guide, text in guides.items():
+        guide.write_text(text)
     if spec["info"]["version"] != version:
         spec["info"]["version"] = version
         api.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n")

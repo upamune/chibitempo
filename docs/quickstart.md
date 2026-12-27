@@ -6,27 +6,28 @@
 
 ## サーバーを起動する
 
-ビルドには Clang 16 以上と LLD、サンプルには Node.js 22.18 以上と npm が必要です。Debian / Ubuntu では `sudo apt install clang lld` でビルドツールを導入できます。
+Linux(x86_64)、Node.js 22.18 以上、npm が必要です。[リリース](https://github.com/upamune/chibitempo/releases)のバイナリをダウンロードして起動します。
 
 ```sh
-git clone https://github.com/upamune/chibitempo.git
-cd chibitempo
-make blood
-make run
+VERSION=v0.1.0
+NAME="chibitempo-$VERSION-x86_64-linux-static"
+curl -fsSL "https://github.com/upamune/chibitempo/releases/download/$VERSION/$NAME.tar.gz" | tar -xz
+"./$NAME/chibitempo" serve
 ```
 
-`make blood` は [Blood](https://github.com/anomalyco/blood) の指定バージョンを `~/.blood` にインストールします。[Nix](development.md) を使う場合は代わりに `nix develop` を実行します。
+データはカレントディレクトリの `chibitempo.db` に保存されます。起動中は[ダッシュボード](http://127.0.0.1:7777/)と [API リファレンス](http://127.0.0.1:7777/docs)を利用できます。
 
-`make run` はサーバーをビルドし、`./chibitempo.db` を開いて起動します。起動中は[ダッシュボード](http://127.0.0.1:7777/)と [API リファレンス](http://127.0.0.1:7777/docs)を利用できます。
+ソースからビルドする場合は[開発環境](development.md)を参照してください。
 
 ## ワークフローとワーカーを書く
 
-別の端末でリポジトリのルートから次を実行し、作成した `my-jobs` に以下のファイルを置きます。
+別の端末で npm から SDK をインストールし、作成した `my-jobs` に以下のファイルを置きます。
 
 ```sh
-mkdir ../my-jobs
-cd ../my-jobs
-npm init -y && npm pkg set type=module && npm install chibitempo
+mkdir my-jobs && cd my-jobs
+npm init -y
+npm pkg set type=module
+npm install chibitempo
 ```
 
 ```ts
