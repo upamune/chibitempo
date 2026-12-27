@@ -2,7 +2,7 @@
 
 The site uses local assets and plain HTML, JavaScript and CSS. Building it requires Python 3.9+ and Node.js 24 with npm. The recovery example runs on sample data in the browser. It never calls a chibitempo server.
 
-The recovery example plays by itself while it is on screen. One worker process runs at a time. After A stops, B starts in the same place and reads the saved archive path from SQLite. `scenes` in `site.js` lists what each beat of the diagram shows. Picking a scene or pausing stops the loop, and with reduced motion it shows only the end of each scene.
+The recovery example plays by itself while it is on screen. The worker crashes during the upload. After restarting, it reads the saved archive path from SQLite and retries the upload. `scenes` in `site.js` lists what each beat of the diagram shows. Picking a scene or pausing stops the loop, and with reduced motion it shows only the end of each scene.
 
 From the repository root, build into a fresh directory and serve the output.
 

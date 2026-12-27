@@ -17,11 +17,10 @@ const narration = document.querySelector('.narration');
 const slots = [...stage.querySelectorAll('.store i')];
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
-// One machine, one worker at a time. Each beat fully describes the run so
+// Each beat fully describes the run and the state of the worker so
 // a visitor can jump straight to any scene, including its final still frame.
 const scenes = [
   {
-    worker: 'A',
     mood: 'awake',
     beats: [
       { ms: 1000, frame: 'archive', steps: 'current next next next', words: [creating, pending, pending, pending] },
@@ -36,7 +35,6 @@ const scenes = [
     ],
   },
   {
-    worker: 'A',
     mood: 'worried',
     beats: [
       { ms: 3000, lease: 'expiring' },
@@ -49,7 +47,6 @@ const scenes = [
     })),
   },
   {
-    worker: 'B',
     mood: 'sleep',
     beats: [
       {
@@ -86,7 +83,6 @@ const scenes = [
     ],
   },
   {
-    worker: 'B',
     mood: 'happy',
     beats: [
       { ms: 1300, frame: 'verify', steps: 'saved saved saved current', words: [reused, saved, done, verifying] },
@@ -133,12 +129,8 @@ function draw(beat) {
     slots[i].dataset.state = states[i];
     document.querySelector(`[data-line="${step.dataset.step}"]`).dataset.state = states[i];
   });
-  const { worker } = scenes[index];
   const status = beat.status ?? 'working';
-  node.dataset.worker = worker;
   node.dataset.state = status;
-  node.querySelector('b').textContent = worker;
-  node.querySelector('span').textContent = worker === 'A' ? node.dataset.a : node.dataset.b;
   node.querySelector('small').textContent = statuses[status];
   stage.dataset.lease = beat.lease ?? 'held';
 }
