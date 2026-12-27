@@ -144,6 +144,13 @@ describe('toMillis', () => {
 });
 
 describe('toJsonValue', () => {
+  it('preserves __proto__ as data on a plain object', () => {
+    const input = { ['__proto__']: { archived: true } };
+    const result = toJsonValue(input, 'x');
+    expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+    expect(result).toStrictEqual(input);
+  });
+
   it('normalizes values the way the server will store them', () => {
     expect(toJsonValue(undefined, 'x')).toBeNull();
     expect(toJsonValue({ a: undefined, b: [undefined, 1], c: Number.NaN }, 'x')).toEqual({ b: [null, 1], c: null });

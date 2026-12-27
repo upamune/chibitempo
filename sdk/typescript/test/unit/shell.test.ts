@@ -47,6 +47,9 @@ function alive(pid: number): boolean {
   } catch {
     return false;
   }
+  // Outside Linux the signal probe is all we have. Missing /proc is
+  // not evidence that a live child has exited.
+  if (!linux) return true;
   try {
     // "<pid> (<comm>) <state> ...": a zombie has terminated but was not reaped yet.
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');

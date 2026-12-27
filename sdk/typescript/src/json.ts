@@ -58,14 +58,15 @@ function normalize(value: unknown, key: string, path: string, label: string, anc
         return v === undefined ? null : v;
       });
     }
-    const out: Record<string, unknown> = {};
+    const entries: [string, unknown][] = [];
     for (const [k, item] of Object.entries(obj)) {
       const v = normalize(item, k, `${path}.${k}`, label, ancestors);
       if (v !== undefined) {
-        out[k] = v;
+        entries.push([k, v]);
       }
     }
-    return out;
+    // Define own properties even for JSON keys such as "__proto__".
+    return Object.fromEntries(entries);
   } finally {
     ancestors.delete(obj);
   }
