@@ -9,6 +9,7 @@ let moved = false;
 let draw;
 let pendingSpin = false;
 let inView = false;
+let hasBlinked = false;
 let blinkTimer;
 let blinkFrame = 0;
 
@@ -26,10 +27,11 @@ function resetBlink() {
   }
   if (!inView || canvas.hidden || document.hidden || reduced.matches || drag || motion) return;
   if (Math.cos(angle) <= 0) return;
-  blinkTimer = setTimeout(blink, 3000 + Math.random() * 3000);
+  blinkTimer = setTimeout(blink, hasBlinked ? 3000 + Math.random() * 3000 : 2000);
 }
 
 function blink() {
+  hasBlinked = true;
   const start = performance.now();
   function tick(now) {
     // Close in 80 ms, hold for 20 ms, then reopen over 120 ms.

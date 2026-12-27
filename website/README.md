@@ -2,7 +2,7 @@
 
 The site uses local assets and plain HTML, JavaScript and CSS. Building it requires Python 3.9+ and Node.js 24 with npm. The recovery example runs on sample data in the browser. It never calls a chibitempo server.
 
-The recovery example plays by itself while it is on screen. `scenes` in `site.js` lists what each beat of the diagram shows. Picking a scene or pausing stops the loop, and with reduced motion it shows only the end of each scene.
+The recovery example plays by itself while it is on screen. One worker process runs at a time. After A stops, B starts in the same place and reads the saved archive path from SQLite. `scenes` in `site.js` lists what each beat of the diagram shows. Picking a scene or pausing stops the loop, and with reduced motion it shows only the end of each scene.
 
 From the repository root, build into a fresh directory and serve the output.
 
@@ -24,7 +24,7 @@ The public base URL is `https://upamune.github.io/chibitempo/`. Keep the canonic
 
 The hero shows the Blender portrait immediately. When it enters the viewport, `turntable.js` imports the local Three.js module. The build bundles `assets/brand/model/chibi.bin` into that module. The source Blender and GLB files stay in the repository. See the [model instructions](../assets/brand/README.md#3d-モデルの編集) to regenerate the mesh.
 
-Drag to rotate, tap to spin, or use the arrow keys and Home. When idle and facing the viewer, Chibi blinks every 3–6 seconds. Each blink takes 220 ms. The renderer sleeps between blinks and the timer stops off screen. With reduced motion, Chibi keeps both eyes open and tapping turns the figure a quarter turn. Check both languages with WebGL 2 disabled as well. The portrait should remain visible.
+Drag to rotate, tap to spin, or use the arrow keys and Home. When idle and facing the viewer, Chibi blinks after 2 seconds, then every 3–6 seconds. Each blink takes 220 ms. The renderer sleeps between blinks and the timer stops off screen. With reduced motion, Chibi keeps both eyes open and tapping turns the figure a quarter turn. Check both languages with WebGL 2 disabled as well. The portrait should remain visible.
 
 ## Publish
 

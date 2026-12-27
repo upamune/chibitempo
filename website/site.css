@@ -284,29 +284,48 @@ h2 {
 }
 .stage {
   display: grid;
-  grid-template-columns: 104px minmax(0, 1fr) auto minmax(0, 1fr) 104px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  max-width: 860px;
-  margin-inline: auto;
-  padding: 34px 30px 6px;
+  position: relative;
+  max-width: 640px;
+  margin: 38px auto 2px;
+  padding: 26px 30px 20px;
+  border: 1px solid var(--ct-line);
+  border-radius: 16px;
+}
+.host {
+  position: absolute;
+  top: 0;
+  left: 20px;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 10px;
+  color: var(--ct-muted);
+  background: #fffcf7;
+  font-size: 13px;
+  font-weight: 600;
 }
 .stage[hidden] {
   display: none;
 }
 .node {
   display: grid;
-  justify-items: center;
+  grid-template-columns: auto 1fr;
+  column-gap: 12px;
+  align-items: center;
   font-weight: 600;
   font-size: 14px;
   white-space: nowrap;
 }
 .node b {
+  grid-row: 1 / 3;
   display: grid;
   place-items: center;
-  width: 60px;
-  height: 60px;
-  margin-bottom: 8px;
-  border-radius: 16px;
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
   border: 2px solid var(--ct-line);
   background: var(--ct-subtle);
   color: var(--ct-muted);
@@ -321,8 +340,7 @@ h2 {
 .wire {
   position: relative;
   height: 28px;
-  margin: 0 8px 52px;
-  align-self: end;
+  margin-left: 20px;
   background: linear-gradient(var(--ct-line) 0 0) center / 100% 2px no-repeat;
 }
 .wire small {
@@ -339,6 +357,7 @@ h2 {
   border-radius: 4px;
   background: var(--blood);
   transform: scaleX(0);
+  transform-origin: right;
 }
 .wire::after {
   content: "";
@@ -350,6 +369,9 @@ h2 {
   border-radius: 10px;
   background: var(--blood);
   opacity: 0;
+}
+.wire:has(b)::after {
+  visibility: hidden;
 }
 .wire b {
   position: absolute;
@@ -466,15 +488,8 @@ h2 {
 .node[data-state="down"] small {
   color: var(--ct-danger);
 }
-.wire[data-wire="a"] i {
-  transform-origin: right;
-}
-.wire[data-wire="b"] i {
-  transform-origin: left;
-}
-.stage[data-lease="a"] [data-wire="a"] > :where(i, small),
-.stage[data-lease="b"] [data-wire="b"] > :where(i, small),
-.stage[data-lease="expiring"] [data-wire="a"] > small {
+.stage[data-lease="held"] .wire > :where(i, small),
+.stage[data-lease="expiring"] .wire small {
   transform: none;
   opacity: 1;
 }
@@ -719,13 +734,16 @@ details [data-state="error"] {
       transform 500ms ease-out,
       opacity 300ms;
   }
-  .stage[data-lease="expiring"] [data-wire="a"] i {
+  .stage[data-lease="expiring"] .wire i {
     animation: expire 3s linear both;
   }
   @keyframes expire {
     from {
       transform: none;
     }
+  }
+  .node[data-worker="B"][data-state="starting"] {
+    animation: arrive 220ms ease-out;
   }
   .node[data-state="down"] b {
     animation: jolt 360ms ease-out;
@@ -748,12 +766,8 @@ details [data-state="error"] {
   }
   /* Finite, so a scene that someone picked settles within five seconds. */
   .runner:not([data-still]) {
-    & .stage[data-lease="a"] [data-wire="a"]::after,
-    & .stage[data-lease="b"] [data-wire="b"]::after {
+    & .stage[data-lease="held"] .wire::after {
       animation: heartbeat 1.2s ease-in 4;
-    }
-    & .stage[data-lease="b"] [data-wire="b"]::after {
-      animation-direction: reverse;
     }
     & .steps [data-state="current"] span::after {
       content: "";
@@ -966,10 +980,16 @@ details [data-state="error"] {
     margin-top: 24px;
   }
   .stage {
-    grid-template-columns: 68px minmax(0, 1fr) auto minmax(0, 1fr) 68px;
-    padding: 24px 10px 0;
+    margin: 28px 12px 0;
+    padding: 20px 12px 14px;
+  }
+  .host {
+    left: 8px;
+    padding-inline: 6px;
+    font-size: 12px;
   }
   .node {
+    column-gap: 8px;
     font-size: 12px;
   }
   .node b {
@@ -979,7 +999,7 @@ details [data-state="error"] {
     font-size: 18px;
   }
   .wire {
-    margin: 0 2px 44px;
+    margin-left: 10px;
   }
   .wire small {
     font-size: 11px;
@@ -989,7 +1009,6 @@ details [data-state="error"] {
     font-size: 12px;
   }
   .store div {
-    grid-template-columns: repeat(2, 32px);
     margin-top: 6px;
   }
   .steps {
@@ -1042,6 +1061,23 @@ details [data-state="error"] {
     column-gap: 16px;
   }
 }
+@media (max-width: 480px) {
+  .node {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    min-width: 62px;
+  }
+  .node b {
+    grid-row: auto;
+    margin-bottom: 5px;
+  }
+  .wire {
+    margin-bottom: 38px;
+  }
+  .store div {
+    grid-template-columns: repeat(2, 32px);
+  }
+}
 @media (max-width: 420px) {
   .nav {
     gap: 12px;
@@ -1064,11 +1100,15 @@ details [data-state="error"] {
   .moments button {
     font-size: 12px;
   }
+  .stage {
+    margin-inline: 8px;
+    padding-inline: 8px;
+  }
+  .store {
+    padding-inline: 8px;
+  }
   .steps small {
     font-size: 10px;
-  }
-  .wire small {
-    display: none;
   }
   .runhead .example {
     display: none;

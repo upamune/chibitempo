@@ -7,26 +7,36 @@ const bunny = document.querySelector('.ct-chibi');
 const labels = next.dataset.labels.split('|');
 const [saved, sending, pending, interrupted, reused, waiting, done, creating, verifying] =
   next.dataset.states.split('|');
-const [working, down, idle] = next.dataset.workers.split('|');
+const [working, down, idle, starting] = next.dataset.workers.split('|');
+const statuses = { working, down, idle, starting };
 const play = document.querySelector('#play');
 const stage = document.querySelector('.stage');
+const node = stage.querySelector('.node');
+const wire = stage.querySelector('.wire');
 const narration = document.querySelector('.narration');
 const slots = [...stage.querySelectorAll('.store i')];
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
-// A scene is a list of beats. Each beat holds for `ms` and describes the whole diagram:
-// the state and words of the four steps, what each worker does and who holds the lease.
-// `send` moves a result along a worker's wire, to SQLite or back to the worker.
+// One machine, one worker at a time. Each beat fully describes the run so
+// a visitor can jump straight to any scene, including its final still frame.
 const scenes = [
   {
+    worker: 'A',
     mood: 'awake',
     beats: [
-      { ms: 1000, steps: 'current next next next', words: [creating, pending, pending, pending] },
-      { ms: 800, steps: 'current next next next', words: [creating, pending, pending, pending], send: ['a', 0] },
+      { ms: 1000, frame: 'archive', steps: 'current next next next', words: [creating, pending, pending, pending] },
+      {
+        ms: 800,
+        frame: 'archive',
+        steps: 'current next next next',
+        words: [creating, pending, pending, pending],
+        write: 0,
+      },
       { ms: 3200, steps: 'saved current next next', words: [saved, sending, pending, pending] },
-    ].map((beat) => ({ a: working, b: idle, lease: 'a', ...beat })),
+    ],
   },
   {
+    worker: 'A',
     mood: 'worried',
     beats: [
       { ms: 3000, lease: 'expiring' },
@@ -34,34 +44,61 @@ const scenes = [
     ].map((beat) => ({
       steps: 'saved error next next',
       words: [saved, interrupted, pending, pending],
-      a: down,
-      b: idle,
+      status: 'down',
       ...beat,
     })),
   },
   {
+    worker: 'B',
     mood: 'sleep',
     beats: [
-      { ms: 700, steps: 'saved error next next', words: [saved, interrupted, pending, pending] },
       {
-        ms: 800,
+        ms: 850,
+        frame: 'resume',
+        status: 'starting',
+        lease: '',
         steps: 'saved error next next',
         words: [saved, interrupted, pending, pending],
-        send: ['b', 0, 'back'],
       },
-      { ms: 1400, steps: 'saved current next next', words: [reused, sending, pending, pending] },
-      { ms: 800, steps: 'saved current next next', words: [reused, sending, pending, pending], send: ['b', 1] },
+      {
+        ms: 800,
+        frame: 'resume',
+        read: 0,
+        steps: 'saved error next next',
+        words: [saved, interrupted, pending, pending],
+      },
+      { ms: 1400, frame: 'resume', steps: 'saved current next next', words: [reused, sending, pending, pending] },
+      {
+        ms: 800,
+        frame: 'resume',
+        steps: 'saved current next next',
+        words: [reused, sending, pending, pending],
+        write: 1,
+      },
       // A sleeping run gives its worker back.
-      { ms: 3200, steps: 'saved saved current next', words: [reused, saved, waiting, pending], b: idle, lease: '' },
-    ].map((beat) => ({ a: down, b: working, lease: 'b', ...beat })),
+      {
+        ms: 3200,
+        steps: 'saved saved current next',
+        words: [reused, saved, waiting, pending],
+        status: 'idle',
+        lease: '',
+      },
+    ],
   },
   {
+    worker: 'B',
     mood: 'happy',
     beats: [
-      { ms: 1300, steps: 'saved saved saved current', words: [reused, saved, done, verifying] },
-      { ms: 800, steps: 'saved saved saved current', words: [reused, saved, done, verifying], send: ['b', 3] },
-      { ms: 4500, steps: 'saved saved saved saved', words: [reused, saved, done, done], b: idle, lease: '' },
-    ].map((beat) => ({ a: down, b: working, lease: 'b', ...beat })),
+      { ms: 1300, frame: 'verify', steps: 'saved saved saved current', words: [reused, saved, done, verifying] },
+      {
+        ms: 800,
+        frame: 'verify',
+        steps: 'saved saved saved current',
+        words: [reused, saved, done, verifying],
+        write: 3,
+      },
+      { ms: 4500, steps: 'saved saved saved saved', words: [reused, saved, done, done], status: 'idle', lease: '' },
+    ],
   },
 ];
 
@@ -71,14 +108,16 @@ let visible = false;
 let timer = 0;
 let packet;
 
-function send(worker, step, back) {
-  const wire = stage.querySelector(`[data-wire="${worker}"]`);
+function send({ read, write }) {
+  const step = read ?? write;
+  const action = read !== undefined ? 'read' : write !== undefined ? 'write' : 'lease';
+  wire.querySelector('small').textContent = wire.dataset[action];
+  if (step === undefined) return;
   packet = document.createElement('b');
   packet.textContent = slots[step].textContent;
   wire.append(packet);
   const ends = [0, wire.clientWidth - packet.offsetWidth];
-  // Worker A is to the left of SQLite, worker B to the right.
-  if ((worker === 'b') !== Boolean(back)) ends.reverse();
+  if (read !== undefined) ends.reverse();
   packet.animate(
     { transform: ends.map((x) => `translateX(${x}px)`), opacity: [0, 1, 1, 1, 0] },
     { duration: 800, easing: 'ease-in-out', fill: 'both' },
@@ -94,26 +133,27 @@ function draw(beat) {
     slots[i].dataset.state = states[i];
     document.querySelector(`[data-line="${step.dataset.step}"]`).dataset.state = states[i];
   });
-  for (const worker of ['a', 'b']) {
-    const node = stage.querySelector(`[data-worker="${worker}"]`);
-    node.querySelector('small').textContent = beat[worker];
-    node.dataset.state = beat[worker] === working ? 'working' : beat[worker] === down ? 'down' : 'idle';
-  }
-  stage.dataset.lease = beat.lease;
+  const { worker } = scenes[index];
+  const status = beat.status ?? 'working';
+  node.dataset.worker = worker;
+  node.dataset.state = status;
+  node.querySelector('b').textContent = worker;
+  node.querySelector('span').textContent = worker === 'A' ? node.dataset.a : node.dataset.b;
+  node.querySelector('small').textContent = statuses[status];
+  stage.dataset.lease = beat.lease ?? 'held';
 }
 
-function narrate() {
-  for (const frame of frames) frame.hidden = Number(frame.dataset.frame) !== index;
-  bunny.dataset.mood = scenes[index].mood;
+function narrate(name) {
+  for (const frame of frames) frame.hidden = frame.dataset.frame !== name;
+  bunny.dataset.mood = name === 'resume' || name === 'verify' ? 'awake' : scenes[index].mood;
 }
 
 function run(at) {
   const { beats } = scenes[index];
   const beat = beats[at];
   draw(beat);
-  if (beat.send) send(...beat.send);
-  // The last scene announces success once the result is saved.
-  if (index < scenes.length - 1 || at === beats.length - 1) narrate();
+  send(beat);
+  narrate(beat.frame ?? String(index));
   if (at < beats.length - 1) timer = setTimeout(run, beat.ms, at + 1);
   else if (auto) timer = setTimeout(show, beat.ms, (index + 1) % scenes.length);
 }
@@ -176,8 +216,11 @@ moments.hidden = false;
 next.hidden = false;
 play.hidden = reduced.matches;
 setAuto(auto);
-if (auto) draw(scenes[0].beats[0]);
-else show(0, false);
+if (auto) {
+  const first = scenes[0].beats[0];
+  draw(first);
+  narrate(first.frame);
+} else show(0, false);
 
 for (const button of document.querySelectorAll('.code button')) {
   const commands = button.closest('.code');

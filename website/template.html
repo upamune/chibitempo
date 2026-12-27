@@ -20,10 +20,10 @@
     <link rel="icon" href="{{base}}assets/icons/favicon.svg" />
     <link rel="stylesheet" href="{{base}}assets/system/tokens.css" />
     <link rel="stylesheet" href="{{base}}assets/system/chibi.css?v=2" />
-    <link rel="stylesheet" href="{{base}}site.css?v=6" />
+    <link rel="stylesheet" href="{{base}}site.css?v=7" />
     <link rel="stylesheet" href="{{base}}turntable.css?v=2" />
-    <script src="{{base}}turntable.js?v=4" type="module"></script>
-    <script src="{{base}}site.js?v=5" defer></script>
+    <script src="{{base}}turntable.js?v=5" type="module"></script>
+    <script src="{{base}}site.js?v=6" defer></script>
   </head>
   <body>
     <a class="skip" href="#main">{{skip}}</a>
@@ -64,7 +64,7 @@
           <fieldset class="moments" aria-label="{{moments}}" hidden>
             <button type="button" aria-pressed="true"><img src="{{base}}assets/chibi/awake-classic.svg" alt="" width="66" height="66" />{{running}}</button>
             <button type="button" aria-pressed="false"><img src="{{base}}assets/chibi/worried-classic.svg" alt="" width="66" height="66" />{{stopped}}</button>
-            <button type="button" aria-pressed="false"><img src="{{base}}assets/chibi/sleep-classic.svg" alt="" width="66" height="66" />{{asleep}}</button>
+            <button type="button" aria-pressed="false"><img src="{{base}}assets/chibi/sleep-classic.svg" alt="" width="66" height="66" />{{resumed}}</button>
             <button type="button" aria-pressed="false"><img src="{{base}}assets/chibi/happy-classic.svg" alt="" width="66" height="66" />{{success}}</button>
           </fieldset>
         </div>
@@ -76,15 +76,23 @@
               <button hidden type="button" id="play" data-play="{{play}}" data-pause="{{pause}}">{{pause}}</button>
             </div>
           </div>
-          <div class="stage" aria-hidden="true" data-lease="a" hidden>
-            <div class="node" data-worker="a"><b>A</b><span>{{workerA}}</span><small>{{working}}</small></div>
-            <div class="wire" data-wire="a"><small>{{lease}}</small><i></i></div>
+          <div class="stage" aria-hidden="true" data-lease="held" hidden>
+            <span class="host">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <rect x="2" y="4" width="20" height="13" rx="2.5"/><path d="M12 17v4M7 21h10"/>
+              </svg>
+              {{machine}}
+            </span>
+            <div class="node" data-worker="A" data-a="{{workerA}}" data-b="{{workerB}}">
+              <b>A</b><span>{{workerA}}</span><small>{{working}}</small>
+            </div>
+            <div class="wire" data-read="{{read}}" data-write="{{writeResult}}" data-lease="{{lease}}">
+              <small>{{lease}}</small><i></i>
+            </div>
             <div class="store">
               <span>SQLite</span>
               <div><i>01</i><i>02</i><i>03</i><i>04</i></div>
             </div>
-            <div class="wire" data-wire="b"><small>{{lease}}</small><i></i></div>
-            <div class="node" data-worker="b"><b>B</b><span>{{workerB}}</span><small>{{idle}}</small></div>
           </div>
           <ol class="steps">
             <li data-step="archive"><span>01</span><code>archive</code><small>{{saved}}</small></li>
@@ -95,20 +103,29 @@
           <div class="console">
             {{chibi}}
             <div class="narration" aria-live="polite" aria-atomic="true">
+              <article data-frame="archive" hidden>
+                <h3>{{frameArchive}}</h3><p>{{msgArchive}}</p>
+              </article>
               <article data-frame="0">
                 <h3>{{frame0}}</h3><p>{{msg0}}</p>
               </article>
               <article data-frame="1" hidden>
                 <h3>{{frame1}}</h3><p>{{msg1}}</p>
               </article>
+              <article data-frame="resume" hidden>
+                <h3>{{frameResume}}</h3><p>{{msgResume}}</p>
+              </article>
               <article data-frame="2" hidden>
                 <h3>{{frame2}}</h3><p>{{msg2}}</p>
+              </article>
+              <article data-frame="verify" hidden>
+                <h3>{{frameVerify}}</h3><p>{{msgVerify}}</p>
               </article>
               <article data-frame="3" hidden>
                 <h3>{{frame3}}</h3><p>{{msg3}}</p>
               </article>
             </div>
-            <button hidden class="button" type="button" id="next" data-labels="{{labels}}" data-states="{{states}}" data-workers="{{working}}|{{down}}|{{idle}}">{{stop}}</button>
+            <button hidden class="button" type="button" id="next" data-labels="{{labels}}" data-states="{{states}}" data-workers="{{working}}|{{down}}|{{idle}}|{{starting}}">{{stop}}</button>
           </div>
           <details>
             <summary>{{codeTitle}}</summary>
