@@ -57,6 +57,18 @@ jobs:
           BLOOD_NO_VERDICT_CACHE: "1"
       - run: sh scripts/trim-cache.sh
 
+  blood-sdk:
+    name: Blood SDK (Git install, client and worker recovery)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood # zizmor: ignore[self-repository] actionlint does not know $/ yet
+        with:
+          cache: sdk
+      - run: make blood-sdk-test
+
   recovery:
     name: Recovery (Lean, Quint, engine and SDK properties)
     runs-on: ubuntu-latest

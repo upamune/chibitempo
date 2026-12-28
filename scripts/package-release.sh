@@ -14,7 +14,7 @@ mkdir -p dist
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 out=$stage/$name
-mkdir -p "$out/sdk/typescript" "$out/assets/brand/logo" "$out/src/cli" "$out/skills/chibitempo"
+mkdir -p "$out/sdk/blood/example" "$out/sdk/typescript" "$out/assets/brand/logo" "$out/src/cli" "$out/skills/chibitempo"
 cp "$binary" LICENSE README.md README.ja.md SECURITY.md SECURITY.ja.md openapi.json "$out/"
 sh scripts/third-party-licenses.sh "$out/THIRD_PARTY_LICENSES"
 cp -R docs "$out/"
@@ -24,6 +24,8 @@ cp deploy/docker/compose.yaml "$out/deploy/docker/"
 cp -R deploy/systemd "$out/deploy/"
 cp assets/brand/logo/lockup-classic.svg assets/brand/logo/lockup-reverse.svg "$out/assets/brand/logo/"
 cp sdk/typescript/README.md sdk/typescript/README.ja.md sdk/typescript/LICENSE sdk/typescript/THIRD_PARTY_NOTICES.md "$out/sdk/typescript/"
+cp sdk/blood/README.md sdk/blood/README.ja.md "$out/sdk/blood/"
+cp sdk/blood/example/main.blood sdk/blood/example/package.blood "$out/sdk/blood/example/"
 cp src/cli/guide.md "$out/src/cli/"
 cp skills/chibitempo/SKILL.md "$out/skills/chibitempo/"
 COPYFILE_DISABLE=1 tar -C "$stage" -czf "dist/$name.tar.gz" "$name"

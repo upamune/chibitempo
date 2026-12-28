@@ -12,6 +12,7 @@
 ## Build a workflow
 
 - [Execution model and guarantees](concepts.md)
+- [Blood SDK](../sdk/blood/README.md) · [Example application](../sdk/blood/example/main.blood)
 - [TypeScript SDK](../sdk/typescript/README.md) · [Examples](../sdk/typescript/examples/)
 - [CLI and MCP server](cli.md) · [CLI guide for agents](../src/cli/guide.md)
 - [HTTP API](http-api.md) · [OpenAPI specification](../openapi.json)

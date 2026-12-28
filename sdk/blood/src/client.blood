@@ -1,0 +1,181 @@
+/// Client for the chibitempo JSON API. The application supplies http.Client.
+namespace chibitempo
+
+/// A Workflow failure is permanent. Transport and protocol failures must never
+/// be recorded as the result of executing application code.
+@derive(Eq, Show)
+pub enum Error {
+    Invalid { message: str }
+    Transport
+    Remote { status: u16, code: str }
+    Protocol
+    Timeout
+    Cancelled
+    LeaseLost
+    Suspended
+    Workflow { message: str }
+}
+
+pub struct Client {
+    priv url: str
+    priv token: Option<str>
+}
+
+/// The token is only used as a bearer header. Do not install a redirects layer.
+pub fn Client.new(url: str, token: Option<str>) -> Client fails { Error } {
+    let start: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 }
+    let end = url.len()
+    while end > start && url.byte(end - 1) == '/' { end -= 1 }
+    if start == 0 || start >= end || url.byte(start) == '/' {
+        fail Error.Invalid { message: "expected http(s)://host[:port][/prefix]" }
+    }
+    for b in std.bytes.of_str(url) {
+        if b <= ' ' || b == 127 || b == '@' || b == '?' || b == '#' || b == '\\' {
+            fail Error.Invalid { message: "invalid server URL" }
+        }
+    }
+    if token is .Some(t) {
+        if t.len() == 0 { fail Error.Invalid { message: "empty token" } }
+        for b in std.bytes.of_str(t) {
+            if b <= ' ' || b >= 127 { fail Error.Invalid { message: "invalid token" } }
+        }
+    }
+    Client { url: url[0..end].clone(), token: token.clone() }
+}
+
+fn segment(id: str) -> str fails { Error } {
+    if id.len() == 0 || id == "." || id == ".." { fail Error.Invalid { message: "invalid ID" } }
+    let text = ""
+    for b in std.bytes.of_str(id) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            text.push_scalar(b.to_u32())
+        } else {
+            text.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}")
+        }
+    }
+    text
+}
+
+fn Client.request(c: Client, method: http.Method, path: str, body: str, timeout_ms: u64) -> str needs { http.Client } fails { Error } {
+    let timeout = http.ClientTimeout { total_ms: timeout_ms, headers_ms: timeout_ms, connect_ms: std.num.min(timeout_ms, 5000), idle_ms: timeout_ms }
+    let q = http.ClientRequest.new(method, "${c.url}/v1/$path").with_timeout(timeout).with_max_response_bytes(33554432)
+    if body.len() > 0 { q = q.with_json_body(body) }
+    if c.token is .Some(t) {
+        q = q.with_bearer(t) catch { _ => fail Error.Invalid { message: "invalid bearer token" } }
+    }
+    let response = http.Client.execute(q) catch { _ => fail Error.Transport }
+    let status = response.status
+    if status < 200 || status >= 300 {
+        let code = std.json.Cursor.new(response.body).str_or("code", "") ?? ""
+        if code == "lease_lost" { fail Error.LeaseLost }
+        fail Error.Remote { status, code }
+    }
+    std.bytes.to_str(response.body) catch { _ => fail Error.Protocol }
+}
+
+fn Client.post(c: Client, path: str, body: str) -> str needs { http.Client } fails { Error } {
+    c.request(.Post, path, body, 30000)?
+}
+
+fn raw_value(v: std.json.Cursor) -> str fails { std.json.Bad, Error } {
+    let raw = v.raw()?
+    std.bytes.to_str(raw) catch { _ => fail Error.Protocol }
+}
+
+pub struct Run {
+    pub id: str
+    pub workflow: str
+    pub status: str
+    pub input_json: str
+    pub output_json: str
+    pub error_json: str
+}
+
+fn parse_run(doc: std.json.Cursor) -> Run fails { std.json.Bad, Error } {
+    Run {
+        id: doc.field("id")?.as_str()?,
+        workflow: doc.field("workflow")?.as_str()?,
+        status: doc.field("status")?.as_str()?,
+        input_json: raw_value(doc.field("input")?)?,
+        output_json: raw_value(doc.field("output")?)?,
+        error_json: raw_value(doc.field("error")?)?
+    }
+}
+
+fn read_run(text: str, nested: bool) -> Run fails { Error } {
+    let doc = std.json.Cursor.new(text)
+    if nested {
+        let run = doc.field("run") catch { _ => fail Error.Protocol }
+        return parse_run(run) catch { _ => fail Error.Protocol }
+    }
+    parse_run(doc) catch { _ => fail Error.Protocol }
+}
+
+pub struct Start {
+    pub queue: str = "default"
+    pub idempotency_key: Option<str> = .None
+    pub delay_ms: u64 = 0
+    pub timeout_ms: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct StartBody<T> {
+    workflow: str
+    input: T
+    queue: str
+    idempotency_key: Option<str>
+    delay_ms: u64
+    timeout_ms: Option<u64>
+}
+
+pub fn Client.start<T: std.Json>(c: Client, workflow: str, move input: T, options: Start) -> Run needs { http.Client } fails { Error } {
+    let body = std.json.encode(StartBody {
+        workflow: workflow.clone(), input, queue: options.queue.clone(),
+        idempotency_key: options.idempotency_key.clone(), delay_ms: options.delay_ms, timeout_ms: options.timeout_ms
+    })
+    read_run(c.post("runs", body)?, true)?
+}
+
+pub fn Client.get(c: Client, id: str) -> Run needs { http.Client } fails { Error } {
+    read_run(c.request(.Get, "runs/${segment(id)?}", "", 30000)?, false)?
+}
+
+pub fn Client.cancel(c: Client, id: str) -> Run needs { http.Client } fails { Error } {
+    read_run(c.post("runs/${segment(id)?}/cancel", "{}")?, false)?
+}
+
+pub fn Client.retry(c: Client, id: str) -> Run needs { http.Client } fails { Error } {
+    read_run(c.post("runs/${segment(id)?}/retry", "{}")?, false)?
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+/// A server may finish a long poll early without having a terminal result.
+pub fn Client.wait(c: Client, id: str, timeout_ms: u64) -> Run needs { http.Client, std.sys.Clock } fails { Error } {
+    let path = "runs/${segment(id)?}/wait"
+    let started = now_ms()
+    loop {
+        let elapsed = now_ms() - started
+        if elapsed >= timeout_ms { fail Error.Timeout }
+        let left = timeout_ms - elapsed
+        let hold = std.num.min(left, 30000)
+        let response = c.request(.Get, "$path?timeout_ms=$hold", "", hold + 5000)?
+        let run = read_run(response, false)?
+        if run.status == "completed" || run.status == "cancelled" || run.status == "failed" { return run }
+    }
+}
+
+pub fn Client.result<T: std.Json>(c: Client, id: str, timeout_ms: u64) -> T needs { http.Client, std.sys.Clock } fails { Error } {
+    let run = c.wait(id, timeout_ms)?
+    if run.status == "cancelled" { fail Error.Cancelled }
+    if run.status == "failed" {
+        let message = std.json.Cursor.new(run.error_json).str_or("message", "workflow failed") ?? "workflow failed"
+        fail Error.Workflow { message }
+    }
+    std.json.decode(run.output_json) catch { _ => fail Error.Protocol }
+}
+
+pub fn Client.signal<T: std.Json>(c: Client, id: str, name: str, payload: T, idempotency_key: Option<str>) needs { http.Client } fails { Error } {
+    let body = "{\"name\":${std.json.encode(name)},\"payload\":${std.json.encode(payload)},\"idempotency_key\":${std.json.encode(idempotency_key)}}"
+    let _ = c.post("runs/${segment(id)?}/signals", body)?
+}

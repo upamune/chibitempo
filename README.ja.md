@@ -9,7 +9,7 @@
 
 **[Blood](https://github.com/anomalyco/blood) で書かれた、1 台で動くワークフローエンジン。**
 
-TypeScript やシェルでジョブを実行できます。完了したステップの結果を SQLite に保存するので、
+[Blood SDK](sdk/blood/README.ja.md) や [TypeScript SDK](sdk/typescript/README.ja.md) でワークフローを書いたり、シェルでジョブを実行したりできます。完了したステップの結果を SQLite に保存するので、
 ワーカーが落ちても、再起動すると保存済みの結果を使って続きから処理できます。
 
 ## AI エージェントで始める

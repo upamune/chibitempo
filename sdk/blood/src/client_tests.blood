@@ -1,0 +1,39 @@
+namespace chibitempo
+
+test "invalid credentials and URLs stay out of error messages" {
+    for url in ["", "file:///tmp/x", "http://", "http://user:secret@example.org", "http://host?token=secret", "http://host#fragment"] {
+        assert (try Client.new(url, .None)) is .Err(.Invalid { .. })
+    }
+    for bad in ["", "a b", "a\nb", "\r\nInjected: x"] {
+        assert (try Client.new("https://example.org", .Some(bad.clone()))) is .Err(.Invalid { .. })
+    }
+    assert Client.new("https://example.org/base///", .None)?.url == "https://example.org/base"
+}
+
+test "opaque path IDs cannot change the endpoint or query" {
+    assert segment("a/b?x#y%")? == "a%2Fb%3Fx%23y%25"
+    for id in ["", ".", ".."] { assert (try segment(id)) is .Err(.Invalid { .. }) }
+}
+
+test "malformed successful replies are protocol failures" {
+    for answer in ["", "not JSON", "null", "{}", "{\"run\":{}}"] {
+        assert (try read_run(answer, true)) is .Err(.Protocol)
+    }
+}
+
+test "a heartbeat is valid only for its own run" {
+    let answer = r#"{"leases":[{"run_id":"r","ok":true}]}"#
+    assert confirmed(answer, "r")?
+    assert !confirmed(answer, "s")?
+    assert !confirmed(r#"{"leases":[{"run_id":"r","ok":false}]}"#, "r")?
+}
+
+test "a recorded key cannot change its kind or be used twice in a replay" {
+    let client = Client.new("http://localhost:7777", .None)?
+    let worker = Worker { client, id: "worker", workflow: "sample" }
+    let answer = r#"{"tasks":[{"lease_id":"l","run":{"workflow":"sample","queue":"default","id":"r","input":null},"steps":[{"kind":"run","key":"job","status":"completed","output":42,"attempts":1}]}]}"#
+    let .Some(ctx) = worker.task(answer)? else { assert false; return }
+    assert (try ctx.lookup("job", "sleep")) is .Err(.Workflow { .. })
+    assert ctx.lookup("other", "run")? is .None
+    assert (try ctx.lookup("other", "run")) is .Err(.Workflow { .. })
+}

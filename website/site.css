@@ -632,8 +632,11 @@ pre code {
   display: block;
   margin: 0 0 14px -5px;
 }
-.resources a + a {
-  margin-left: 16px;
+.resources a {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 12px;
+  white-space: nowrap;
 }
 .demo-top {
   display: grid;

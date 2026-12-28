@@ -9,7 +9,7 @@
 
 **A durable workflow engine written in [Blood](https://github.com/anomalyco/blood).**
 
-Run TypeScript workflows and shell jobs on one machine. chibitempo saves each completed step's result in SQLite.
+Write workflows with the [Blood SDK](sdk/blood/README.md) or the [TypeScript SDK](sdk/typescript/README.md), or run shell jobs. chibitempo saves each completed step's result in SQLite.
 When a worker restarts, it reuses those results and picks up where it left off.
 
 ## Get started with an AI agent

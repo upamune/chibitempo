@@ -1,6 +1,6 @@
 {
   "title": "Durable workflows on one machine",
-  "intro": "Run TypeScript workflows and shell jobs on one machine. chibitempo saves each completed step in SQLite and picks up after a crash or restart.",
+  "intro": "Run Blood and TypeScript workflows and shell jobs on one machine. chibitempo saves each completed step in SQLite and picks up after a crash or restart.",
   "skip": "Skip to content",
   "menu": "Main menu",
   "demo": "How it works",
@@ -51,7 +51,7 @@
   "install": "Let your agent set it up.",
   "installText": "Paste this prompt into a coding agent on your Linux host. It will start chibitempo with Docker Compose, check API access and give you the dashboard URL.",
   "workflows": "Write your first job",
-  "write": "Turn an async function into named steps, or schedule your existing shell scripts with cron.",
+  "write": "Write steps in Blood or TypeScript, or schedule your shell scripts with cron.",
   "observe": "Find a failed step",
   "inspect": "Open the built-in dashboard to see what ran, what failed and how many times each step was tried.",
   "host": "Run on your own host",

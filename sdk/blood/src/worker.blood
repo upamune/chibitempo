@@ -1,0 +1,225 @@
+/// A serial worker polls for one workflow. The caller owns the outer loop and
+/// can shut down cleanly between ticks, including while a run is sleeping.
+namespace chibitempo
+
+pub struct Worker {
+    priv client: Client
+    pub id: str
+    pub workflow: str
+    pub queue: str = "default"
+    pub lease_ms: u64 = 30000
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tick { Idle, Suspended, Completed, Failed }
+
+pub fn Worker.new(client: Client, workflow: str) -> Worker needs { std.sys.Random } fails { Error } {
+    let id = "blood-"
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail Error.Invalid { message: "worker ID generation failed" } }
+    for b in bytes { id.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    Worker { client: client.clone(), id, workflow: workflow.clone() }
+}
+
+struct Lease {
+    client: Client
+    run_id: str
+    worker_id: str
+    token: str
+}
+
+fn Lease.post(l: Lease, path: str, fields: str) -> str needs { http.Client } fails { Error } {
+    let body = "{\"lease_id\":${std.json.encode(l.token)}$fields}"
+    l.client.post("runs/${segment(l.run_id)?}/$path", body)?
+}
+
+fn confirmed(answer: str, id: str) -> bool fails { std.json.Bad } {
+    let item = std.json.Cursor.new(answer).field("leases")?.index(0)?
+    item.field("run_id")?.as_str()? == id && item.field("ok")?.as_bool()?
+}
+
+fn Lease.heartbeat(l: Lease) needs { http.Client } fails { Error } {
+    let body = "{\"worker_id\":${std.json.encode(l.worker_id)},\"leases\":[{\"run_id\":${std.json.encode(l.run_id)},\"lease_id\":${std.json.encode(l.token)}}]}"
+    let answer = l.client.post("worker/heartbeat", body)?
+    let ok = confirmed(answer, l.run_id) catch { _ => fail Error.Protocol }
+    if !ok { fail Error.LeaseLost }
+}
+
+/// Pass this key to the external service so a crash between the side effect
+/// and its checkpoint cannot cause a duplicate write there.
+pub struct StepInfo {
+    pub idempotency_key: str
+    pub attempt: u64
+    priv lease: Lease
+}
+
+/// Long steps should renew periodically, well before lease_ms elapses.
+pub fn StepInfo.heartbeat(s: StepInfo) needs { http.Client } fails { Error } { s.lease.heartbeat()? }
+
+struct Saved {
+    kind: str
+    status: str
+    output: str
+    attempts: u64
+    message: str
+}
+
+pub struct Context {
+    pub run_id: str
+    priv input_json: str
+    priv lease: Lease
+    priv saved: Map<str, Saved>
+    priv seen: Map<str, bool>
+    priv parked: bool = false
+}
+
+fn saved_step(doc: std.json.Cursor) -> Saved fails { std.json.Bad, Error } {
+    let message = if doc.opt_field("error")? is .Some(e) { e.str_or("message", "step failed")? } else { "" }
+    Saved {
+        kind: doc.field("kind")?.as_str()?,
+        status: doc.field("status")?.as_str()?,
+        output: raw_value(doc.field("output")?)?,
+        attempts: doc.field("attempts")?.as_u64()?,
+        message
+    }
+}
+
+fn Worker.task(w: Worker, answer: str) -> Option<Context> fails { std.json.Bad, Error } {
+    let tasks = std.json.Cursor.new(answer).field("tasks")?
+    let .Some(task) = tasks.next_elem()? else { return .None }
+    let run = task.field("run")?
+    if run.field("workflow")?.as_str()? != w.workflow || run.field("queue")?.as_str()? != w.queue {
+        fail Error.Protocol
+    }
+    let run_id = run.field("id")?.as_str()?
+    let lease = Lease {
+        client: w.client.clone(), worker_id: w.id.clone(), run_id: run_id.clone(),
+        token: task.field("lease_id")?.as_str()?
+    }
+    let saved: Map<str, Saved> = Map.new()
+    let steps = task.field("steps")?
+    while steps.next_elem()? is .Some(doc) {
+        let key = doc.field("key")?.as_str()?
+        if saved.contains_str(key) { fail Error.Protocol }
+        saved.insert(key, saved_step(doc)?)
+    }
+    .Some(Context { run_id, lease, saved, input_json: raw_value(run.field("input")?)?, seen: Map.new() })
+}
+
+pub fn Context.input<T: std.Json>(ctx: Context) -> T fails { Error } {
+    std.json.decode(ctx.input_json) catch { _ => fail Error.Workflow { message: "invalid workflow input" } }
+}
+
+fn Context.lookup(mut ctx: Context, key: str, kind: str) -> Option<Saved> fails { Error } {
+    if ctx.parked { fail Error.Suspended }
+    if key.len() == 0 || key.len() > 512 { fail Error.Workflow { message: "invalid step key" } }
+    for b in std.bytes.of_str(key) {
+        if b < ' ' || b == 127 { fail Error.Workflow { message: "invalid step key" } }
+    }
+    if ctx.seen.contains_str(key) { fail Error.Workflow { message: "duplicate step: $key" } }
+    ctx.seen.insert(key.clone(), true)
+    if (try ctx.saved.get_str(key)) is .Ok(s) {
+        if s.kind != kind { fail Error.Workflow { message: "step kind changed: $key" } }
+        if s.status == "failed" || s.status == "timed_out" { fail Error.Workflow { message: s.message.clone() } }
+        return .Some(s.clone())
+    }
+    .None
+}
+
+fn failure(message: str) -> str {
+    ",\"error\":{\"name\":\"WorkflowError\",\"message\":${std.json.encode(message)}}"
+}
+
+/// Completed steps are decoded without running the callback. The callback
+/// returns a Result so its own effects flow from the calling application.
+pub fn Context.step<T: std.Json>(mut ctx: Context, key: str, action: (StepInfo) -> Result<T, Error> from { action }) -> T needs { http.Client } fails { Error } {
+    let attempt: u64 = 1
+    if ctx.lookup(key, "run")? is .Some(saved) {
+        if saved.status == "completed" {
+            return std.json.decode(saved.output) catch { _ => fail Error.Workflow { message: "incompatible saved result: $key" } }
+        }
+        if saved.status != "retrying" { fail Error.Protocol }
+        attempt = saved.attempts + 1
+    }
+    // A slow poll or a cancelled run must not start a new external action.
+    ctx.lease.heartbeat()?
+    let info = StepInfo { lease: ctx.lease.clone(), idempotency_key: "${ctx.run_id}:$key", attempt }
+    let fields = ",\"key\":${std.json.encode(key)}"
+    match action(info) {
+        .Ok(value) => {
+            let _ = ctx.lease.post("steps/complete", "$fields,\"output\":${std.json.encode(value)}")?
+            value
+        }
+        .Err(e) => {
+            if e is .Workflow { message } {
+                let _ = ctx.lease.post("steps/fail", "$fields,\"attempt\":$attempt${failure(message)}")?
+            }
+            fail e
+        }
+    }
+}
+
+fn Context.wait_step(mut ctx: Context, key: str, kind: str, fields: str) -> str needs { http.Client } fails { Error } {
+    let saved = if ctx.lookup(key, kind)? is .Some(s) { s.clone() } else {
+        let path = if kind == "sleep" { "steps/sleep" } else { "steps/wait-signal" }
+        let answer = ctx.lease.post(path, ",\"key\":${std.json.encode(key)}$fields")?
+        saved_step(std.json.Cursor.new(answer)) catch { _ => fail Error.Protocol }
+    }
+    if saved.status == "completed" { return saved.output.clone() }
+    if saved.status != "waiting" { fail Error.Protocol }
+    ctx.parked = true
+    fail Error.Suspended
+}
+
+/// Register a durable timer, then return control to the worker until replay.
+pub fn Context.sleep(mut ctx: Context, key: str, duration_ms: u64) needs { http.Client } fails { Error } {
+    let _ = ctx.wait_step(key, "sleep", ",\"duration_ms\":$duration_ms")?
+}
+
+/// A signal may already be buffered, or it may arrive after suspension.
+pub fn Context.wait_signal<T: std.Json>(mut ctx: Context, key: str, name: str) -> T needs { http.Client } fails { Error } {
+    let json = ctx.wait_step(key, "signal", ",\"signal\":${std.json.encode(name)}")?
+    std.json.decode(json) catch { _ => fail Error.Workflow { message: "incompatible signal payload: $key" } }
+}
+
+pub fn Worker.tick<T: std.Json>(w: Worker, wait_ms: u64, workflow: (mut Context) -> Result<T, Error> from { workflow }) -> Tick needs { http.Client } fails { Error } {
+    if wait_ms > 60000 { fail Error.Invalid { message: "poll wait exceeds 60000 ms" } }
+    let body = "{\"worker_id\":${std.json.encode(w.id)},\"queue\":${std.json.encode(w.queue)},\"workflows\":[{\"name\":${std.json.encode(w.workflow)}}],\"max_tasks\":1,\"lease_ms\":${w.lease_ms},\"wait_ms\":$wait_ms}"
+    let answer = w.client.request(.Post, "worker/poll", body, wait_ms + 10000)?
+    let task = w.task(answer) catch { _ => fail Error.Protocol }
+    let .Some(ctx) = task else { return .Idle }
+    let result = workflow(mut ctx)
+    if ctx.parked {
+        let _ = ctx.lease.post("suspend", "")?
+        return .Suspended
+    }
+    match result {
+        .Ok(value) => {
+            let _ = ctx.lease.post("complete", ",\"output\":${std.json.encode(value)}")?
+            .Completed
+        }
+        .Err(e) => {
+            if e is .Workflow { message } {
+                let _ = ctx.lease.post("fail", failure(message))?
+                return .Failed
+            }
+            fail e
+        }
+    }
+}
+
+pub fn Worker.shutdown(w: Worker) needs { http.Client } fails { Error } {
+    let _ = w.client.post("worker/deregister", "{\"worker_id\":${std.json.encode(w.id)}}")?
+}
+
+/// Poll until the application asks to stop. A worker only releases leases
+/// between ticks, never while the handler is still running.
+pub fn Worker.run<T: std.Json>(w: Worker, stopping: () -> bool from { stopping }, workflow: (mut Context) -> Result<T, Error> from { workflow }) needs { http.Client } fails { Error } {
+    while !stopping() {
+        let _ = w.tick(1000, workflow) catch { e => {
+            // Preserve the original error even if the server is still down.
+            w.shutdown() ?? ()
+            fail e
+        } }
+    }
+    w.shutdown()?
+}

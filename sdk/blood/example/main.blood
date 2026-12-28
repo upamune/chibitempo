@@ -1,0 +1,39 @@
+namespace app
+
+@derive(std.Json)
+struct Input { name: str }
+
+@derive(std.Json)
+struct Greeting { text: str }
+
+fn welcome(mut ctx: chibitempo.Context) -> Greeting needs { http.Client, std.sys.Stdio } fails { chibitempo.Error } {
+    let input: Input = ctx.input()?
+    let greeting: Greeting = ctx.step("greet", { info =>
+        std.sys.Stdio.eprintln("Creating greeting (${info.idempotency_key})")
+        .Ok(Greeting { text: "Hello, ${input.name}!" })
+    })?
+    ctx.sleep("pause", 2000)?
+    greeting
+}
+
+pub fn main() fails { chibitempo.Error, std.sys.IoError } {
+    // Explicitly allow the local development server.
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(config) } {
+        let url = std.sys.Env.var("CHIBITEMPO_URL") ?? "http://127.0.0.1:7777"
+        let client = chibitempo.Client.new(url, std.sys.Env.var("CHIBITEMPO_AUTH_TOKEN"))?
+        let options = chibitempo.Start { idempotency_key: .Some("welcome:ada") }
+        let run = client.start("welcome", Input { name: "Ada" }, options)?
+        let worker = chibitempo.Worker.new(client, "welcome")?
+        if run.status != "completed" {
+            let tick = worker.tick(5000, { mut ctx => try welcome(mut ctx) })?
+            worker.shutdown()?
+            if tick == .Suspended {
+                std.sys.Stdio.write_out("Suspended. Run this program again to resume.\n")?
+                return
+            }
+        }
+        let output: Greeting = client.result(run.id, 5000)?
+        std.sys.Stdio.write_out("${output.text}\n")?
+    }
+}

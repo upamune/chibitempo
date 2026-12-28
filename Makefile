@@ -35,7 +35,7 @@ tool = @command -v $(1) >/dev/null 2>&1 || { echo "$(1) is not installed. nix de
 .PHONY: help blood build static docker docker-run test verify test-scripts lint lint-blood lint-biome fmt \
 	lint-actions lint-docker lint-nix lint-text lint-versions lint-all licenses \
 	embed embed-check openapi openapi-check \
-	sdk sdk-build sdk-test e2e check check-all run clean
+	sdk sdk-build sdk-test blood-sdk-test e2e check check-all run clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
@@ -159,6 +159,10 @@ sdk: sdk-build ## Typecheck, lint (Biome) and build the TypeScript SDK
 sdk-build: $(NODE_MODULES) ## Build the TypeScript SDK (dist/)
 	cd $(SDK_DIR) && npm run build
 
+blood-sdk-test: $(BIN) ## Test the standalone Blood SDK and its Git consumer against an isolated server
+	cd sdk/blood && $(BLOOD) pkg fetch && $(BLOOD) check && $(BLOOD) lint && $(BLOOD) test
+	BLOOD='$(BLOOD)' python3 scripts/test-blood-sdk.py --binary $(BIN)
+
 sdk-test: $(NODE_MODULES) ## SDK unit tests and type tests
 	cd $(SDK_DIR) && npm test
 
@@ -167,7 +171,7 @@ e2e: $(BIN) sdk-build ## SDK end-to-end tests against the server binary
 
 # ---- All checks ----
 
-check: lint test test-scripts openapi-check sdk sdk-test e2e ## lint, test, test-scripts, openapi-check, sdk, sdk-test, e2e
+check: lint test test-scripts openapi-check sdk sdk-test blood-sdk-test e2e ## Server, OpenAPI and both SDKs
 
 check-all: check lint-all static licenses ## check, lint-all, static, licenses (run verify separately)
 

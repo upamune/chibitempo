@@ -14,6 +14,7 @@
 ## 実装する
 
 - [仕組みと実行の保証](concepts.ja.md)
+- [Blood SDK](../sdk/blood/README.ja.md) · [サンプルアプリ](../sdk/blood/example/main.blood)
 - [TypeScript SDK](../sdk/typescript/README.ja.md) · [サンプル](../sdk/typescript/examples/)
 - [CLI と MCP](cli.ja.md) · [エージェント向け CLI ガイド](../src/cli/guide.md)
 - [HTTP API](http-api.ja.md) · [OpenAPI](../openapi.json)

@@ -27,6 +27,7 @@ const groups = [
     'ワークフローを作る',
     [
       ['concepts', 'How recovery works', '再開の仕組み'],
+      ['blood', 'Blood SDK', 'Blood SDK', 'sdk/blood/README'],
       ['sdk', 'TypeScript SDK', 'TypeScript SDK', 'sdk/typescript/README'],
       ['cli', 'CLI and MCP', 'CLI と MCP'],
       ['http-api', 'HTTP API', 'HTTP API'],
@@ -83,8 +84,8 @@ for (const ja of [false, true]) {
   );
   const search = [];
   const summary = t(
-    'A durable workflow engine written in Blood. Run TypeScript and shell jobs on one machine. Completed steps are saved in SQLite and reused after a restart.',
-    'Blood で書かれた、1 台で動くワークフローエンジンです。TypeScript やシェルのジョブを実行し、再起動後は SQLite に保存したステップの結果を再利用します。',
+    'A durable workflow engine written in Blood. Run Blood, TypeScript and shell jobs on one machine. Completed steps are saved in SQLite and reused after a restart.',
+    'Blood で書かれた、1 台で動くワークフローエンジンです。Blood、TypeScript、シェルのジョブを実行し、再起動後は SQLite に保存したステップの結果を再利用します。',
   );
   const index = ['# chibitempo', `> ${summary}`];
   const full = [index.join('\n\n')];

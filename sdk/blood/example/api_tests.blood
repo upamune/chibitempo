@@ -1,0 +1,133 @@
+/// Run with make blood-sdk-test. Only contact the disposable server it starts.
+namespace app
+
+fn test_client() -> chibitempo.Client needs { std.sys.Env } fails { chibitempo.Error } {
+    let .Some(url) = std.sys.Env.var("CHIBITEMPO_TEST_URL") else { fail chibitempo.Error.Invalid { message: "use make blood-sdk-test" } }
+    chibitempo.Client.new(url, std.sys.Env.var("CHIBITEMPO_TEST_TOKEN"))?
+}
+
+const LOCAL: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+test "authentication, timeout, idempotency, cancellation and retry" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+        let client = test_client()?
+        let options = chibitempo.Start { idempotency_key: .Some("request-one") }
+        let run = client.start("cancel-test", "item", options)?
+        assert client.start("cancel-test", "item", options)?.id == run.id
+        assert client.get(run.id)?.status == "pending"
+        let no_token = chibitempo.Client.new(std.sys.Env.var("CHIBITEMPO_TEST_URL") ?? "", .None)?
+        let .Err(.Remote { status, .. }) = try no_token.get(run.id) else { assert false; return }
+        assert status == 401
+        assert (try client.wait(run.id, 15)) is .Err(.Timeout)
+        assert client.cancel(run.id)?.status == "cancelled"
+        let value: Result<str, chibitempo.Error> = try client.result(run.id, 2000)
+        assert value is .Err(.Cancelled)
+        assert client.retry(run.id)?.status == "pending"
+        let _ = client.cancel(run.id)?
+    }
+}
+
+fn approve(mut ctx: chibitempo.Context) -> str needs { http.Client } fails { chibitempo.Error } {
+    ctx.wait_signal("confirm", "yes")?
+}
+
+test "suspend for a signal, resume on a fresh worker and decode the result" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+        let client = test_client()?
+        let run = client.start("approve", true, chibitempo.Start {})?
+        let first = chibitempo.Worker.new(client, "approve")?
+        assert first.tick(0, { mut ctx => try approve(mut ctx) })? == .Suspended
+        first.shutdown()?
+        assert client.get(run.id)?.status == "suspended"
+        client.signal(run.id, "yes", "承認", .Some("one"))?
+        let second = chibitempo.Worker.new(client, "approve")?
+        assert second.tick(1000, { mut ctx => try approve(mut ctx) })? == .Completed
+        let value: str = client.result(run.id, 2000)?
+        assert value == "承認"
+        assert second.tick(0, { mut ctx => try approve(mut ctx) })? == .Idle
+        second.shutdown()?
+    }
+}
+
+fn broken(mut ctx: chibitempo.Context) -> str needs { http.Client } fails { chibitempo.Error } {
+    ctx.step("broken", { _ => .Err(chibitempo.Error.Workflow { message: "declined" }) })?
+}
+
+test "application failures are recorded, transport failures are not" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+        let client = test_client()?
+        let run = client.start("error", true, chibitempo.Start {})?
+        let worker = chibitempo.Worker.new(client, "error")?
+        assert worker.tick(0, { mut ctx => try broken(mut ctx) })? == .Failed
+        let outcome: Result<str, chibitempo.Error> = try client.result(run.id, 2000)
+        assert outcome == .Err(chibitempo.Error.Workflow { message: "declined" })
+        let _ = client.retry(run.id)?
+        let lost: Result<chibitempo.Tick, chibitempo.Error> = try worker.tick(0, { mut ctx =>
+            let result: Result<str, chibitempo.Error> = .Err(.Transport)
+            result
+        })
+        assert lost is .Err(.Transport)
+        worker.shutdown()?
+        assert client.get(run.id)?.status == "pending"
+        let _ = client.cancel(run.id)?
+    }
+}
+
+fn cancelled(mut ctx: chibitempo.Context, client: chibitempo.Client) -> str needs { http.Client } fails { chibitempo.Error } {
+    let _ = client.cancel(ctx.run_id)?
+    ctx.step("must-not-run", { _ => assert false; .Ok("bad") })?
+}
+
+test "a revoked lease cannot start a new external action" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+        let client = test_client()?
+        let run = client.start("cancel-in-flight", true, chibitempo.Start {})?
+        let worker = chibitempo.Worker.new(client, "cancel-in-flight")?
+        assert (try worker.tick(0, { mut ctx => try cancelled(mut ctx, client) })) is .Err(.LeaseLost)
+        assert client.get(run.id)?.status == "cancelled"
+        worker.shutdown()?
+    }
+}
+
+test "create, pause, resume, trigger and remove a cron schedule" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+        let client = test_client()?
+        let cfg = chibitempo.Schedule { id: "morning", workflow: "alarm", cron: "0 9 * * *", timezone: "Asia/Tokyo" }
+        assert client.put_schedule(cfg, "早起き")?.id == cfg.id
+        assert client.get_schedule(cfg.id)?.timezone == cfg.timezone
+        assert client.pause_schedule(cfg.id)?.paused
+        assert !client.resume_schedule(cfg.id)?.paused
+        let run = client.trigger_schedule(cfg.id)?
+        assert run.workflow == "alarm"
+        let _ = client.cancel(run.id)?
+        client.delete_schedule(cfg.id)?
+        assert (try client.get_schedule(cfg.id)) is .Err(.Remote { .. })
+    }
+}
+
+test "network errors are distinct from server failures" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+        let client = chibitempo.Client.new(std.sys.Env.var("CHIBITEMPO_TEST_OFFLINE") ?? "", .None)?
+        assert (try client.get("unreachable")) is .Err(.Transport)
+    }
+}
+
+fn ping(mut ctx: chibitempo.Context) -> str needs { http.Client } fails { chibitempo.Error } {
+    ctx.step("send", { info => try {
+        info.heartbeat()?
+        info.idempotency_key.clone()
+    } })?
+}
+
+test "a worker loop uses the requested queue and exits between ticks" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+        let client = test_client()?
+        let run = client.start("ping", "hi", chibitempo.Start { queue: "priority" })?
+        let worker = chibitempo.Worker.new(client, "ping")?
+        worker.queue = "priority"
+        let polls: u64 = 0
+        worker.run({ => polls += 1; polls > 1 }, { mut ctx => try ping(mut ctx) })?
+        let key: str = client.result(run.id, 2000)?
+        assert key == "${run.id}:send"
+    }
+}

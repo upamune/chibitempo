@@ -1,0 +1,66 @@
+/// Cron schedules. Input is encoded using the same codec as Client.start.
+namespace chibitempo
+
+pub struct Schedule {
+    pub id: str
+    pub workflow: str
+    pub cron: str
+    pub timezone: str = "UTC"
+    pub queue: str = "default"
+    pub paused: bool = false
+}
+
+fn parse_schedule(text: str) -> Schedule fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(text)
+    Schedule {
+        id: doc.field("id")?.as_str()?,
+        workflow: doc.field("workflow")?.as_str()?,
+        cron: doc.field("cron")?.as_str()?,
+        timezone: doc.field("timezone")?.as_str()?,
+        queue: doc.field("queue")?.as_str()?,
+        paused: doc.field("paused")?.as_bool()?
+    }
+}
+
+@derive(std.Json)
+struct ScheduleBody<T> {
+    workflow: str
+    cron: str
+    timezone: str
+    queue: str
+    paused: bool
+    input: T
+}
+
+/// Creates or replaces a schedule. This is a full PUT, not a patch.
+pub fn Client.put_schedule<T: std.Json>(c: Client, config: Schedule, move input: T) -> Schedule needs { http.Client } fails { Error } {
+    let data = ScheduleBody {
+        workflow: config.workflow.clone(), cron: config.cron.clone(), timezone: config.timezone.clone(),
+        queue: config.queue.clone(), paused: config.paused, input
+    }
+    let reply = c.request(.Put, "schedules/${segment(config.id)?}", std.json.encode(data), 30000)?
+    parse_schedule(reply) catch { _ => fail Error.Protocol }
+}
+
+pub fn Client.get_schedule(c: Client, id: str) -> Schedule needs { http.Client } fails { Error } {
+    let reply = c.request(.Get, "schedules/${segment(id)?}", "", 30000)?
+    parse_schedule(reply) catch { _ => fail Error.Protocol }
+}
+
+pub fn Client.pause_schedule(c: Client, id: str) -> Schedule needs { http.Client } fails { Error } {
+    let reply = c.post("schedules/${segment(id)?}/pause", "{}")?
+    parse_schedule(reply) catch { _ => fail Error.Protocol }
+}
+
+pub fn Client.resume_schedule(c: Client, id: str) -> Schedule needs { http.Client } fails { Error } {
+    let reply = c.post("schedules/${segment(id)?}/resume", "{}")?
+    parse_schedule(reply) catch { _ => fail Error.Protocol }
+}
+
+pub fn Client.trigger_schedule(c: Client, id: str) -> Run needs { http.Client } fails { Error } {
+    read_run(c.post("schedules/${segment(id)?}/trigger", "{}")?, true)?
+}
+
+pub fn Client.delete_schedule(c: Client, id: str) needs { http.Client } fails { Error } {
+    let _ = c.request(.Delete, "schedules/${segment(id)?}", "", 30000)?
+}
