@@ -7,12 +7,12 @@
 
 [English](README.md) · **日本語** · [再開デモ](https://upamune.github.io/chibitempo/ja/#workflow)
 
-> **bsqlite 比較ブランチ** · 新規 DB（スキーマ 1002）専用です。`make build` で移植版をビルドできます。[チューニング結果](docs/bsqlite-performance.ja.md) · [測定結果と機能差](docs/bsqlite.ja.md)
-
 **[Blood](https://github.com/anomalyco/blood) で書かれた、1 台で動くワークフローエンジン。**
 
-[Blood SDK](sdk/blood/README.ja.md) や [TypeScript SDK](sdk/typescript/README.ja.md) でワークフローを書いたり、シェルでジョブを実行したりできます。完了したステップの結果を SQLite に保存するので、
+[Blood SDK](sdk/blood/README.ja.md) や [TypeScript SDK](sdk/typescript/README.ja.md) でワークフローを書いたり、シェルでジョブを実行したりできます。完了したステップの結果をローカルの SQLite ファイルに保存するので、
 ワーカーが落ちても、再起動すると保存済みの結果を使って続きから処理できます。
+
+> Blood 製の SQLite 実装 [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/bsqlite) を使います。**新規 DB（スキーマ 1002）が必要です。** [旧版からの切り替え](docs/operations.ja.md#データの保持とアップグレード) · [性能測定](docs/bsqlite-performance.ja.md)
 
 ## AI エージェントで始める
 

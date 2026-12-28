@@ -2,7 +2,7 @@
 /// (docs/DESIGN.md §1).
 namespace chibitempo.db
 
-/// Keep the same WAL checkpoint threshold as the C SQLite build.
+/// Checkpoint after roughly 16 MiB of WAL pages at the default page size.
 const SETUP_WRITE: str = "PRAGMA wal_autocheckpoint = 4000; PRAGMA foreign_keys = ON"
 
 /// How the database is opened.

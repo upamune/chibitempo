@@ -2,9 +2,9 @@
 
 **English** · [日本語](bsqlite.ja.md) · [Per-trial measurements](../verification/bsqlite-results.json)
 
-> The current branch uses schema 1002. See [the second tuning pass](bsqlite-performance.md) for the latest measurements and reproduction steps.
+> The server now uses schema 1002. See [the latest measurements and reproduction steps](bsqlite-performance.md).
 
-**Bundled SQLite completed more workflows and used about half as much peak memory on this workload.** The `experiment/bsqlite` branch runs the storage engine in Blood and recovers saved steps after a process crash. Use a new database path. Published binaries and images still use bundled SQLite.
+This comparison covers the initial bsqlite port (`6ebb342`, schema 1001). At that point, bundled SQLite completed more workflows and used about half as much peak memory on this workload.
 
 ## Single-step workflow results
 

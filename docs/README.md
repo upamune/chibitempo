@@ -2,7 +2,7 @@
 
 **English** · [日本語](README.ja.md) · [Project overview](../README.md) · [Try the recovery demo](https://upamune.github.io/chibitempo/#workflow)
 
-> **bsqlite experiment** · Run `make build` and use a fresh database (schema 1002). See [tuning results](bsqlite-performance.md) and [the initial comparison](bsqlite.md).
+> chibitempo uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
 
 ## Get started
 

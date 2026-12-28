@@ -2,7 +2,7 @@
 
 [English](README.md) · **日本語**
 
-> **bsqlite 比較ブランチ** · 新規 DB（スキーマ 1002）専用です。`make build` で移植版をビルドできます。[チューニング結果](bsqlite-performance.ja.md) · [測定結果と機能差](bsqlite.ja.md)
+> Blood 製の SQLite 実装 [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/bsqlite) を使います。**新規 DB（スキーマ 1002）が必要です。** [旧版からの切り替え](operations.ja.md#データの保持とアップグレード) · [性能測定](bsqlite-performance.ja.md)
 
 [README](../README.ja.md) · [再開デモ](https://upamune.github.io/chibitempo/ja/#workflow)
 

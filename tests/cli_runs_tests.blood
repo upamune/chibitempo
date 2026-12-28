@@ -24,7 +24,7 @@ test "the guide, the skill and the catalog of commands" {
             leaves += 1
             // Every client command is explained in the guide.
             let name = k.s("command")
-            if !cli.one_of(name, ["chibitempo serve", "chibitempo openapi", "chibitempo healthcheck", "chibitempo backup", "chibitempo restore"]) && !guide.contains(name) {
+            if !cli.one_of(name, ["chibitempo serve", "chibitempo openapi", "chibitempo healthcheck"]) && !guide.contains(name) {
                 fail Broken { why: "the guide does not mention $name" }
             }
         }

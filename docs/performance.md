@@ -2,7 +2,7 @@
 
 **English** · [日本語](performance.ja.md) · [Documentation](README.md)
 
-> This page covers the released server. This branch requires a fresh database and disables `backup` and `restore`. See [the bsqlite comparison](bsqlite.md).
+> These measurements used the original SQLite engine. See [the bsqlite benchmarks](bsqlite-performance.md) for the current implementation.
 
 These measurements used a release build on a Linux x86_64 cloud VM with four vCPUs and a local
 SSD (about 0.25 ms per `fsync`). Clients shared the same CPU as the server. The server-only

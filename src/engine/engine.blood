@@ -96,10 +96,10 @@ pub struct Engine {
 
 const NEVER: i64 = 0x7fffffffffffffff
 
-/// Opens (creating or migrating) the database.
+/// Opens the database or initializes a fresh one.
 pub fn Engine.open(config: EngineConfig, log: log.Logger, now: i64 = 0) -> Engine needs { Host } fails { Error } {
     let watermark = disk.Watermark.new(db.parent(config.db.path), config.min_free_disk)
-    // Before anything touches the database, migrations included.
+    // Lock before inspecting or creating the database.
     let lock = db.lock(config.db.path)?
     let opened = try open_connections(config)
     match move opened {

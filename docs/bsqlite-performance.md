@@ -4,7 +4,7 @@
 
 **With four clients, throughput rose from 1,246 to 1,587 jobs/s and p95 latency fell from 5.53 to 3.20 ms.** Both improved over the previous port in every round. Bundled SQLite handled 1,537 jobs/s. Its range overlaps the tuned port's, so the two were comparable on this workload.
 
-The branch keeps bsqlite from Blood v0.0.23, WAL, 4 KiB pages, a 4,000-page auto-checkpoint threshold and `--synchronous full`. Use a fresh database. The new layout uses schema 1002 and rejects both schema 1001 and released SQLite databases without migrating them.
+chibitempo uses bsqlite from Blood v0.0.23, WAL, 4 KiB pages, a 4,000-page auto-checkpoint threshold and `--synchronous full`. Use a fresh database. The new layout uses schema 1002 and rejects both schema 1001 and databases from the original SQLite server without migrating them.
 
 ## One-step jobs over HTTP
 

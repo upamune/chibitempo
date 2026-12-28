@@ -37,7 +37,6 @@ fn run_words(p: cli.Parsed) -> u8 needs { Process } {
     match std.text.join(p.path, " ") {
         "serve" => return served(try { serve(serve_config(p)?, { _ => () })? })
         "server start-dev" => return served(try start_dev(p))
-        "backup" | "restore" => return served(.Err(Error.internal("backup and restore are unavailable in the bsqlite experiment")))
         "openapi" => return served(try print_openapi(p))
         _ => ()
     }

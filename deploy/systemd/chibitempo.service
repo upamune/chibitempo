@@ -15,13 +15,8 @@
 # jobs, and read their output. To run without one anyway (a single-user
 # machine), remove the two credential lines below.
 #
-# Backup while running (the copy is created with mode 0600):
-#   sudo chibitempo backup --db /var/lib/chibitempo/chibitempo.db /root/chibitempo-backup.db
-# Restore (never copy a backup over the file by hand: a -wal file left by a
-# crash would be replayed onto it):
-#   sudo systemctl stop chibitempo
-#   sudo chibitempo restore --db /var/lib/chibitempo/chibitempo.db /root/chibitempo-backup.db
-#   sudo systemctl start chibitempo
+# Use a new data directory for bsqlite (schema 1002). Stop the service
+# before taking a snapshot of its state directory. See docs/operations.md.
 
 [Unit]
 Description=chibitempo durable execution engine

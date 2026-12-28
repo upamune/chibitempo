@@ -1,4 +1,4 @@
-/// What survives a crash, a restart, a backup and a restore: servers killed
+/// Crash recovery with servers killed
 /// with SIGKILL and started again on the same database.
 ///
 /// Leases that ran out while the server was down are given up one lease
@@ -217,5 +217,27 @@ test "a graceful restart keeps the runs and inputs" {
         assert reversed(listed) == ids
         assert next.run(ids[7])?.n("input") == 7
         next.shut_down()?
+    }
+}
+
+test "full sync still groups commits after a clean restart" {
+    provide { std.sys.Host, disk.Statvfs } {
+        let dir = temp_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let config = EngineConfig.new("$dir/test.db")
+        config.db.full_sync = true
+        for _ in 0u64..2 {
+            let e = Engine.open(config, log.Logger.silent(), T0)?
+            defer { e.close() }
+            assert e.journal.active
+            let path = "$dir/test.db-wal"
+            let before = std.sys.Fs.stat(path)?
+            let id = e.start("group-sync")?
+            assert e.run(id)?.s("id") == id
+            let after = std.sys.Fs.stat(path)?
+            assert after.len > before.len
+            assert before.file_id() is .Some(_)
+            assert after.file_id() == before.file_id()
+        }
     }
 }

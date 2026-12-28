@@ -14,6 +14,7 @@ Work from the repository root. Run the commands below in Bash.
 Keep the published port on 127.0.0.1:7777 only. Never add another port mapping.
 Keep authentication enabled. Never use CHIBITEMPO_INSECURE_NO_AUTH.
 Do not print the token, enable shell tracing, or put secrets in logs or chat.
+Preserve existing data volumes. The bsqlite server requires schema 1002 and cannot migrate older databases. For an older installation, use a new Compose project and volume after the old server has stopped.
 Keep deploy/docker/auth-token and deploy/docker/.env out of Git.
 
 1. Choose a published image.

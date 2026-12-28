@@ -55,7 +55,7 @@
   "observe": "Find a failed step",
   "inspect": "Open the built-in dashboard to see what ran, what failed and how many times each step was tried.",
   "host": "Run on your own host",
-  "backup": "Deploy a single binary with SQLite. Configure access tokens, set up backups and restore your database.",
+  "backup": "Deploy a single binary, configure access tokens and take an offline snapshot of the data directory.",
   "operations": "Operations",
   "eyebrow": "Open source",
   "tryDemo": "Try the demo",

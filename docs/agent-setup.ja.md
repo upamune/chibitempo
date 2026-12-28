@@ -16,6 +16,7 @@ Linux のホストで、Docker Compose を使って chibitempo を立ててく�
 - /readyz が成功し、Bearer トークン付きの GET /v1/stats が 200 になる
 
 守ること
+- 既存のデータボリュームは削除しない。bsqlite 版はスキーマ 1002 専用で、自動移行はできない。旧版から切り替える場合は旧サーバーの停止後に新しい Compose プロジェクトとボリュームを使う
 - ポートはループバックだけ。deploy/docker/compose.yaml の ports を 0.0.0.0 にしたり、追加の -p で外に出したりしない
 - CHIBITEMPO_INSECURE_NO_AUTH は使わない。ユーザーが明示したときだけ
 - トークンを表示しない。echo、cat の単独実行、ログ、チャット、set -x に出さない。curl ではコマンド置換の中だけで使う

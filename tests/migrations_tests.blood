@@ -1,6 +1,6 @@
 namespace chibitempo
 
-test "the bsqlite branch refuses previous and unrelated schemas" {
+test "bsqlite refuses previous and unrelated schemas" {
     provide { std.sys.Host } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -8,7 +8,9 @@ test "the bsqlite branch refuses previous and unrelated schemas" {
             let c = sqlite.Conn.open("$dir/$version.db", .ReadWrite)?
             defer { c.close() }
             c.batch("CREATE TABLE other(id INTEGER); INSERT INTO other VALUES (42); PRAGMA user_version = $version")?
-            assert (try db.needs_schema(mut c)) is .Err(_)
+            let result = try db.needs_schema(mut c)
+            assert result is .Err(_)
+            if result is .Err(e) { assert e.message().contains("Use --db with a new path") }
             assert c.scalar("SELECT id FROM other")? == 42
             assert c.scalar("PRAGMA user_version")? == version
         }

@@ -2,7 +2,7 @@
 
 [English](development.md) · **日本語** · [ドキュメント](README.ja.md)
 
-> **bsqlite 比較ブランチ** · 新規 DB 専用です。`make build` で移植版をビルドできます。[測定結果と機能差](bsqlite.ja.md)
+> Blood 製の SQLite 実装 [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/bsqlite) を使います。**新規 DB（スキーマ 1002）が必要です。** [旧版からの切り替え](operations.ja.md#データの保持とアップグレード) · [性能測定](bsqlite-performance.ja.md)
 
 chibitempo 自体を開発するためのタスク、リポジトリの構成、CI、フォーマッタとリンタをまとめます。
 
@@ -74,7 +74,7 @@ CI、リリース、Docker イメージの GitHub Actions ワークフローは 
 
 [ARM64 builds](../.github/workflows/arm64.yml) では Linux ARM64 と Apple Silicon でサーバーをビルドし、配布用のアーカイブを作ります。
 成功した実行から対応するファイルをダウンロードできます。手元でビルドする場合は `make blood`、`export PATH="$HOME/.blood/bin:$PATH"`、`make build` を順に実行します。
-macOS ではサーバーの稼働中にリストアできないように、データベースと同じ場所に `.chibitempo-lock` ファイルを作ります。このファイルは削除せずに残してください。
+macOS では複数のサーバーが同じ DB を同時に使わないように、データベースと同じ場所に `.chibitempo-lock` ファイルを作ります。このファイルは削除せずに残してください。
 `python3 scripts/test-install.py --binary build/chibitempo` で公開済みの npm SDK と日英の README のサンプルを使って、停止したワーカーが処理を再開できるか確認します。
 [毎日のインストールテスト](../.github/workflows/install.yml) では、公開済みの Linux x86_64 版をダウンロードして SHA-256 を照合し、同じテストを実行します。
 

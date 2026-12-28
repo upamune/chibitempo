@@ -2,7 +2,7 @@
 
 **English** · [日本語](development.ja.md) · [Documentation](README.md)
 
-> **bsqlite experiment** · Run `make build` and use a fresh database. See [measurements and feature differences](bsqlite.md).
+> chibitempo uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
 
 Run `nix develop` at the repository root to put Blood, clang, lld, Node.js, Python 3, and the
 linters on your path. For [direnv](https://direnv.net/), put `use flake` in `.envrc`.
@@ -70,7 +70,7 @@ CI runs the server tests in two shards.
 [ARM64 builds](../.github/workflows/arm64.yml) packages the server on Linux ARM64 and Apple silicon.
 Download the matching artifact from a successful run or build locally with `make blood`,
 `export PATH="$HOME/.blood/bin:$PATH"` and `make build`. On macOS, keep the
-`.chibitempo-lock` file beside the database. The server and restore command use it to exclude each other.
+`.chibitempo-lock` file beside the database. It prevents two servers from using the same database.
 Run `python3 scripts/test-install.py --binary build/chibitempo` to try both README examples with the
 published npm SDK. The [daily installation test](../.github/workflows/install.yml) downloads the
 published Linux x86_64 archive and checks its SHA-256 before running the same recovery test.

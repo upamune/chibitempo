@@ -23,7 +23,14 @@ pub linear struct Conn {
 pub fn Conn.open(path: str, mode: Mode) -> Conn needs { Sqlite } fails { chibitempo.Error } {
     let db = match mode {
         .ReadOnly => bsqlite.Database.open(path) catch { e => fail failure("open reader", e) }
-        .ReadWrite => bsqlite.Database.open_rw(path) catch { e => fail failure("open writer", e) }
+        .ReadWrite => bsqlite.Database.open_rw(path) catch {
+            e => {
+                if e is .Unsupported {
+                    fail chibitempo.Error.internal("unsupported database format (bsqlite $e). Use --db with a new path or open this file with its original server version")
+                }
+                fail failure("open writer", e)
+            }
+        }
     }
     Conn { db, path: path.clone(), slots: Map.new(), plans: Vec.new_linear<bsqlite.Statement>() }
 }

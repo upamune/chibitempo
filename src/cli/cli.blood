@@ -88,7 +88,7 @@ fn command_hint(word: str) -> Option<str> {
 fn is_server_command(path: Vec<str>) -> bool {
     if path.len() == 0 { return false }
     match path[0] {
-        "serve" | "openapi" | "healthcheck" | "backup" | "restore" => true
+        "serve" | "openapi" | "healthcheck" => true
         "server" => path.len() > 1 && path[1] == "start-dev"
         _ => false
     }

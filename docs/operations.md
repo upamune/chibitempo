@@ -2,7 +2,7 @@
 
 **English** · [日本語](operations.ja.md) · [Documentation](README.md)
 
-> This page covers the released server. This branch requires a fresh database and disables `backup` and `restore`. See [the bsqlite comparison](bsqlite.md).
+> chibitempo uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
 
 - [Configuration](#configuration) and [security](#security)
 - [systemd](#systemd) and [Docker](#docker)
@@ -26,7 +26,6 @@ Every `chibitempo serve` flag has an environment variable. For client options, s
 | `--max-connections` | `CHIBITEMPO_MAX_CONNECTIONS` | `256` | Concurrent connections. The server raises the open-file limit if possible and caps connections accordingly. Each long poll holds a thread. |
 | `--synchronous` | `CHIBITEMPO_SYNCHRONOUS` | `full` | SQLite sync mode. Use `full` for durability across power loss. With `normal`, recent commits can be lost. |
 | `--cache-size-kib` | `CHIBITEMPO_CACHE_SIZE_KIB` | `4096` | SQLite page cache per connection in KiB. |
-| `--mmap-size-mib` | `CHIBITEMPO_MMAP_SIZE_MIB` | `0` | Memory-mapped SQLite I/O in MiB. Zero disables it. |
 | `--read-connections` | `CHIBITEMPO_READ_CONNECTIONS` | `2` | Connections for reads. |
 | `--threads` | `CHIBITEMPO_THREADS` | `2` | Accepted for compatibility. The server sizes the thread pool automatically. |
 | `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | Default lease duration. Workers can override it with `leaseMs`. |
@@ -146,16 +145,13 @@ docker run -d --name chibitempo --restart unless-stopped \
 
 The image uses `scratch`. It contains one static glibc binary and the license files in `/usr/share/doc/chibitempo/`.
 There is no shell or package manager. The generic build runs without AVX2.
-The original measurements were about 3.4 MB compressed, 7 MB unpacked, and 2 MiB idle memory.
 
 - Container UID and GID are 65532. Keep `/data` writable by that user and on local storage.
   SQLite WAL relies on shared memory and locks. Avoid NFS and SMB.
 - Inside the container the server binds to `0.0.0.0`. Supply `CHIBITEMPO_AUTH_TOKEN` or `CHIBITEMPO_AUTH_TOKEN_FILE`.
   Publish the host port on loopback. The container health check calls `chibitempo healthcheck`.
 - Each long poll can take one thread. Set `--pids-limit` above `--max-connections`. When threads run out, requests queue and the server logs a warning.
-- To back up the named container above, use `docker exec chibitempo chibitempo backup --db /data/chibitempo.db /data/backup.db`.
-  Stop the server before restoring. Make the snapshot readable by UID 65532 and use the original data volume and image.
-  For this local build, run `docker run --rm -v chibitempo:/data chibitempo:dev restore --db /data/chibitempo.db /data/backup.db`.
+- Stop the container before [copying the data volume](#backup-and-restore). Keep it accessible to UID 65532.
 
 ### Build and verify images
 
@@ -175,7 +171,7 @@ gh attestation verify "oci://$IMAGE" --owner upamune
 ```
 
 The [Dependabot configuration](../.github/dependabot.yml) covers build image digests, action SHAs, and npm packages.
-Routine updates have a seven-day cooldown. Security updates have none. Update Blood and vendored SQLite manually.
+Routine updates have a seven-day cooldown. Security updates have none. Update Blood and its bsqlite package together.
 
 ## Crashes and leases
 
@@ -231,26 +227,12 @@ IODeviceLatencyTargetSec=/dev/mmcblk0 50ms
 
 ## Backup and restore
 
-Use `backup` on the live database. It uses `VACUUM INTO` to take a consistent snapshot with mode 0600.
-The systemd state directory requires root.
+The bsqlite server has no `backup` or `restore` command. Take a snapshot while the server is stopped.
 
-```sh
-sudo install -d -m 0700 /backup
-sudo chibitempo backup --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-$(date +%F).db
-```
-
-To restore, choose the snapshot first and stop the server. Never copy over the live file.
-SQLite could apply an old WAL to the replacement.
-
-```sh
-sudo systemctl stop chibitempo
-sudo chibitempo restore --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-2026-09-25.db
-sudo systemctl start chibitempo
-```
-
-`restore` checks integrity and schema compatibility, cleans up `-wal` and `-shm`, and keeps the old file as `<db>.pre-restore`.
-It atomically replaces the database with its original ownership and permissions. It refuses a live or locked database,
-a symlink, an existing safety copy, or a blocked checkpoint. See [Database ownership and restore](DESIGN.md#48-database-ownership-backup-and-restore).
+1. Pause new submissions and schedules. Let active jobs finish, stop the workers, then stop the server cleanly.
+2. Copy the entire dedicated data directory or volume, including any `-wal` and `-shm` files. Keep the snapshot private and record the server build.
+3. To restore, copy the snapshot into an empty directory on local storage. Preserve ownership and permissions. Do not overwrite the original database or mix files from different snapshots.
+4. Start the same server build with `--db` pointing at the restored file. Check a known run and its output before resuming workers and schedules. Keep the old instance stopped.
 
 ## Metrics and health checks
 
@@ -294,8 +276,11 @@ or remove unneeded runs after checking what you will delete. A completely full d
 
 ## Retention and upgrades
 
-The server deletes expired terminal runs with their steps and events. It gradually returns unused space to the OS.
-Back up before upgrading. The new binary migrates the schema on startup using `PRAGMA user_version`.
+The server deletes expired terminal runs with their steps and events. Freed space can be reused inside the file.
+
+The source build (`make build`) uses bsqlite and schema 1002. It cannot migrate databases from v0.1.1 or earlier, or from the initial bsqlite port (1001). The `--mmap-size-mib` flag has been removed.
+
+Before switching, drain pending work, pause schedules and [back up the old instance](#backup-and-restore). Keep the original binary and data together for historical lookups. Start the new server with a new `--db` path or empty volume. Runs, schedules and idempotency keys do not carry over. Recreate schedules deliberately and avoid submitting completed work again.
 
 ### Restart grace
 

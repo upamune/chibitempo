@@ -25,7 +25,11 @@ struct Journal {
 fn Journal.new(mut c: sqlite.Conn, o: db.Options, log: log.Logger) -> Journal needs { Host } {
     let file: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     if o.full_sync {
-        match move (try std.sys.Fs.open(c.log_path(), .Read)) {
+        // After a clean close bsqlite removes the WAL and recreates it
+        // lazily. Open it without truncating so bsqlite can adopt the same
+        // file when it first writes, even on a restarted server.
+        let path = std.path.OsPath.from_str(c.log_path())
+        match move (try std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 0o600)) {
             .Ok(fd) => {
                 let changed = try c.batch("PRAGMA synchronous = NORMAL")
                 if changed is .Ok(_) { file.push_linear(move fd) } else { std.sys.Fs.close_quiet(move fd) }

@@ -2,7 +2,7 @@
 
 [English](performance.md) · **日本語** · [ドキュメント](README.ja.md)
 
-> このページは公開版の説明です。比較ブランチでは新規 DB を使い、`backup` と `restore` は利用できません。[bsqlite 版の機能差と計測結果](bsqlite.ja.md)
+> 以下は旧 SQLite 版の測定結果です。現在のサーバーの測定結果は [bsqlite の性能比較](bsqlite-performance.ja.md)をご覧ください。
 
 サーバー単体と、TypeScript SDK のワーカーを通した場合のスループット、メモリ、サイズの計測結果と、その再現方法です。
 

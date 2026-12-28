@@ -139,7 +139,7 @@ pub struct Step {
 pub const STEP_COLS: str = "key, kind, status, attempts, output, error, wake_at, signal, child_run_id, created_at, updated_at, completed_at, seq"
 
 /// What a step adds to its run's `history_bytes`: a fixed overhead plus its
-/// key, output and error. Must match the triggers of migration 6.
+/// key, output and error. Must match the history triggers in migrations.blood.
 pub const STEP_SIZE: str = "256 + octet_length(key) + COALESCE(octet_length(output), 0) + COALESCE(octet_length(error), 0)"
 pub const STEP_OVERHEAD_BYTES: i64 = 256
 

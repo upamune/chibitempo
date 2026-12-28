@@ -2,7 +2,7 @@
 
 **English** · [日本語](bsqlite-tuning.ja.md) · [Initial results and feature differences](bsqlite.md) · [Individual trials](../verification/bsqlite-tuning/trials.csv) · [SQL and sync timings](../verification/bsqlite-tuning/profile.json)
 
-> The current branch uses schema 1002. See [the second tuning pass](bsqlite-performance.md) for the latest measurements and reproduction steps.
+> The server now uses schema 1002. See [the latest measurements and reproduction steps](bsqlite-performance.md).
 
 **The server used 38% less CPU time with one client and 35% less with four clients per 1,000 jobs.** Median job latency also fell in all six rounds at both concurrency levels. With four clients, throughput rose from 1,125 to 1,155 jobs/s, a small difference compared with the variation between trials. Median p95 latency got worse. SQLite handled 1,636 jobs/s under the same conditions.
 

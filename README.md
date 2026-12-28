@@ -7,12 +7,12 @@
 
 **English** · [日本語](README.ja.md) · [Try the recovery demo](https://upamune.github.io/chibitempo/#workflow)
 
-> **bsqlite experiment** · Run `make build` and use a fresh database (schema 1002). See [tuning results](docs/bsqlite-performance.md) and [the initial comparison](docs/bsqlite.md).
-
 **A durable workflow engine written in [Blood](https://github.com/anomalyco/blood).**
 
-Write workflows with the [Blood SDK](sdk/blood/README.md) or the [TypeScript SDK](sdk/typescript/README.md), or run shell jobs. chibitempo saves each completed step's result in SQLite.
+Write workflows with the [Blood SDK](sdk/blood/README.md) or the [TypeScript SDK](sdk/typescript/README.md), or run shell jobs. chibitempo saves each completed step's result in a local SQLite file.
 When a worker restarts, it reuses those results and picks up where it left off.
+
+> chibitempo uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](docs/operations.md#retention-and-upgrades) · [Benchmarks](docs/bsqlite-performance.md)
 
 ## Get started with an AI agent
 

@@ -28,7 +28,6 @@ pub fn serve_config(p: cli.Parsed) -> ServeConfig needs { std.sys.Env, std.sys.S
     let engine = EngineConfig.new(p.word("db"))
     engine.db.full_sync = p.word("synchronous") == "full"
     engine.db.cache_kib = whole(p, "cache_size_kib")
-    if whole(p, "mmap_size_mib") != 0 { fail Error.internal("bsqlite does not support memory-mapped I/O") }
     engine.read_connections = whole(p, "read_connections")
     engine.default_lease_ms = std.num.max(p.millis("lease_timeout") ?? 0, 1000)
     let retention = p.millis("retention") ?? 0

@@ -46,7 +46,7 @@ fn serve_command() -> Command {
         about: "Run the server"
         args: [
             Arg { id: "listen", value: "LISTEN", env: "CHIBITEMPO_LISTEN", preset: "127.0.0.1:7777", check: .Address, help: "Address to listen on" },
-            Arg { id: "db", value: "DB", env: "CHIBITEMPO_DB", preset: "chibitempo.db", help: "SQLite database file (created if missing)" },
+            Arg { id: "db", value: "DB", env: "CHIBITEMPO_DB", preset: "chibitempo.db", help: "bsqlite database file (schema 1002, created if missing)" },
             Arg { id: "auth_token", value: "AUTH_TOKEN", env: "CHIBITEMPO_AUTH_TOKEN", secret: true, help: "Require `Authorization: Bearer <token>` on the API" },
             Arg { id: "auth_token_file", value: "AUTH_TOKEN_FILE", env: "CHIBITEMPO_AUTH_TOKEN_FILE", clashes: ["auth_token"], help: "Read the auth token from a file (e.g. a systemd credential)" },
             Arg { id: "insecure_no_auth", env: "CHIBITEMPO_INSECURE_NO_AUTH", help: "Allow listening on a non-loopback address without an auth token. Anyone who can reach the port then controls the server (reads every payload, starts, cancels and deletes runs, creates schedules)" },
@@ -54,7 +54,6 @@ fn serve_command() -> Command {
             Arg { id: "max_connections", value: "MAX_CONNECTIONS", env: "CHIBITEMPO_MAX_CONNECTIONS", preset: "256", check: .Whole { min: 1, max: 65536 }, help: "Maximum number of simultaneously open HTTP connections; further connections wait for a slot (meanwhile responses close their connections to hand slots over, and long-polls answer early). Each costs a file descriptor and kernel socket buffers, and while it long-polls also a thread: about 90 KiB of server memory. Clients wait for any number of runs over a few `POST /v1/runs/wait` long-polls and a worker needs about one connection per concurrently executing run plus its polls, so 256 serves several busy workers and clients while bounding memory on a small host. Lowered automatically to the open file limit minus 64 (the server raises its soft limit to the hard limit at startup)" },
             Arg { id: "synchronous", value: "SYNCHRONOUS", env: "CHIBITEMPO_SYNCHRONOUS", preset: "full", choices: [Choice { name: "full", help: "fsync on every commit (default). Committed data survives power loss" }, Choice { name: "normal", help: "fsync only at checkpoints. Faster; a power loss (not a process crash) may roll back the most recent commits" }], help: "SQLite `synchronous` mode: `full` survives power loss, `normal` is faster" },
             Arg { id: "cache_size_kib", value: "CACHE_SIZE_KIB", env: "CHIBITEMPO_CACHE_SIZE_KIB", preset: "4096", check: .Whole { min: 0, max: 4294967295 }, help: "SQLite page cache per connection, in KiB" },
-            Arg { id: "mmap_size_mib", value: "MMAP_SIZE_MIB", env: "CHIBITEMPO_MMAP_SIZE_MIB", preset: "0", check: .Whole { min: 0, max: std.i64.MAX }, help: "Only 0 is supported by bsqlite" },
             Arg { id: "read_connections", value: "READ_CONNECTIONS", env: "CHIBITEMPO_READ_CONNECTIONS", preset: "2", check: .Whole { min: 1, max: 64 }, help: "Number of read-only SQLite connections" },
             Arg { id: "threads", value: "THREADS", env: "CHIBITEMPO_THREADS", preset: "2", check: .Whole { min: 1, max: 256 }, help: "Accepted for compatibility and ignored: the server starts as many threads as it needs" },
             Arg { id: "lease_timeout", value: "LEASE_TIMEOUT", env: "CHIBITEMPO_LEASE_TIMEOUT", preset: "30s", check: .LooseDuration, help: "Default lease duration handed to workers (e.g. `30s`)" },
@@ -652,34 +651,12 @@ fn healthcheck_command() -> Command {
     }
 }
 
-fn backup_command() -> Command {
-    Command {
-        name: "backup"
-        about: "Unavailable in this bsqlite experiment"
-        args: [
-            Arg { id: "dest", positional: true, value: "DEST", needed: true, help: "Destination file (must not exist; created readable by its owner only)" },
-            Arg { id: "db", value: "DB", env: "CHIBITEMPO_DB", preset: "chibitempo.db", help: "Database file to back up" }
-        ]
-    }
-}
-
-fn restore_command() -> Command {
-    Command {
-        name: "restore"
-        about: "Unavailable in this bsqlite experiment"
-        args: [
-            Arg { id: "backup", positional: true, value: "BACKUP", needed: true, help: "Backup written by `chibitempo backup`" },
-            Arg { id: "db", value: "DB", env: "CHIBITEMPO_DB", preset: "chibitempo.db", help: "Database file to replace" }
-        ]
-    }
-}
-
 /// The whole program.
 pub fn program() -> Command {
     Command {
         name: "chibitempo"
-        about: "A tiny, single-node durable execution engine backed by SQLite"
-        subs: [serve_command(), run_command(), schedule_command(), worker_command(), server_command(), api_command(), env_command(), mcp_command(), guide_command(), commands_command(), openapi_command(), healthcheck_command(), backup_command(), restore_command()]
+        about: "A single-node durable workflow engine with bsqlite storage"
+        subs: [serve_command(), run_command(), schedule_command(), worker_command(), server_command(), api_command(), env_command(), mcp_command(), guide_command(), commands_command(), openapi_command(), healthcheck_command()]
         epilog: "Run `chibitempo guide` for a guide to the client commands (written for AI agents and scripts), `chibitempo commands --json` for a machine-readable list."
     }
 }

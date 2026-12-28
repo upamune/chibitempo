@@ -22,12 +22,8 @@
 # CHIBITEMPO_AUTH_TOKEN_FILE. CHIBITEMPO_INSECURE_NO_AUTH=true runs it without
 # one; only do that on a network nobody else can reach.
 #
-# Back up while running:
-#   docker exec chibitempo chibitempo backup --db /data/chibitempo.db /data/backup.db
-# Restore with the container stopped (never copy a file over the database);
-# a backup brought in from the host must be readable by uid 65532:
-#   docker run --rm -v chibitempo:/data chibitempo \
-#     restore --db /data/chibitempo.db /data/backup.db
+# Use a new local data volume for bsqlite (schema 1002). Stop the server
+# before taking a snapshot of the entire volume. See docs/operations.md.
 
 # Builder: Debian, pinned by digest so that a re-pushed tag cannot change what
 # gets built (Dependabot bumps it). Override with --build-arg BUILD_IMAGE=...
@@ -82,7 +78,7 @@ ARG VERSION=dev
 ARG REVISION=unknown
 ARG CREATED
 LABEL org.opencontainers.image.title="chibitempo" \
-      org.opencontainers.image.description="A tiny, single-node durable execution engine backed by SQLite" \
+      org.opencontainers.image.description="A single-node durable workflow engine written in Blood with bsqlite storage" \
       org.opencontainers.image.source="https://github.com/upamune/chibitempo" \
       org.opencontainers.image.documentation="https://github.com/upamune/chibitempo#readme" \
       org.opencontainers.image.licenses="MIT" \

@@ -7,10 +7,10 @@ test "unsupported backup and restore fail before touching any file" {
         let c = Console.at(dir)
         let path = "$dir/db"
         let copy = "$dir/backup"
+        assert c.run("serve --db $path --mmap-size-mib 16")?.code == 2
         for op in ["backup", "restore"] {
             let result = c.run("$op --db $path $copy")?
-            assert result.code == 1
-            assert result.stderr.contains("unavailable")
+            assert result.code == 2
             assert !std.sys.Fs.exists(path)?
             assert !std.sys.Fs.exists(copy)?
         }

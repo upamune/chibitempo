@@ -2,7 +2,7 @@
 
 [English](operations.md) · **日本語** · [ドキュメント](README.ja.md)
 
-> このページは公開版の説明です。比較ブランチでは新規 DB を使い、`backup` と `restore` は利用できません。[bsqlite 版の機能差と計測結果](bsqlite.ja.md)
+> Blood 製の SQLite 実装 [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/bsqlite) を使います。**新規 DB（スキーマ 1002）が必要です。** [旧版からの切り替え](operations.ja.md#データの保持とアップグレード) · [性能測定](bsqlite-performance.ja.md)
 
 サーバーを常駐させて運用するための設定、セキュリティ、systemd と Docker での動かし方、バックアップ、監視、データの保持をまとめます。
 
@@ -33,7 +33,6 @@
 | `--max-connections` | `CHIBITEMPO_MAX_CONNECTIONS` | `256` | 同時接続数の上限(ロングポーリング中の接続は 1 本あたり 1 スレッド、約 90 KiB。起動時に open file 上限を引き上げ、それに合わせて自動で下げる) |
 | `--synchronous` | `CHIBITEMPO_SYNCHRONOUS` | `full` | `full` は電源断に耐える / `normal` は速い |
 | `--cache-size-kib` | `CHIBITEMPO_CACHE_SIZE_KIB` | `4096` | SQLite のページキャッシュ(接続ごと) |
-| `--mmap-size-mib` | `CHIBITEMPO_MMAP_SIZE_MIB` | `0` | SQLite の mmap サイズ |
 | `--read-connections` | `CHIBITEMPO_READ_CONNECTIONS` | `2` | 読み取り専用接続の数 |
 | `--threads` | `CHIBITEMPO_THREADS` | `2` | 互換性のために受け付けるだけで、使われない(スレッドは必要な数だけ自動で増減する) |
 | `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | ワーカーがリース期間を指定しない場合の既定値(TypeScript SDK は常に `leaseMs`(既定 30 秒)を指定する) |
@@ -162,11 +161,9 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](../deploy/docker/com
 | | |
 |---|---|
 | ベース | `scratch`(シェル、libc、パッケージマネージャー無し) |
-| サイズ | 圧縮 約 3.4 MB / 展開 約 7 MB |
-| メモリ | アイドル時 約 2 MiB(`docker stats`) |
 | ユーザー | 非 root(UID/GID 65532)。書き込めるのは `/data` だけなので `--read-only` で動く |
 | ヘルスチェック | `HEALTHCHECK`(`chibitempo healthcheck` が `/readyz` を確認) |
-| 脆弱性スキャン | Trivy で設定の問題と秘密情報の混入を検査する。Blood のパッケージを知るスキャナはまだ無いので、バイナリの中身の脆弱性は検査できない(更新は Blood と SQLite のリリースを追う) |
+| 脆弱性スキャン | Trivy で設定の問題と秘密情報の混入を検査する。Blood のパッケージを知るスキャナはまだ無いので、バイナリの中身の脆弱性は検査できない(更新は Blood と bsqlite のリリースを追う) |
 | 再現性 | ビルド用イメージはダイジェスト、Blood はチェックサム、依存パッケージは `package.lock` のハッシュで固定 |
 
 - バイナリは musl ではなく glibc の静的リンクです(musl より 3〜5 割ほど高いスループットが出ます)。AVX2 の無い CPU でも動くようにビルドしています。
@@ -174,9 +171,7 @@ Docker Compose 用の設定は [deploy/docker/compose.yaml](../deploy/docker/com
   足りないと、上限を超えた接続は順番を待つことになります(サーバーは動き続け、警告をログに出します)。
 - コンテナ内では `0.0.0.0` で待ち受けるため、トークン(`CHIBITEMPO_AUTH_TOKEN` または `CHIBITEMPO_AUTH_TOKEN_FILE`)の指定が必須です。
   指定しないと起動を拒否します(意図的に認証無しで動かす場合は `CHIBITEMPO_INSECURE_NO_AUTH=true`)。
-- バックアップ: `docker exec chibitempo chibitempo backup --db /data/chibitempo.db /data/backup.db`
-- リストア(コンテナを止めてから): `docker run --rm -v chibitempo:/data ghcr.io/upamune/chibitempo:202609261014-164feea restore --db /data/chibitempo.db /data/backup.db`
-  (ホストから持ち込むバックアップは、コンテナのユーザー(UID 65532)が読めるようにしてからボリュームに置いてください)
+- コンテナを停止してから[データボリュームをコピー](#バックアップとリストア)します。復元先は UID 65532 で読み書きできるようにしてください。
 - SQLite の WAL は共有メモリとファイルロックを使うので、`/data` はローカルのボリュームにしてください(NFS / SMB は不可)。
 
 ### CI でのビルドと公開
@@ -287,26 +282,12 @@ IODeviceLatencyTargetSec=/dev/mmcblk0 50ms
 
 ## バックアップとリストア
 
-```sh
-# サーバーを止めずに一貫したスナップショットを取る(VACUUM INTO)
-# systemd のユニットの DB(DynamicUser の StateDirectory)は root しか読めないので sudo で実行する
-sudo install -d -m 0700 /backup
-sudo chibitempo backup --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-$(date +%F).db
+bsqlite 版には `backup` と `restore` コマンドがありません。サーバーを停止してからバックアップします。
 
-# リストア(サーバーを止めてから)
-sudo systemctl stop chibitempo
-sudo chibitempo restore --db /var/lib/chibitempo/chibitempo.db /backup/chibitempo-2026-09-25.db
-sudo systemctl start chibitempo
-```
-
-ファイルを手でコピーして戻さないでください。古い `-wal` ファイルが残っていると、SQLite がそれを復元したファイルに適用して壊してしまいます。
-`chibitempo restore` はバックアップを検査し(`integrity_check`、スキーマのバージョン)、`-wal` / `-shm` を片付け、元の DB を `<db>.pre-restore` として残し、
-元のファイルの所有者とパーミッションを引き継いでアトミックに置き換えます。サーバーは DB ファイルをロックするので、
-動作中のサーバーに対するリストアや、同じ DB での 2 つ目のサーバーの起動は拒否されます。
-また、`<db>.pre-restore` が既に残っている場合(前回のリストアで退避した元データを守るため)、`<db>` がシンボリックリンクの場合、
-他のプロセスが DB を開いていてチェックポイントできない場合も、何も変更せずに中断します。バックアップファイルは所有者だけが読めるモード(0600)で作成されます。
-
-手順の詳細は DESIGN.md の [§4.8](DESIGN.md#48-database-ownership-backup-and-restore) を参照してください。
+1. 新しいジョブの投入とスケジュールを止めます。実行中のジョブが終わったらワーカーを止め、サーバーを正常終了します。
+2. `-wal` や `-shm` があればそれらも含め、専用のデータディレクトリかボリュームを丸ごとコピーします。コピーのアクセス権を制限し、サーバーのバージョンとコミットを記録しておきます。
+3. 復元先にはローカルディスクの空のディレクトリを用意し、所有者と権限を維持してコピーします。元の DB は上書きせず、別のバックアップとファイルを混ぜないでください。
+4. バックアップ時と同じバイナリで、復元したファイルを `--db` に指定して起動します。保存済みの実行結果を確認してからワーカーとスケジュールを再開します。元のサーバーは停止したままにします。
 
 ## メトリクスとヘルスチェック
 
@@ -339,9 +320,11 @@ SQLite は、heartbeat やステップの完了、キャンセル、保持期間
 
 ## データの保持とアップグレード
 
-- 終了した run は `--retention`(既定 30 日)を過ぎると、ステップや履歴と一緒に自動で削除され、空き領域は徐々に OS に返されます。
-- スキーマは `PRAGMA user_version` で管理され、新しいバージョンのバイナリは起動時に自動でマイグレーションします。
-  新しいスキーマの DB を古いバイナリで開こうとすると起動を拒否します。
+保持期間を過ぎた終了済みの実行は、ステップやイベントと一緒に削除されます。空いた領域は DB ファイル内で再利用できます。
+
+ソースから `make build` でビルドしたサーバーは bsqlite のスキーマ 1002 を使います。v0.1.1 以前の DB や初期移植版（1001）の DB は移行できません。`--mmap-size-mib` は廃止しました。
+
+切り替え前にスケジュールと新規の投入を止め、未処理のジョブを完了させてから[旧環境をバックアップ](#バックアップとリストア)します。履歴を参照できるよう、旧バイナリと旧 DB をセットで保管してください。新しいサーバーには別の `--db` パスか空のボリュームを指定します。実行履歴、スケジュール、冪等性キーは引き継がれません。必要なスケジュールを登録し直し、完了済みの処理を再投入しないようにしてください。
 
 ### サーバーの再起動とリース
 
