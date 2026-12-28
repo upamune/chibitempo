@@ -2,6 +2,8 @@
 
 [English](development.md) · **日本語** · [ドキュメント](README.ja.md)
 
+> **bsqlite 比較ブランチ** · 新規 DB 専用です。`make build` で移植版をビルドできます。[測定結果と機能差](bsqlite.ja.md)
+
 chibitempo 自体を開発するためのタスク、リポジトリの構成、CI、フォーマッタとリンタをまとめます。
 
 通常の開発に必要なツールは [Nix](https://nixos.org/) の flake(`flake.nix`)で揃います。`nix develop` で、Blood、clang、lld、Node.js、Python 3 と、下記のリンタが

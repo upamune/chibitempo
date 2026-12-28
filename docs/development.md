@@ -2,6 +2,8 @@
 
 **English** · [日本語](development.ja.md) · [Documentation](README.md)
 
+> **bsqlite experiment** · Run `make build` and use a fresh database. See [measurements and feature differences](bsqlite.md).
+
 Run `nix develop` at the repository root to put Blood, clang, lld, Node.js, Python 3, and the
 linters on your path. For [direnv](https://direnv.net/), put `use flake` in `.envrc`.
 [Nix](https://nixos.org/) pins tools in `flake.lock`. Use `nix flake update` to update them.

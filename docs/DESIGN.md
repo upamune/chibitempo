@@ -1,5 +1,7 @@
 # chibitempo — design
 
+> This document describes the released SQLite engine. The [bsqlite experiment](bsqlite.md) changes storage, bootstrap, SQL execution and maintenance on this branch.
+
 chibitempo is a single-node durable execution engine in the spirit of Temporal,
 sized for a hobby server: one static-ish binary, one SQLite file, a few MB of
 RAM. Clients start **runs** of named **workflows**; **workers** (usually the

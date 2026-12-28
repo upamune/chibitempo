@@ -2,6 +2,8 @@
 
 **English** · [日本語](operations.ja.md) · [Documentation](README.md)
 
+> This page covers the released server. This branch requires a fresh database and disables `backup` and `restore`. See [the bsqlite comparison](bsqlite.md).
+
 - [Configuration](#configuration) and [security](#security)
 - [systemd](#systemd) and [Docker](#docker)
 - [Crashes and leases](#crashes-and-leases) and [resource contention](#resource-contention)

@@ -2,6 +2,8 @@
 
 [English](README.md) · **日本語**
 
+> **bsqlite 比較ブランチ** · 新規 DB 専用です。`make build` で移植版をビルドできます。[測定結果と機能差](bsqlite.ja.md)
+
 [README](../README.ja.md) · [再開デモ](https://upamune.github.io/chibitempo/ja/#workflow)
 
 ## 使い始める

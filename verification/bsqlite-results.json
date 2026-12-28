@@ -1,0 +1,281 @@
+{
+  "system": "Darwin",
+  "arch": "arm64",
+  "python": "3.13.5",
+  "checker": "3.50.1",
+  "cores": 8,
+  "load": [4.064453125, 4.36962890625, 4.0244140625],
+  "binary_bytes": {
+    "sqlite": 5158055,
+    "bsqlite": 8605736
+  },
+  "runs": 1000,
+  "warmup_per_lane": 10,
+  "recovery_per_engine": 3,
+  "samples": [
+    {
+      "engine": "sqlite",
+      "lanes": 1,
+      "trial": 1,
+      "peak_mib": 8.86,
+      "cpu_s": 0.4066,
+      "runs_s": 914.28,
+      "median_ms": 1.008,
+      "p95_ms": 1.577,
+      "db_bytes": 1609728
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 1,
+      "trial": 1,
+      "peak_mib": 18.25,
+      "cpu_s": 0.8098,
+      "runs_s": 618.65,
+      "median_ms": 1.5,
+      "p95_ms": 1.699,
+      "db_bytes": 1728512
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 1,
+      "trial": 2,
+      "peak_mib": 18.25,
+      "cpu_s": 0.7861,
+      "runs_s": 460.27,
+      "median_ms": 2.067,
+      "p95_ms": 2.761,
+      "db_bytes": 1728512
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 1,
+      "trial": 2,
+      "peak_mib": 8.86,
+      "cpu_s": 0.401,
+      "runs_s": 815.62,
+      "median_ms": 0.991,
+      "p95_ms": 2.949,
+      "db_bytes": 1609728
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 1,
+      "trial": 3,
+      "peak_mib": 9.02,
+      "cpu_s": 0.3925,
+      "runs_s": 958.14,
+      "median_ms": 1.013,
+      "p95_ms": 1.277,
+      "db_bytes": 1609728
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 1,
+      "trial": 3,
+      "peak_mib": 18.25,
+      "cpu_s": 0.8035,
+      "runs_s": 596.07,
+      "median_ms": 1.52,
+      "p95_ms": 2.123,
+      "db_bytes": 1728512
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 1,
+      "trial": 4,
+      "peak_mib": 18.19,
+      "cpu_s": 0.8116,
+      "runs_s": 426.44,
+      "median_ms": 2.134,
+      "p95_ms": 3.32,
+      "db_bytes": 1728512
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 1,
+      "trial": 4,
+      "peak_mib": 8.88,
+      "cpu_s": 0.4051,
+      "runs_s": 792.07,
+      "median_ms": 1.018,
+      "p95_ms": 2.669,
+      "db_bytes": 1609728
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 1,
+      "trial": 5,
+      "peak_mib": 9.0,
+      "cpu_s": 0.4125,
+      "runs_s": 751.99,
+      "median_ms": 1.004,
+      "p95_ms": 4.049,
+      "db_bytes": 1609728
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 1,
+      "trial": 5,
+      "peak_mib": 18.23,
+      "cpu_s": 0.8078,
+      "runs_s": 584.68,
+      "median_ms": 1.543,
+      "p95_ms": 2.242,
+      "db_bytes": 1728512
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 1,
+      "trial": 6,
+      "peak_mib": 18.16,
+      "cpu_s": 0.8629,
+      "runs_s": 375.1,
+      "median_ms": 2.196,
+      "p95_ms": 3.851,
+      "db_bytes": 1728512
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 1,
+      "trial": 6,
+      "peak_mib": 8.86,
+      "cpu_s": 0.3974,
+      "runs_s": 956.44,
+      "median_ms": 1.004,
+      "p95_ms": 1.305,
+      "db_bytes": 1609728
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 4,
+      "trial": 1,
+      "peak_mib": 9.72,
+      "cpu_s": 0.3772,
+      "runs_s": 1630.07,
+      "median_ms": 2.331,
+      "p95_ms": 3.396,
+      "db_bytes": 1662976
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 4,
+      "trial": 1,
+      "peak_mib": 20.55,
+      "cpu_s": 0.9397,
+      "runs_s": 715.24,
+      "median_ms": 2.937,
+      "p95_ms": 19.424,
+      "db_bytes": 1835008
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 4,
+      "trial": 2,
+      "peak_mib": 20.67,
+      "cpu_s": 0.9372,
+      "runs_s": 709.85,
+      "median_ms": 2.817,
+      "p95_ms": 18.67,
+      "db_bytes": 1875968
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 4,
+      "trial": 2,
+      "peak_mib": 9.58,
+      "cpu_s": 0.3834,
+      "runs_s": 1583.86,
+      "median_ms": 2.359,
+      "p95_ms": 3.664,
+      "db_bytes": 1667072
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 4,
+      "trial": 3,
+      "peak_mib": 9.62,
+      "cpu_s": 0.3723,
+      "runs_s": 1481.62,
+      "median_ms": 2.634,
+      "p95_ms": 3.728,
+      "db_bytes": 1654784
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 4,
+      "trial": 3,
+      "peak_mib": 20.78,
+      "cpu_s": 0.9364,
+      "runs_s": 727.87,
+      "median_ms": 2.836,
+      "p95_ms": 18.351,
+      "db_bytes": 1843200
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 4,
+      "trial": 4,
+      "peak_mib": 20.52,
+      "cpu_s": 1.0374,
+      "runs_s": 544.4,
+      "median_ms": 2.775,
+      "p95_ms": 22.482,
+      "db_bytes": 1830912
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 4,
+      "trial": 4,
+      "peak_mib": 9.53,
+      "cpu_s": 0.3905,
+      "runs_s": 1570.74,
+      "median_ms": 2.392,
+      "p95_ms": 3.619,
+      "db_bytes": 1662976
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 4,
+      "trial": 5,
+      "peak_mib": 9.61,
+      "cpu_s": 0.3993,
+      "runs_s": 1459.33,
+      "median_ms": 2.613,
+      "p95_ms": 3.785,
+      "db_bytes": 1658880
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 4,
+      "trial": 5,
+      "peak_mib": 20.5,
+      "cpu_s": 0.898,
+      "runs_s": 746.76,
+      "median_ms": 2.728,
+      "p95_ms": 23.96,
+      "db_bytes": 1863680
+    },
+    {
+      "engine": "bsqlite",
+      "lanes": 4,
+      "trial": 6,
+      "peak_mib": 20.58,
+      "cpu_s": 0.9716,
+      "runs_s": 570.29,
+      "median_ms": 2.853,
+      "p95_ms": 18.608,
+      "db_bytes": 1867776
+    },
+    {
+      "engine": "sqlite",
+      "lanes": 4,
+      "trial": 6,
+      "peak_mib": 9.47,
+      "cpu_s": 0.3736,
+      "runs_s": 1527.75,
+      "median_ms": 2.555,
+      "p95_ms": 3.635,
+      "db_bytes": 1662976
+    }
+  ]
+}

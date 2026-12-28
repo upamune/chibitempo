@@ -7,6 +7,8 @@
 
 **English** · [日本語](README.ja.md) · [Try the recovery demo](https://upamune.github.io/chibitempo/#workflow)
 
+> **bsqlite experiment** · Run `make build` and use a fresh database. See [measurements and feature differences](docs/bsqlite.md).
+
 **A durable workflow engine written in [Blood](https://github.com/anomalyco/blood).**
 
 Write workflows with the [Blood SDK](sdk/blood/README.md) or the [TypeScript SDK](sdk/typescript/README.md), or run shell jobs. chibitempo saves each completed step's result in SQLite.

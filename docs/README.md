@@ -2,6 +2,8 @@
 
 **English** · [日本語](README.ja.md) · [Project overview](../README.md) · [Try the recovery demo](https://upamune.github.io/chibitempo/#workflow)
 
+> **bsqlite experiment** · Run `make build` and use a fresh database. See [measurements and feature differences](bsqlite.md).
+
 ## Get started
 
 - [Set up Docker Compose with a coding agent](agent-setup.md)

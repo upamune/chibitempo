@@ -2,6 +2,8 @@
 
 [English](performance.md) · **日本語** · [ドキュメント](README.ja.md)
 
+> このページは公開版の説明です。比較ブランチでは新規 DB を使い、`backup` と `restore` は利用できません。[bsqlite 版の機能差と計測結果](bsqlite.ja.md)
+
 サーバー単体と、TypeScript SDK のワーカーを通した場合のスループット、メモリ、サイズの計測結果と、その再現方法です。
 
 計測環境: 4 vCPU のクラウド VM(Linux x86_64)、ローカル SSD(`fsync` 約 0.25 ms)、リリースビルド、既定の設定(`--synchronous full`)。

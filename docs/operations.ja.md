@@ -2,6 +2,8 @@
 
 [English](operations.md) · **日本語** · [ドキュメント](README.ja.md)
 
+> このページは公開版の説明です。比較ブランチでは新規 DB を使い、`backup` と `restore` は利用できません。[bsqlite 版の機能差と計測結果](bsqlite.ja.md)
+
 サーバーを常駐させて運用するための設定、セキュリティ、systemd と Docker での動かし方、バックアップ、監視、データの保持をまとめます。
 
 - [設定](#設定)
@@ -197,7 +199,7 @@ gh attestation verify oci://ghcr.io/upamune/chibitempo:202609261014-164feea --ow
 
 ベースイメージのダイジェスト、Actions のコミット SHA、npm パッケージは
 [.github/dependabot.yml](../.github/dependabot.yml) で自動更新されます。新しいリリースは 7 日の待機期間の後に提案され、セキュリティ更新はすぐに作られます。
-Blood と `vendor/sqlite/` は Dependabot の対象外なので、手で更新します([開発](development.ja.md#フォーマッタとリンタ))。
+Blood と同梱の `bsqlite` は Dependabot の対象外なので、手で更新します([開発](development.ja.md#フォーマッタとリンタ))。
 
 ## クラッシュとリース
 
