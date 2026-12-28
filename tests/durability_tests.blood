@@ -241,3 +241,23 @@ test "full sync still groups commits after a clean restart" {
         }
     }
 }
+
+test "the server lock excludes a second engine without blocking bsqlite" {
+    provide { std.sys.Host, disk.Statvfs } {
+        let dir = temp_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let config = EngineConfig.new("$dir/test.db")
+        let first = Engine.open(config, log.Logger.silent(), T0)?
+        defer { first.close() }
+        assert std.sys.Fs.exists("$dir/test.db.chibitempo-lock")?
+        match move (try Engine.open(config, log.Logger.silent(), T0)) {
+            .Ok(other) => {
+                other.close()
+                fail Broken { why: "a second engine opened the same database" }
+            }
+            .Err(why) => assert why is .InvalidState { .. }
+        }
+        let id = first.start("still-open")?
+        assert first.run(id)?.s("id") == id
+    }
+}

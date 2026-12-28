@@ -22,21 +22,18 @@ pub fn parent(path: str) -> str {
     }
 }
 
-/// On Darwin the server uses a sidecar to avoid conflicts with byte-range locks.
-pub fn lock_path(path: str) -> str {
-    if std.os.linux() { path.clone() } else { "$path.chibitempo-lock" }
-}
+/// bsqlite takes its own locks on the database. Keep the single-server
+/// lock on a separate file on every platform, including Linux.
+pub fn lock_path(path: str) -> str { "$path.chibitempo-lock" }
 
 /// Mark this database as in use, creating its parent directory as needed.
 pub fn lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { chibitempo.Error } {
     std.sys.Fs.make_dir_all(parent(path)) catch { e => fail chibitempo.Error.internal("creating directory ${parent(path)}: $e") }
-    if !std.os.linux() {
-        if (try std.sys.Fs.lstat(path)) is .Ok(info) {
-            if info.kind == .Symlink { fail chibitempo.Error.internal("$path is a symbolic link; pass the database path directly") }
-        }
+    if (try std.sys.Fs.lstat(path)) is .Ok(info) {
+        if info.kind == .Symlink { fail chibitempo.Error.internal("$path is a symbolic link; pass the database path directly") }
     }
-    let mode: std.sys.OpenHow = if std.os.linux() { .ReadWriteCreate } else { .ReadWriteCreateNoFollow }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path(path)), mode, 0o666) catch { e => fail chibitempo.Error.internal("opening $path: $e") }
+    let name = lock_path(path)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .ReadWriteCreateNoFollow, 0o600) catch { e => fail chibitempo.Error.internal("opening $name: $e") }
     let taken: Result<(), chibitempo.Error> = try hold(fd, path)
     if taken is .Err(e) {
         std.sys.Fs.close(move fd) ?? ()
@@ -45,7 +42,7 @@ pub fn lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { chibitempo.Erro
     fd
 }
 
-/// Takes the lock on an open database file; it lasts until the file is closed.
+/// Takes the lock on the sidecar; it lasts until the file is closed.
 pub fn hold(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { chibitempo.Error } {
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { e =>
         fail if e.kind == .WouldBlock { chibitempo.Error.InvalidState("database $path is in use by another chibitempo process") } else { chibitempo.Error.internal("locking $path: $e") }

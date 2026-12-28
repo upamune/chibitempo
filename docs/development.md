@@ -69,7 +69,7 @@ CI runs the server tests in two shards.
 
 [ARM64 builds](../.github/workflows/arm64.yml) packages the server on Linux ARM64 and Apple silicon.
 Download the matching artifact from a successful run or build locally with `make blood`,
-`export PATH="$HOME/.blood/bin:$PATH"` and `make build`. On macOS, keep the
+`export PATH="$HOME/.blood/bin:$PATH"` and `make build`. On both Linux and macOS, keep the
 `.chibitempo-lock` file beside the database. It prevents two servers from using the same database.
 Run `python3 scripts/test-install.py --binary build/chibitempo` to try both README examples with the
 published npm SDK. The [daily installation test](../.github/workflows/install.yml) downloads the

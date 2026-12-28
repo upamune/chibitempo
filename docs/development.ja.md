@@ -74,7 +74,7 @@ CI、リリース、Docker イメージの GitHub Actions ワークフローは 
 
 [ARM64 builds](../.github/workflows/arm64.yml) では Linux ARM64 と Apple Silicon でサーバーをビルドし、配布用のアーカイブを作ります。
 成功した実行から対応するファイルをダウンロードできます。手元でビルドする場合は `make blood`、`export PATH="$HOME/.blood/bin:$PATH"`、`make build` を順に実行します。
-macOS では複数のサーバーが同じ DB を同時に使わないように、データベースと同じ場所に `.chibitempo-lock` ファイルを作ります。このファイルは削除せずに残してください。
+Linux と macOS では複数のサーバーが同じ DB を同時に使わないように、データベースと同じ場所に `.chibitempo-lock` ファイルを作ります。このファイルは削除せずに残してください。
 `python3 scripts/test-install.py --binary build/chibitempo` で公開済みの npm SDK と日英の README のサンプルを使って、停止したワーカーが処理を再開できるか確認します。
 [毎日のインストールテスト](../.github/workflows/install.yml) では、公開済みの Linux x86_64 版をダウンロードして SHA-256 を照合し、同じテストを実行します。
 
