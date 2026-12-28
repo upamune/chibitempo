@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.1.2](https://github.com/upamune/chibitempo/compare/v0.1.1...v0.1.2) - 2026-12-28
+
+### Other Changes
+- Bump the actions group across 2 directories with 12 updates by @dependabot[bot] in https://github.com/upamune/chibitempo/pull/49
+- Bump the minor-and-patch group across 1 directory with 3 updates by @dependabot[bot] in https://github.com/upamune/chibitempo/pull/48
+
 ## [v0.1.1](https://github.com/upamune/chibitempo/compare/v0.1.0...v0.1.1) - 2026-12-27
 
 ### Other Changes
