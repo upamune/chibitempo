@@ -8,6 +8,7 @@ Package {
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
@@ -15,27 +16,6 @@ Package {
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["sqlite3_*", "memcpy", "statvfs", "poll", "eventfd", "pipe", "read", "close", "write", "send", "shutdown", "getrlimit", "setrlimit", "fchown", "fchmod", "mallopt"]
-        common: Link {
-            c_sources: ["vendor/sqlite/sqlite3.c"]
-            c_flags: [
-                "-O2",
-                "-DSQLITE_CORE",
-                "-DSQLITE_THREADSAFE=2",
-                "-DSQLITE_DEFAULT_MEMSTATUS=0",
-                "-DSQLITE_OMIT_DEPRECATED",
-                "-DSQLITE_OMIT_SHARED_CACHE",
-                "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
-                "-DSQLITE_USE_ALLOCA",
-                // Bound values do not take part in planning: without it, every new
-                // value for a partial index's column parses the statement again.
-                "-DSQLITE_ENABLE_QPSG",
-                "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
-                "-DSQLITE_ENABLE_DBSTAT_VTAB",
-                "-DHAVE_USLEEP=1",
-                "-DHAVE_ISNAN",
-            ]
-            include_dirs: ["vendor/sqlite"]
-        }
+        symbols: ["statvfs", "poll", "eventfd", "pipe", "read", "close", "write", "send", "shutdown", "getrlimit", "setrlimit", "mallopt"]
     }
 }

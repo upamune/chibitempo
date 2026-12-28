@@ -69,13 +69,13 @@ fn Tx.new_id(mut tx: Tx) -> str needs { Host } fails { Error } {
 
 /// Appends a history event; an empty step key or data is stored as NULL.
 fn Tx.event(mut tx: Tx, run_id: str, kind: str, step_key: str, data: str) needs { Host } fails { Error } {
-    let q = tx.conn.prepare("INSERT INTO events (run_id, type, step_key, data, at) VALUES (?1, ?2, ?3, ?4, ?5)")?
+    let q = sqlite.Stmt.new("INSERT INTO events (run_id, type, step_key, data, at) VALUES (?1, ?2, ?3, ?4, ?5)")
     q.text(1, run_id)?
     q.text(2, kind)?
     if step_key.len() > 0 { q.text(3, step_key)? }
     if data.len() > 0 { q.text(4, data)? }
     q.int(5, tx.now)?
-    let _ = q.exec()?
+    let _ = q.exec(mut tx.conn)?
 }
 
 /// Wakes the long-polls on `queue` after the commit.

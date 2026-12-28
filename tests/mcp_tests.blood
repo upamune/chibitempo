@@ -122,7 +122,7 @@ fn Client.threads(m: Client) -> u64 needs { std.sys.Fs } {
 }
 
 test "MCP: initializing and listing the tools" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let m = app.console().mcp("")?
@@ -153,7 +153,7 @@ test "MCP: initializing and listing the tools" {
 }
 
 test "MCP: tools for runs" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let m = app.console().client("")?
@@ -242,7 +242,7 @@ test "MCP: tools for runs" {
 }
 
 test "MCP: tools for schedules" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let m = app.console().client("")?
@@ -271,7 +271,7 @@ test "MCP: tools for schedules" {
 }
 
 test "MCP: edge cases of the protocol" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let m = app.console().mcp("")?
@@ -327,7 +327,7 @@ test "MCP: edge cases of the protocol" {
 }
 
 test "MCP: read-only servers and tokens" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { token: "mcp-token" })?
         defer { app.drop() }
         let m = app.console().client("--read-only")?
@@ -366,7 +366,7 @@ fn Client.check_limit(mut m: Client, id: str) needs { std.sys.Clock } fails { Br
 }
 
 test "MCP: --command-timeout bounds each call" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -378,7 +378,7 @@ test "MCP: --command-timeout bounds each call" {
 }
 
 test "MCP: the variable an agent may have set for the CLI bounds each call" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("idle")?
@@ -389,7 +389,7 @@ test "MCP: the variable an agent may have set for the CLI bounds each call" {
 }
 
 test "MCP: a short --command-timeout still waits" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -408,7 +408,7 @@ test "MCP: a short --command-timeout still waits" {
 }
 
 test "MCP: calls queue for slots and cancelling frees them" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("idle")?
@@ -421,7 +421,8 @@ test "MCP: calls queue for slots and cancelling frees them" {
         m.start("'queued-stats'", "get_stats", "{}")?
         // The reader still answers at once, and nothing else has been.
         m.ping()?
-        assert m.threads() >= idle + 16
+        // Thread counts come from Linux /proc.
+        if std.os.linux() { assert m.threads() >= idle + 16 }
         // A queued call that is cancelled never runs; cancelling a running
         // one gives its slot to the next in the queue.
         m.cancel("'queued-start'")?
@@ -443,7 +444,7 @@ test "MCP: calls queue for slots and cancelling frees them" {
 }
 
 test "MCP: bursts of calls are queued, not refused" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("burst")?
@@ -476,7 +477,7 @@ fn Client.read_with(mut m: Client, mut f: Fake) -> cli.Doc needs { Rig, Posix } 
 }
 
 test "MCP: cancelled calls that are blocked in a request free their slot" {
-    provide { std.sys.Host, sqlite.Sqlite, Posix } {
+    provide { std.sys.Host, Posix } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let f = Fake.new()?
@@ -508,7 +509,7 @@ test "MCP: cancelled calls that are blocked in a request free their slot" {
 }
 
 test "MCP: batches run calls off the reader" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("idle")?
@@ -528,7 +529,7 @@ test "MCP: batches run calls off the reader" {
 }
 
 test "MCP: invalid UTF-8 is an error of that message only" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("idle")?
@@ -557,7 +558,7 @@ test "MCP: invalid UTF-8 is an error of that message only" {
 }
 
 test "MCP: calls in progress are answered when stdin closes" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         // A one-shot pipeline: the call is answered before the server exits.
@@ -589,7 +590,7 @@ test "MCP: calls in progress are answered when stdin closes" {
 }
 
 test "MCP: start_run reports the run when waiting for it fails" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let m = app.console().client("")?
@@ -613,7 +614,7 @@ test "MCP: start_run reports the run when waiting for it fails" {
 }
 
 test "MCP: results are compact and hint at missing workers" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let m = app.console().client("")?
@@ -661,7 +662,7 @@ test "MCP: results are compact and hint at missing workers" {
 }
 
 test "MCP: waits report progress when asked" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let a = app.start_simple("first")?
@@ -694,7 +695,7 @@ test "MCP: waits report progress when asked" {
 }
 
 test "MCP: a closed stderr is harmless" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         // The reader of stderr is gone before the server starts.

@@ -78,7 +78,7 @@ fn Pending.next(p: Pending) -> Answer needs { std.sys.Net } fails { Broken } {
 }
 
 test "slow clients lose their slots" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Threads.Live } {
+    provide { std.sys.Host, disk.Statvfs, Posix, std.sys.Threads.Live } {
         let http = limited(2)
         http.head_timeout_ms = 500
         with_http(http, { s => try {
@@ -101,7 +101,7 @@ test "slow clients lose their slots" {
 }
 
 test "a busy connection hands its slot over to a waiting one" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Threads.Live } {
+    provide { std.sys.Host, disk.Statvfs, Posix, std.sys.Threads.Live } {
         with_http(limited(1), { s => try {
             // Without others waiting, connections are kept alive.
             let first = s.open("/healthz")?
@@ -124,7 +124,7 @@ test "a busy connection hands its slot over to a waiting one" {
 }
 
 test "clients that stop reading lose their slot" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Threads.Live } {
+    provide { std.sys.Host, disk.Statvfs, Posix, std.sys.Threads.Live } {
         with_http(limited(1), { s => try {
             // Asks for far more than the buffers in between hold.
             let stuck = send_raw(s.port, std.bytes.of_str(get_text("/").repeat(64)))?
@@ -138,7 +138,7 @@ test "clients that stop reading lose their slot" {
 }
 
 test "one long poll gives its slot to a waiting connection" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Threads.Live } {
+    provide { std.sys.Host, disk.Statvfs, Posix, std.sys.Threads.Live } {
         with_http(limited(2), { s => try {
             let uri = "/v1/runs/${s.run}/wait?timeout_ms=30000"
             let a = s.open(uri)?
@@ -160,7 +160,7 @@ test "one long poll gives its slot to a waiting connection" {
 }
 
 test "request heads are bounded" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Threads.Live } {
+    provide { std.sys.Host, disk.Statvfs, Posix, std.sys.Threads.Live } {
         with_http(limited(4), { s => try {
             for (len, status) in [(20480u64, 200u64), (131072, 431)] {
                 let text = request_text("GET", "/healthz", "X-Big: ${"a".repeat(len)}\r\n", .None)
@@ -171,7 +171,7 @@ test "request heads are bounded" {
 }
 
 test "shutting down drains the requests in flight" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Threads.Live } {
+    provide { std.sys.Host, disk.Statvfs, Posix, std.sys.Threads.Live } {
         with_http(limited(4), { s => try {
             s.get("/healthz")?.ok(200)?
             let idle = send_raw(s.port, [])?
@@ -191,7 +191,7 @@ test "shutting down drains the requests in flight" {
 fn post_text(uri: str, body: str) -> str { "POST $uri HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
 
 test "requests may arrive in pieces or many at once" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.sys.Threads.Live } {
+    provide { std.sys.Host, disk.Statvfs, Posix, std.sys.Threads.Live } {
         with_http(limited(2), { s => try {
             let c = send_raw(s.port, [])?
             defer { (move c).abandon() }

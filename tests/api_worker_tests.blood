@@ -28,7 +28,7 @@ fn App.had(a: App, id: str, kind: str, key: str) -> bool needs { Rig } fails { B
 fn task_ids(tasks: Vec<cli.Doc>) -> Vec<str> { column(tasks, "run.id") }
 
 test "a poll leases a run" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start("{'workflow':'w','input':{'x':1},'metadata':'m'}")?.s("id")
@@ -68,7 +68,7 @@ test "a poll leases a run" {
 }
 
 test "a poll uses the default lease" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { args: ["--lease-timeout", "7s"] })?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -77,7 +77,7 @@ test "a poll uses the default lease" {
 }
 
 test "invalid polls are refused" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let long = "x".repeat(257)
@@ -110,7 +110,7 @@ test "invalid polls are refused" {
 }
 
 test "polls respect order, limits, queues and workflows" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let a1 = app.start_simple("a")?
@@ -135,7 +135,7 @@ test "polls respect order, limits, queues and workflows" {
 /// A poll's `default_timeout_ms` (the workflow definition's timeout) is given
 /// to the runs it hands out that have none; their own timeout wins.
 test "a poll gives a default timeout to runs without one" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let plain = app.start("{'workflow':'w'}")?
@@ -153,7 +153,7 @@ test "a poll gives a default timeout to runs without one" {
 }
 
 test "runs are handed out by the time they became due" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         // Created first but due later.
@@ -168,7 +168,7 @@ test "runs are handed out by the time they became due" {
 fn App.begin_poll(a: App, wait_ms: i64) -> Pending needs { Rig } fails { Broken } { a.begin("POST", "/v1/worker/poll", .Some("{'worker_id':'w1','workflows':[{'name':'w'}],'wait_ms':$wait_ms}"))? }
 
 test "a long poll is woken by a new run" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let poll = app.begin_poll(10000)?
@@ -185,7 +185,7 @@ test "a long poll is woken by a new run" {
 }
 
 test "a long poll is woken when a delayed run is due" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start("{'workflow':'w','delay_ms':400}")?.s("id")
@@ -199,7 +199,7 @@ test "a long poll is woken when a delayed run is due" {
 }
 
 test "many long polls share new runs without duplicates" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let polls: Vec<Pending> = Vec.new_linear<Pending>()
@@ -226,7 +226,7 @@ test "many long polls share new runs without duplicates" {
 /// A poll whose client goes away while it waits, right when a run arrives: the
 /// run must stay pending, or be released again.
 test "an aborted poll gives its run back" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         for _ in 0u64..10 {
@@ -242,7 +242,7 @@ test "an aborted poll gives its run back" {
 }
 
 test "every call of a worker needs its lease" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -274,7 +274,7 @@ test "every call of a worker needs its lease" {
 }
 
 test "calls with a lease extend it" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -289,7 +289,7 @@ test "calls with a lease extend it" {
 }
 
 test "a heartbeat reports every lease" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let a = app.start_simple("w")?
@@ -320,7 +320,7 @@ test "a heartbeat reports every lease" {
 }
 
 test "deregistering a worker releases its runs" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let a = app.start_simple("w")?
@@ -348,7 +348,7 @@ test "deregistering a worker releases its runs" {
 }
 
 test "a step completes once" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -386,7 +386,7 @@ test "a step completes once" {
 }
 
 test "a key belongs to one kind of step" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -410,7 +410,7 @@ test "a key belongs to one kind of step" {
 }
 
 test "a failed step is retried and completes" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -464,7 +464,7 @@ test "a failed step is retried and completes" {
 }
 
 test "a step fails for good" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -494,7 +494,7 @@ test "a step fails for good" {
 }
 
 test "sleep steps" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -522,7 +522,7 @@ test "sleep steps" {
 }
 
 test "a run sleeps durably" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -551,7 +551,7 @@ test "a run sleeps durably" {
 }
 
 test "a run can only suspend with something to wait for" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -565,7 +565,7 @@ test "a run can only suspend with something to wait for" {
 }
 
 test "a suspended run wakes at its earliest timer" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -579,7 +579,7 @@ test "a suspended run wakes at its earliest timer" {
 }
 
 test "a run waits for a signal without a timeout" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -617,7 +617,7 @@ test "a run waits for a signal without a timeout" {
 }
 
 test "waits and signals are matched oldest first" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -638,7 +638,7 @@ test "waits and signals are matched oldest first" {
 }
 
 test "a wait for a signal times out" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -659,7 +659,7 @@ test "a wait for a signal times out" {
 }
 
 test "a signal to a running run wakes its next suspension" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -683,7 +683,7 @@ test "a signal to a running run wakes its next suspension" {
 }
 
 test "releasing a run returns it to the queue" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let t = app.claimed("w")?
@@ -708,7 +708,7 @@ test "releasing a run returns it to the queue" {
 }
 
 test "runs complete and fail" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start("{'workflow':'w','timeout_ms':60000}")?.s("id")
@@ -740,7 +740,7 @@ test "runs complete and fail" {
 }
 
 test "a child run completes its parent's step" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let p = app.claimed("parent")?
@@ -791,7 +791,7 @@ test "a child run completes its parent's step" {
 }
 
 test "a child may complete while its parent runs" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let p = app.claimed("parent")?
@@ -806,7 +806,7 @@ test "a child may complete while its parent runs" {
 }
 
 test "a failed or cancelled child fails its parent's step" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let p = app.claimed("parent")?
@@ -834,7 +834,7 @@ test "a failed or cancelled child fails its parent's step" {
 }
 
 test "cancelling a run cancels its descendants" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let r = app.claimed("root")?
@@ -865,7 +865,7 @@ test "cancelling a run cancels its descendants" {
 }
 
 test "a finished parent cancels its children, and a retry invokes them again" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let p = app.claimed("p")?
@@ -891,7 +891,7 @@ test "a finished parent cancels its children, and a retry invokes them again" {
 }
 
 test "a run fails at its timeout" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let p = app.claimed("p")?
@@ -925,7 +925,7 @@ test "a run fails at its timeout" {
 }
 
 test "the timeout of a pending run counts from its start time" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let run = app.finished(app.start("{'workflow':'w','timeout_ms':300}")?.s("id"), 10000)?
@@ -937,7 +937,7 @@ test "the timeout of a pending run counts from its start time" {
 }
 
 test "a run whose lease expired is queued again" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -966,7 +966,7 @@ test "a run whose lease expired is queued again" {
 }
 
 test "heartbeats keep a lease alive" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -984,7 +984,7 @@ test "heartbeats keep a lease alive" {
 /// An expired lease that has not been noticed yet is still good, and extended
 /// (DESIGN §4.2). Either it was noticed or not, but never half.
 test "a lease that just expired is good or lost" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -999,7 +999,7 @@ test "a lease that just expired is good or lost" {
 }
 
 test "shutting down answers long polls" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("other")?

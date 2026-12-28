@@ -1,22 +1,20 @@
 /// What the engine keeps in the database: numbered steps, derived counters,
-/// retention, query plans and the free space on the disk.
+/// retention and the free space on the disk.
 namespace chibitempo
 
-test "migrations run once and newer schemas are refused" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+test "schema initialization runs once and newer schemas are refused" {
+    provide { std.sys.Host, disk.Statvfs } {
         let dir = temp_dir()?
         let path = "$dir/test.db"
         let id = ""
         with_engine(path, T0, { mut _ => }, { e => try {
             id = e.start("persisted")?
             assert e.sql("PRAGMA user_version")? == "${db.SCHEMA_VERSION}"
-            // Incremental.
-            assert e.sql("PRAGMA auto_vacuum")? == "2"
-            e.batch("PRAGMA user_version = 999")?
+            e.batch("PRAGMA user_version = ${db.SCHEMA_VERSION + 1}")?
         } })?
         let refused = try with_engine(path, T0, { mut _ => }, { _ => .Ok(()) })
         assert refused is .Err(_)
-        let c = sqlite.Conn.open(path, sqlite.OPEN_READWRITE)?
+        let c = sqlite.Conn.open(path, .ReadWrite)?
         let restored = try c.batch("PRAGMA user_version = ${db.SCHEMA_VERSION}")
         c.close()
         restored?
@@ -36,7 +34,7 @@ fn Engine.seqs(e: Engine, id: str) -> str needs { Host } fails { Broken } {
 }
 
 test "every resolution of a step takes the next number of its run" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let pid = e.start("parent")?
             let task = e.claim("parent")?
@@ -84,7 +82,7 @@ test "every resolution of a step takes the next number of its run" {
 }
 
 test "due timers are numbered in the order they were due" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let id = e.start("wf")?
             let task = e.claim("wf")?
@@ -109,7 +107,7 @@ test "due timers are numbered in the order they were due" {
 }
 
 test "derived counters follow every transition" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let pid = e.start("parent")?
             let first = e.claim("parent")?
@@ -153,7 +151,7 @@ test "derived counters follow every transition" {
 }
 
 test "retention purges old finished runs with all they have" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let old = e.start("wf")?
             let task = e.claim("wf")?
@@ -176,10 +174,16 @@ test "retention purges old finished runs with all they have" {
 }
 
 test "a backlog of old runs is purged over several passes" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let at = T0 - 40 * DAY
-            e.batch("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 2500) INSERT INTO runs (id, workflow, queue, status, created_at, updated_at, completed_at) SELECT printf('old-%06d', x), 'wf', 'default', 'completed', $at, $at, $at FROM n; INSERT INTO run_inputs (run_id, input) SELECT id, json_quote(hex(randomblob(2000))) FROM runs WHERE id LIKE 'old-%'")?
+            let insert = "INSERT INTO runs (id, workflow, queue, status, created_at, updated_at, completed_at) VALUES "
+            for batch in 0u64..25 {
+                let rows: Vec<str> = []
+                for i in 0u64..100 { rows.push("('old-$batch-$i','wf','default','completed',$at,$at,$at)") }
+                e.batch("$insert${std.text.join(rows, ",")}")?
+            }
+            e.batch("INSERT INTO run_inputs (run_id, input) SELECT id, 'null' FROM runs WHERE id LIKE 'old-%'")?
             // A worker died: its lease expires while the backlog is purged.
             let id = e.start("wf")?
             let _ = e.claim("wf")?
@@ -196,18 +200,15 @@ test "a backlog of old runs is purged over several passes" {
                 assert passes < 100
             }
             assert e.metrics.runs_purged.get() == 2500
-            // The freed space went back to the file system but for a reserve.
-            let pages = std.num.parse_i64(e.sql("PRAGMA page_count")?) ?? 0
-            assert between(pages, 1, 1000)
-            assert (std.num.parse_i64(e.sql("PRAGMA freelist_count")?) ?? -1) <= KEEP_FREE_PAGES
+            assert e.sql("SELECT COUNT(*) FROM run_inputs WHERE run_id LIKE 'old-%'")? == "0"
         } })?
     }
 }
 
 test "a pass that finds everything due plans the next one" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
-            let t = Timers.new(e.time() - OPTIMIZE_INTERVAL_MS)
+            let t = Timers.new(e.time() - HOUSEKEEPING_INTERVAL_MS)
             assert between(e.pass(mut t)?, e.time() + 1, e.time() + MAX_SLEEP_MS)
         } })?
     }
@@ -215,7 +216,7 @@ test "a pass that finds everything due plans the next one" {
 
 /// Frames in the write-ahead log since it was last reset.
 fn Engine.wal_frames(e: Engine, mode: str) -> i64 needs { Host } fails { Broken } {
-    let c = sqlite.Conn.open(e.config.db.path, sqlite.OPEN_READWRITE) catch { why => fail lab_error(why) }
+    let c = sqlite.Conn.open(e.config.db.path, .ReadWrite) catch { why => fail lab_error(why) }
     let read = try count_frames(mut c, mode)
     c.close()
     match read {
@@ -225,8 +226,8 @@ fn Engine.wal_frames(e: Engine, mode: str) -> i64 needs { Host } fails { Broken 
 }
 
 fn count_frames(mut c: sqlite.Conn, mode: str) -> i64 needs { sqlite.Sqlite } fails { Error } {
-    let q = c.prepare("PRAGMA wal_checkpoint($mode)")?
-    let _ = q.step()?
+    let q = sqlite.Stmt.new("PRAGMA wal_checkpoint($mode)")
+    let _ = q.step(mut c)?
     let n = q.get_int(1)
     q.done()
     n
@@ -235,7 +236,7 @@ fn count_frames(mut c: sqlite.Conn, mode: str) -> i64 needs { sqlite.Sqlite } fa
 /// With the input stored in the row of the run, every claim and suspension
 /// would rewrite it.
 test "resuming a run does not rewrite its input" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let _ = e.begin("{'workflow':'wf','input':${blob(262144)}}")?
             let _ = e.wal_frames("TRUNCATE")?
@@ -252,7 +253,7 @@ test "resuming a run does not rewrite its input" {
 }
 
 test "listing runs by several statuses" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let completed = e.start("x")?
             let _ = e.hold(e.claim("x")?, "complete", "'output':1")?
@@ -285,7 +286,7 @@ test "listing runs by several statuses" {
 }
 
 test "statistics, gauges and workers" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             for w in ["a", "a", "b"] { let _ = e.start(w)? }
             let _ = e.hold(e.claim("b")?, "complete", "'output':1")?
@@ -315,7 +316,7 @@ test "statistics, gauges and workers" {
 }
 
 test "low disk space refuses new work but not progress" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut c => c.min_free_disk = 268435456 }, { e => try {
             e.disk.record(.Some(314572800), e.log)
             let _ = e.declare("nightly", "0 3 * * *", "")?
@@ -359,112 +360,3 @@ test "low disk space refuses new work but not progress" {
 }
 
 // ----- query plans ------------------------------------------------------------
-
-/// The lines of `EXPLAIN QUERY PLAN` for a statement.
-fn Engine.plan(e: Engine, sql: str) -> str needs { Host } fails { Broken } {
-    e.write({ mut tx => try explain(mut tx.conn, sql) }) catch { why => fail lab_error(why) }
-}
-
-fn explain(mut c: sqlite.Conn, sql: str) -> str needs { sqlite.Sqlite } fails { Error } {
-    let q = c.prepare("EXPLAIN QUERY PLAN $sql")?
-    let out: Vec<str> = []
-    while q.step()? { out.push(q.get_text(3)?) }
-    q.done()
-    std.text.join(out, "\n")
-}
-
-fn needs_plan(plan: str, sql: str, wanted: [str], unwanted: [str]) fails { Broken } {
-    for w in wanted { if !plan.contains(w) { fail Broken { why: "no $w: $sql\n$plan" } } }
-    for w in unwanted { if plan.contains(w) { fail Broken { why: "$w: $sql\n$plan" } } }
-}
-
-test "listing runs uses the indexes, in order" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
-        in_lab({ mut _ => }, { e => try {
-            // The conditions, separated by commas, and what the plan has.
-            for (conditions, index) in [
-                ("", "sqlite_autoindex_runs_1"),
-                ("id < ?", "sqlite_autoindex_runs_1"),
-                ("status = ?", "runs_status (status=?)"),
-                ("status = ?,id < ?", "runs_status (status=? AND id<?)"),
-                ("workflow = ?", "runs_workflow (workflow=?)"),
-                ("workflow = ?,id < ?", "runs_workflow (workflow=? AND id<?)"),
-                ("queue = ?,id < ?", "runs_queue (queue=? AND id<?)"),
-                ("schedule_id = ?", "runs_schedule (schedule_id=?)"),
-                ("parent_run_id = ?", "runs_parent (parent_run_id=?)"),
-            ] {
-                let sql = list_runs_sql(conditions_of(conditions), 1)
-                needs_plan(e.plan(sql)?, sql, [index.clone()], ["TEMP B-TREE"])?
-            }
-            // Several statuses: one arm per status, merged without sorting.
-            for (conditions, index) in [
-                ("status = ?", "runs_status (status=?)"),
-                ("status = ?,id < ?", "runs_status (status=? AND id<?)"),
-                // Either index serves this one in the order of the ids.
-                ("status = ?,workflow = ?", "SEARCH runs USING INDEX runs_"),
-                ("status = ?,queue = ?,id < ?", "runs_queue (queue=? AND id<?)"),
-                ("status = ?,schedule_id = ?", "runs_schedule (schedule_id=?)"),
-            ] {
-                let sql = list_runs_sql(conditions_of(conditions), 3)
-                let plan = e.plan(sql)?
-                needs_plan(plan, sql, ["MERGE (UNION ALL)"], ["SCAN", "TEMP B-TREE"])?
-                assert occurrences(plan, index) == 3
-            }
-        } })?
-    }
-}
-
-fn conditions_of(s: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for c in s.split(",") { if c != "" { out.push(c.clone()) } }
-    out
-}
-
-test "frequent queries use the indexes" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
-        in_lab({ mut _ => }, { e => try {
-            for (sql, index) in [
-                (READY, "COVERING INDEX runs_ready"),
-                // The same range, reading `lease_expiries` per row.
-                (READY_NO_SUSPECTS, "SEARCH runs USING INDEX runs_ready (queue=? AND workflow=?"),
-                (HOLDS_SUSPECT, "runs_lease"),
-                (RUNNING_COUNT, "SEARCH run_counts USING PRIMARY KEY (workflow=? AND status=?)"),
-                (EXTEND_LEASES, "runs_lease"),
-                (steps_sql("key", [], true), "SEARCH steps USING INDEX steps_seq (run_id=? AND seq>?)"),
-                (steps_sql("COUNT(*)", [], true), "COVERING INDEX steps_seq (run_id=? AND seq>?)"),
-                (steps_sql("key", ["waiting", "retrying"], true), "steps_seq (run_id=? AND seq>?)"),
-                (steps_sql("key", ["waiting", "retrying"], false), "sqlite_autoindex_steps_1 (run_id=?)"),
-                (steps_sql("COUNT(*)", ["waiting", "retrying"], false), "sqlite_autoindex_steps_1 (run_id=?)"),
-                (FINISHED_STATUS, "SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)"),
-                (DUE_TIMERS, "SEARCH steps USING INDEX sqlite_autoindex_steps_1 (run_id=?)"),
-                (ACTIVE_SCHEDULE_RUN, "COVERING INDEX runs_schedule_active (schedule_id=?"),
-                (NEXT_DUE, "runs_lease"),
-                (NEXT_DUE, "runs_deadline"),
-                (NEXT_DUE, "schedules_due"),
-                (EXPIRE_LEASES, "runs_lease"),
-                (DUE_DEADLINES, "runs_deadline"),
-                (PURGE, "runs_finished"),
-                (ACTIVE_DESCENDANTS, "runs_parent"),
-                (RELEASE_WORKER, "runs_lease"),
-            ] {
-                // A scan of a partial index is fine, one of the table is not.
-                let plan = "${e.plan(sql)?}\n"
-                needs_plan(plan, sql, [index.clone()], ["runs_status", "SCAN steps", "SCAN runs\n", "SCAN r\n"])?
-            }
-            for sql in [READY_NO_SUSPECTS, steps_sql("key", [], true)] {
-                needs_plan(e.plan(sql)?, sql, [], ["TEMP B-TREE"])?
-            }
-        } })?
-    }
-}
-
-/// `PRAGMA optimize` may record that no run ever had children; the plan must
-/// not turn into a scan of every run then.
-test "the plan for descendants does not depend on statistics" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
-        in_lab({ mut _ => }, { e => try {
-            e.batch("ANALYZE; INSERT OR REPLACE INTO sqlite_stat1 (tbl, idx, stat) VALUES ('runs', 'runs_parent', '0 0 0'), ('runs', NULL, '3000'); ANALYZE sqlite_schema")?
-            needs_plan(e.plan(ACTIVE_DESCENDANTS)?, ACTIVE_DESCENDANTS, ["SEARCH r USING INDEX runs_parent (parent_run_id=?)"], ["SCAN r"])?
-        } })?
-    }
-}

@@ -8,7 +8,7 @@ fn Engine.pause(e: Engine, id: str, body: str) -> cli.Doc needs { Host } fails {
 const MIDNIGHT: i64 = 1767225600000
 
 test "when a declared schedule fires next" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             assert e.declare("m", "* * * * *", "")?.ms("next_fire_at") == T0 + 30000
             // Declaring it again unchanged keeps the time.
@@ -36,7 +36,7 @@ test "when a declared schedule fires next" {
 }
 
 test "schedules follow their time zone" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             // It is 09:00:30 in Tokyo: the next 09:00 is tomorrow.
             assert e.declare("tokyo", "0 9 * * *", "'timezone':'Asia/Tokyo'")?.ms("next_fire_at") == MIDNIGHT + DAY
@@ -49,7 +49,7 @@ test "schedules follow their time zone" {
 }
 
 test "schedules fire with idempotency keys and skip overlaps" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let _ = e.declare("s", "* * * * *", "'timeout_ms':$DAY")?
             e.tick()?
@@ -92,7 +92,7 @@ test "schedules fire with idempotency keys and skip overlaps" {
 }
 
 test "an occurrence whose key is taken is skipped" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let _ = e.declare("s", "* * * * *", "")?
             let first = T0 + 30000
@@ -109,7 +109,7 @@ test "an occurrence whose key is taken is skipped" {
 }
 
 test "a schedule's timeout must fit the range of timestamps" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             for extra in ["", ",'paused':true"] {
                 let p = e.no("PUT /v1/schedules/s", "{'cron':'* * * * *','workflow':'tick','timeout_ms':${MAX_TIMESTAMP_MS - 1000}$extra}", "invalid_request")?
@@ -128,7 +128,7 @@ test "a schedule's timeout must fit the range of timestamps" {
 }
 
 test "missed occurrences outside the catch-up window are skipped" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let hour = 60 * MINUTE
             let _ = e.declare("s", "0 * * * *", "'catchup_window_ms':1000")?
@@ -151,7 +151,7 @@ test "missed occurrences outside the catch-up window are skipped" {
 }
 
 test "every unfinished run of a schedule counts as an overlap" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let _ = e.declare("s", "* * * * *", "")?
             e.advance(30000)
@@ -175,7 +175,7 @@ test "every unfinished run of a schedule counts as an overlap" {
 /// `0` means "do not catch up after downtime", not "never fire": the timer
 /// loop always wakes up a little after the occurrence.
 test "small catch-up windows tolerate the timer's latency" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let _ = e.declare("zero", "* * * * *", "'overlap_policy':'allow','catchup_window_ms':0")?
             let _ = e.declare("tiny", "* * * * *", "'overlap_policy':'allow','catchup_window_ms':5")?
@@ -197,7 +197,7 @@ test "small catch-up windows tolerate the timer's latency" {
 }
 
 test "pausing, resuming and triggering by the clock" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let _ = e.declare("s", "* * * * *", "")?
             let paused = e.pause("s", "")?
@@ -228,7 +228,7 @@ test "pausing, resuming and triggering by the clock" {
 }
 
 test "the reason of a pause is kept until the schedule is resumed" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             assert e.declare("s", "* * * * *", "")?.j("paused_reason") == "null"
             let paused = e.pause("s", "{'reason':'disk migration'}")?
@@ -262,7 +262,7 @@ test "the reason of a pause is kept until the schedule is resumed" {
 }
 
 test "schedules wait while disk space is low" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut c => c.min_free_disk = 268435456 }, { e => try {
             let _ = e.declare("s", "* * * * *", "")?
             e.disk.record(.Some(1048576), e.log)

@@ -3,7 +3,7 @@
 namespace chibitempo
 
 test "a repeated report of a failed step is ignored" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let _ = e.start("wf")?
             let task = e.claim("wf")?
@@ -41,7 +41,7 @@ test "a repeated report of a failed step is ignored" {
 /// Retries come at least `min_retry_delay_ms` after the failure, and their
 /// events carry only the error's name and the start of its message.
 test "retries have a minimum delay and brief events" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         let cases: Vec<(i64, i64, i64)> = [(1000, 0, 1000), (1000, 2500, 2500), (0, 0, 0)]
         for (floor, asked, expected) in cases {
             in_lab({ mut c => c.min_retry_delay_ms = floor }, { e => try {
@@ -65,7 +65,7 @@ test "retries have a minimum delay and brief events" {
 }
 
 test "a signal after the timeout of its wait is buffered" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let id = e.start("wf")?
             let task = e.claim("wf")?
@@ -82,7 +82,7 @@ test "a signal after the timeout of its wait is buffered" {
 }
 
 test "a signal's key belongs to one name" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let id = e.start("wf")?
             let uri = "POST /v1/runs/$id/signals"
@@ -108,7 +108,7 @@ test "a signal's key belongs to one name" {
 }
 
 test "child runs are retried through their parent" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let pid = e.start("parent")?
             let task = e.claim("parent")?
@@ -127,7 +127,7 @@ test "child runs are retried through their parent" {
 }
 
 test "what a run's state allows" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let id = e.start("wf")?
             let cancelled = e.cancel(id)?
@@ -186,7 +186,7 @@ fn Engine.unfinished_cascades(e: Engine) -> str needs { Host } fails { Broken } 
 /// once, the timer loop cancels the rest in bounded jobs. Meanwhile the run
 /// cannot be retried, and what the remaining ones start goes with them.
 test "large cascades are finished by the timer loop" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let pid = e.start("parent")?
             e.children(e.claim("parent")?, 600)?
@@ -214,7 +214,7 @@ test "large cascades are finished by the timer loop" {
 }
 
 test "a pending cascade survives a restart" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         let dir = temp_dir()?
         let path = "$dir/test.db"
         let pid = ""
@@ -237,7 +237,7 @@ test "a pending cascade survives a restart" {
 
 /// The inline part of cascades is bounded per write job, not per run.
 test "inline cascades are bounded per job" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let parents: Vec<str> = []
             for _ in 0u64..2 {
@@ -261,7 +261,7 @@ test "inline cascades are bounded per job" {
 /// One pass runs a bounded number of cascade jobs, then asks for the next one
 /// right away (other timer work runs in between).
 test "cascade jobs are bounded per pass" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let pid = e.start("parent")?
             let n = CASCADE_INLINE + 10 * CASCADE_BATCH + 44

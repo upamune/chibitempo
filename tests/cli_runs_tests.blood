@@ -3,7 +3,7 @@
 namespace chibitempo
 
 test "the guide, the skill and the catalog of commands" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let c = Console.at(dir)
@@ -39,7 +39,7 @@ test "the guide, the skill and the catalog of commands" {
 }
 
 test "starting, describing, listing and counting runs" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -114,7 +114,7 @@ test "starting, describing, listing and counting runs" {
 }
 
 test "invalid input is a usage error" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -151,7 +151,7 @@ test "invalid input is a usage error" {
 fn App.start_many(a: App, workflow: str, n: u64) needs { Rig } fails { Broken } { for _ in 0u64..n { a.start_simple(workflow)? } }
 
 test "lists follow cursors across pages" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -176,7 +176,7 @@ test "lists follow cursors across pages" {
 }
 
 test "executing a run follows it to its result" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -213,7 +213,7 @@ test "executing a run follows it to its result" {
 }
 
 test "exit codes of run result and run wait" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -255,7 +255,7 @@ test "exit codes of run result and run wait" {
 }
 
 test "cancelling, retrying and deleting runs, one and many" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let k = app.console()
@@ -315,7 +315,7 @@ test "cancelling, retrying and deleting runs, one and many" {
 }
 
 test "several statuses select runs" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -352,7 +352,7 @@ test "several statuses select runs" {
 }
 
 test "signals, steps, history and the tree of a run" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -407,7 +407,7 @@ test "signals, steps, history and the tree of a run" {
 }
 
 test "steps by status" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()

@@ -3,7 +3,7 @@
 namespace chibitempo
 
 test "schedules from the command line" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -81,7 +81,7 @@ test "schedules from the command line" {
 }
 
 test "schedule upsert keeps the paused state" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -100,7 +100,7 @@ test "schedule upsert keeps the paused state" {
 }
 
 test "workers, the server's status and raw API requests" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -141,7 +141,7 @@ test "workers, the server's status and raw API requests" {
 }
 
 test "deregistering a dead worker releases its runs" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -163,7 +163,7 @@ test "deregistering a dead worker releases its runs" {
 }
 
 test "unreachable servers" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let c = Console.at(dir)
@@ -177,7 +177,7 @@ test "unreachable servers" {
 }
 
 test "command timeouts bound the retries too" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let c = Console.at(dir)
@@ -189,7 +189,7 @@ test "command timeouts bound the retries too" {
 }
 
 test "nothing is printed about an unreachable server with -o none" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let c = Console.at(dir)
@@ -198,7 +198,7 @@ test "nothing is printed about an unreachable server with -o none" {
 }
 
 test "a token sent in clear text beyond loopback is warned about" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let c = Console.at(dir)
@@ -212,7 +212,7 @@ test "a token sent in clear text beyond loopback is warned about" {
 const TOKEN: str = "s3cret-Token-4ee1b1"
 
 test "tokens are sent and never printed" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { token: TOKEN })?
         defer { app.drop() }
         let bare = Console.at(app.dir)
@@ -297,7 +297,7 @@ fn Fake.token_of(mut f: Fake, c: Console, line: str) -> str needs { Rig, Posix }
 }
 
 test "a token stays with the server it was configured for" {
-    provide { std.sys.Host, sqlite.Sqlite, Posix } {
+    provide { std.sys.Host, Posix } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let f = Fake.new()?
@@ -328,7 +328,7 @@ test "a token stays with the server it was configured for" {
 }
 
 test "a withheld token explains the refusal" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { token: TOKEN })?
         defer { app.drop() }
         let bare = Console.at(app.dir)
@@ -350,7 +350,7 @@ test "a withheld token explains the refusal" {
 }
 
 test "the development server runs on a temporary database" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let bare = Console.at(dir)

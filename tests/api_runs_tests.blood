@@ -17,7 +17,7 @@ fn reversed(all: Vec<str>) -> Vec<str> {
 }
 
 test "start_run creates a pending run" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let before = now_ms()
@@ -61,7 +61,7 @@ test "start_run creates a pending run" {
 }
 
 test "payloads are passed through verbatim" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         for input in ["null", "\"text with \\\"quotes\\\" and unicode \u{3042}\"", "12345678901234567", "123456789012345678901234567890", "-0.5", "1.50", "true", "[]", "{\"nested\":{\"deep\":[1,{\"x\":\"y\"}]}}"] {
@@ -74,7 +74,7 @@ test "payloads are passed through verbatim" {
 }
 
 test "an idempotency key returns the existing run" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let first = app.post("/v1/runs", "{'workflow':'w','idempotency_key':'order-42','input':1}")?.json(201)?
@@ -99,7 +99,7 @@ test "an idempotency key returns the existing run" {
 }
 
 test "concurrent starts with one idempotency key create one run" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let sent: Vec<Pending> = Vec.new_linear<Pending>()
@@ -129,7 +129,7 @@ test "concurrent starts with one idempotency key create one run" {
 }
 
 test "start_run honours delay, start_at and timeout" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let before = now_ms()
@@ -159,7 +159,7 @@ test "start_run honours delay, start_at and timeout" {
 }
 
 test "start_run refuses invalid requests" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let long = "x".repeat(257)
@@ -198,7 +198,7 @@ test "start_run refuses invalid requests" {
 }
 
 test "an unknown run is a 404 problem everywhere" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         for uri in [NO_RUN, "not-a-uuid", "$NO_RUN/steps", "$NO_RUN/events", "$NO_RUN/summary", "$NO_RUN/wait?timeout_ms=0", "$NO_RUN/steps?after_seq=0", "$NO_RUN/steps?status=waiting"] { app.get("/v1/runs/$uri")?.problem(404, "not_found")? }
@@ -210,7 +210,7 @@ test "an unknown run is a 404 problem everywhere" {
 }
 
 test "list_runs returns the newest first, in pages" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let started: Vec<str> = []
@@ -250,7 +250,7 @@ test "list_runs returns the newest first, in pages" {
 }
 
 test "list_runs filters" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let a = app.start("{'workflow':'a','queue':'q1'}")?.s("id")
@@ -274,7 +274,7 @@ test "list_runs filters" {
 }
 
 test "list_runs refuses invalid queries" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         app.start_simple("w")?
@@ -294,7 +294,7 @@ test "list_runs refuses invalid queries" {
 }
 
 test "a run summary leaves out the payloads" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start("{'workflow':'w','input':{'big':'x'},'metadata':{'m':1}}")?.s("id")
@@ -317,7 +317,7 @@ fn App.keys(a: App, id: str, query: str) -> str needs { Rig } fails { Broken } {
 }
 
 test "list_steps after a seq returns later resolutions in seq order" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -337,7 +337,7 @@ test "list_steps after a seq returns later resolutions in seq order" {
 }
 
 test "list_steps by status" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -361,7 +361,7 @@ test "list_steps by status" {
 }
 
 test "list_events goes forward in pages" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -401,7 +401,7 @@ test "list_events goes forward in pages" {
 }
 
 test "cancelling a pending run" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start("{'workflow':'w','timeout_ms':60000}")?.s("id")
@@ -425,7 +425,7 @@ test "cancelling a pending run" {
 }
 
 test "the reason and the body of a cancellation are optional" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -442,7 +442,7 @@ test "the reason and the body of a cancellation are optional" {
 }
 
 test "finished runs cannot be cancelled" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let done = app.start_simple("w")?
@@ -460,7 +460,7 @@ fn App.beat(a: App, task: cli.Doc) -> cli.Doc needs { Rig } fails { Broken } {
 }
 
 test "cancelling a running run revokes its lease" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -481,7 +481,7 @@ test "cancelling a running run revokes its lease" {
 }
 
 test "retrying a failed run queues it again without its failed steps" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start("{'workflow':'w','timeout_ms':600000}")?.s("id")
@@ -525,7 +525,7 @@ test "retrying a failed run queues it again without its failed steps" {
 }
 
 test "only finished runs can be deleted" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -548,7 +548,7 @@ test "only finished runs can be deleted" {
 }
 
 test "signals are buffered and deduplicated" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -584,7 +584,7 @@ test "signals are buffered and deduplicated" {
 }
 
 test "invalid signals and signals to finished runs are refused" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -596,7 +596,7 @@ test "invalid signals and signals to finished runs are refused" {
 }
 
 test "repeating a signal after it finished the run returns the delivery" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -619,7 +619,7 @@ test "repeating a signal after it finished the run returns the delivery" {
 }
 
 test "wait_run returns when the run finishes" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -655,7 +655,7 @@ test "wait_run returns when the run finishes" {
 }
 
 test "many waiters are all woken" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -678,7 +678,7 @@ test "many waiters are all woken" {
 }
 
 test "wait_runs waits for any of several runs" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let a = app.start_simple("w")?

@@ -42,7 +42,7 @@ pub struct EngineConfig {
 /// The defaults, for the database at `path`.
 pub fn EngineConfig.new(path: str) -> EngineConfig {
     EngineConfig {
-        db: db.Options { path: path.clone(), full_sync: true, cache_kib: 4096, mmap_bytes: 0 }
+        db: db.Options { path: path.clone(), full_sync: true, cache_kib: 4096 }
         read_connections: 2
         default_lease_ms: 30000
         retention_ms: .Some(2592000000)
@@ -101,25 +101,25 @@ pub fn Engine.open(config: EngineConfig, log: log.Logger, now: i64 = 0) -> Engin
     let watermark = disk.Watermark.new(db.parent(config.db.path), config.min_free_disk)
     // Before anything touches the database, migrations included.
     let lock = db.lock(config.db.path)?
-    let opened = try open_connections(config, log)
+    let opened = try open_connections(config)
     match move opened {
         .Ok(c) => {
             let (write, reads) = move c
             // Before the first request, so that a server started on a full
             // disk refuses new work from the start.
             watermark.sample(log)
-            let n = reads.len()
-            let journal = Journal.new(write, config.db, log)
+            let n = reads.len_linear()
+            let journal = Journal.new(mut write, config.db, log)
             let e = Engine {
                 config: config.clone()
                 log
                 metrics: Metrics.new()
                 disk: watermark
-                writer: std.sync.Mutex.new(Writer.new(Tx.new(write, now, log)))
+                writer: std.sync.Mutex.new(Writer.new(Tx.new(move write, now, log)))
                 journal: move journal
                 desk: std.sync.Mutex.new(false)
                 waiting: std.sync.Atomic.new(0i64)
-                readers: std.sync.Mutex.new(reads)
+                readers: std.sync.Mutex.new(move reads)
                 read_permits: std.sync.Semaphore.new(n)
                 hub: Hub.new(config.waiters)
                 budget: Budget.new(config.task_budget_bytes)
@@ -158,12 +158,14 @@ pub fn Engine.open(config: EngineConfig, log: log.Logger, now: i64 = 0) -> Engin
     }
 }
 
-fn open_connections(config: EngineConfig, log: log.Logger) -> (sqlite.Conn, Vec<sqlite.Conn>) needs { Host } fails { Error } {
-    let write = db.open_writer(config.db, log)?
-    let reads: Vec<sqlite.Conn> = []
+fn open_connections(config: EngineConfig) -> (sqlite.Conn, Vec<sqlite.Conn>) needs { Host } fails { Error } {
+    let write = db.open_writer(config.db)?
+    errdefer { write.close() }
+    let reads: Vec<sqlite.Conn> = Vec.new_linear<sqlite.Conn>()
+    errdefer { reads.drain_with({ move c => c.close() }) }
     let n = if config.read_connections == 0 { 1 } else { config.read_connections }
-    for _ in 0..n { reads.push(db.open_reader(config.db)?) }
-    (write, reads)
+    for _ in 0..n { reads.push_linear(db.open_reader(config.db)?) }
+    (move write, move reads)
 }
 
 /// Wall clock in ms since the Unix epoch. Every decision about time reads it
@@ -199,12 +201,10 @@ pub fn Engine.stop_timers(e: Engine) {
 pub fn Engine.close(move e: Engine) needs { Host } {
     let Engine { writer, journal, desk, readers, hub, registry, departures, lock, log, config: _, metrics: _, disk: _, waiting: _, read_permits: _, budget: _, poll_waiters: _, stopping: _, timer_stop: _, closed: _, timer_wake: _, timer_next: _, manual_now: _, started: _ } = move e
     let _ = std.sync.Mutex.into_inner(move desk)
-    for c in move std.sync.Mutex.into_inner(move readers) { c.close() }
+    std.sync.Mutex.into_inner(move readers).drain_with({ move c => c.close() })
     let Writer { tx, jobs: _, kept: _, began: _, batch, desk: _ } = std.sync.Mutex.into_inner(move writer)
     Shared.release(move batch)
     let Tx { conn, now: _, fx: _, cascade_budget: _, ids: _, log: _ } = move tx
-    let optimized = try conn.run("PRAGMA optimize")
-    if optimized is .Err(why) { log.warn("PRAGMA optimize failed", [.Str("error", why.message())]) }
     conn.close()
     journal.close()
     let Hub { topics, wake: _ } = move hub

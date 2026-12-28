@@ -127,7 +127,6 @@ fn Writer.start(mut w: Writer, now: i64, guard: Guard) -> Option<Error> needs { 
 
 /// Ends the job, keeping or undoing what it wrote.
 fn Writer.end(mut w: Writer, keep: bool, guard: Guard, metrics: Metrics, journal: Journal) -> Option<Error> needs { Host } {
-    w.tx.conn.finish()
     if w.jobs == 1 {
         if keep { return .None }
         w.jobs = 0
@@ -288,14 +287,13 @@ fn Engine.apply(e: Engine, fx: Effects) {
 fn Engine.read<T>(e: Engine, query: (mut sqlite.Conn) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
     if e.is_closed() { fail Error.Unavailable }
     e.read_permits.acquire(1)
-    let taken = std.sync.Mutex.with(e.readers, { mut pool => pool.try_pop() })
+    let taken = std.sync.Mutex.with(e.readers, { mut pool => (try pool.pop_linear()).ok() })
     let .Some(c) = move taken else {
         e.read_permits.release(1)
         fail Error.Unavailable
     }
     let result = query(mut c)
-    c.finish()
-    std.sync.Mutex.with(e.readers, { mut pool => pool.push(c) })
+    std.sync.Mutex.with(e.readers, { mut pool => pool.push_linear(move c) })
     e.read_permits.release(1)
     let value = result?
     // What it saw may not be durable yet.

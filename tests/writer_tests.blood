@@ -12,7 +12,7 @@ linear struct Inserting { engine: Shared<Engine>, job: Insert }
 fn Inserting.run(move i: Inserting) -> i64 needs { Host } {
     let Inserting { engine, job } = move i
     let result = Shared.with(engine, { e => try e.write({ mut tx => try {
-        tx.conn.run("INSERT INTO t (v) VALUES (${job.n})")?
+        tx.conn.batch("INSERT INTO t (v) VALUES (${job.n})")?
         if job.failing { fail Error.invalid("boom") }
     } }) })
     Shared.release_with(move engine, { move e => e.close() })
@@ -61,7 +61,7 @@ fn with_shared(body: (Shared<Engine>) -> Result<(), Broken> from {}) needs { Hos
 }
 
 test "jobs that wait together are committed together" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, std.sys.Threads.Live } {
+    provide { std.sys.Host, disk.Statvfs, std.sys.Threads.Live } {
         with_shared({ s => try {
             let jobs: Vec<Insert> = []
             for n in 0i64..40 { jobs.push(Insert { n, failing: false }) }
@@ -79,7 +79,7 @@ test "jobs that wait together are committed together" {
 }
 
 test "a failing job leaves the others of its batch alone" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, std.sys.Threads.Live } {
+    provide { std.sys.Host, disk.Statvfs, std.sys.Threads.Live } {
         with_shared({ s => try {
             let jobs: Vec<Insert> = []
             for n in 0i64..12 { jobs.push(Insert { n, failing: n % 3 == 0 }) }
@@ -96,7 +96,7 @@ test "a failing job leaves the others of its batch alone" {
 }
 
 test "effects are applied only for committed jobs" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ _ => () }, { e => try {
             let before = e.metrics.runs_created.get()
             let refused = try e.write({ mut tx =>
@@ -115,7 +115,7 @@ test "effects are applied only for committed jobs" {
 }
 
 test "a closed engine is unavailable" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ _ => () }, { e => try {
             e.batch("SELECT 1")?
             e.closed.store(true, .SeqCst)
@@ -130,14 +130,14 @@ test "a closed engine is unavailable" {
 
 fn Engine.insert(e: Engine, n: i64, failing: bool) -> Result<(), Error> needs { Host } {
     try e.write({ mut tx => try {
-        tx.conn.run("INSERT INTO t (v) VALUES ($n)")?
+        tx.conn.batch("INSERT INTO t (v) VALUES ($n)")?
         tx.count(.RunsCreated)
         if failing { fail Error.invalid("boom") }
     } })
 }
 
 test "jobs done together share one commit, whichever of them fail" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ _ => () }, { e => try {
             e.batch("CREATE TABLE t (v INTEGER NOT NULL UNIQUE)")?
             for failing in [[false, false, false], [true, false, true], [false, true, false], [true, true, false]] {
@@ -163,7 +163,7 @@ test "jobs done together share one commit, whichever of them fail" {
 }
 
 test "a failed commit takes back everything done together" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ _ => () }, { e => try {
             e.batch("CREATE TABLE t (v INTEGER NOT NULL UNIQUE)")?
             let counted = e.metrics.runs_created.get()
@@ -171,8 +171,8 @@ test "a failed commit takes back everything done together" {
                 let _ = e.insert(1, false)
                 // Violates a foreign key, which is checked by the commit.
                 let _ = try e.write({ mut tx => try {
-                    tx.conn.run("PRAGMA defer_foreign_keys = ON")?
-                    tx.conn.run("INSERT INTO run_inputs (run_id, input) VALUES ('nobody', '1')")?
+                    tx.conn.batch("PRAGMA defer_foreign_keys = ON")?
+                    tx.conn.batch("INSERT INTO run_inputs (run_id, input) VALUES ('nobody', '1')")?
                 } })
             })
             assert !kept
@@ -190,14 +190,14 @@ test "a failed commit takes back everything done together" {
 fn Engine.insert_checked(e: Engine, n: i64, refused: bool, broken: bool) -> Result<(), Error> needs { Host } {
     try e.write_checked({ mut tx => try {
         if refused { fail Error.invalid("no") }
-        tx.conn.run("INSERT INTO t (v) VALUES ($n)")?
+        tx.conn.batch("INSERT INTO t (v) VALUES ($n)")?
         tx.count(.RunsCreated)
         if broken { fail Error.internal("disk full") }
     } })
 }
 
 test "checked jobs that refuse leave the others of their transaction alone" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ _ => () }, { e => try {
             e.batch("CREATE TABLE t (v INTEGER NOT NULL)")?
             let refused = false
@@ -213,7 +213,7 @@ test "checked jobs that refuse leave the others of their transaction alone" {
 }
 
 test "a checked job that fails after a write undoes its whole transaction" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ _ => () }, { e => try {
             e.batch("CREATE TABLE t (v INTEGER NOT NULL)")?
             let created = e.metrics.runs_created.get()
@@ -235,7 +235,7 @@ test "a checked job that fails after a write undoes its whole transaction" {
 }
 
 test "a commit is durable once the log has been synced" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut c => c.db.full_sync = true }, { e => try {
             e.batch("CREATE TABLE t (v INTEGER NOT NULL)")?
             let _ = e.together({ => let _ = e.insert(1, false) })
@@ -251,7 +251,7 @@ test "a commit is durable once the log has been synced" {
 }
 
 test "a log that cannot be synced fails those who wait for it" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         let null = std.sys.Fs.open("/dev/null", .Read)?
         let file: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
         file.push_linear(move null)

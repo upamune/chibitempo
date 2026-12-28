@@ -3,7 +3,7 @@
 namespace chibitempo
 
 test "options before the noun and mistakes at the top level" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -55,7 +55,7 @@ test "options before the noun and mistakes at the top level" {
 }
 
 test "arguments are checked before anything is sent" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -80,7 +80,7 @@ test "arguments are checked before anything is sent" {
 }
 
 test "payloads survive schedule update and api verbatim" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -102,7 +102,7 @@ test "payloads survive schedule update and api verbatim" {
 }
 
 test "control characters do not reach the terminal" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -120,7 +120,7 @@ test "control characters do not reach the terminal" {
 }
 
 test "a reader that goes away ends a command quietly" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -134,14 +134,15 @@ test "a reader that goes away ends a command quietly" {
             assert (std.sys.Fs.read_text("${app.dir}/code") ?? "").trim() == "0"
             assert (std.sys.Fs.read_text("${app.dir}/err") ?? "") == ""
         }
-        // Other errors of writing are reported.
+        // Linux provides /dev/full for forcing ENOSPC.
+        if !std.os.linux() { return }
         let child = spawn_command(words("run list -o json"), c.env, .Null, .File { path: "/dev/full" }, .Capture, false)?
         assert finish(move child)?.must(6)?.error()?.s("code") == "io"
     }
 }
 
 test "pending runs that no worker serves are pointed out" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -176,7 +177,7 @@ test "pending runs that no worker serves are pointed out" {
 }
 
 test "signals, keys and waits are explained" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -208,7 +209,7 @@ test "signals, keys and waits are explained" {
 }
 
 test "details of the output" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let c = app.console()
@@ -269,7 +270,7 @@ fn run_text(status: str, more: str) -> str {
 fn answers(body: str) -> Option<str> { .Some(http_answer("200 OK", "", body)) }
 
 test "a redirect is an error that names its target" {
-    provide { std.sys.Host, sqlite.Sqlite, Posix } {
+    provide { std.sys.Host, Posix } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let f = Fake.new()?
@@ -289,7 +290,7 @@ test "a redirect is an error that names its target" {
 }
 
 test "notes read only the open steps" {
-    provide { std.sys.Host, sqlite.Sqlite, Posix } {
+    provide { std.sys.Host, Posix } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let f = Fake.new()?
@@ -340,15 +341,15 @@ fn check_advisory(hang: bool) needs { Rig, Posix } fails { Broken } {
 }
 
 test "advisory lookups that hang do not delay commands" {
-    provide { std.sys.Host, sqlite.Sqlite, Posix } { check_advisory(true)? }
+    provide { std.sys.Host, Posix } { check_advisory(true)? }
 }
 
 test "advisory lookups that are refused do not delay commands" {
-    provide { std.sys.Host, sqlite.Sqlite, Posix } { check_advisory(false)? }
+    provide { std.sys.Host, Posix } { check_advisory(false)? }
 }
 
 test "long polls that are never answered end soon after the timeout" {
-    provide { std.sys.Host, sqlite.Sqlite, Posix } {
+    provide { std.sys.Host, Posix } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let f = Fake.new()?
@@ -361,7 +362,7 @@ test "long polls that are never answered end soon after the timeout" {
 }
 
 test "describing a run shows consecutive lease expiries" {
-    provide { std.sys.Host, sqlite.Sqlite, Posix } {
+    provide { std.sys.Host, Posix } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let f = Fake.new()?
@@ -389,7 +390,7 @@ fn degraded(line: str) -> Option<str> {
 }
 
 test "the status of a degraded server says why" {
-    provide { std.sys.Host, sqlite.Sqlite, Posix } {
+    provide { std.sys.Host, Posix } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let f = Fake.new()?

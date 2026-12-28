@@ -18,7 +18,7 @@ fn App.with_auth(a: App, uri: str, auth: str) -> Answer needs { Rig } fails { Br
 }
 
 test "the token guards the API and the metrics" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { token: "s3cret" })?
         defer { app.drop() }
         for uri in ["/v1/runs", "/v1/schedules", "/v1/workers", "/v1/stats", "/metrics", "/v1/runs/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"] {
@@ -43,7 +43,7 @@ test "the token guards the API and the metrics" {
 }
 
 test "without a token the API is open" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         // A token sent anyway is ignored.
@@ -57,7 +57,7 @@ test "without a token the API is open" {
 }
 
 test "the OpenAPI document is served as checked in and complete" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let r = app.get("/openapi.json")?
@@ -102,7 +102,7 @@ test "the OpenAPI document is served as checked in and complete" {
 }
 
 test "the dashboard can be turned off" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { args: ["--no-ui"] })?
         defer { app.drop() }
         for uri in ["/", "/ui"] { app.get(uri)?.problem(404, "not_found")? }
@@ -110,7 +110,7 @@ test "the dashboard can be turned off" {
 }
 
 test "the dashboard is served compressed and with strong entity tags" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         // Without Accept-Encoding: the page as is.
@@ -188,7 +188,7 @@ test "the dashboard is served compressed and with strong entity tags" {
 }
 
 test "unknown routes and methods are problems" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         for uri in ["/nope", "/v1", "/v1/unknown", "/v2/runs", "/v1/runs/a/b/c/d"] { app.get(uri)?.problem(404, "not_found")? }
@@ -202,7 +202,7 @@ test "unknown routes and methods are problems" {
 }
 
 test "a server without a token refuses cross-site and rebinding requests" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { args: ["--allowed-hosts", "jobs.lan"] })?
         defer { app.drop() }
         app.declare("nightly-backup", "'cron':'@daily','workflow':'backup'", 201)?
@@ -237,7 +237,7 @@ test "a server without a token refuses cross-site and rebinding requests" {
 }
 
 test "a server with a token relies on it instead" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { token: "s3cret" })?
         defer { app.drop() }
         // Any host name works (reverse proxies), and a cross-site request
@@ -255,7 +255,7 @@ fn chunked_head(uri: str, auth: str) -> str {
 fn chunk(data: str) -> str { "${std.text.fmt_hex_u64(data.len(), 1)}\r\n$data\r\n" }
 
 test "request bodies over the limit are refused" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { args: ["--max-body-bytes", "1024"] })?
         defer { app.drop() }
         let big = "x".repeat(2048)
@@ -275,7 +275,7 @@ test "request bodies over the limit are refused" {
 }
 
 test "statistics and workers" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let a = app.start_simple("alpha")?
@@ -311,7 +311,7 @@ test "statistics and workers" {
 }
 
 test "metrics" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         app.start_simple("w")?
@@ -341,7 +341,7 @@ test "metrics" {
 }
 
 test "a gauge counts the long polls" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let poll = app.begin_poll(5000)?
@@ -358,7 +358,7 @@ test "a gauge counts the long polls" {
 }
 
 test "too little free disk space refuses new work" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         // A watermark far above any disk.
         let app = App.with(Setup { args: ["--min-free-disk", "4000000TiB"] })?
         defer { app.drop() }
@@ -383,7 +383,7 @@ test "too little free disk space refuses new work" {
 }
 
 test "large request bodies share a budget, small ones never wait" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { token: "s3cret", args: ["--max-inflight-body-bytes", "131072"] })?
         defer { app.drop() }
         // An upload of unknown length reserves the body limit, here more than
@@ -415,7 +415,7 @@ test "large request bodies share a budget, small ones never wait" {
 }
 
 test "a request body must arrive within the deadline" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.with(Setup { args: ["--body-deadline", "400ms"] })?
         defer { app.drop() }
         // A body that trickles in, never pausing for long.

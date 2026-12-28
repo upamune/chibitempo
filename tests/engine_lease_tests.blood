@@ -2,7 +2,7 @@
 namespace chibitempo
 
 test "calls and heartbeats extend a lease" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let id = e.start("wf")?
             let task = e.claim("wf")?
@@ -43,7 +43,7 @@ fn Engine.beat(e: Engine, task: cli.Doc) -> cli.Doc needs { Host } fails { Broke
 }
 
 test "an expired lease requeues its run" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let id = e.start("wf")?
             let task = e.claim_with("wf", "'lease_ms':1000")?
@@ -75,7 +75,7 @@ test "an expired lease requeues its run" {
 /// expiry after the first delays the next claim, and at the limit the run
 /// fails like any other (children cancelled, parent step resolved).
 test "repeated lease expiries back off and fail the run" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let _ = e.start("parent")?
             let parent = e.claim("parent")?
@@ -131,7 +131,7 @@ test "repeated lease expiries back off and fail the run" {
 }
 
 test "a retried run starts its count of lease expiries over" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut c => c.max_lease_expiries = 2 }, { e => try {
             let id = e.start("wf")?
             let _ = e.crash("wf")?
@@ -150,7 +150,7 @@ test "a retried run starts its count of lease expiries over" {
 
 /// Anything a worker records but a heartbeat starts the count over.
 test "progress resets the count of lease expiries" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let id = e.start("wf")?
             let first = e.claim("wf")?
@@ -196,7 +196,7 @@ test "progress resets the count of lease expiries" {
 }
 
 test "unlimited lease expiries only delay" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut c => c.max_lease_expiries = 0 }, { e => try {
             let id = e.start("wf")?
             for n in 1i64..=9 {
@@ -259,7 +259,7 @@ fn poison_does_not_spread(e: Engine, max: i64) needs { Host } fails { Broken } {
 }
 
 test "a run held along with a poison run does not reach the limit" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         for max in [5i64, 3, 2] {
             in_lab({ mut c => c.max_lease_expiries = max }, { e => try poison_does_not_spread(e, max) })?
         }
@@ -269,7 +269,7 @@ test "a run held along with a poison run does not reach the limit" {
 /// A poll hands out at most one suspect, and none to a worker that holds one;
 /// other runs go out as usual.
 test "a worker gets one suspect at a time" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let a = e.start("wf")?
             let b = e.start("wf")?
@@ -345,11 +345,11 @@ fn survives_a_restart(grace: bool) needs { Host } fails { Broken } {
 }
 
 test "leases get a grace period when the engine opens" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } { survives_a_restart(true)? }
+    provide { std.sys.Host, disk.Statvfs } { survives_a_restart(true)? }
 }
 
 test "without the grace period leases expire at once" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } { survives_a_restart(false)? }
+    provide { std.sys.Host, disk.Statvfs } { survives_a_restart(false)? }
 }
 
 /// Leases a run of `wf` and runs a timer pass, as the loop does right after a
@@ -364,7 +364,7 @@ fn Engine.leased_before_a_pass(e: Engine, mut t: Timers, lease: i64) -> str need
 /// A pass that starts much later than planned (the machine was frozen, so no
 /// heartbeat got through) extends the leases instead of expiring them.
 test "a late timer pass extends leases before expiring them" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         for grace in [true, false] {
             in_lab({ mut c => c.lease_grace = grace }, { e => try {
                 let t = Timers.new(e.time())
@@ -390,7 +390,7 @@ test "a late timer pass extends leases before expiring them" {
 /// Between two passes the loop looks at the clock every second, so a freeze
 /// is noticed however it falls between them.
 test "the timer loop notices a stall between two passes" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         // The lease, when the freeze starts after the claim, how long it lasts.
         let cases: Vec<(i64, i64, i64)> = [(30000, 3000, 30000), (3000, 300, 7000), (3000, 100, 3400)]
         for (lease, frozen_at, freeze) in cases {

@@ -88,7 +88,7 @@ fn work(a: App, name: str, runs: u64) needs { Rig } fails { Broken } {
 }
 
 test "many workers complete every run exactly once" {
-    provide { std.sys.Host, sqlite.Sqlite, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let app = App.new()?
         defer { app.drop() }
         // Workers first, so that starts race with long polls.
@@ -153,7 +153,7 @@ fn race(a: App, t: cli.Doc) needs { Rig } fails { Broken } {
 }
 
 test "heartbeats, cancellations and completions at once stay consistent" {
-    provide { std.sys.Host, sqlite.Sqlite, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let app = App.new()?
         defer { app.drop() }
         app.start_many("c", 150)?
@@ -189,7 +189,7 @@ fn live(a: App, name: str, steps: u64, runs: u64) needs { Rig } fails { Broken }
 /// The benchmark of docs/performance.md; it does nothing unless `BENCH_RUNS`
 /// says how many runs (`BENCH_STEPS` and `BENCH_WORKERS` are 5 and 8).
 test "benchmark: full lifecycles" {
-    provide { std.sys.Host, sqlite.Sqlite, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
         let runs = std.num.parse_u64(std.sys.Env.var("BENCH_RUNS") ?? "") ?? 0
         if runs == 0 { return }
         let steps = std.num.parse_u64(std.sys.Env.var("BENCH_STEPS") ?? "") ?? 5

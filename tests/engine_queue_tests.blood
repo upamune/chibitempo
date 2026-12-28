@@ -13,7 +13,7 @@ fn Engine.start_next(e: Engine, workflow: str) -> str needs { Host } fails { Bro
 /// the workflow with the fewest running (and already picked) runs goes first,
 /// the oldest first within a workflow; `fifo` restores the global order.
 test "the least busy workflow is served first" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         for fifo in [false, true] {
             in_lab({ mut c => c.fifo = fifo }, { e => try {
                 let bulk: Vec<str> = []
@@ -42,7 +42,7 @@ test "the least busy workflow is served first" {
 }
 
 test "limits per workflow, and the time a run became claimable" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             for w in ["a", "a", "b"] { let _ = e.start(w)? }
             assert e.tasks("a b", "")?.len() == 3
@@ -64,7 +64,7 @@ test "limits per workflow, and the time a run became claimable" {
 /// A poll that carries the timeout of a workflow gives it to the runs without
 /// one, counted from when they became claimable.
 test "the default timeout of a poll" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let limited = "'workflows':[{'name':'wf','default_timeout_ms':10000}]"
             let plain = e.start("wf")?
@@ -107,7 +107,7 @@ test "the default timeout of a poll" {
 fn blob(n: u64) -> str { "'${"x".repeat(n)}'" }
 
 test "step results beyond the history limit are rejected" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut c => c.max_history_bytes = 10000 }, { e => try {
             let id = e.start("wf")?
             let task = e.claim("wf")?
@@ -125,7 +125,7 @@ test "step results beyond the history limit are rejected" {
 }
 
 test "a run over the history limit fails instead of being claimed" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut c => c.max_history_bytes = 10000 }, { e => try {
             let id = e.start("wf")?
             let task = e.claim("wf")?
@@ -144,7 +144,7 @@ test "a run over the history limit fails instead of being claimed" {
 /// Failing an oversized parent cancels its ready child, which must then be
 /// neither leased nor break the poll, whichever of the two comes first.
 test "an oversized parent and its ready child in one poll" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         for child_first in [false, true] {
             in_lab({ mut c => c.max_history_bytes = 10000 }, { e => try {
                 let pid = e.start("p")?
@@ -173,7 +173,7 @@ test "an oversized parent and its ready child in one poll" {
 }
 
 test "a poll stops leasing once its response is large" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             for _ in 0u64..5 { let _ = e.begin("{'workflow':'big','input':${blob(4194304)}}")? }
             assert MAX_POLL_BYTES == 4 * 4194304
@@ -200,7 +200,7 @@ fn Engine.needs_room(e: Engine, line: str, body: str) -> cli.Doc needs { Host } 
 /// Responses share a budget: one that finds no room waits until another one
 /// that holds it has been encoded.
 test "large responses wait for room in the budget" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut c => c.task_budget_bytes = 10000 }, { e => try {
             for _ in 0u64..3 { let _ = e.begin("{'workflow':'wf','input':${blob(6000)}}")? }
             assert e.needs_room("POST /v1/worker/poll", poll_body("wf", "'max_tasks':1,'wait_ms':30000"))?.list("tasks").len() == 1
@@ -220,7 +220,7 @@ fn Engine.has_room_for_steps(e: Engine, id: str, after: Option<i64>, status: str
 }
 
 test "listing steps and waiting for runs count against the budget" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut c => c.task_budget_bytes = 1048576 }, { e => try {
             let id = e.start("wf")?
             let task = e.claim("wf")?
@@ -251,7 +251,7 @@ test "listing steps and waiting for runs count against the budget" {
 /// While the budget has no room for a finished run, it is not even loaded,
 /// and missing ids in later read chunks are still reported at once.
 test "waiting for runs without room in the budget" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut c => c.task_budget_bytes = 1048576 }, { e => try {
             let id = e.start("done")?
             let _ = e.hold(e.claim("done")?, "complete", "'output':1")?
@@ -273,7 +273,7 @@ test "waiting for runs without room in the budget" {
 }
 
 test "the answer to waiting for runs is bounded" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let left: Vec<str> = []
             for _ in 0u64..3 {
@@ -296,7 +296,7 @@ test "the answer to waiting for runs is bounded" {
 }
 
 test "waiting ends with the first run that finishes, not with another one" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let mine = e.start("mine")?
             let other = e.start("other")?
@@ -329,7 +329,7 @@ test "waiting ends with the first run that finishes, not with another one" {
 /// Runs of another workflow on the same queue wake a poll, but only a read
 /// tells it that there is nothing for it.
 test "idle long polls do not occupy the writer" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let jobs = e.metrics.db_write_jobs.get()
             let d = e.while_waiting("POST /v1/worker/poll", poll_body("a", "'wait_ms':1200"), { => try {
@@ -346,7 +346,7 @@ test "idle long polls do not occupy the writer" {
 /// A long poll of a worker that deregisters ends and takes nothing more; a
 /// later poll under the same id works.
 test "polls of a deregistered worker lease nothing" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             let leaving = "'worker_id':'leaving'"
             let run = ""
@@ -367,7 +367,7 @@ test "polls of a deregistered worker lease nothing" {
 }
 
 test "deregistering releases only what the worker leases" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
             for _ in 0u64..4 { let _ = e.start("wf")? }
             let mine = e.tasks("wf", "'worker_id':'leaving','max_tasks':3")?

@@ -25,9 +25,9 @@ pub struct Upserted { pub schedule: Schedule, pub created: bool }
 /// changed cron expression or time zone, or a schedule being unpaused, so
 /// declaring an unchanged schedule again neither skips nor repeats a firing.
 fn upsert_schedule(mut tx: Tx, id: str, def: ScheduleDef) -> Upserted needs { Host } fails { Error } {
-    let q = tx.conn.prepare("SELECT cron, timezone, paused, next_fire_at FROM schedules WHERE id = ?1")?
+    let q = sqlite.Stmt.new("SELECT cron, timezone, paused, next_fire_at FROM schedules WHERE id = ?1")
     q.text(1, id)?
-    let created = !q.step()?
+    let created = !q.step(mut tx.conn)?
     let paused = def.paused ?? false
     let keep: Option<i64> = .None
     if !created {
@@ -43,7 +43,7 @@ fn upsert_schedule(mut tx: Tx, id: str, def: ScheduleDef) -> Upserted needs { Ho
     } else {
         def.spec.next_after(tx.now)
     }
-    let q = tx.conn.prepare("INSERT INTO schedules (id, cron, timezone, workflow, queue, input, timeout_ms, metadata, overlap_policy, catchup_window_ms, paused, next_fire_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13) ON CONFLICT (id) DO UPDATE SET cron = excluded.cron, timezone = excluded.timezone, workflow = excluded.workflow, queue = excluded.queue, input = excluded.input, timeout_ms = excluded.timeout_ms, metadata = excluded.metadata, overlap_policy = excluded.overlap_policy, catchup_window_ms = excluded.catchup_window_ms, paused = excluded.paused, paused_reason = CASE WHEN excluded.paused THEN paused_reason END, next_fire_at = excluded.next_fire_at, updated_at = excluded.updated_at RETURNING ${SCHEDULE_COLS}")?
+    let q = sqlite.Stmt.new("INSERT INTO schedules (id, cron, timezone, workflow, queue, input, timeout_ms, metadata, overlap_policy, catchup_window_ms, paused, next_fire_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13) ON CONFLICT (id) DO UPDATE SET cron = excluded.cron, timezone = excluded.timezone, workflow = excluded.workflow, queue = excluded.queue, input = excluded.input, timeout_ms = excluded.timeout_ms, metadata = excluded.metadata, overlap_policy = excluded.overlap_policy, catchup_window_ms = excluded.catchup_window_ms, paused = excluded.paused, paused_reason = CASE WHEN excluded.paused THEN paused_reason END, next_fire_at = excluded.next_fire_at, updated_at = excluded.updated_at RETURNING ${SCHEDULE_COLS}")
     q.text(1, id)?
     q.text(2, def.cron)?
     q.text(3, def.timezone)?
@@ -57,7 +57,7 @@ fn upsert_schedule(mut tx: Tx, id: str, def: ScheduleDef) -> Upserted needs { Ho
     q.int(11, if paused { 1 } else { 0 })?
     q.opt_int(12, next)?
     q.int(13, tx.now)?
-    let _ = q.step()?
+    let _ = q.step(mut tx.conn)?
     let schedule = Schedule.read(q)?
     q.done()
     if next is .Some(at) { tx.timer_at(at) }
@@ -67,11 +67,11 @@ fn upsert_schedule(mut tx: Tx, id: str, def: ScheduleDef) -> Upserted needs { Ho
 /// `pause_schedule`: idempotent. A reason replaces the stored one; without
 /// one, an already paused schedule keeps its reason.
 fn pause_schedule(mut tx: Tx, id: str, reason: Option<str>) -> Schedule needs { Host } fails { Error } {
-    let q = tx.conn.prepare("UPDATE schedules SET paused = 1, next_fire_at = NULL, paused_reason = COALESCE(?3, paused_reason), updated_at = CASE WHEN paused = 1 AND (?3 IS NULL OR paused_reason IS ?3) THEN updated_at ELSE ?2 END WHERE id = ?1")?
+    let q = sqlite.Stmt.new("UPDATE schedules SET paused = 1, next_fire_at = NULL, paused_reason = COALESCE(?3, paused_reason), updated_at = CASE WHEN paused = 1 AND (?3 IS NULL OR paused_reason IS ?3) THEN updated_at ELSE ?2 END WHERE id = ?1")
     q.text(1, id)?
     q.int(2, tx.now)?
     q.opt_text(3, reason)?
-    let _ = q.exec()?
+    let _ = q.exec(mut tx.conn)?
     load_schedule(mut tx.conn, id)?
 }
 
@@ -81,20 +81,20 @@ fn resume_schedule(mut tx: Tx, id: str) -> Schedule needs { Host } fails { Error
     let s = load_schedule(mut tx.conn, id)?
     if !s.paused && s.next_fire_at is .Some(_) { return s }
     let next = cron.parse(s.cron, s.timezone)?.next_after(tx.now)
-    let q = tx.conn.prepare("UPDATE schedules SET paused = 0, paused_reason = NULL, next_fire_at = ?2, updated_at = ?3 WHERE id = ?1")?
+    let q = sqlite.Stmt.new("UPDATE schedules SET paused = 0, paused_reason = NULL, next_fire_at = ?2, updated_at = ?3 WHERE id = ?1")
     q.text(1, id)?
     q.opt_int(2, next)?
     q.int(3, tx.now)?
-    let _ = q.exec()?
+    let _ = q.exec(mut tx.conn)?
     if next is .Some(at) { tx.timer_at(at) }
     load_schedule(mut tx.conn, id)?
 }
 
 /// `delete_schedule`. Runs it started keep their `schedule_id`.
 fn delete_schedule(mut tx: Tx, id: str) needs { Host } fails { Error } {
-    let q = tx.conn.prepare("DELETE FROM schedules WHERE id = ?1")?
+    let q = sqlite.Stmt.new("DELETE FROM schedules WHERE id = ?1")
     q.text(1, id)?
-    if q.exec()? == 0 { fail missing_schedule(id) }
+    if q.exec(mut tx.conn)? == 0 { fail missing_schedule(id) }
 }
 
 fn scheduled_run(s: Schedule, key: Option<str>) -> NewRun {
@@ -117,11 +117,11 @@ fn scheduled_run(s: Schedule, key: Option<str>) -> NewRun {
 fn trigger_schedule(mut tx: Tx, id: str) -> Started needs { Host } fails { Error } {
     let s = load_schedule(mut tx.conn, id)?
     let run = insert_run(mut tx, scheduled_run(s, .None))?
-    let q = tx.conn.prepare("UPDATE schedules SET last_run_id = ?2, updated_at = ?3 WHERE id = ?1")?
+    let q = sqlite.Stmt.new("UPDATE schedules SET last_run_id = ?2, updated_at = ?3 WHERE id = ?1")
     q.text(1, id)?
     q.text(2, run.summary.id)?
     q.int(3, tx.now)?
-    let _ = q.exec()?
+    let _ = q.exec(mut tx.conn)?
     Started { run, created: true }
 }
 
@@ -151,9 +151,9 @@ fn fire_schedule(mut tx: Tx, id: str) needs { Host } fails { Error } {
             // Stored definitions were validated on upsert; never fire again
             // rather than failing the timer loop over and over.
             tx.log.error("stored schedule is invalid; disabling it", [.Str("schedule", id), .Str("error", e.message())])
-            let q = tx.conn.prepare("UPDATE schedules SET next_fire_at = NULL WHERE id = ?1")?
+            let q = sqlite.Stmt.new("UPDATE schedules SET next_fire_at = NULL WHERE id = ?1")
             q.text(1, id)?
-            let _ = q.exec()?
+            let _ = q.exec(mut tx.conn)?
             return
         }
     }
@@ -165,9 +165,9 @@ fn fire_schedule(mut tx: Tx, id: str) needs { Host } fails { Error } {
     // triggered by hand or started before a policy change. `last_run_id` alone
     // would miss a running fired run once a manual trigger replaced it there.
     if !skip && s.overlap_policy == "skip" {
-        let q = tx.conn.prepare(ACTIVE_SCHEDULE_RUN)?
+        let q = sqlite.Stmt.new(ACTIVE_SCHEDULE_RUN)
         q.text(1, id)?
-        skip = q.exists()?
+        skip = q.exists(mut tx.conn)?
     }
     let started: Option<str> = .None
     if !skip {
@@ -195,12 +195,12 @@ fn fire_schedule(mut tx: Tx, id: str) needs { Host } fails { Error } {
     }
     if skip { tx.count(.ScheduleSkips) }
     let next = spec.next_after(now)
-    let q = tx.conn.prepare("UPDATE schedules SET next_fire_at = ?2, last_fire_at = CASE WHEN ?3 IS NULL THEN last_fire_at ELSE ?4 END, last_run_id = COALESCE(?3, last_run_id), updated_at = ?5 WHERE id = ?1")?
+    let q = sqlite.Stmt.new("UPDATE schedules SET next_fire_at = ?2, last_fire_at = CASE WHEN ?3 IS NULL THEN last_fire_at ELSE ?4 END, last_run_id = COALESCE(?3, last_run_id), updated_at = ?5 WHERE id = ?1")
     q.text(1, id)?
     q.opt_int(2, next)?
     q.opt_text(3, started)?
     q.int(4, latest)?
     q.int(5, now)?
-    let _ = q.exec()?
+    let _ = q.exec(mut tx.conn)?
     if next is .Some(at) { tx.timer_at(at) }
 }

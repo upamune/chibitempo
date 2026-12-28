@@ -35,9 +35,9 @@ fn missing_run(run_id: str) -> Error { Error.not_found("run", run_id) }
 /// Starts a run, or returns the existing run with the same idempotency key.
 fn start_run(mut tx: Tx, new: NewRun) -> Started needs { Host } fails { Error } {
     if new.idempotency_key is .Some(key) {
-        let q = tx.conn.prepare("SELECT ${RUN_COLS} FROM ${RUN_FROM} WHERE idempotency_key = ?1")?
+        let q = sqlite.Stmt.new("SELECT ${RUN_COLS} FROM ${RUN_FROM} WHERE idempotency_key = ?1")
         q.text(1, key)?
-        if q.step()? {
+        if q.step(mut tx.conn)? {
             let run = Run.read(q)?
             q.done()
             // Keys are global. A run of another workflow would hand the
@@ -65,7 +65,7 @@ fn insert_run(mut tx: Tx, new: NewRun) -> Run needs { Host } fails { Error } {
         .None => .None
     }
     let id = tx.new_id()?
-    let q = tx.conn.prepare("INSERT INTO runs (id, workflow, queue, status, metadata, idempotency_key, parent_run_id, parent_step_key, schedule_id, wake_at, timeout_ms, deadline_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)")?
+    let q = sqlite.Stmt.new("INSERT INTO runs (id, workflow, queue, status, metadata, idempotency_key, parent_run_id, parent_step_key, schedule_id, wake_at, timeout_ms, deadline_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)")
     q.text(1, id)?
     q.text(2, new.workflow)?
     q.text(3, new.queue)?
@@ -78,13 +78,13 @@ fn insert_run(mut tx: Tx, new: NewRun) -> Run needs { Host } fails { Error } {
     q.opt_int(10, new.timeout_ms)?
     q.opt_int(11, deadline)?
     q.int(12, now)?
-    let _ = q.exec()?
+    let _ = q.exec(mut tx.conn)?
     let .Some(summary) = load_summary(mut tx.conn, id)? else { fail missing_run(id) }
     if new.input is .Some(input) {
-        let q = tx.conn.prepare("INSERT INTO run_inputs (run_id, input) VALUES (?1, ?2)")?
+        let q = sqlite.Stmt.new("INSERT INTO run_inputs (run_id, input) VALUES (?1, ?2)")
         q.text(1, id)?
         q.text(2, input)?
-        let _ = q.exec()?
+        let _ = q.exec(mut tx.conn)?
     }
     let data = json.Object.new()
     data.text("workflow", new.workflow)
@@ -101,12 +101,12 @@ fn insert_run(mut tx: Tx, new: NewRun) -> Run needs { Host } fails { Error } {
 /// §2): called once for every step that becomes `completed`, `failed` or
 /// `timed_out`, in the transaction that resolves it.
 fn next_step_seq(mut tx: Tx, run_id: str) -> i64 needs { Host } fails { Error } {
-    let q = tx.conn.prepare("UPDATE runs SET step_seq = step_seq + 1 WHERE id = ?1")?
+    let q = sqlite.Stmt.new("UPDATE runs SET step_seq = step_seq + 1 WHERE id = ?1")
     q.text(1, run_id)?
-    let _ = q.exec()?
-    let q = tx.conn.prepare("SELECT step_seq FROM runs WHERE id = ?1")?
+    let _ = q.exec(mut tx.conn)?
+    let q = sqlite.Stmt.new("SELECT step_seq FROM runs WHERE id = ?1")
     q.text(1, run_id)?
-    if !q.step()? { fail Error.internal("run $run_id is gone") }
+    if !q.step(mut tx.conn)? { fail Error.internal("run $run_id is gone") }
     let seq = q.get_int(0)
     q.done()
     seq
@@ -135,19 +135,19 @@ fn Finish.failed(error: str) -> Finish {
 /// the parent (§4.4) and, with `cascade`, cancels all non-terminal descendants
 /// for that reason. `.None` if the run is missing or already terminal.
 fn finish_run(mut tx: Tx, run_id: str, how: Finish, cascade: Option<str>) -> Option<RunSummary> needs { Host } fails { Error } {
-    let q = tx.conn.prepare("UPDATE runs SET status = ?2, error = ?3, completed_at = ?4, updated_at = ?4, wake_at = NULL, wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, deadline_at = NULL WHERE id = ?1 AND status IN ('pending', 'running', 'suspended')")?
+    let q = sqlite.Stmt.new("UPDATE runs SET status = ?2, error = ?3, completed_at = ?4, updated_at = ?4, wake_at = NULL, wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, deadline_at = NULL WHERE id = ?1 AND status IN ('pending', 'running', 'suspended')")
     q.text(1, run_id)?
     q.text(2, how.status)?
     q.opt_text(3, how.error)?
     q.int(4, tx.now)?
-    if q.exec()? == 0 { return .None }
+    if q.exec(mut tx.conn)? == 0 { return .None }
     let .Some(summary) = load_summary(mut tx.conn, run_id)? else { fail missing_run(run_id) }
     if how.output is .Some(output) {
         // A run that is not terminal has no output (`retry_run` removes it).
-        let q = tx.conn.prepare("INSERT INTO run_outputs (run_id, output) VALUES (?1, ?2)")?
+        let q = sqlite.Stmt.new("INSERT INTO run_outputs (run_id, output) VALUES (?1, ?2)")
         q.text(1, run_id)?
         q.text(2, output)?
-        let _ = q.exec()?
+        let _ = q.exec(mut tx.conn)?
     }
     tx.event(run_id, how.event, "", how.data ?? "")?
     tx.count(match how.status {
@@ -178,14 +178,9 @@ fn time_out_run(mut tx: Tx, run_id: str, timeout_ms: i64) -> bool needs { Host }
     active
 }
 
-/// Non-terminal descendants of a run, parents first (uses `runs_parent`).
-///
-/// The recursive step is a `CROSS JOIN`, which SQLite never reorders: the tree
-/// is always the outer loop and every row is one `runs_parent` lookup. With a
-/// plain `JOIN` the order depends on `sqlite_stat1`; statistics gathered
-/// before any child run existed make the planner scan every child run in the
-/// database once per tree row, while holding the only writer.
-pub const ACTIVE_DESCENDANTS: str = "WITH RECURSIVE tree(id, status, depth) AS (SELECT id, status, 1 FROM runs WHERE parent_run_id = ?1 UNION ALL SELECT r.id, r.status, t.depth + 1 FROM tree t CROSS JOIN runs r ON r.parent_run_id = t.id) SELECT id FROM tree WHERE status IN ('pending', 'running', 'suspended') ORDER BY depth LIMIT ?2"
+/// Traverse one level at a time. Children of terminal runs may still need
+/// cancellation when continuing a previously bounded cascade.
+pub const ACTIVE_DESCENDANTS: str = "SELECT id, status FROM runs WHERE parent_run_id = ?1"
 
 /// Descendants one write job cancels itself, over all the runs it finishes.
 /// Beyond that a tree is cancelled by the timer loop, in jobs of
@@ -196,16 +191,23 @@ pub const CASCADE_INLINE: i64 = 256
 pub const CASCADE_BATCH: i64 = 500
 
 fn active_descendants(mut tx: Tx, root: str, limit: i64) -> Vec<str> needs { Host } fails { Error } {
-    // Most runs have no children: the recursive query costs far more to start.
-    let q = tx.conn.prepare("SELECT 1 FROM runs WHERE parent_run_id = ?1 LIMIT 1")?
-    q.text(1, root)?
-    if !q.exists()? { return [] }
-    let q = tx.conn.prepare(ACTIVE_DESCENDANTS)?
-    q.text(1, root)?
-    q.int(2, limit)?
     let ids: Vec<str> = []
-    while q.step()? { ids.push(q.get_text(0)?) }
-    q.done()
+    let pending: Vec<str> = [root.clone()]
+    let pos: u64 = 0
+    while pos < pending.len() {
+        let q = sqlite.Stmt.new(ACTIVE_DESCENDANTS)
+        q.text(1, pending[pos])?
+        pos += 1
+        while q.step(mut tx.conn)? {
+            let child = q.get_text(0)?
+            let status = q.get_text(1)?
+            if status == "pending" || status == "running" || status == "suspended" {
+                ids.push(child.clone())
+                if ids.len().to_i64() >= limit { return ids }
+            }
+            pending.push(child)
+        }
+    }
     ids
 }
 
@@ -217,11 +219,11 @@ fn cancel_descendants(mut tx: Tx, root: str, reason: str) needs { Host } fails {
     let ids = active_descendants(mut tx, root, budget + 1)?
     if ids.len().to_i64() > budget {
         ids.truncate(budget.to_u64())
-        let q = tx.conn.prepare("INSERT INTO cascade_pending (root_id, reason, created_at) VALUES (?1, ?2, ?3) ON CONFLICT (root_id) DO NOTHING")?
+        let q = sqlite.Stmt.new("INSERT INTO cascade_pending (root_id, reason, created_at) VALUES (?1, ?2, ?3) ON CONFLICT (root_id) DO NOTHING")
         q.text(1, root)?
         q.text(2, reason)?
         q.int(3, tx.now)?
-        let _ = q.exec()?
+        let _ = q.exec(mut tx.conn)?
         tx.timer_at(tx.now)
         tx.log.info("too many unfinished descendants for one write job; cancelling the rest in the background", [.Str("run_id", root), .Uint("cancelled_now", ids.len())])
     }
@@ -233,20 +235,21 @@ fn cancel_descendants(mut tx: Tx, root: str, reason: str) needs { Host } fails {
 /// descendants of its root and drops it once none is left. Whether cascades
 /// remain pending.
 fn continue_cascade(mut tx: Tx, limit: i64) -> bool needs { Host } fails { Error } {
-    let q = tx.conn.prepare("SELECT root_id, reason FROM cascade_pending ORDER BY created_at, root_id LIMIT 1")?
-    if !q.step()? { return false }
+    let q = sqlite.Stmt.new("SELECT root_id, reason FROM cascade_pending ORDER BY created_at, root_id LIMIT 1")
+    if !q.step(mut tx.conn)? { return false }
     let root = q.get_text(0)?
     let reason = q.get_text(1)?
     q.done()
     let ids = active_descendants(mut tx, root, limit)?
     cancel_runs(mut tx, ids, reason)?
     if ids.len().to_i64() < limit {
-        let q = tx.conn.prepare("DELETE FROM cascade_pending WHERE root_id = ?1")?
+        let q = sqlite.Stmt.new("DELETE FROM cascade_pending WHERE root_id = ?1")
         q.text(1, root)?
-        let _ = q.exec()?
+        let _ = q.exec(mut tx.conn)?
         tx.log.info("finished cancelling the descendants of the run", [.Str("run_id", root)])
     }
-    tx.conn.prepare("SELECT 1 FROM cascade_pending")?.exists()?
+    let any = sqlite.Stmt.new("SELECT 1 FROM cascade_pending")
+    any.exists(mut tx.conn)?
 }
 
 /// Cancels the runs `ids`, descendants of a finished run, each without a
@@ -292,13 +295,13 @@ fn propagate_to_parent(mut tx: Tx, child: RunSummary, output: Option<str>, error
         o.raw("data", data.finish())
         step_error = .Some(o.finish())
     }
-    let q = tx.conn.prepare("SELECT 1 FROM steps WHERE run_id = ?1 AND key = ?2 AND kind = 'invoke' AND status = 'waiting' AND child_run_id = ?3")?
+    let q = sqlite.Stmt.new("SELECT 1 FROM steps WHERE run_id = ?1 AND key = ?2 AND kind = 'invoke' AND status = 'waiting' AND child_run_id = ?3")
     q.text(1, parent)?
     q.text(2, key)?
     q.text(3, child.id)?
-    if !q.exists()? { return }
+    if !q.exists(mut tx.conn)? { return }
     let seq = next_step_seq(mut tx, parent)?
-    let q = tx.conn.prepare("UPDATE steps SET status = ?3, output = ?4, error = ?5, completed_at = ?6, updated_at = ?6, seq = ?7 WHERE run_id = ?1 AND key = ?2")?
+    let q = sqlite.Stmt.new("UPDATE steps SET status = ?3, output = ?4, error = ?5, completed_at = ?6, updated_at = ?6, seq = ?7 WHERE run_id = ?1 AND key = ?2")
     q.text(1, parent)?
     q.text(2, key)?
     q.text(3, if step_error is .None { "completed" } else { "failed" })?
@@ -306,7 +309,7 @@ fn propagate_to_parent(mut tx: Tx, child: RunSummary, output: Option<str>, error
     q.opt_text(5, step_error)?
     q.int(6, tx.now)?
     q.int(7, seq)?
-    let _ = q.exec()?
+    let _ = q.exec(mut tx.conn)?
     let data = json.Object.new()
     if step_error is .Some(e) {
         data.raw("error", e)
@@ -322,10 +325,10 @@ fn propagate_to_parent(mut tx: Tx, child: RunSummary, output: Option<str>, error
 /// becomes claimable now, a running run gets `wake_pending` so that its next
 /// `suspend_run` returns immediately; other runs are left alone.
 fn wake_run(mut tx: Tx, run_id: str) needs { Host } fails { Error } {
-    let q = tx.conn.prepare("UPDATE runs SET wake_at = CASE WHEN status = 'suspended' THEN MIN(COALESCE(wake_at, ?2), ?2) ELSE wake_at END, wake_pending = CASE WHEN status = 'running' THEN 1 ELSE wake_pending END, updated_at = ?2 WHERE id = ?1 AND status IN ('suspended', 'running') RETURNING status, queue")?
+    let q = sqlite.Stmt.new("UPDATE runs SET wake_at = CASE WHEN status = 'suspended' THEN MIN(COALESCE(wake_at, ?2), ?2) ELSE wake_at END, wake_pending = CASE WHEN status = 'running' THEN 1 ELSE wake_pending END, updated_at = ?2 WHERE id = ?1 AND status IN ('suspended', 'running') RETURNING status, queue")
     q.text(1, run_id)?
     q.int(2, tx.now)?
-    if !q.step()? { return }
+    if !q.step(mut tx.conn)? { return }
     let status = q.get_text(0)?
     let queue = q.get_text(1)?
     q.done()
@@ -367,9 +370,9 @@ fn cancel_run(mut tx: Tx, run_id: str, reason: Option<str>) -> Run needs { Host 
 /// nobody, and retrying the parent afterwards starts a fresh child that
 /// repeats the work. A child whose parent no longer exists can be retried.
 fn retry_run(mut tx: Tx, run_id: str) -> Run needs { Host } fails { Error } {
-    let q = tx.conn.prepare("SELECT r.status, r.timeout_ms, p.id FROM runs r LEFT JOIN runs p ON p.id = r.parent_run_id WHERE r.id = ?1")?
+    let q = sqlite.Stmt.new("SELECT r.status, r.timeout_ms, p.id FROM runs r LEFT JOIN runs p ON p.id = r.parent_run_id WHERE r.id = ?1")
     q.text(1, run_id)?
-    if !q.step()? { fail missing_run(run_id) }
+    if !q.step(mut tx.conn)? { fail missing_run(run_id) }
     let status = q.get_text(0)?
     let timeout = q.get_opt_int(1)
     let parent = q.get_opt_text(2)?
@@ -381,9 +384,9 @@ fn retry_run(mut tx: Tx, run_id: str) -> Run needs { Host } fails { Error } {
         fail Error.InvalidState("run $run_id is a child of run $p; retry the parent run instead")
     }
     // The cancellation would reach the children the retried run starts.
-    let q = tx.conn.prepare("SELECT 1 FROM cascade_pending WHERE root_id = ?1")?
+    let q = sqlite.Stmt.new("SELECT 1 FROM cascade_pending WHERE root_id = ?1")
     q.text(1, run_id)?
-    if q.exists()? {
+    if q.exists(mut tx.conn)? {
         fail Error.InvalidState("the descendants of run $run_id are still being cancelled; retry it once that finished (usually within seconds)")
     }
     let now = tx.now
@@ -391,21 +394,34 @@ fn retry_run(mut tx: Tx, run_id: str) -> Run needs { Host } fails { Error } {
         .Some(t) => .Some(add_ms(now, t, "the run deadline")?)
         .None => .None
     }
-    let q = tx.conn.prepare("DELETE FROM run_outputs WHERE run_id = ?1")?
+    let q = sqlite.Stmt.new("DELETE FROM run_outputs WHERE run_id = ?1")
     q.text(1, run_id)?
-    let _ = q.exec()?
-    let q = tx.conn.prepare("DELETE FROM steps WHERE run_id = ?1 AND status = 'failed'")?
+    let _ = q.exec(mut tx.conn)?
+    let q = sqlite.Stmt.new("DELETE FROM steps WHERE run_id = ?1 AND status = 'failed'")
     q.text(1, run_id)?
-    let _ = q.exec()?
+    let _ = q.exec(mut tx.conn)?
     // Close the gaps in `seq` left by the deleted steps, keeping the order.
-    let q = tx.conn.prepare("UPDATE steps SET seq = kept.n FROM (SELECT id, row_number() OVER (ORDER BY seq) AS n FROM steps WHERE run_id = ?1 AND seq IS NOT NULL) AS kept WHERE steps.id = kept.id AND steps.seq <> kept.n")?
-    q.text(1, run_id)?
-    let _ = q.exec()?
-    let q = tx.conn.prepare("UPDATE runs SET status = 'pending', wake_at = ?2, wake_pending = 0, error = NULL, completed_at = NULL, deadline_at = ?3, updated_at = ?2, lease_expiries = 0, history_bytes = (SELECT COALESCE(SUM(${STEP_SIZE}), 0) FROM steps WHERE run_id = ?1), step_seq = (SELECT COUNT(seq) FROM steps WHERE run_id = ?1) WHERE id = ?1")?
+    let kept = sqlite.Stmt.new("SELECT id, seq, ${STEP_SIZE} FROM steps WHERE run_id = ?1 ORDER BY seq")
+    kept.text(1, run_id)?
+    let seq = 0i64
+    let bytes = 0i64
+    while kept.step(mut tx.conn)? {
+        bytes += kept.get_int(2)
+        if kept.is_null(1) { continue }
+        seq += 1
+        if kept.get_int(1) == seq { continue }
+        let update = sqlite.Stmt.new("UPDATE steps SET seq = ?1 WHERE id = ?2")
+        update.int(1, seq)?
+        update.int(2, kept.get_int(0))?
+        let _ = update.exec(mut tx.conn)?
+    }
+    let q = sqlite.Stmt.new("UPDATE runs SET status = 'pending', wake_at = ?2, wake_pending = 0, error = NULL, completed_at = NULL, deadline_at = ?3, updated_at = ?2, lease_expiries = 0, history_bytes = ?4, step_seq = ?5 WHERE id = ?1")
     q.text(1, run_id)?
     q.int(2, now)?
     q.opt_int(3, deadline)?
-    let _ = q.exec()?
+    q.int(4, bytes)?
+    q.int(5, seq)?
+    let _ = q.exec(mut tx.conn)?
     let run = reload(mut tx, run_id)?
     tx.event(run_id, "run.retried", "", "")?
     tx.notify_queue(run.summary.queue)
@@ -420,9 +436,9 @@ fn delete_run(mut tx: Tx, run_id: str) needs { Host } fails { Error } {
     if !is_terminal(status) {
         fail Error.InvalidState("run $run_id is $status; cancel it before deleting it")
     }
-    let q = tx.conn.prepare("DELETE FROM runs WHERE id = ?1")?
+    let q = sqlite.Stmt.new("DELETE FROM runs WHERE id = ?1")
     q.text(1, run_id)?
-    let _ = q.exec()?
+    let _ = q.exec(mut tx.conn)?
     // Let those waiting for the run observe the deletion.
     tx.run_finished(run_id)
 }
@@ -444,10 +460,10 @@ fn send_signal(mut tx: Tx, run_id: str, name: str, payload: Option<str>, key: Op
     // The key is checked before the run's state: a retry of a delivery that
     // let the run finish (its response lost) must still see that delivery.
     if key is .Some(k) {
-        let q = tx.conn.prepare("SELECT id, consumed_by_step, name FROM signals WHERE run_id = ?1 AND idempotency_key = ?2")?
+        let q = sqlite.Stmt.new("SELECT id, consumed_by_step, name FROM signals WHERE run_id = ?1 AND idempotency_key = ?2")
         q.text(1, run_id)?
         q.text(2, k)?
-        if q.step()? {
+        if q.step(mut tx.conn)? {
             let first = q.get_text(2)?
             // Not a retry of that signal but a different one under a reused
             // key: answering `duplicate` would silently drop it.
@@ -464,13 +480,13 @@ fn send_signal(mut tx: Tx, run_id: str, name: str, payload: Option<str>, key: Op
     }
     // A wait whose timeout has passed is timed out (resolved at the next
     // claim), so it no longer accepts the signal.
-    let q = tx.conn.prepare("SELECT key FROM steps WHERE run_id = ?1 AND kind = 'signal' AND status = 'waiting' AND signal = ?2 AND (wake_at IS NULL OR wake_at > ?3) ORDER BY id LIMIT 1")?
+    let q = sqlite.Stmt.new("SELECT key FROM steps WHERE run_id = ?1 AND kind = 'signal' AND status = 'waiting' AND signal = ?2 AND (wake_at IS NULL OR wake_at > ?3) ORDER BY id LIMIT 1")
     q.text(1, run_id)?
     q.text(2, name)?
     q.int(3, tx.now)?
-    let step: Option<str> = if q.step()? { .Some(q.get_text(0)?) } else { .None }
+    let step: Option<str> = if q.step(mut tx.conn)? { .Some(q.get_text(0)?) } else { .None }
     q.done()
-    let q = tx.conn.prepare("INSERT INTO signals (run_id, name, payload, idempotency_key, consumed_by_step, created_at, consumed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id")?
+    let q = sqlite.Stmt.new("INSERT INTO signals (run_id, name, payload, idempotency_key, consumed_by_step, created_at, consumed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id")
     q.text(1, run_id)?
     q.text(2, name)?
     q.opt_text(3, payload)?
@@ -478,7 +494,7 @@ fn send_signal(mut tx: Tx, run_id: str, name: str, payload: Option<str>, key: Op
     q.opt_text(5, step)?
     q.int(6, tx.now)?
     if step is .Some(_) { q.int(7, tx.now)? }
-    let _ = q.step()?
+    let _ = q.step(mut tx.conn)?
     let signal_id = q.get_int(0)
     q.done()
     let data = json.Object.new()
@@ -487,13 +503,13 @@ fn send_signal(mut tx: Tx, run_id: str, name: str, payload: Option<str>, key: Op
     tx.event(run_id, "signal.received", step ?? "", data.finish())?
     if step is .Some(k) {
         let seq = next_step_seq(mut tx, run_id)?
-        let q = tx.conn.prepare("UPDATE steps SET status = 'completed', output = ?3, completed_at = ?4, updated_at = ?4, seq = ?5 WHERE run_id = ?1 AND key = ?2")?
+        let q = sqlite.Stmt.new("UPDATE steps SET status = 'completed', output = ?3, completed_at = ?4, updated_at = ?4, seq = ?5 WHERE run_id = ?1 AND key = ?2")
         q.text(1, run_id)?
         q.text(2, k)?
         q.opt_text(3, payload)?
         q.int(4, tx.now)?
         q.int(5, seq)?
-        let _ = q.exec()?
+        let _ = q.exec(mut tx.conn)?
         let data = json.Object.new()
         data.text("signal", name)
         tx.event(run_id, "step.completed", k, data.finish())?

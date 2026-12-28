@@ -15,8 +15,6 @@ pub shareable extern service Posix {
     /// `limit` is `struct rlimit`: the soft, then the hard limit.
     fn getrlimit(resource: i32, @ptr mut limit: [u64]) -> i32 = "getrlimit";
     fn setrlimit(resource: i32, @ptr limit: [u64]) -> i32 = "setrlimit";
-    fn fchown(fd: i32, user: u32, group: u32) -> i32 = "fchown";
-    fn fchmod(fd: i32, mode: u32) -> i32 = "fchmod";
     /// Of glibc; musl has none.
     fn mallopt(option: i32, value: i32) -> i32 = "mallopt";
 }
@@ -101,13 +99,4 @@ pub fn return_large_blocks() needs { Posix } {
     let _ = Posix.mallopt(mmap_threshold, 262144)
     let trim_threshold: i32 = -1
     let _ = Posix.mallopt(trim_threshold, 131072)
-}
-
-@derive(Copy, Eq)
-pub struct Owner { pub user: u32, pub group: u32 }
-
-/// Who owns the file at `path` (a symbolic link is not followed).
-pub fn owner_of(path: str) -> Option<Owner> needs { std.os.Libc } {
-    let .Ok(s) = (try std.os.lstat_bytes(std.bytes.of_str(path))) else { return .None }
-    .Some(Owner { user: std.sys.stat_uid(s), group: std.sys.stat_gid(s) })
 }

@@ -495,7 +495,7 @@ const INVARIANTS: [(str, str); 21] = [
     ("failed and retrying steps carry an error", "SELECT run_id || '/' || key FROM steps WHERE status IN ('failed', 'retrying') AND error IS NULL"),
     ("invoke steps point at a child of their run", "SELECT s.run_id || '/' || s.key FROM steps s JOIN runs c ON c.id = s.child_run_id WHERE s.kind = 'invoke' AND (c.parent_run_id IS NOT s.run_id OR c.parent_step_key IS NOT s.key)"),
     ("waiting invoke steps wait for a non-terminal child", "SELECT s.run_id || '/' || s.key FROM steps s JOIN runs c ON c.id = s.child_run_id WHERE s.kind = 'invoke' AND s.status = 'waiting' AND c.status IN ('completed', 'failed', 'cancelled')"),
-    ("consumed signals belong to a completed signal step of the same name", "SELECT CAST(g.id AS TEXT) FROM signals g WHERE g.consumed_by_step IS NOT NULL AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.run_id = g.run_id AND s.key = g.consumed_by_step AND s.kind = 'signal' AND s.status = 'completed' AND s.signal = g.name)"),
+    ("consumed signals belong to a completed signal step of the same name", "SELECT CAST(g.id AS TEXT) FROM signals g LEFT JOIN steps s ON s.run_id = g.run_id AND s.key = g.consumed_by_step AND s.kind = 'signal' AND s.status = 'completed' AND s.signal = g.name WHERE g.consumed_by_step IS NOT NULL AND s.id IS NULL"),
     ("active runs have no terminal parent", "SELECT c.id FROM runs c JOIN runs p ON p.id = c.parent_run_id WHERE c.status IN ('pending', 'running', 'suspended') AND p.status IN ('completed', 'failed', 'cancelled')"),
     ("run_counts matches the runs table", "SELECT workflow || '/' || status FROM ( SELECT workflow, status, n FROM run_counts WHERE n <> 0 EXCEPT SELECT workflow, status, COUNT(*) FROM runs GROUP BY 1, 2) UNION ALL SELECT workflow || '/' || status FROM ( SELECT workflow, status, COUNT(*) FROM runs GROUP BY 1, 2 EXCEPT SELECT workflow, status, n FROM run_counts WHERE n <> 0)"),
     ("history_bytes matches the steps of the run", "SELECT r.id FROM runs r WHERE r.history_bytes <> COALESCE((SELECT SUM(256 + octet_length(key) + COALESCE(octet_length(output), 0) + COALESCE(octet_length(error), 0)) FROM steps WHERE run_id = r.id), 0)"),
@@ -508,7 +508,7 @@ const INVARIANTS: [(str, str); 21] = [
 /// What is wrong with the database at `path`, read through a connection of its
 /// own; empty if all is well.
 fn violations(path: str) -> str needs { sqlite.Sqlite } fails { Error } {
-    let c = sqlite.Conn.open(path, sqlite.OPEN_READONLY | sqlite.OPEN_NOMUTEX)?
+    let c = sqlite.Conn.open(path, .ReadOnly)?
     let found = try list_violations(mut c)
     (move c).close()
     found?
@@ -517,8 +517,8 @@ fn violations(path: str) -> str needs { sqlite.Sqlite } fails { Error } {
 fn list_violations(mut c: sqlite.Conn) -> str needs { sqlite.Sqlite } fails { Error } {
     let out = ""
     for (what, sql) in INVARIANTS {
-        let q = c.prepare(sql)?
-        while q.step()? { out.push("$what: ${q.get_text(0)?}\n") }
+        let q = sqlite.Stmt.new(sql)
+        while q.step(mut c)? { out.push("$what: ${q.get_text(0)?}\n") }
     }
     out
 }
@@ -530,7 +530,7 @@ fn App.check_database(a: App) needs { Rig } fails { Broken } {
 }
 
 test "a server for the tests starts and stops" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?

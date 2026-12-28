@@ -2,10 +2,8 @@
 /// (docs/DESIGN.md §1).
 namespace chibitempo.db
 
-/// The log is copied back into the database once it has 4000 pages (16 MiB), not
-/// at the default of 1000: a page changed many times in between is written once,
-/// and under load that is a fifth more throughput.
-const SETUP_WRITE: str = "PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 4000; PRAGMA foreign_keys = ON"
+/// Keep the same WAL checkpoint threshold as the C SQLite build.
+const SETUP_WRITE: str = "PRAGMA wal_autocheckpoint = 4000; PRAGMA foreign_keys = ON"
 
 /// How the database is opened.
 pub struct Options {
@@ -13,7 +11,6 @@ pub struct Options {
     /// `PRAGMA synchronous = FULL` instead of `NORMAL`.
     pub full_sync: bool
     pub cache_kib: u64
-    pub mmap_bytes: u64
 }
 
 /// The directory `path` is in.
@@ -25,8 +22,7 @@ pub fn parent(path: str) -> str {
     }
 }
 
-/// Darwin's flock conflicts with SQLite's byte-range locks. The server and
-/// restore command therefore lock the same persistent sidecar on macOS.
+/// On Darwin the server uses a sidecar to avoid conflicts with byte-range locks.
 pub fn lock_path(path: str) -> str {
     if std.os.linux() { path.clone() } else { "$path.chibitempo-lock" }
 }
@@ -56,33 +52,28 @@ pub fn hold(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { chibitempo.Er
     }
 }
 
-fn common(c: chibitempo.sqlite.Conn, o: Options) needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
-    c.batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -${o.cache_kib}; PRAGMA mmap_size = ${o.mmap_bytes}")?
-}
-
 /// Opens the read-write connection, creating the file if needed, and
-/// migrates the schema.
-pub fn open_writer(o: Options, log: chibitempo.log.Logger) -> chibitempo.sqlite.Conn needs { chibitempo.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio } fails { chibitempo.Error } {
-    let c = chibitempo.sqlite.Conn.open(o.path, chibitempo.sqlite.OPEN_READWRITE | chibitempo.sqlite.OPEN_CREATE | chibitempo.sqlite.OPEN_NOMUTEX)?
+/// initializes the schema. Check the schema before changing the journal mode.
+pub fn open_writer(o: Options) -> chibitempo.sqlite.Conn needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
+    let c = chibitempo.sqlite.Conn.open(o.path, .ReadWrite)?
+    errdefer { c.close() }
     c.busy_timeout(5000)
-    // Must precede the creation of any table to take effect.
-    c.batch("PRAGMA auto_vacuum = INCREMENTAL")?
+    c.batch("PRAGMA cache_size = -${o.cache_kib}")?
+    let fresh = needs_schema(mut c)?
     let mode = c.scalar_text("PRAGMA journal_mode = WAL")?
     if !std.text.eq_ignore_ascii_case(mode, "wal") {
         fail chibitempo.Error.internal("could not enable WAL mode (journal_mode is $mode)")
     }
     c.batch("PRAGMA synchronous = ${if o.full_sync { "FULL" } else { "NORMAL" }}; $SETUP_WRITE")?
-    common(c, o)?
-    migrate(mut c, SCHEMA_VERSION, log)?
-    c.finish()
+    if fresh { create_schema(mut c)? }
     c
 }
 
-/// Opens a read-only (`query_only`) connection to an existing database.
+/// Opens a read-only connection to an existing database.
 pub fn open_reader(o: Options) -> chibitempo.sqlite.Conn needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
-    let c = chibitempo.sqlite.Conn.open(o.path, chibitempo.sqlite.OPEN_READWRITE | chibitempo.sqlite.OPEN_NOMUTEX)?
+    let c = chibitempo.sqlite.Conn.open(o.path, .ReadOnly)?
+    errdefer { c.close() }
     c.busy_timeout(5000)
-    c.batch("PRAGMA query_only = ON")?
-    common(c, o)?
+    c.batch("PRAGMA cache_size = -${o.cache_kib}")?
     c
 }

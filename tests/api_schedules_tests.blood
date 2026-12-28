@@ -40,7 +40,7 @@ fn App.await_fired(a: App, id: str, n: u64) -> Vec<cli.Doc> needs { Rig } fails 
 }
 
 test "declaring a schedule fills in the defaults" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let before = now_ms()
@@ -63,7 +63,7 @@ test "declaring a schedule fills in the defaults" {
 }
 
 test "declaring a schedule with every option" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let s = app.declare("A.b_c:d-1", "'cron':'0 9 * * *','timezone':'Asia/Tokyo','workflow':'report','queue':'reports','input':{'kind':'daily'},'timeout_ms':60000,'metadata':['m'],'overlap_policy':'allow','catchup_window_ms':0,'paused':false", 201)?
@@ -80,7 +80,7 @@ test "declaring a schedule with every option" {
 }
 
 test "cron dialects of schedules" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let now = now_ms()
@@ -108,7 +108,7 @@ test "cron dialects of schedules" {
 }
 
 test "invalid schedules are refused" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         for id in ["bad%20id", "bad*id", "%C3%A9", "a".repeat(129)] {
@@ -141,7 +141,7 @@ test "invalid schedules are refused" {
 }
 
 test "declaring a schedule again" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let created = app.put("/v1/schedules/s", daily("w"))?.json(201)?
@@ -183,7 +183,7 @@ test "declaring a schedule again" {
 }
 
 test "pausing, resuming, listing and deleting schedules" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         for id in ["zeta", "alpha", "mid"] { app.put("/v1/schedules/$id", daily("w"))?.ok(201)? }
@@ -230,7 +230,7 @@ test "pausing, resuming, listing and deleting schedules" {
 }
 
 test "triggering a schedule starts a run now" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         app.declare("t", "'cron':'0 3 * * *','workflow':'job','queue':'q','input':{'a':1},'timeout_ms':60000,'metadata':'m','paused':true", 201)?
@@ -264,7 +264,7 @@ test "triggering a schedule starts a run now" {
 }
 
 test "a schedule that skips overlaps fires once at a time" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         app.declare("tick", "'cron':'* * * * * *','workflow':'tick'", 201)?
@@ -299,7 +299,7 @@ test "a schedule that skips overlaps fires once at a time" {
 }
 
 test "a schedule that allows overlaps fires every time" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         app.declare("many", "'cron':'* * * * * *','workflow':'m','overlap_policy':'allow','input':{'x':1}", 201)?

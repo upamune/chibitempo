@@ -1,14 +1,12 @@
 /// The timer loop (docs/DESIGN.md §4.3): lease expiry (with a grace period
 /// after a stall), run timeouts, large cascades of cancellations, firing
-/// schedules, retention, returning free pages to the file system, `PRAGMA
-/// optimize`, and sampling the free disk space.
+/// schedules, retention and sampling the free disk space.
 ///
 /// The loop sleeps until the earliest due item, looking at the clock every
 /// `STALL_CHECK_MS` to notice a stall, and is woken early whenever a commit may
 /// have moved one of them. All work happens in bounded batches, one write job
-/// per batch, so the writer is never held for long. Housekeeping (retention,
-/// vacuum) is also bounded per pass: a large backlog is worked off over
-/// consecutive passes and never delays the rest by more than one pass.
+/// per batch, so the writer is never held for long. Retention is also bounded
+/// per pass. A large backlog is worked off over consecutive passes.
 namespace chibitempo
 
 /// Longest sleep between two passes.
@@ -29,15 +27,10 @@ const LEASE_BATCH: i64 = 500
 const DEADLINE_BATCH: i64 = 100
 const SCHEDULE_BATCH: i64 = 100
 const PURGE_BATCH: i64 = 100
-/// Jobs of cascades, purges and vacuums per pass; a larger backlog continues
+/// Jobs of cascades and purges per pass; a larger backlog continues
 /// in the next pass, right away.
 const JOBS_PER_PASS: u64 = 10
 const HOUSEKEEPING_INTERVAL_MS: i64 = 3600000
-const OPTIMIZE_INTERVAL_MS: i64 = 21600000
-/// Free pages are kept for reuse up to the larger of this many and a sixteenth
-/// of the database; only the excess is returned to the file system, so
-/// ordinary churn does not shrink and grow the file again and again.
-const KEEP_FREE_PAGES: i64 = 1024
 
 /// What the timer loop remembers between passes.
 @derive(Copy)
@@ -45,16 +38,15 @@ struct Timers {
     /// When housekeeping runs next; not later than now while a backlog is
     /// worked off.
     next_housekeeping: i64
-    next_optimize: i64
     /// Runs purged by the current retention sweep (logged when it ends).
     purged: i64
     /// When the loop planned to run this pass (0: it did not sleep).
     planned: i64
 }
 
-/// Housekeeping runs on the first pass; `optimize` after the first interval.
+/// Housekeeping runs on the first pass.
 fn Timers.new(now: i64) -> Timers {
-    Timers { next_housekeeping: now, next_optimize: now + OPTIMIZE_INTERVAL_MS, purged: 0, planned: 0 }
+    Timers { next_housekeeping: now, purged: 0, planned: 0 }
 }
 
 fn Timers.stalled(t: Timers, now: i64) -> bool { t.planned != 0 && now - t.planned > STALL_MS }
@@ -128,10 +120,6 @@ fn Engine.run_timers(e: Engine, mut t: Timers) -> i64 needs { Host } fails { Err
         // handled everything else that was due.
         t.next_housekeeping = if e.housekeeping(now, mut t)? { now } else { now + HOUSEKEEPING_INTERVAL_MS }
     }
-    if now >= t.next_optimize {
-        e.write({ mut tx => try tx.conn.run("PRAGMA optimize") })?
-        t.next_optimize = now + OPTIMIZE_INTERVAL_MS
-    }
     std.sync.Mutex.with(e.registry, { mut w => w.prune(now) })
 
     let left = e.read({ mut c => try next_due(mut c) })?
@@ -151,7 +139,6 @@ fn Engine.run_timers(e: Engine, mut t: Timers) -> i64 needs { Host } fails { Err
     }
     if cascades { next = now }
     if t.next_housekeeping < next { next = t.next_housekeeping }
-    if t.next_optimize < next { next = t.next_optimize }
     next
 }
 
@@ -164,10 +151,10 @@ fn Engine.extend_leases(e: Engine) -> i64 needs { Host } fails { Error } {
 }
 
 fn extend_batch(mut tx: Tx, at: i64) -> i64 needs { Host } fails { Error } {
-    let q = tx.conn.prepare(EXTEND_LEASES)?
+    let q = sqlite.Stmt.new(EXTEND_LEASES)
     q.int(1, at)?
     q.int(2, LEASE_BATCH)?
-    q.exec()?
+    q.exec(mut tx.conn)?
 }
 
 /// Runs `job` again and again while it processes full batches.
@@ -209,17 +196,16 @@ fn Engine.fire_schedules(e: Engine) needs { Host } fails { Error } {
 }
 
 fn due_schedules(mut c: sqlite.Conn, now: i64) -> Vec<str> needs { Host } fails { Error } {
-    let q = c.prepare("SELECT id FROM schedules WHERE next_fire_at <= ?1 ORDER BY next_fire_at LIMIT ?2")?
+    let q = sqlite.Stmt.new("SELECT id FROM schedules WHERE next_fire_at <= ?1 ORDER BY next_fire_at LIMIT ?2")
     q.int(1, now)?
     q.int(2, SCHEDULE_BATCH)?
     let ids: Vec<str> = []
-    while q.step()? { ids.push(q.get_text(0)?) }
+    while q.step(mut c)? { ids.push(q.get_text(0)?) }
     q.done()
     ids
 }
 
-/// One bounded slice of housekeeping: purge expired runs, then return excess
-/// free pages to the file system. Whether work is left.
+/// Purge expired runs. Return true while more work remains.
 fn Engine.housekeeping(e: Engine, now: i64, mut t: Timers) -> bool needs { Host } fails { Error } {
     if e.config.retention_ms is .Some(retention) {
         let cutoff = now - retention
@@ -236,38 +222,18 @@ fn Engine.housekeeping(e: Engine, now: i64, mut t: Timers) -> bool needs { Host 
             t.purged = 0
         }
     }
-    for _ in 0..JOBS_PER_PASS {
-        let more = e.write({ mut tx => try vacuum_step(mut tx.conn) })?
-        if !more || e.is_stopping() { return false }
-    }
-    true
-}
-
-fn excess_pages(mut c: sqlite.Conn, free: i64) -> bool needs { Host } fails { Error } {
-    let sixteenth = c.scalar("PRAGMA page_count")? / 16
-    free > (if sixteenth > KEEP_FREE_PAGES { sixteenth } else { KEEP_FREE_PAGES })
-}
-
-/// Returns up to 1000 pages to the file system if the free list holds more than
-/// the reserve. Whether there is more to do; not when the job made no progress
-/// (a database created without `auto_vacuum` cannot shrink this way).
-fn vacuum_step(mut c: sqlite.Conn) -> bool needs { Host } fails { Error } {
-    let free = c.scalar("PRAGMA freelist_count")?
-    if !excess_pages(mut c, free)? { return false }
-    c.run("PRAGMA incremental_vacuum(1000)")?
-    let left = c.scalar("PRAGMA freelist_count")?
-    left < free && excess_pages(mut c, left)?
+    false
 }
 
 /// Re-queues a batch of runs whose lease expired (uses `runs_lease`), counting
 /// the expiry. The first expiry in a row makes the run claimable at once, the
 /// `n`-th after `min(5 s · 2^(n-2), 5 min)` (the expressions read the count
 /// before the update).
-pub const EXPIRE_LEASES: str = "UPDATE runs SET status = 'pending', wake_at = ?1 + CASE WHEN lease_expiries = 0 THEN 0 ELSE MIN(300000, 5000 << MIN(lease_expiries - 1, 6)) END, lease_expiries = lease_expiries + 1, wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, updated_at = ?1 WHERE id IN (SELECT id FROM runs INDEXED BY runs_lease WHERE status = 'running' AND lease_expires_at <= ?1 ORDER BY lease_expires_at LIMIT ?2) RETURNING id, queue, worker_id, lease_expiries, wake_at"
+pub const EXPIRE_LEASES: str = "UPDATE runs SET status = 'pending', wake_at = ?1 + CASE WHEN lease_expiries = 0 THEN 0 ELSE MIN(300000, 5000 << MIN(lease_expiries - 1, 6)) END, lease_expiries = lease_expiries + 1, wake_pending = 0, lease_id = NULL, lease_ms = NULL, lease_expires_at = NULL, updated_at = ?1 WHERE id IN (SELECT id FROM runs WHERE status = 'running' AND lease_expires_at <= ?1 ORDER BY lease_expires_at LIMIT ?2) RETURNING id, queue, worker_id, lease_expiries, wake_at"
 
 /// Extends the leases of up to `?2` running runs to `?1 + lease_ms`; runs whose
 /// lease already lasts that long are left alone, so repeating it terminates.
-pub const EXTEND_LEASES: str = "UPDATE runs SET lease_expires_at = ?1 + lease_ms WHERE id IN (SELECT id FROM runs INDEXED BY runs_lease WHERE status = 'running' AND lease_expires_at < ?1 + lease_ms LIMIT ?2)"
+pub const EXTEND_LEASES: str = "UPDATE runs SET lease_expires_at = ?1 + lease_ms WHERE id IN (SELECT id FROM runs WHERE status = 'running' AND lease_expires_at < ?1 + lease_ms LIMIT ?2)"
 
 /// A batch of runs past their deadline (uses `runs_deadline`).
 pub const DUE_DEADLINES: str = "SELECT id, timeout_ms FROM runs WHERE deadline_at <= ?1 ORDER BY deadline_at LIMIT ?2"
@@ -283,11 +249,11 @@ struct Expired { run_id: str, queue: str, worker_id: Option<str>, consecutive: i
 /// forever and take the other runs of those workers down with it. The number
 /// of runs.
 fn expire_leases(mut tx: Tx, limit: i64, max: i64) -> i64 needs { Host } fails { Error } {
-    let q = tx.conn.prepare(EXPIRE_LEASES)?
+    let q = sqlite.Stmt.new(EXPIRE_LEASES)
     q.int(1, tx.now)?
     q.int(2, limit)?
     let expired: Vec<Expired> = []
-    while q.step()? {
+    while q.step(mut tx.conn)? {
         expired.push(Expired { run_id: q.get_text(0)?, queue: q.get_text(1)?, worker_id: q.get_opt_text(2)?, consecutive: q.get_int(3), wake_at: q.get_int(4) })
     }
     q.done()
@@ -317,11 +283,11 @@ struct Overdue { run_id: str, timeout_ms: i64 }
 /// Fails non-terminal runs whose deadline passed, cancelling their children.
 /// The number of runs examined.
 fn expire_deadlines(mut tx: Tx, limit: i64) -> i64 needs { Host } fails { Error } {
-    let q = tx.conn.prepare(DUE_DEADLINES)?
+    let q = sqlite.Stmt.new(DUE_DEADLINES)
     q.int(1, tx.now)?
     q.int(2, limit)?
     let due: Vec<Overdue> = []
-    while q.step()? { due.push(Overdue { run_id: q.get_text(0)?, timeout_ms: q.get_int(1) }) }
+    while q.step(mut tx.conn)? { due.push(Overdue { run_id: q.get_text(0)?, timeout_ms: q.get_int(1) }) }
     q.done()
     for r in due { let _ = time_out_run(mut tx, r.run_id, r.timeout_ms)? }
     due.len().to_i64()
@@ -329,10 +295,10 @@ fn expire_deadlines(mut tx: Tx, limit: i64) -> i64 needs { Host } fails { Error 
 
 /// Deletes up to `limit` runs that finished before `cutoff`.
 fn purge_runs(mut tx: Tx, cutoff: i64, limit: i64) -> i64 needs { Host } fails { Error } {
-    let q = tx.conn.prepare(PURGE)?
+    let q = sqlite.Stmt.new(PURGE)
     q.int(1, cutoff)?
     q.int(2, limit)?
-    let n = q.exec()?
+    let n = q.exec(mut tx.conn)?
     tx.add(.RunsPurged, n.to_u64())
     n
 }

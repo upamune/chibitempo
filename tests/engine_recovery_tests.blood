@@ -3,7 +3,7 @@
 namespace chibitempo
 
 test "recovery matches the reference model" {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs } {
+    provide { std.sys.Host, disk.Statvfs } {
         let file = std.sys.Env.var("CHIBITEMPO_TRACES")
         // Keep a crash/reclaim example in the ordinary Blood suite too.
         let traces = match file {

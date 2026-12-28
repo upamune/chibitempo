@@ -4,7 +4,7 @@ namespace chibitempo
 bundle Process = { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.os.Libc, std.sys.Threads }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.os.Libc, std.sys.Threads.Live } {
+    provide { std.sys.Host, disk.Statvfs, Posix, std.os.Libc, std.sys.Threads.Live } {
         // A closed pipe is an error to handle, not the end of the program.
         std.sys.Process.ignore_sigpipe()
         let words: Vec<str> = []
@@ -37,8 +37,7 @@ fn run_words(p: cli.Parsed) -> u8 needs { Process } {
     match std.text.join(p.path, " ") {
         "serve" => return served(try { serve(serve_config(p)?, { _ => () })? })
         "server start-dev" => return served(try start_dev(p))
-        "backup" => return served(try run_backup(p))
-        "restore" => return served(try run_restore(p))
+        "backup" | "restore" => return served(.Err(Error.internal("backup and restore are unavailable in the bsqlite experiment")))
         "openapi" => return served(try print_openapi(p))
         _ => ()
     }
@@ -84,18 +83,6 @@ fn served(r: Result<(), Error>) -> u8 needs { std.sys.Stdio } {
             1
         }
     }
-}
-
-fn run_backup(p: cli.Parsed) needs { Process } fails { Error } {
-    backup(p.word("db"), p.word("dest"))?
-    std.sys.Stdio.eprintln("backup written to ${p.word("dest")}")
-}
-
-fn run_restore(p: cli.Parsed) needs { Process } fails { Error } {
-    let log = log.Logger { json: false, color: false, level: .Info, quiet: false }
-    let kept = restore(p.word("backup"), p.word("db"), log)?
-    std.sys.Stdio.eprintln("${p.word("db")} restored from ${p.word("backup")}")
-    if kept is .Some(k) { std.sys.Stdio.eprintln("the previous database was kept as $k") }
 }
 
 fn print_openapi(p: cli.Parsed) needs { Process } fails { Error } {

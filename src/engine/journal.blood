@@ -22,7 +22,7 @@ struct Journal {
 
 /// Takes the syncs of the write connection `c` over. If that fails, they stay
 /// with SQLite.
-fn Journal.new(c: sqlite.Conn, o: db.Options, log: log.Logger) -> Journal needs { Host } {
+fn Journal.new(mut c: sqlite.Conn, o: db.Options, log: log.Logger) -> Journal needs { Host } {
     let file: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     if o.full_sync {
         match move (try std.sys.Fs.open(c.log_path(), .Read)) {

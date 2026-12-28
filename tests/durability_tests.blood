@@ -77,7 +77,7 @@ fn check_survivors(a: App, s: Seeded, started: i64) needs { Rig } fails { Broken
 fn size_of(path: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.len } else { 0 } }
 
 test "state survives a server killed with SIGKILL" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let first = App.new()?
         defer { first.drop() }
         let seeded = first.seed()?
@@ -99,7 +99,7 @@ test "state survives a server killed with SIGKILL" {
 }
 
 test "without the lease grace expired leases are given up at once" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let first = App.new()?
         defer { first.drop() }
         let id = first.start_simple("leased")?
@@ -117,7 +117,7 @@ test "without the lease grace expired leases are given up at once" {
 /// Windows below a minute count as a minute, so that a short outage never
 /// loses an occurrence; longer ones are tested with a manual clock.
 test "occurrences missed while the server was down are caught up" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let first = App.new()?
         defer { first.drop() }
         // A daily occurrence about 2 s from now.
@@ -146,7 +146,7 @@ test "occurrences missed while the server was down are caught up" {
 }
 
 test "retention deletes old finished runs" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let first = App.with(Setup { args: ["--retention", "500ms"] })?
         defer { first.drop() }
         let active = first.start_simple("keep")?
@@ -181,19 +181,19 @@ test "retention deletes old finished runs" {
 
 /// The first column of the first row of a query, on a connection of its own.
 fn query(path: str, sql: str) -> str needs { sqlite.Sqlite } fails { Error } {
-    let c = sqlite.Conn.open(path, sqlite.OPEN_READWRITE | sqlite.OPEN_NOMUTEX)?
+    let c = sqlite.Conn.open(path, .ReadWrite)?
     let found = try first_text(mut c, sql)
     (move c).close()
     found?
 }
 
 fn first_text(mut c: sqlite.Conn, sql: str) -> str needs { sqlite.Sqlite } fails { Error } {
-    let q = c.prepare(sql)?
-    if q.step()? { q.get_text(0)? } else { "" }
+    let q = sqlite.Stmt.new(sql)
+    if q.step(mut c)? { q.get_text(0)? } else { "" }
 }
 
 test "the check of the database finds a damaged run" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+    provide { std.sys.Host } {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("w")?
@@ -204,67 +204,18 @@ test "the check of the database finds a damaged run" {
     }
 }
 
-test "a graceful restart and a backup keep everything" {
-    provide { std.sys.Host, sqlite.Sqlite } {
+test "a graceful restart keeps the runs and inputs" {
+    provide { std.sys.Host } {
         let first = App.new()?
         defer { first.drop() }
         let ids: Vec<str> = []
         for i in 0u64..20 { ids.push(first.start("{'workflow':'w','input':$i}")?.s("id")) }
-        let backup = "${first.dir}/backup.db"
-        let c = Console.at(first.dir)
-        c.run("backup --db ${first.db} $backup")?.must(0)?
-        // It never overwrites.
-        assert c.run("backup --db ${first.db} $backup")?.code != 0
         first.shut_down()?
-        for path in [first.db.clone(), backup.clone()] {
-            let next = App.with(Setup { db: path.clone() })?
-            defer { next.drop() }
-            let listed = next.get("/v1/runs?limit=500")?.json(200)?.column("items", "id")
-            assert reversed(listed) == ids
-            assert next.run(ids[7])?.n("input") == 7
-            next.shut_down()?
-        }
-    }
-}
-
-/// Copying a backup over the database by hand would let SQLite replay the
-/// stale log onto it; `restore` removes the log, and refuses to run while a
-/// server uses the database.
-test "restoring after a crash ignores the stale log" {
-    provide { std.sys.Host, sqlite.Sqlite } {
-        let first = App.new()?
-        defer { first.drop() }
-        let c = Console.at(first.dir)
-        let backup = "${first.dir}/r-backup.db"
-        first.start_many("w", 30)?
-        c.run("backup --db ${first.db} $backup")?.must(0)?
-        first.start_many("w", 30)?
-        // A restore and a second server refuse a database in use.
-        let restore = "restore --db ${first.db} $backup"
-        let o = c.run(restore)?
-        assert o.code != 0
-        o.notes(["in use"])?
-        o = c.run("serve --listen 127.0.0.1:${free_port()?} --db ${first.db}")?
-        assert o.code != 0
-
-        first.kill()
-        let wal = "${first.db}-wal"
-        assert size_of(wal) > 0
-        c.run(restore)?.must(0)?
-        assert !std.sys.Fs.exists(wal)?
         let next = first.again(Setup {})?
         defer { next.drop() }
-        assert next.get("/v1/stats")?.json(200)?.n("runs.pending") == 30
-        next.start_simple("w")?
-        next.kill()
-        next.check_database()?
-        assert query(first.db, "PRAGMA integrity_check")? == "ok"
-        // The replaced database was kept, complete.
-        assert query("${first.db}.pre-restore", "SELECT COUNT(*) FROM runs")? == "60"
-        // A damaged backup is refused before anything is touched.
-        let garbage = "${first.dir}/garbage.db"
-        write_file(garbage, "not a database")?
-        assert c.run("restore --db ${first.db} $garbage")?.code != 0
-        assert query(first.db, "SELECT COUNT(*) FROM runs")? == "31"
+        let listed = next.get("/v1/runs?limit=500")?.json(200)?.column("items", "id")
+        assert reversed(listed) == ids
+        assert next.run(ids[7])?.n("input") == 7
+        next.shut_down()?
     }
 }
