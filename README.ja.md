@@ -7,7 +7,7 @@
 
 [English](README.md) · **日本語** · [再開デモ](https://upamune.github.io/chibitempo/ja/#workflow)
 
-> **bsqlite 比較ブランチ** · 新規 DB 専用です。`make build` で移植版をビルドできます。[測定結果と機能差](docs/bsqlite.ja.md)
+> **bsqlite 比較ブランチ** · 新規 DB 専用です。`make build` で移植版をビルドできます。[チューニング結果](docs/bsqlite-tuning.ja.md) · [測定結果と機能差](docs/bsqlite.ja.md)
 
 **[Blood](https://github.com/anomalyco/blood) で書かれた、1 台で動くワークフローエンジン。**
 

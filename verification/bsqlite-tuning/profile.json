@@ -1,0 +1,115 @@
+{
+  "lanes": 4,
+  "runs": 2000,
+  "warmup_per_lane": 10,
+  "previous": {
+    "journal_sync": {
+      "samples": 5846,
+      "total_ms": 1005.86,
+      "median_us": 145.21,
+      "p95_us": 242.79,
+      "max_us": 37021.17
+    },
+    "load_run_reader": {
+      "samples": 2040,
+      "total_ms": 658.81,
+      "median_us": 311.4,
+      "p95_us": 415.67,
+      "max_us": 1970.21
+    },
+    "commit": {
+      "samples": 6036,
+      "total_ms": 350.17,
+      "median_us": 17.71,
+      "p95_us": 57.79,
+      "max_us": 43204.08
+    },
+    "children": {
+      "samples": 2040,
+      "total_ms": 94.42,
+      "median_us": 44.5,
+      "p95_us": 83.12,
+      "max_us": 2110.46,
+      "first_250_median_us": 11.06,
+      "last_250_median_us": 80.02
+    }
+  },
+  "tuned": {
+    "journal_sync": {
+      "samples": 5550,
+      "total_ms": 1240.97,
+      "median_us": 136.19,
+      "p95_us": 829.88,
+      "max_us": 66991.96
+    },
+    "load_run_reader": {
+      "samples": 198,
+      "total_ms": 91.35,
+      "median_us": 393.15,
+      "p95_us": 869.12,
+      "max_us": 1350.67
+    },
+    "commit": {
+      "samples": 5873,
+      "total_ms": 564.82,
+      "median_us": 19.08,
+      "p95_us": 108.04,
+      "max_us": 79699.42
+    },
+    "children": {
+      "samples": 2040,
+      "total_ms": 9.2,
+      "median_us": 4.08,
+      "p95_us": 6.54,
+      "max_us": 36.21,
+      "first_250_median_us": 4.21,
+      "last_250_median_us": 4.0
+    },
+    "load_run_writer": {
+      "samples": 1842,
+      "total_ms": 26.99,
+      "median_us": 12.25,
+      "p95_us": 30.17,
+      "max_us": 186.42
+    }
+  },
+  "candidate_2k": {
+    "journal_sync": {
+      "samples": 5537,
+      "total_ms": 1061.05,
+      "median_us": 136.75,
+      "p95_us": 530.29,
+      "max_us": 4788.33
+    },
+    "load_run_reader": {
+      "samples": 137,
+      "total_ms": 54.96,
+      "median_us": 350.67,
+      "p95_us": 685.75,
+      "max_us": 1242.0
+    },
+    "commit": {
+      "samples": 5804,
+      "total_ms": 286.28,
+      "median_us": 17.29,
+      "p95_us": 66.5,
+      "max_us": 20193.92
+    },
+    "children": {
+      "samples": 2040,
+      "total_ms": 8.96,
+      "median_us": 4.04,
+      "p95_us": 6.67,
+      "max_us": 26.54,
+      "first_250_median_us": 6.04,
+      "last_250_median_us": 4.0
+    },
+    "load_run_writer": {
+      "samples": 1903,
+      "total_ms": 25.45,
+      "median_us": 11.75,
+      "p95_us": 26.5,
+      "max_us": 175.75
+    }
+  }
+}

@@ -2,6 +2,8 @@
 
 [English](bsqlite.md) · **日本語** · [各試行の結果](../verification/bsqlite-results.json)
 
+> このページは初回移植時の記録です。[プロファイルとチューニング後の比較](bsqlite-tuning.ja.md) もあります。
+
 **この負荷では現行 SQLite のほうが速く、ピークメモリも半分程度でした。** Blood だけでストレージを実装したい場合は、`experiment/bsqlite` でジョブの実行からクラッシュ後の復旧まで試せます。新しい DB ファイルを指定してください。公開済みのバイナリや Docker イメージは現行版です。
 
 ## 1 ステップのジョブを何件完了できたか
@@ -43,10 +45,12 @@ Apple M3（8 コア、24 GiB）、macOS 27.2、Blood 0.0.23、Python 3.13.5 を�
 ```sh
 base=$(mktemp -d)
 git archive 9b0e128 | tar -x -C "$base"
+port=$(mktemp -d)
+git archive 6ebb342 | tar -x -C "$port"
 make -C "$base" build
-make build
-python3 scripts/bench-storage.py \
-  --sqlite "$base/build/chibitempo" --bsqlite build/chibitempo \
+make -C "$port" build
+python3 "$port/scripts/bench-storage.py" \
+  --sqlite "$base/build/chibitempo" --bsqlite "$port/build/chibitempo" \
   --runs 1000 --warmup 10 --lanes 1 4 --repeat 6 --recovery 3 \
   --out "$base/results.json"
 ```

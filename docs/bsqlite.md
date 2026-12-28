@@ -2,6 +2,8 @@
 
 **English** · [日本語](bsqlite.ja.md) · [Per-trial measurements](../verification/bsqlite-results.json)
 
+> This page records the initial port. See [the profiles and updated measurements](bsqlite-tuning.md) for the tuned branch.
+
 **Bundled SQLite completed more workflows and used about half as much peak memory on this workload.** The `experiment/bsqlite` branch runs the storage engine in Blood and recovers saved steps after a process crash. Use a new database path. Published binaries and images still use bundled SQLite.
 
 ## Single-step workflow results
@@ -45,10 +47,12 @@ Run at the root of this branch with Blood 0.0.23 and Python 3. No existing datab
 ```sh
 base=$(mktemp -d)
 git archive 9b0e128 | tar -x -C "$base"
+port=$(mktemp -d)
+git archive 6ebb342 | tar -x -C "$port"
 make -C "$base" build
-make build
-python3 scripts/bench-storage.py \
-  --sqlite "$base/build/chibitempo" --bsqlite build/chibitempo \
+make -C "$port" build
+python3 "$port/scripts/bench-storage.py" \
+  --sqlite "$base/build/chibitempo" --bsqlite "$port/build/chibitempo" \
   --runs 1000 --warmup 10 --lanes 1 4 --repeat 6 --recovery 3 \
   --out "$base/results.json"
 ```

@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import http.client
+import itertools
 import json
 import math
 import os
@@ -73,8 +74,10 @@ def claim(c, lane, path, worker):
     return tasks[0]
 
 
-def start(c, lane, i):
+def start(c, lane, i, padding=""):
     value = {"lane": lane, "i": i}
+    if padding:
+        value["payload"] = padding
     run = api(c, "runs", {"workflow": "bench", "queue": lane, "input": value})["run"]
     path = "runs/" + run["id"]
     task = claim(c, lane, path, "worker-" + lane)
@@ -107,6 +110,7 @@ def check(db, count, recovery=False):
         ]:
             actual = conn.execute(query).fetchall()
             require(actual == expected, (query, expected, actual[:8]))
+        return conn.execute("PRAGMA page_size").fetchone()[0]
 
 
 def recover(binary):
@@ -130,13 +134,15 @@ def recover(binary):
         check(db, 1, recovery=True)
 
 
-def sample(binary, lanes, warmup, count):
+def sample(binary, lanes, warmup, count, payload_bytes=0):
+    padding = "x" * payload_bytes
+
     def loop(lane, n, offset):
         timings = []
         c = clients[lane]
         for i in range(offset, offset + n):
             begin = time.perf_counter()
-            finish(c, *start(c, str(lane), i))
+            finish(c, *start(c, str(lane), i, padding))
             timings.append(1000 * (time.perf_counter() - begin))
         return timings
 
@@ -157,7 +163,16 @@ def sample(binary, lanes, warmup, count):
             total = count + warmup * lanes
             runs = api(c, "stats")["runs"]
             require(runs["completed"] == total and sum(runs.values()) == total, runs)
-        check(db, total)
+            # Server counters include warmup and housekeeping. Only the
+            # end-to-end timings above exclude that work.
+            c.request("GET", "/metrics")
+            response = c.getresponse()
+            require(response.status == 200, response.status)
+            for line in response.read().decode().splitlines():
+                if line.startswith("chibitempo_db_write_"):
+                    metric, value = line.split()
+                    stats[metric.removeprefix("chibitempo_db_write_")] = float(value)
+        stats["page_bytes"] = check(db, total)
         return dict(stats, runs_s=round(count / elapsed, 2), median_ms=round(statistics.median(ms), 3),
                     p95_ms=round(sorted(ms)[math.ceil(.95 * count) - 1], 3),
                     db_bytes=db.stat().st_size)
@@ -167,6 +182,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for engine in ("sqlite", "bsqlite"):
         p.add_argument("--" + engine, type=Path, required=True)
+    p.add_argument("--previous-bsqlite", type=Path, help="include the unoptimized port as a third server")
+    p.add_argument("--payload-bytes", type=int, default=0, help="additional ASCII bytes in input and results")
     p.add_argument("--runs", type=int, default=1000)
     p.add_argument("--warmup", type=int, default=10, help="untimed workflows per lane")
     p.add_argument("--lanes", type=int, nargs="+", default=[1, 4])
@@ -176,23 +193,27 @@ def main():
     args = p.parse_args()
     if min(args.lanes) < 1 or args.runs <= 0 or any(args.runs % n for n in args.lanes):
         p.error("--runs must be positive and divisible by each lane count")
-    if min(args.warmup, args.recovery) < 0 or args.repeat < 1:
-        p.error("invalid warmup, recovery or repeat count")
+    if min(args.warmup, args.recovery, args.payload_bytes) < 0 or args.repeat < 1:
+        p.error("invalid payload size, warmup, recovery or repeat count")
     engines = [("sqlite", args.sqlite.resolve()), ("bsqlite", args.bsqlite.resolve())]
+    if args.previous_bsqlite:
+        engines.insert(1, ("previous", args.previous_bsqlite.resolve()))
+    # Balance the order of each pair and each engine's position.
+    orders = list(itertools.permutations(engines))
     results = dict(system=platform.system(), arch=platform.machine(), python=platform.python_version(),
                    checker=sqlite3.sqlite_version, cores=os.cpu_count(), load=os.getloadavg(),
                    binary_bytes={k: v.stat().st_size for k, v in engines},
                    runs=args.runs, warmup_per_lane=args.warmup, recovery_per_engine=args.recovery,
-                   samples=[])
+                   payload_bytes=args.payload_bytes, samples=[])
     for i in range(args.recovery):
-        for name, binary in engines[::(-1)**i]:
+        for name, binary in orders[i % len(orders)]:
             recover(binary)
             print(name, "recovered", i + 1, flush=True)
     for lanes in args.lanes:
         for i in range(args.repeat):
-            for name, binary in engines[::(-1)**i]:
+            for name, binary in orders[i % len(orders)]:
                 row = dict(engine=name, lanes=lanes, trial=i + 1,
-                           **sample(binary, lanes, args.warmup, args.runs))
+                           **sample(binary, lanes, args.warmup, args.runs, args.payload_bytes))
                 results["samples"].append(row)
                 print(row, flush=True)
     for lanes in args.lanes:
