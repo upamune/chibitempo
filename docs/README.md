@@ -6,7 +6,7 @@
 
 ## Get started
 
-- [Set up Docker Compose with a coding agent](agent-setup.md)
+- [Install the server binary with a coding agent](agent-setup.md)
 - [Run your first TypeScript job](quickstart.md)
 - [Run a shell script as a job](shell-jobs.md)
 - [Inspect a run in the dashboard](web-ui.md)

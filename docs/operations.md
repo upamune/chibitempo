@@ -121,10 +121,7 @@ and expose the paths your commands need.
 
 ## Docker
 
-For Compose, use the [agent setup instructions](agent-setup.md) and [compose.yaml](../deploy/docker/compose.yaml).
-Set `CHIBITEMPO_IMAGE` to a published tag. The configuration mounts a secret file, drops all capabilities,
-uses a read-only root filesystem, sets `no-new-privileges`, and limits memory and processes.
-
+Set `CHIBITEMPO_IMAGE` to a published image such as `ghcr.io/upamune/chibitempo:0.1.2`.
 Each publish gets a Tokyo timestamp and a seven-character commit ID in the form `YYYYMMDDHHmm-abcdef0`.
 Stable releases also get the full version, a `major.minor` tag, and `latest`. There is no `edge` or full-SHA tag.
 

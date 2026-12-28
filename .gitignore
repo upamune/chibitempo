@@ -23,7 +23,10 @@ coverage/
 *.pre-restore-shm
 *.restore-tmp
 
-# Local environment files (Docker Compose reads .env) and logs. Templates
+# Keep existing server credentials out of Git.
+auth-token
+
+# Local environment files and logs. Templates
 # meant to be committed are not ignored.
 .env
 .env.*

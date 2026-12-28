@@ -56,7 +56,7 @@ Run `blood guide` for language and command help.
 | `verification/` | Lean recovery model, Quint specification, and comparison scripts |
 | `sdk/typescript/` | Generated client and worker runtime |
 | `ui/index.html`, `scripts/embed.py` | Dashboard source and generator for embedded assets, including gzip and ETag |
-| `deploy/` | systemd units and Docker Compose configuration |
+| `deploy/` | systemd units for the server and workers |
 | `.github/workflows/` | CI, releases, container images, and site publishing |
 | `docs/DESIGN.md` | Design and semantics |
 
