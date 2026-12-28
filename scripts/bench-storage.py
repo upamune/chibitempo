@@ -95,18 +95,19 @@ def finish(c, path, lease, value):
     require(run["status"] == "completed" and run["output"] == value, run)
 
 
-def check(db, count, recovery=False):
+def check(db, count, recovery=False, held=0):
     # Use an independent SQLite implementation after the last server exits.
     with contextlib.closing(sqlite3.connect(db)) as conn:
         for query, expected in [
             ("PRAGMA integrity_check", [("ok",)]),
             ("PRAGMA foreign_key_check", []),
-            ("SELECT status,count(*) FROM runs GROUP BY status", [("completed", count)]),
+            ("SELECT status,count(*) FROM runs GROUP BY status ORDER BY status",
+             [("completed", count)] + ([("running", held)] if held else [])),
             ("SELECT count(*) FROM run_outputs o JOIN run_inputs i ON i.run_id=o.run_id "
              "JOIN steps s ON s.run_id=i.run_id AND s.key='save' "
              "WHERE o.output=i.input AND s.output=i.input", [(count,)]),
             ("SELECT count(*) FROM steps WHERE key='save' AND attempts=1 AND status='completed'", [(count,)]),
-            ("SELECT count(*) FROM events", [(count * (8 if recovery else 4),)]),
+            ("SELECT count(*) FROM events", [(count * (8 if recovery else 4) + 2 * held,)]),
         ]:
             actual = conn.execute(query).fetchall()
             require(actual == expected, (query, expected, actual[:8]))
@@ -134,7 +135,18 @@ def recover(binary):
         check(db, 1, recovery=True)
 
 
-def sample(binary, lanes, warmup, count, payload_bytes=0):
+def hold_leases(c, count):
+    # Keep another queue busy while measured workers look for their own tasks.
+    for _ in range(count):
+        run = api(c, "runs", {"workflow": "busy", "queue": "background"})["run"]
+        tasks = api(c, "worker/poll", {
+            "worker_id": "background", "queue": "background", "wait_ms": 0,
+            "workflows": [{"name": "busy"}], "max_tasks": 1, "lease_ms": 3600000,
+        })["tasks"]
+        require(len(tasks) == 1 and tasks[0]["run"]["id"] == run["id"], tasks)
+
+
+def sample(binary, lanes, warmup, count, payload_bytes=0, held=0):
     padding = "x" * payload_bytes
 
     def loop(lane, n, offset):
@@ -149,6 +161,7 @@ def sample(binary, lanes, warmup, count, payload_bytes=0):
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "test.db"
         with server(binary, db) as (address, c, proc, stats), contextlib.ExitStack() as stack:
+            hold_leases(c, held)
             clients = [stack.enter_context(contextlib.closing(
                 http.client.HTTPConnection(address, timeout=15))) for _ in range(lanes)]
             pool = stack.enter_context(concurrent.futures.ThreadPoolExecutor(lanes))
@@ -162,7 +175,8 @@ def sample(binary, lanes, warmup, count, payload_bytes=0):
             elapsed = time.perf_counter() - t
             total = count + warmup * lanes
             runs = api(c, "stats")["runs"]
-            require(runs["completed"] == total and sum(runs.values()) == total, runs)
+            require(runs["completed"] == total and runs["running"] == held
+                    and sum(runs.values()) == total + held, runs)
             # Server counters include warmup and housekeeping. Only the
             # end-to-end timings above exclude that work.
             c.request("GET", "/metrics")
@@ -172,7 +186,7 @@ def sample(binary, lanes, warmup, count, payload_bytes=0):
                 if line.startswith("chibitempo_db_write_"):
                     metric, value = line.split()
                     stats[metric.removeprefix("chibitempo_db_write_")] = float(value)
-        stats["page_bytes"] = check(db, total)
+        stats["page_bytes"] = check(db, total, held=held)
         return dict(stats, runs_s=round(count / elapsed, 2), median_ms=round(statistics.median(ms), 3),
                     p95_ms=round(sorted(ms)[math.ceil(.95 * count) - 1], 3),
                     db_bytes=db.stat().st_size)
@@ -184,6 +198,7 @@ def main():
         p.add_argument("--" + engine, type=Path, required=True)
     p.add_argument("--previous-bsqlite", type=Path, help="include the unoptimized port as a third server")
     p.add_argument("--payload-bytes", type=int, default=0, help="additional ASCII bytes in input and results")
+    p.add_argument("--held", type=int, default=0, help="unrelated running jobs leased before warmup")
     p.add_argument("--runs", type=int, default=1000)
     p.add_argument("--warmup", type=int, default=10, help="untimed workflows per lane")
     p.add_argument("--lanes", type=int, nargs="+", default=[1, 4])
@@ -193,8 +208,8 @@ def main():
     args = p.parse_args()
     if min(args.lanes) < 1 or args.runs <= 0 or any(args.runs % n for n in args.lanes):
         p.error("--runs must be positive and divisible by each lane count")
-    if min(args.warmup, args.recovery, args.payload_bytes) < 0 or args.repeat < 1:
-        p.error("invalid payload size, warmup, recovery or repeat count")
+    if min(args.warmup, args.recovery, args.payload_bytes, args.held) < 0 or args.repeat < 1:
+        p.error("invalid payload size, held leases, warmup, recovery or repeat count")
     engines = [("sqlite", args.sqlite.resolve()), ("bsqlite", args.bsqlite.resolve())]
     if args.previous_bsqlite:
         engines.insert(1, ("previous", args.previous_bsqlite.resolve()))
@@ -204,7 +219,7 @@ def main():
                    checker=sqlite3.sqlite_version, cores=os.cpu_count(), load=os.getloadavg(),
                    binary_bytes={k: v.stat().st_size for k, v in engines},
                    runs=args.runs, warmup_per_lane=args.warmup, recovery_per_engine=args.recovery,
-                   payload_bytes=args.payload_bytes, samples=[])
+                   payload_bytes=args.payload_bytes, held=args.held, samples=[])
     for i in range(args.recovery):
         for name, binary in orders[i % len(orders)]:
             recover(binary)
@@ -213,7 +228,7 @@ def main():
         for i in range(args.repeat):
             for name, binary in orders[i % len(orders)]:
                 row = dict(engine=name, lanes=lanes, trial=i + 1,
-                           **sample(binary, lanes, args.warmup, args.runs, args.payload_bytes))
+                           **sample(binary, lanes, args.warmup, args.runs, args.payload_bytes, args.held))
                 results["samples"].append(row)
                 print(row, flush=True)
     for lanes in args.lanes:

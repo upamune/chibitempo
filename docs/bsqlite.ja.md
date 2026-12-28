@@ -2,7 +2,7 @@
 
 [English](bsqlite.md) · **日本語** · [各試行の結果](../verification/bsqlite-results.json)
 
-> このページは初回移植時の記録です。[プロファイルとチューニング後の比較](bsqlite-tuning.ja.md) もあります。
+> 現在のブランチはスキーマ 1002 を使います。[2 回目のチューニング結果と再現手順](bsqlite-performance.ja.md)をご覧ください。
 
 **この負荷では現行 SQLite のほうが速く、ピークメモリも半分程度でした。** Blood だけでストレージを実装したい場合は、`experiment/bsqlite` でジョブの実行からクラッシュ後の復旧まで試せます。新しい DB ファイルを指定してください。公開済みのバイナリや Docker イメージは現行版です。
 

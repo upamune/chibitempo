@@ -2,6 +2,8 @@
 
 [English](bsqlite-tuning.md) · **日本語** · [初回移植時の比較と機能差](bsqlite.ja.md) · [各試行の結果](../verification/bsqlite-tuning/trials.csv) · [SQL と同期の計測値](../verification/bsqlite-tuning/profile.json)
 
+> 現在のブランチはスキーマ 1002 を使います。[2 回目のチューニング結果と再現手順](bsqlite-performance.ja.md)をご覧ください。
+
 **1,000 件を処理するサーバーの CPU 時間が直列で 38%、4 並列で 35% 減りました。** どちらも 6 回すべてで、ジョブの所要時間の中央値も短縮しました。一方、4 並列の処理件数は毎秒 1,125 件から 1,155 件と、試行ごとのばらつきに比べて差が小さく、p95 の中央値は悪化しました。現行 SQLite は同じ条件で毎秒 1,636 件を処理しています。
 
 ## どこに時間がかかっていたか

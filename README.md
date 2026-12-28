@@ -7,7 +7,7 @@
 
 **English** · [日本語](README.ja.md) · [Try the recovery demo](https://upamune.github.io/chibitempo/#workflow)
 
-> **bsqlite experiment** · Run `make build` and use a fresh database. See [tuning results](docs/bsqlite-tuning.md) and [the initial comparison](docs/bsqlite.md).
+> **bsqlite experiment** · Run `make build` and use a fresh database (schema 1002). See [tuning results](docs/bsqlite-performance.md) and [the initial comparison](docs/bsqlite.md).
 
 **A durable workflow engine written in [Blood](https://github.com/anomalyco/blood).**
 
