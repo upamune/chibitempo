@@ -546,16 +546,18 @@ fn react(server: Shared<Server>, listener: std.os.Fd, stop: i32, stopped: () -> 
                 raw => if std.SlotMap.Key.from_raw<Seat>(raw) is .Some(key) { keys.push(key) }
             }
         }
-        let arrived = keys.len()
-        if r.unread.len() > 0 {
-            // Pipelined bytes and a fresh readiness event can name the same
-            // peer. Never schedule two requests from it in the same round.
-            let seen: Map<u64, bool> = Map.new()
-            for key in keys { seen.insert(key.raw(), true) }
-            for key in std.mem.take(mut r.unread) {
-                if (try seen.get(key.raw())) is .Err(_) { keys.push(key) }
+        // Prefer bytes already buffered for the next pipelined request,
+        // even if the peer has since closed its write half. Level-triggered
+        // sockets will signal any remaining data or EOF on the next poll.
+        if r.unread.len() > 0 && keys.len() > 0 {
+            let buffered: Map<u64, bool> = Map.new()
+            for key in r.unread { buffered.insert(key.raw(), true) }
+            for key in std.mem.take(mut keys) {
+                if (try buffered.get(key.raw())) is .Err(_) { keys.push(key) }
             }
         }
+        let arrived = keys.len()
+        for key in std.mem.take(mut r.unread) { keys.push(key) }
         if keys.len() > 0 { r.round(server, move keys, arrived) }
         let later = mono_ms()
         // First: it frees slots.

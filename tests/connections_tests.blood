@@ -247,3 +247,33 @@ test "a partial request on another peer does not stall or duplicate pipelined wo
         } })?
     }
 }
+
+test "concurrent pipelines keep their own write order and issue each write once" {
+    provide { std.sys.Host, disk.Statvfs, Posix, std.sys.Threads.Live } {
+        with_http(limited(20), { s => try {
+            let peers = Vec.new_linear<Pending>()
+            defer { peers.drain_with({ move p => (move p).abandon() }) }
+            for _ in 0u64..16 { peers.push_linear(s.open("/healthz")?) }
+            for p in peers.view_linear() { p.next()?.ok(200)? }
+            let path = "/v1/runs/${s.run}"
+            let write = post_text("/v1/runs", "{\"workflow\":\"once\"}")
+            let last = request_text("GET", path, "", .None)
+            // Interleave ready GETs and writes from distinct sockets. Each
+            // socket still expects exactly the sequence it sent.
+            for i in 0u64..16 {
+                let pair: Vec<str> = if i % 2 == 0 { [get_text(path), write.clone()] } else { [write.clone(), get_text(path)] }
+                let pipeline = std.text.join(pair, "")
+                assert peers.view_linear()[i].send(std.bytes.of_str("$pipeline$last"))
+                // SHUT_WR leaves the read half open for all three replies.
+                assert Posix.shutdown(peers.view_linear()[i].fd.borrow().raw_fd(), 1) == 0
+            }
+            for i in 0u64..16 {
+                let seen = std.text.from_utf8_lossy(peers.view_linear()[i].bytes().view_of())
+                let statuses: Vec<str> = []
+                for part in seen.split("HTTP/1.1 ") { if part.len() > 3 { statuses.push(part[..3].clone()) } }
+                assert std.text.join(statuses, " ") == (if i % 2 == 0 { "200 201 200" } else { "201 200 200" })
+            }
+            assert s.get("/v1/stats")?.json(200)?.n("runs.pending") == 17
+        } })?
+    }
+}
