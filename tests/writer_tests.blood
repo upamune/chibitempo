@@ -263,3 +263,31 @@ test "a log that cannot be synced fails those who wait for it" {
         j.close()
     }
 }
+
+test "reading a run during a group commit sees only the committed state" {
+    provide { std.sys.Host, disk.Statvfs } {
+        in_lab({ mut config => config.db.full_sync = true }, { e => try {
+            let id = e.start("visible")?
+            for rollback in [true, false] {
+                let seen = ""
+                let changed = ""
+                let kept = e.together({ =>
+                    if (try e.cancel_run(id, .None)) is .Ok(r) { changed = r.summary.status.clone() }
+                    if (try e.get_run(id)) is .Ok(r) { seen = r.summary.status.clone() }
+                    if rollback {
+                        // Fail at COMMIT after the read has already returned.
+                        let _ = try e.write({ mut tx => try {
+                            tx.conn.batch("PRAGMA defer_foreign_keys = ON")?
+                            tx.conn.batch("INSERT INTO run_inputs (run_id, input) VALUES ('nobody', '1')")?
+                        } })
+                    }
+                })
+                assert changed == "cancelled"
+                assert seen == "pending"
+                assert kept != rollback
+                assert e.status(id)? == (if rollback { "pending" } else { "cancelled" })
+                assert e.journal.is_safe(e.last_commit())
+            }
+        } })?
+    }
+}

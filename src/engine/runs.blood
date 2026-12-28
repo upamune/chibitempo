@@ -179,8 +179,10 @@ fn time_out_run(mut tx: Tx, run_id: str, timeout_ms: i64) -> bool needs { Host }
 }
 
 /// Traverse one level at a time. Children of terminal runs may still need
-/// cancellation when continuing a previously bounded cascade.
-pub const ACTIVE_DESCENDANTS: str = "SELECT id, status FROM runs WHERE parent_run_id = ?1"
+/// cancellation when continuing a previously bounded cascade. Include
+/// the partial index predicate explicitly so bsqlite can seek by parent
+/// even when the job has no children.
+pub const ACTIVE_DESCENDANTS: str = "SELECT id, status FROM runs INDEXED BY runs_parent WHERE parent_run_id IS NOT NULL AND parent_run_id = ?1"
 
 /// Descendants one write job cancels itself, over all the runs it finishes.
 /// Beyond that a tree is cancelled by the timer loop, in jobs of

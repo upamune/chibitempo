@@ -283,6 +283,26 @@ fn Engine.apply(e: Engine, fx: Effects) {
     for t in fx.counts { e.metrics.count(t.stat, t.n) }
 }
 
+/// A bsqlite reader rebuilds its catalog after a different connection
+/// publishes. For a single run lookup, borrow the writer if it is idle.
+/// Never read a job in progress or wait behind a write. The regular read
+/// pool still supplies the last committed snapshot in either case.
+fn Engine.read_run(e: Engine, run_id: str) -> Option<Run> needs { Host } fails { Error } {
+    if e.is_closed() { fail Error.Unavailable }
+    let found = std.sync.Mutex.try_with(e.writer, { mut w =>
+        if w.jobs == 0 && w.tx.conn.autocommit() { Option.Some(try load_run(mut w.tx.conn, run_id)) }
+        else { Option<Result<Option<Run>, Error>>.None }
+    })
+    match move found {
+        .Some(.Some(r)) => {
+            let value = r?
+            if !e.is_together() { e.secure(e.journal.last())? }
+            value
+        }
+        _ => e.read({ mut c => try load_run(mut c, run_id) })?
+    }
+}
+
 /// Runs `query` on a connection of the read pool.
 fn Engine.read<T>(e: Engine, query: (mut sqlite.Conn) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
     if e.is_closed() { fail Error.Unavailable }

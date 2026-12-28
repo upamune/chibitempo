@@ -67,7 +67,7 @@ pub fn Engine.start_run(e: Engine, r: StartRun) -> Started needs { Host } fails 
 }
 
 pub fn Engine.get_run(e: Engine, run_id: str) -> Run needs { Host } fails { Error } {
-    let run = e.read({ mut c => try load_run(mut c, run_id) })?
+    let run = e.read_run(run_id)?
     match move run {
         .Some(r) => r
         .None => fail missing_run(run_id)
