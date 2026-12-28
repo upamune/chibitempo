@@ -262,8 +262,10 @@ deploy_case "chibitempo.service: After=time-sync.target" \
 # The server runs a thread for each of up to 256 connections (the default of
 # --max-connections).
 deploy_case "chibitempo.service: TasksMax > 256" test "$(setting "$server_unit" TasksMax)" -gt 256
-deploy_case "compose.yaml: pids_limit > 256" \
-  test "$(sed -n 's/^ *pids_limit: //p' "$repo/deploy/docker/compose.yaml")" -gt 256
+deploy_case "chibitempo.service: loopback only" \
+  grep -qxF 'Environment=CHIBITEMPO_LISTEN=127.0.0.1:7777' "$server_unit"
+deploy_case "chibitempo.service: token credential" \
+  grep -qxF 'LoadCredential=auth-token:/etc/chibitempo/auth-token' "$server_unit"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures of $cases script tests failed" >&2

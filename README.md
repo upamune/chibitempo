@@ -19,7 +19,7 @@ When a worker restarts, it reuses those results and picks up where it left off.
 Paste this prompt into a coding agent that can run commands on your Linux host.
 
 ```text
-Use the guide below to set up chibitempo on this Linux host with Docker Compose.
+Follow the guide below to verify the official chibitempo binary and run it on this Linux host with systemd.
 Bind only to 127.0.0.1:7777. Enable authentication and keep the token secret.
 Check /readyz and authenticated /v1/stats. Report both status codes and the dashboard URL.
 https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.md
@@ -36,7 +36,7 @@ This example uses Linux (x86_64), Node.js 22.18 or later, and npm.
 Download the [release](https://github.com/upamune/chibitempo/releases), check its SHA-256 checksum, and start the server.
 
 ```sh
-VERSION=v0.1.1
+VERSION=v0.1.2
 NAME="chibitempo-$VERSION-x86_64-linux-static"
 BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
 curl -fsSLO "$BASE/$NAME.tar.gz"

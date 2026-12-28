@@ -63,7 +63,7 @@ E2E テストが失敗すると、そのテストファイルのサーバーの�
 | `sdk/typescript/` | TypeScript SDK(生成クライアント + ワーカーランタイム) |
 | `ui/index.html` | Web UI(サーバーに埋め込まれる単一ファイル) |
 | `scripts/embed.py` | `src/embedded/` を生成する(Web UI は gzip 圧縮した写しと、内容のハッシュから作る ETag も) |
-| `deploy/` | systemd ユニット、Docker Compose の設定 |
+| `deploy/` | サーバーとワーカーの systemd ユニット |
 | `.github/workflows/` | CI、リリース、Docker イメージの GitHub Actions ワークフロー |
 | `docs/DESIGN.md` | 設計とセマンティクスの仕様 |
 

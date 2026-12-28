@@ -137,10 +137,10 @@ ExecStart=/usr/bin/env node worker.ts
 
 ```sh
 docker pull ghcr.io/upamune/chibitempo:202609261014-164feea  # 公開時刻(JST)と短い SHA
-docker pull ghcr.io/upamune/chibitempo:0.1.0                 # リリース(タグ v0.1.0)
+docker pull ghcr.io/upamune/chibitempo:0.1.2                 # リリース(タグ v0.1.2)
 ```
 
-手元でビルドする場合:
+手元でビルドする場合は、事前に非公開の `CHIBITEMPO_AUTH_TOKEN` を環境変数に設定してください。
 
 ```sh
 make docker   # または docker build -t chibitempo:dev .
@@ -148,12 +148,8 @@ make docker   # または docker build -t chibitempo:dev .
 docker run -d --name chibitempo --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:7777:7777 -v chibitempo:/data \
-  -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo:dev   # 公開イメージなら ghcr.io/upamune/chibitempo:202609261014-164feea
+  -e CHIBITEMPO_AUTH_TOKEN chibitempo:dev   # 公開イメージなら ghcr.io/upamune/chibitempo:202609261014-164feea
 ```
-
-Docker Compose 用の設定は [deploy/docker/compose.yaml](../deploy/docker/compose.yaml) にあります。イメージは `CHIBITEMPO_IMAGE` で公開タグ(時刻タグかリリース)を指定します。トークンは secret ファイルで渡し、
-読み取り専用のルートファイルシステム、全 capability の削除、`no-new-privileges`、メモリと PID の上限を設定済みです。
-エージェントに渡して立てる手順は [エージェント向けセットアップ (コピペ用)](agent-setup.ja.md) にあります。
 
 イメージの中身は静的リンクされたバイナリ 1 つと、`/usr/share/doc/chibitempo/` のライセンス文書だけです: `LICENSE` と、バイナリに含まれる
 ソフトウェアのライセンス表示 `THIRD_PARTY_LICENSES`。

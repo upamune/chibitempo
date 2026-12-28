@@ -1,6 +1,6 @@
 Package {
     name: "chibitempo"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "chibitempo.main"
     // A new release: change this, put its checksums into scripts/blood.sha256
     // and run `blood pkg update` (make lint-versions checks them).

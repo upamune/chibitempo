@@ -34,7 +34,6 @@ on:
       - scripts/install-blood.sh
       - scripts/static-cc.sh
       - scripts/third-party-licenses.sh
-      - deploy/docker/compose.yaml
       - ".github/workflows/docker.yml"
   workflow_dispatch:
 
@@ -153,8 +152,6 @@ jobs:
             echo "the image started without an auth token" >&2
             exit 1
           fi
-          # The Compose file is valid for this image.
-          CHIBITEMPO_IMAGE="$LOCAL_TAG" docker compose -f deploy/docker/compose.yaml config --quiet
 
       # 3. Scan before publishing. Scanners know no Blood packages and the
       #    image has no others, so this finds misconfiguration and secrets.

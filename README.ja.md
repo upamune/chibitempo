@@ -19,7 +19,7 @@
 Linux ホストで作業できるエージェントに、このプロンプトを貼り付けてください。
 
 ```text
-下記の手順に従い、Docker Compose を使ってこの Linux ホストに chibitempo をセットアップしてください。
+下記の手順で chibitempo の公式バイナリを検証し、この Linux ホストで systemd サービスとして起動してください。
 公開先は 127.0.0.1:7777 に限定し、認証を有効にしてください。トークンは表示しないでください。
 /readyz と認証付きの /v1/stats を確認し、両方のステータスコードとダッシュボードの URL を教えてください。
 https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.ja.md
@@ -36,7 +36,7 @@ https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.ja.md
 [リリース](https://github.com/upamune/chibitempo/releases)のバイナリをダウンロードして起動します。
 
 ```sh
-VERSION=v0.1.1
+VERSION=v0.1.2
 NAME="chibitempo-$VERSION-x86_64-linux-static"
 BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
 curl -fsSLO "$BASE/$NAME.tar.gz"

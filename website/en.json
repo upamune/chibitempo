@@ -49,7 +49,7 @@
   "caution": "This demo runs in your browser. A step can run again if its result was never saved. Use idempotency keys for external writes.",
   "concepts": "Execution model",
   "install": "Let your agent set it up.",
-  "installText": "Paste this prompt into a coding agent on your Linux host. It will start chibitempo with Docker Compose, check API access and give you the dashboard URL.",
+  "installText": "Paste this prompt into a coding agent on your Linux host. It will verify the binary, start the systemd service and check API access.",
   "workflows": "Write your first job",
   "write": "Write steps in Blood or TypeScript, or schedule your shell scripts with cron.",
   "observe": "Find a failed step",

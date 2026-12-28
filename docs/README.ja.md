@@ -10,7 +10,7 @@
 
 - [TypeScript で最初のジョブを実行する](quickstart.ja.md)
 - [シェルスクリプトをジョブにする](shell-jobs.ja.md)
-- [Docker Compose でセットアップする手順を AI エージェントに渡す](agent-setup.ja.md)
+- [AI エージェントにバイナリのインストールを任せる](agent-setup.ja.md)
 - [ダッシュボードで実行履歴を確認する](web-ui.ja.md)
 
 ## 実装する

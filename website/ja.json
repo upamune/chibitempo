@@ -49,7 +49,7 @@
   "caution": "ブラウザ内のデモです。結果が未保存の処理は再実行されることがあります。外部への書き込みには冪等性キーを使います。",
   "concepts": "実行の仕組み",
   "install": "AI に起動を任せる。",
-  "installText": "Linux ホストで使っている AI エージェントに貼り付けてください。Docker Compose での起動から API の動作確認まで任せられます。",
+  "installText": "Linux ホストの AI エージェントに貼り付けてください。公式バイナリの検証から systemd での起動、API の動作確認まで任せられます。",
   "workflows": "ジョブを書く",
   "write": "Blood や TypeScript でステップを書いたり、シェルスクリプトを cron で定期実行したりできます。",
   "observe": "失敗の原因を探す",
