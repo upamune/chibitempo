@@ -72,7 +72,8 @@ E2E テストが失敗すると、そのテストファイルのサーバーの�
 CI、リリース、Docker イメージの GitHub Actions ワークフローは [.github/workflows/](../.github/workflows/) にあります。
 `ci.yml` のジョブは互いを待たず、Blood のコンパイル結果を `.github/actions/blood` のキャッシュから戻して、それぞれがサーバーをビルドします。
 
-[ARM64 builds](../.github/workflows/arm64.yml) では Linux ARM64 と Apple Silicon でサーバーをビルドし、配布用のアーカイブを作ります。
+[Native packages](../.github/workflows/native.yml) は通常 Linux ARM64 でビルドと検証を行います。
+Apple Silicon で検証したいときだけ `gh workflow run native.yml --ref main -f target=macos-arm64` を実行してください。
 成功した実行から対応するファイルをダウンロードできます。手元でビルドする場合は `make blood`、`export PATH="$HOME/.blood/bin:$PATH"`、`make build` を順に実行します。
 Linux と macOS では複数のサーバーが同じ DB を同時に使わないように、データベースと同じ場所に `.chibitempo-lock` ファイルを作ります。このファイルは削除せずに残してください。
 `python3 scripts/test-install.py --binary build/chibitempo` で公開済みの npm SDK と日英の README のサンプルを使って、停止したワーカーが処理を再開できるか確認します。
@@ -85,8 +86,13 @@ Linux と macOS では複数のサーバーが同じ DB を同時に使わない
 
 `main` への push で [tagpr](../.github/workflows/tagpr.yml) がリリース PR を作成・更新します。
 `package.blood` のバージョンと `CHANGELOG.md` を確認し、merge commit または squash でマージすると、`vX.Y.Z` タグが付きます。
-このタグで [Release](../.github/workflows/release.yml) が Linux x86_64 と ARM64 の静的バイナリ、Apple Silicon 向けの macOS バイナリ、各アーカイブの SHA-256 を [GitHub Releases](https://github.com/upamune/chibitempo/releases) に、[Docker image](../.github/workflows/docker.yml) がイメージを GHCR に公開します。
-バイナリの公開を再試行する場合は、未公開のタグを指定して `gh workflow run release.yml --ref vX.Y.Z` を実行します。
+このタグで [Release](../.github/workflows/release.yml) が Linux x86_64 と ARM64 の静的バイナリをビルドし、各アーカイブの動作と SHA-256 を検証します。
+両方が成功するとビルド証明を作成し、アーカイブとチェックサムを [GitHub Releases](https://github.com/upamune/chibitempo/releases) に公開します。
+[Docker image](../.github/workflows/docker.yml) は別途イメージを GHCR に公開します。
+
+未公開のタグを現在のワークフローで再試行するには `gh workflow run release.yml --ref main -f tag=vX.Y.Z` を実行します。
+`main` の履歴にあるタグのコミットから両方をビルドし、公開直前にもタグの参照先を確認します。
+手動実行時のビルド証明はワークフローを実行した `main` に紐づきます。ビルドに使ったコミットは実行概要で確認できます。
 
 初回設定では GitHub App をこのリポジトリにインストールします。Contents と Pull requests は読み書き、Issues は読み取りを許可します。
 `main` のみに制限した Environment `release-automation` に Secret `TAGPR_APP_PRIVATE_KEY` を登録し、最後にリポジトリ変数 `TAGPR_APP_CLIENT_ID` を設定します。

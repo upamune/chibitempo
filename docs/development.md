@@ -67,7 +67,8 @@ the SDK on Node.js 22 and 24, and an online zizmor audit. Jobs in `ci.yml` run i
 The shared Blood action caches compiled dependencies and reuses a binary if server sources are unchanged.
 CI runs the server tests in two shards.
 
-[ARM64 builds](../.github/workflows/arm64.yml) packages the server on Linux ARM64 and Apple silicon.
+[Native packages](../.github/workflows/native.yml) builds and tests on Linux ARM64 by default.
+To test on Apple silicon, run `gh workflow run native.yml --ref main -f target=macos-arm64`.
 Download the matching artifact from a successful run or build locally with `make blood`,
 `export PATH="$HOME/.blood/bin:$PATH"` and `make build`. On both Linux and macOS, keep the
 `.chibitempo-lock` file beside the database. It prevents two servers from using the same database.
@@ -88,10 +89,14 @@ On failure, look in `build/e2e-logs/` or download the CI log artifact.
 
 A push to `main` lets [tagpr](../.github/workflows/tagpr.yml) open or update a release PR.
 Review `package.blood` and `CHANGELOG.md`, then merge with a merge commit or squash to create a
-`vX.Y.Z` tag. [Release](../.github/workflows/release.yml) publishes static Linux binaries for x86_64 and ARM64,
-a macOS binary for Apple silicon, and SHA-256 checksums to [GitHub Releases](https://github.com/upamune/chibitempo/releases).
-[Docker image](../.github/workflows/docker.yml) publishes to GHCR. To retry an unpublished binary
-release, run `gh workflow run release.yml --ref vX.Y.Z` for the intended tag.
+`vX.Y.Z` tag. [Release](../.github/workflows/release.yml) builds static Linux binaries for x86_64 and ARM64.
+After both archives pass their installation tests and SHA-256 checks, it attests them and publishes
+the archives and checksums to [GitHub Releases](https://github.com/upamune/chibitempo/releases).
+[Docker image](../.github/workflows/docker.yml) publishes to GHCR separately.
+
+To retry an unpublished tag with the current workflow, run `gh workflow run release.yml --ref main -f tag=vX.Y.Z`.
+Both builds use the tagged commit from the history of `main`. The workflow checks the tag again before publishing.
+For manual runs the attestation identifies the workflow on `main`. The run summary records the exact source commit.
 
 For initial setup, install a GitHub App with read/write access to Contents and Pull requests and
 read access to Issues. Store `TAGPR_APP_PRIVATE_KEY` in the `release-automation` environment
