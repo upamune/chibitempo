@@ -36,7 +36,7 @@ This example uses Linux (x86_64), Node.js 22.18 or later, and npm.
 Download the [release](https://github.com/upamune/chibitempo/releases), check its SHA-256 checksum, and start the server.
 
 ```sh
-VERSION=v0.1.1
+VERSION=v0.1.2
 NAME="chibitempo-$VERSION-x86_64-linux-static"
 BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
 curl -fsSLO "$BASE/$NAME.tar.gz"

@@ -36,7 +36,7 @@ https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.ja.md
 [リリース](https://github.com/upamune/chibitempo/releases)のバイナリをダウンロードして起動します。
 
 ```sh
-VERSION=v0.1.1
+VERSION=v0.1.2
 NAME="chibitempo-$VERSION-x86_64-linux-static"
 BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
 curl -fsSLO "$BASE/$NAME.tar.gz"
