@@ -34,7 +34,7 @@ CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/api_runs_tests.blood -k su
 ```
 
 `scripts/test.sh` splits the suite across parallel Blood processes. `TEST_SHARD=1/2 make test`
-runs the first half. `scripts/cc.sh` caches compiled SQLite objects in `build/cc-cache/`.
+runs the first half.
 Run `blood guide` for language and command help.
 
 ## Repository layout
@@ -44,11 +44,10 @@ Run `blood guide` for language and command help.
 | `flake.nix`, `flake.lock` | Development tools and pinned versions |
 | `package.blood`, `package.lock` | Compiler, dependencies, C bindings, and dependency versions |
 | `src/engine/` | Runs, steps, workers, schedules, timers, group commit, and read pool |
-| `src/db.blood`, `src/migrations.blood`, `src/sqlite.blood` | Database connections, migrations, and SQLite C API |
+| `src/db.blood`, `src/migrations.blood`, `src/sqlite.blood` | bsqlite connections, fresh schema and prepared statements |
 | `src/http/`, `src/model.blood` | HTTP server, handlers, and API types |
 | `src/cli/`, `src/mcp/` | CLI, HTTP client, shared operations, output, exit codes, agent guide, and MCP server |
 | `src/embedded/` | Generated files. Edit their sources and run `make embed`. |
-| `vendor/sqlite/` | Unmodified upstream SQLite amalgamation |
 | `openapi.json` | Hand-maintained API definition |
 | `skills/chibitempo/` | Claude Code skill embedded in the binary |
 | `tests/` | API, CLI, MCP, durability, and stress tests and benchmarks |
@@ -123,8 +122,8 @@ CI uses `nix develop .#lint` for the same tool versions as the development shell
 
 ## Third-party notices
 
-The binary bundles the Blood runtime, standard library, `http`, `html`, `schedule`, and `tls` packages,
-SQLite, and IANA time zone data. Release and container binaries also link glibc (LGPL-2.1-or-later)
+The binary bundles the Blood runtime, standard library, `bsqlite`, `http`, `html`, `schedule`, `time`, and `tls` packages,
+and IANA time zone data. Release and container binaries also link glibc (LGPL-2.1-or-later)
 statically. `scripts/third-party-licenses.sh` collects notices from the build environment, including
 the Blood compiler directory and the glibc copyright file. Missing files fail the build.
 

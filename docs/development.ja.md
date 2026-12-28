@@ -31,7 +31,6 @@ make check-all      # check に加えて lint-all、static、licenses(nix develo
 1 つのテストだけを動かすには `CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/api_runs_tests.blood -k 名前の一部` を使います。
 `make test` は、待ち時間の長いテストを同時に多く動かすために、テストを分けて `blood test` を並べて実行します(`scripts/test.sh`)。
 `TEST_SHARD=1/2 make test` は前半だけを実行します。CI はこれで 2 台に分けています。
-SQLite のコンパイル結果は `build/cc-cache/` に残し、2 回目からは使い回します(`scripts/cc.sh`)。
 CI は、サーバーのソースが変わっていなければ、前回ビルドしたバイナリもそのまま使います(`.github/actions/blood`)。
 サーバーを起動するテストはビルド済みのバイナリを使うので、`src/` を変えたら先に `make build` を実行してください。
 言語とコマンドの説明は `blood guide` で読めます。
@@ -49,13 +48,12 @@ E2E テストが失敗すると、そのテストファイルのサーバーの�
 | `flake.nix`、`flake.lock` | 開発に使うツールと、そのバージョンの固定(Nix) |
 | `package.blood`、`package.lock` | パッケージの定義(コンパイラのバージョン、依存、C の関数)と、依存の固定 |
 | `src/engine/` | エンジン本体(run / ステップ / ワーカープロトコル / スケジュール / タイマー、グループコミットと読み取りプール) |
-| `src/db.blood`、`src/migrations.blood`、`src/sqlite.blood` | SQLite の接続、マイグレーション、SQLite の C API の呼び出し |
+| `src/db.blood`、`src/migrations.blood`、`src/sqlite.blood` | bsqlite の接続、初期スキーマ、プリペアドステートメント |
 | `src/http/` | HTTP サーバーとハンドラ |
 | `src/model.blood` | API の型 |
 | `src/cli/` | クライアントのコマンド(引数の定義、HTTP クライアント、CLI と MCP で共有する操作、出力と終了コード、エージェント向けガイド `guide.md`) |
 | `src/mcp/` | MCP サーバー(`chibitempo mcp`) |
 | `src/embedded/` | バイナリに埋め込むファイルの写し(`make embed` が生成する。編集しない) |
-| `vendor/sqlite/` | SQLite の amalgamation(C のソース。公開されているものそのまま) |
 | `openapi.json` | API の定義(手で編集し、`make openapi` で埋め込みと SDK に反映する) |
 | `skills/chibitempo/` | Claude Code のスキル(バイナリにも埋め込まれる) |
 | `tests/` | HTTP 経由の適合テスト、CLI と MCP の E2E テスト、クラッシュ耐性テスト、ストレステスト、ベンチマーク |
@@ -70,7 +68,7 @@ E2E テストが失敗すると、そのテストファイルのサーバーの�
 ## CI
 
 CI、リリース、Docker イメージの GitHub Actions ワークフローは [.github/workflows/](../.github/workflows/) にあります。
-`ci.yml` のジョブは互いを待たず、Blood と SQLite のコンパイル結果を `.github/actions/blood` のキャッシュから戻して、それぞれがサーバーをビルドします。
+`ci.yml` のジョブは互いを待たず、Blood のコンパイル結果を `.github/actions/blood` のキャッシュから戻して、それぞれがサーバーをビルドします。
 
 [ARM64 builds](../.github/workflows/arm64.yml) では Linux ARM64 と Apple Silicon でサーバーをビルドし、配布用のアーカイブを作ります。
 成功した実行から対応するファイルをダウンロードできます。手元でビルドする場合は `make blood`、`export PATH="$HOME/.blood/bin:$PATH"`、`make build` を順に実行します。
@@ -115,7 +113,7 @@ CI の lint ジョブも同じ flake のツール(`nix develop .#lint`)を使う
 
 ## サードパーティのライセンス表示
 
-バイナリには Blood のランタイム、標準ライブラリ、パッケージ(`http`、`html`、`schedule`、`tls`)と、SQLite、IANA のタイムゾーンデータベースが含まれます。
+バイナリには Blood のランタイム、標準ライブラリ、パッケージ(`bsqlite`、`http`、`html`、`schedule`、`time`、`tls`)と、IANA のタイムゾーンデータベースが含まれます。
 リリースのバイナリと Docker イメージのバイナリには、GNU C Library(glibc、LGPL-2.1-or-later)も静的リンクされています。それらのライセンス表示は
 `scripts/third-party-licenses.sh` がビルドした環境から集めて(Blood のライセンスファイルはコンパイラの隣、glibc の著作権ファイルと LGPL は Debian / Ubuntu のパッケージ)、
 リリースのアーカイブには `THIRD_PARTY_LICENSES` として、Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として同梱しています。

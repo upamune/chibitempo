@@ -146,14 +146,13 @@ expect_status "install: no checksum" nonzero &&
 
 printf '#!/bin/sh\necho Linux\n' >"$bin/uname"
 lic=$work/lic
-mkdir -p "$lic/out" "$lic/toolchain" "$lic/vendor/sqlite" "$lic/src/embedded"
+mkdir -p "$lic/out" "$lic/toolchain" "$lic/src/embedded"
 cp "$work/release/blood" "$lic/toolchain/blood"
 echo "Blood license" >"$lic/toolchain/LICENSE"
 echo "Blood notices" >"$lic/toolchain/THIRD-PARTY-NOTICES.md"
 echo "Unicode license" >"$lic/toolchain/UNICODE-LICENSE.txt"
 echo "LGPL text" >"$lic/LGPL-2.1"
 echo "glibc copyright" >"$lic/glibc-copyright"
-echo '#define SQLITE_VERSION        "3.99.1"' >"$lic/vendor/sqlite/sqlite3.h"
 echo '/// Generated from the IANA time zone database 2099z; do not edit.' >"$lic/src/embedded/tz.blood"
 printf '#!/bin/sh\necho "9.8-1+test1"\n' >"$bin/dpkg-query"
 printf '#!/bin/sh\n[ "$1" = GNU_LIBC_VERSION ] && echo "glibc 9.99"\n' >"$bin/getconf"
@@ -177,7 +176,7 @@ if expect_status "licenses: complete notices" 0; then
     expect_output "licenses: complete notices" "package libc6-dev 9.8-1+test1)" &&
     expect_output "licenses: complete notices" "glibc-9.99 at" &&
     cmp "$lic/out/LGPL-2.1" "$lic/LGPL-2.1" && cmp "$lic/out/glibc-copyright" "$lic/glibc-copyright" &&
-    expect_output "licenses: complete notices" "SQLite 3.99.1 (public domain)" &&
+    expect_output "licenses: complete notices" "packages bsqlite" &&
     expect_output "licenses: complete notices" "IANA time zone database 2099z (public domain)" && pass
 fi
 rm -f "$lic/out/"*

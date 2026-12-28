@@ -10,9 +10,6 @@
 
 # The compiler; package.blood names its version (`make blood` installs it).
 BLOOD ?= $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
-# What Blood compiles C and links with: clang, with a cache for SQLite.
-BLOOD_CC ?= $(CURDIR)/scripts/cc.sh
-export BLOOD_CC
 BUILD := build
 BIN := $(BUILD)/chibitempo
 SDK_DIR := sdk/typescript
@@ -25,7 +22,7 @@ STATIC_BIN := $(BUILD)/static/chibitempo
 IMAGE ?= chibitempo:dev
 VERSION := $(shell sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -n 1)
 # What the binary is built from.
-SOURCES := package.blood package.lock $(shell find src vendor -type f)
+SOURCES := package.blood package.lock $(shell find src -type f)
 # GitHub Actions workflows.
 WORKFLOWS := $(wildcard .github/workflows/*.yml)
 
@@ -53,7 +50,7 @@ static: $(STATIC_BIN) ## Fully static binary (glibc; runs on any Linux with this
 	@ls -l $(STATIC_BIN)
 
 # BLOOD_CPU: Blood's default needs a CPU with AVX2.
-$(STATIC_BIN): $(SOURCES) scripts/static-cc.sh scripts/cc.sh
+$(STATIC_BIN): $(SOURCES) scripts/static-cc.sh
 	@mkdir -p $(@D)
 	BLOOD_CPU=generic BLOOD_CC=$(CURDIR)/scripts/static-cc.sh $(BLOOD) build -o $@
 

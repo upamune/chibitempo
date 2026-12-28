@@ -1,7 +1,7 @@
 #!/bin/sh
 # Writes the license notices of what the static chibitempo binary is built
 # from into OUTPUT (THIRD_PARTY_LICENSES): Blood's runtime, standard library
-# and packages, the GNU C Library, SQLite and the time zone database; and, in
+# and packages, the GNU C Library and the time zone database; and, in
 # the same directory, LGPL-2.1 (the license of glibc) and glibc-copyright
 # (glibc's copyright file). Used by
 # `make licenses`, the release workflow and the Dockerfile; run it from the
@@ -52,8 +52,6 @@ if [ "$(uname -s)" = Linux ]; then
   [ -z "$package" ] || glibc_build="${glibc_build:+$glibc_build, }package libc6-dev $package"
   [ -n "$glibc_build" ] || glibc_build="the build system"
 fi
-sqlite_version=$(sed -n 's/^#define SQLITE_VERSION  *"\(.*\)"/\1/p' vendor/sqlite/sqlite3.h)
-[ -n "$sqlite_version" ] || fail "vendor/sqlite/sqlite3.h names no version"
 tz_version=$(sed -n 's/.*time zone database \([0-9]*[a-z]\);.*/\1/p' src/embedded/tz.blood | head -n 1)
 [ -n "$tz_version" ] || fail "src/embedded/tz.blood names no version"
 
@@ -69,7 +67,7 @@ Third-party software in chibitempo
 chibitempo itself is distributed under the MIT License (LICENSE). Its binary
 also contains the software below.
 EOF
-  section "Blood $blood_version (MIT): runtime, standard library, packages http, html, schedule and tls"
+  section "Blood $blood_version (MIT): runtime, standard library, packages bsqlite, http, html, schedule, time and tls"
   echo "https://github.com/anomalyco/blood"
   echo
   cat "$blood_dir/LICENSE"
@@ -114,8 +112,6 @@ Lesser General Public License for more details.
     https://github.com/upamune/chibitempo/issues).
 EOF
   fi
-  section "SQLite $sqlite_version (public domain)"
-  echo "https://www.sqlite.org/copyright.html"
   section "IANA time zone database $tz_version (public domain)"
   echo "https://www.iana.org/time-zones"
 } >"$output.tmp"

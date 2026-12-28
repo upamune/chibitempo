@@ -29,10 +29,8 @@ on:
       - package.blood
       - package.lock
       - "src/**"
-      - "vendor/**"
       - LICENSE
       - scripts/blood.sha256
-      - scripts/cc.sh
       - scripts/install-blood.sh
       - scripts/static-cc.sh
       - scripts/third-party-licenses.sh
@@ -143,7 +141,7 @@ jobs:
           doc="$RUNNER_TEMP/chibitempo"
           test "$(head -n 1 "$doc/LICENSE")" = 'MIT License'
           test "$(head -n 1 "$doc/THIRD_PARTY_LICENSES")" = 'Third-party software in chibitempo'
-          for part in 'Blood [0-9.]+ [(]MIT[)]' 'GNU C Library [(]glibc[)] [(]LGPL-2.1-or-later[)]' '  glibc [0-9]+[.][0-9]+ [(]' 'SQLite [0-9.]+ [(]public domain[)]'; do
+          for part in 'Blood [0-9.]+ [(]MIT[)].*packages bsqlite' 'GNU C Library [(]glibc[)] [(]LGPL-2.1-or-later[)]' '  glibc [0-9]+[.][0-9]+ [(]'; do
             grep -Eq "^$part" "$doc/THIRD_PARTY_LICENSES"
           done
           grep -q 'Version 2.1, February 1999' "$doc/LGPL-2.1"

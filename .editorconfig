@@ -27,8 +27,3 @@ trim_trailing_whitespace = false
 # Copies of other files, whose own rules apply.
 [src/embedded/**]
 trim_trailing_whitespace = false
-
-# SQLite's amalgamation, as published.
-[vendor/**]
-trim_trailing_whitespace = false
-indent_style = unset

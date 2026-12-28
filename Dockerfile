@@ -10,7 +10,7 @@
 # Runtime contents: /usr/local/bin/chibitempo, /etc/passwd + /etc/group (for
 # the unprivileged user 65532), an empty /data volume, and in
 # /usr/share/doc/chibitempo LICENSE and THIRD_PARTY_LICENSES (the notices of
-# what is compiled into the binary: Blood's runtime and packages, glibc, SQLite
+# what is compiled into the binary: Blood's runtime and packages, glibc
 # and the time zone database) with the text of the LGPL. No shell, no libc files, no package manager.
 # The time zone database used by cron schedules is compiled into the binary.
 # The only writable path is /data, so the container runs fine with
@@ -37,7 +37,7 @@ ARG BUILD_IMAGE=docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff3
 FROM ${BUILD_IMAGE} AS build
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
-# clang and lld link what Blood compiles and build SQLite; libc6-dev has the
+# clang and lld link the Blood binary. libc6-dev supplies the
 # static glibc (see scripts/static-cc.sh); git fetches the packages of package.lock.
 # hadolint ignore=DL3008
 RUN apt-get update \
@@ -56,17 +56,7 @@ RUN sh scripts/install-blood.sh
 # BLOOD_CPU: Blood's default needs a CPU with AVX2.
 ENV BLOOD_CPU=generic BLOOD_CC=/src/scripts/static-cc.sh
 
-# SQLite takes longer to compile than all the rest. An empty program with the
-# same package.blood leaves it in the cache of scripts/cc.sh, in a layer that
-# changes of src/ do not touch. Blood's own state (v1/ws) goes: it renames
-# directories, which overlayfs refuses for those of an earlier layer.
-COPY vendor ./vendor
-COPY scripts/cc.sh scripts/static-cc.sh scripts/
-RUN mkdir src \
- && printf 'namespace chibitempo\n\nfn main() {}\n' > src/main.blood \
- && blood build -o /tmp/empty \
- && rm -r src /tmp/empty /root/.cache/blood/v1/ws
-
+COPY scripts/static-cc.sh scripts/
 COPY src ./src
 RUN blood build -o /chibitempo \
  # Refuse to ship a binary that needs a dynamic loader or shared libraries.

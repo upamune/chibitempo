@@ -1,10 +1,7 @@
 name: Blood
 description: Installs Blood and restores what earlier runs compiled.
 
-# Blood compiles only the objects that are not in ~/.cache/blood yet, and
-# scripts/cc.sh keeps those of SQLite in build/cc-cache. Both go by contents,
-# not times, so they hold on another machine. When nothing changed that goes
-# into them, the binaries of the earlier run are used as they are.
+# Blood caches its compiled dependencies by content.
 inputs:
   cache:
     description: Which cache to restore. Jobs that build different things need different ones.
@@ -22,10 +19,9 @@ runs:
       with:
         path: |
           ~/.cache/blood
-          build/cc-cache
           build/chibitempo
           build/static/chibitempo
-        key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'vendor/**', 'Makefile', 'scripts/*cc.sh') }}
+        key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'Makefile', 'scripts/*cc.sh') }}
         restore-keys: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-
     - id: restored
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -33,12 +29,11 @@ runs:
       with:
         path: |
           ~/.cache/blood
-          build/cc-cache
           build/chibitempo
           build/static/chibitempo
-        key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'vendor/**', 'Makefile', 'scripts/*cc.sh') }}
+        key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'Makefile', 'scripts/*cc.sh') }}
         restore-keys: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-
-    # Clang and lld build SQLite and link. The runner has them, but not on
+    # Clang and lld link the binary. The runner has them, but not on
     # PATH under these names. The Makefile finds Blood in ~/.blood; its release
     # is the one in package.blood, checked against scripts/blood.sha256.
     - name: Install Blood

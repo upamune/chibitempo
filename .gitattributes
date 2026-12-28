@@ -10,7 +10,6 @@
 # diffs stay visible to review dependency changes.
 sdk/typescript/src/gen/** linguist-generated
 src/embedded/** linguist-generated
-vendor/** linguist-vendored
 
 # Never converted or diffed as text.
 *.png binary

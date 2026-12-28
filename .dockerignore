@@ -4,10 +4,8 @@
 !package.blood
 !package.lock
 !src/
-!vendor/
 !scripts/blood.sha256
 !scripts/install-blood.sh
-!scripts/cc.sh
 !scripts/static-cc.sh
 # The license texts in the image: LICENSE and the notices of what the binary
 # is built from.
