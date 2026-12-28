@@ -49,9 +49,9 @@ fn suspect_after(max: i64) -> i64 {
     if max > 0 && max <= SUSPECT_AFTER { if max > 2 { max - 1 } else { 1 } } else { SUSPECT_AFTER }
 }
 
-/// Whether worker `?1` holds a running suspect. Scans the small `runs_lease`
-/// index, which holds exactly the running runs.
-pub const HOLDS_SUSPECT: str = "SELECT EXISTS (SELECT 1 FROM runs INDEXED BY runs_lease WHERE status = 'running' AND worker_id = ?1 AND lease_expiries >= ?2)"
+/// Whether worker `?1` holds a running suspect. Only leases with a
+/// previous expiry can qualify, even at the lowest threshold.
+pub const HOLDS_SUSPECT: str = "SELECT EXISTS (SELECT 1 FROM runs INDEXED BY runs_suspect WHERE status = 'running' AND lease_expiries > 0 AND worker_id = ?1 AND lease_expiries >= ?2)"
 
 /// A poll stops leasing once the tasks gathered so far carry this many bytes
 /// of input and step history (it always returns at least one).
@@ -240,7 +240,7 @@ fn pick(mut tx: Tx, spec: PollSpec, groups: Vec<Vec<Ready>>) -> Vec<Ready> needs
     let heads: Vec<Head> = []
     for g in 0..groups.len() {
         let load: i64 = 0
-        if !spec.fifo {
+        if !spec.fifo && groups.len() > 1 {
             let q = sqlite.Stmt.new(RUNNING_COUNT)
             q.text(1, spec.workflows[groups[g][0].workflow].name)?
             if q.step(mut tx.conn)? { load = q.get_int(0) }
@@ -310,7 +310,16 @@ fn claim_one(mut tx: Tx, run_id: str, spec: PollSpec, default_timeout: Option<i6
     data.text("worker_id", spec.worker_id)
     tx.event(run_id, "run.started", "", data.finish())?
 
-    // Timers of this run that are due resolve now, in the order they fell due.
+    // Only a previous lease can have created steps or timers.
+    let steps: Vec<Step> = if summary.attempt == 1 { [] } else { resume_steps(mut tx, run_id)? }
+    tx.count(.RunsLeased)
+    tx.timer_at(expires)
+    .Some(Task { run: Run { summary, input, output: .None }, lease_id, lease_expires_at: expires, steps, server_time: now })
+}
+
+/// Resolve timers in the order they fell due before replaying the steps.
+fn resume_steps(mut tx: Tx, run_id: str) -> Vec<Step> needs { Host } fails { Error } {
+    let now = tx.now
     let q = sqlite.Stmt.new(DUE_TIMERS)
     q.text(1, run_id)?
     q.int(2, now)?
@@ -336,10 +345,7 @@ fn claim_one(mut tx: Tx, run_id: str, spec: PollSpec, default_timeout: Option<i6
         let _ = update.exec(mut tx.conn)?
         tx.event(run_id, if r.sleep { "step.completed" } else { "step.timed_out" }, r.key, "")?
     }
-    let steps = run_steps(mut tx.conn, run_id)?
-    tx.count(.RunsLeased)
-    tx.timer_at(expires)
-    .Some(Task { run: Run { summary, input, output: .None }, lease_id, lease_expires_at: expires, steps, server_time: now })
+    run_steps(mut tx.conn, run_id)?
 }
 
 /// The JSON of a `run.released` event's data.

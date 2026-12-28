@@ -4,7 +4,7 @@ test "the bsqlite branch refuses previous and unrelated schemas" {
     provide { std.sys.Host } {
         let dir = temp_dir()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
-        for version in [0i64, 13i64, db.SCHEMA_VERSION + 1] {
+        for version in [0i64, 13i64, 1001i64, db.SCHEMA_VERSION + 1] {
             let c = sqlite.Conn.open("$dir/$version.db", .ReadWrite)?
             defer { c.close() }
             c.batch("CREATE TABLE other(id INTEGER); INSERT INTO other VALUES (42); PRAGMA user_version = $version")?

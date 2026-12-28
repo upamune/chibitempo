@@ -153,7 +153,7 @@ test "derived counters follow every transition" {
 test "retention purges old finished runs with all they have" {
     provide { std.sys.Host, disk.Statvfs } {
         in_lab({ mut _ => }, { e => try {
-            let old = e.start("wf")?
+            let old = e.begin("{'workflow':'wf','input':1}")?.s("id")
             let task = e.claim("wf")?
             let _ = e.record(task, "a", "1")?
             let _ = e.signal(old, "'name':'s','payload':1")?
@@ -168,6 +168,9 @@ test "retention purges old finished runs with all they have" {
             assert e.status(recent)? == "completed"
             assert e.status(pending)? == "pending"
             assert e.metrics.runs_purged.get() == 1
+            assert e.sql("SELECT COUNT(*) FROM run_inputs WHERE run_id = '$old'")? == "0"
+            assert e.sql("SELECT COUNT(*) FROM run_outputs WHERE run_id = '$old'")? == "0"
+            assert e.sql("SELECT output FROM run_outputs WHERE run_id = '$recent'")? == "2"
             assert e.sql("SELECT (SELECT COUNT(*) FROM steps) + (SELECT COUNT(*) FROM signals) + (SELECT COUNT(*) FROM events WHERE run_id NOT IN (SELECT id FROM runs))")? == "0"
         } })?
     }

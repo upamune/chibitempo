@@ -2,7 +2,7 @@
 /// version keeps legacy SQLite databases out of the bsqlite writer.
 namespace chibitempo.db
 
-pub const SCHEMA_VERSION: i64 = 1001
+pub const SCHEMA_VERSION: i64 = 1002
 
 const SCHEMA: str = r#"
 CREATE TABLE runs (
@@ -90,7 +90,7 @@ CREATE TABLE schedules (
 CREATE TABLE run_inputs (
   run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
   input  TEXT NOT NULL
-) STRICT;
+) STRICT, WITHOUT ROWID;
 CREATE TABLE run_counts (
   workflow TEXT NOT NULL,
   status   TEXT NOT NULL,
@@ -100,7 +100,7 @@ CREATE TABLE run_counts (
 CREATE TABLE run_outputs (
   run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
   output TEXT NOT NULL
-) STRICT;
+) STRICT, WITHOUT ROWID;
 CREATE TABLE cascade_pending (
   root_id    TEXT PRIMARY KEY,
   reason     TEXT NOT NULL,
@@ -109,9 +109,11 @@ CREATE TABLE cascade_pending (
 CREATE UNIQUE INDEX runs_idempotency ON runs(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX runs_ready    ON runs(queue, workflow, wake_at, id) WHERE wake_at IS NOT NULL;
 CREATE INDEX runs_lease    ON runs(lease_expires_at)       WHERE status = 'running';
+CREATE INDEX runs_suspect ON runs(worker_id, lease_expiries)
+  WHERE status = 'running' AND lease_expiries > 0;
 CREATE INDEX runs_deadline ON runs(deadline_at)            WHERE deadline_at IS NOT NULL;
 CREATE INDEX runs_status   ON runs(status, id);
-CREATE INDEX runs_workflow ON runs(workflow, id, status);
+CREATE INDEX runs_workflow ON runs(workflow, id);
 CREATE INDEX runs_parent   ON runs(parent_run_id, id)      WHERE parent_run_id IS NOT NULL;
 CREATE INDEX runs_schedule ON runs(schedule_id, id)        WHERE schedule_id IS NOT NULL;
 CREATE INDEX runs_finished ON runs(completed_at)           WHERE completed_at IS NOT NULL;

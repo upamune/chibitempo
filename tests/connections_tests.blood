@@ -219,3 +219,31 @@ test "requests may arrive in pieces or many at once" {
         } })?
     }
 }
+
+test "a partial request on another peer does not stall or duplicate pipelined work" {
+    provide { std.sys.Host, disk.Statvfs, Posix, std.sys.Threads.Live } {
+        with_http(limited(4), { s => try {
+            let path = "/v1/runs/${s.run}"
+            let partial = s.open("/healthz")?
+            defer { (move partial).abandon() }
+            partial.next()?.ok(200)?
+            let body = post_text("/v1/runs", "{\"workflow\":\"later\"}")
+            assert partial.send(std.bytes.of_str(body[..body.len() - 1]))
+            let other = s.open(path)?
+            defer { (move other).abandon() }
+            assert other.next()?.body.contains("\"status\":\"pending\"")
+
+            let last = request_text("GET", path, "", .None)
+            assert other.send(std.bytes.of_str(std.text.join([post_text("$path/cancel", "{}"), get_text(path), last], "")))
+            let seen = std.text.from_utf8_lossy(other.bytes().view_of())
+            assert seen.split("HTTP/1.1 200").len() == 4
+            assert seen.split("\"status\":\"cancelled\"").len() == 4
+            assert !partial.is_answered(0)
+            assert partial.send(std.bytes.of_str(body[body.len() - 1..]))
+            partial.next()?.ok(201)?
+            let stats = s.get("/v1/stats")?.json(200)?
+            assert stats.n("runs.pending") == 1
+            assert stats.n("runs.cancelled") == 1
+        } })?
+    }
+}

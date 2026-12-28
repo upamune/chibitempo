@@ -1,6 +1,6 @@
 /// The thread that owns the connections. It accepts them, reads their requests
 /// and answers the short ones itself: everything that has arrived by the time
-/// it looks is one round, whose writes share one commit (group commit), before
+/// it looks can share a commit with a few more arrivals during the round, before
 /// any of the round's responses is sent. If there are several, another thread
 /// syncs that commit and sends them (post.blood) while the next round begins.
 /// So a request costs no thread of its own, and the busier the server is, the
@@ -29,6 +29,9 @@ namespace chibitempo
 
 /// Pause after a failed `accept` (out of file descriptors, say).
 const ACCEPT_BACKOFF_MS: i64 = 100
+/// With a few peers we can check each remaining socket once before committing.
+/// On larger sets let the poller find the ready ones, even on a quiet server.
+const SMALL_ROUND: u64 = 8
 /// Longer bodies are received by a thread.
 const SHORT_BODY: u64 = 65536
 
@@ -53,6 +56,8 @@ struct Seat {
 enum Next {
     /// Nothing complete has arrived.
     Wait
+    /// A complete request to process once the lookups have run.
+    AfterLookups
     /// This is to be sent once the round is committed.
     Send(Outcome)
     /// For a thread.
@@ -240,7 +245,7 @@ fn reap(mut threads: Vec<std.sys.Thread<u8>>) {
 }
 
 /// Looks at what has arrived on a connection. Within `Engine.together`.
-fn Server.look(s: Server, mut seat: Seat, now: i64) -> Next needs { Host, Wire } {
+fn Server.look(s: Server, mut seat: Seat, now: i64, allow_lookup: bool, lookups_only: bool) -> Next needs { Host, Wire } {
     if seat.ahead is .None {
         match seat.peer.next_request() {
             .Partial => return .Wait
@@ -258,12 +263,19 @@ fn Server.look(s: Server, mut seat: Seat, now: i64) -> Next needs { Host, Wire }
         .Chunked => true
     }
     let found = find_route(r.method, r.path)
-    if long || seat.peer.expects || !found.is_short() { return .Hand { request: r, since: seat.since } }
+    // Before any writes, a run lookup can reuse the idle writer. Other
+    // reads stay on the worker threads.
+    let lookup = allow_lookup && found is .Op { op: .GetRun, .. }
+    if long || seat.peer.expects || !(found.is_short() || lookup) { return .Hand { request: r, since: seat.since } }
     if missing > 0 {
         let l = s.limits(seat.since)
         seat.until = l.until()
         seat.ahead = .Some(r)
         return .Wait
+    }
+    if lookups_only && !lookup {
+        seat.ahead = .Some(r)
+        return .AfterLookups
     }
     // A poll that finds nothing starts again on a thread.
     let kept = if found is .Op { op: .PollTasks, param: _ } { seat.peer.input.clone() } else { std.bytes.Bytes.new() }
@@ -276,19 +288,39 @@ fn Server.look(s: Server, mut seat: Seat, now: i64) -> Next needs { Host, Wire }
     .Send(Outcome { reply, request: .Some(r), since: seat.since })
 }
 
-/// Looks at the connections `keys`; `arrived` are those of them (the first)
-/// with something to read.
-fn Reactor.round(mut r: Reactor, server: Shared<Server>, keys: Vec<std.SlotMap.Key<Seat>>, arrived: u64) needs { Reacting } {
+/// Try one nonblocking receive on each remaining peer after the ready peers.
+/// Some requests will have arrived while the first ones ran. Keep one request
+/// per connection in a round, including peers with buffered pipeline input.
+fn Reactor.extend_round(r: Reactor, mut keys: Vec<std.SlotMap.Key<Seat>>) {
+    if keys.len() >= r.seats.len() || r.seats.len() > SMALL_ROUND { return }
+    for k in r.seats.keys_view() {
+        let seen = false
+        for key in keys { if key.raw() == k.raw() { seen = true; break } }
+        if !seen { keys.push(k) }
+    }
+}
+
+/// The first `arrived` connections have new data, followed by any with
+/// buffered input, then the peers to check for late arrivals.
+fn Reactor.round(mut r: Reactor, server: Shared<Server>, move keys: Vec<std.SlotMap.Key<Seat>>, arrived: u64) needs { Reacting } {
     let answered: Vec<Answered> = []
     let handed: Vec<(std.SlotMap.Key<Seat>, Request, i64)> = []
     let over: Vec<std.SlotMap.Key<Seat>> = []
     let now = mono_ms()
+    let ready = keys.len()
+    // With many peers, run the point reads first. Queue the other complete
+    // requests at the end, in order, without receiving their input again.
+    let reads_first = r.seats.len() > SMALL_ROUND && ready > 1
+    r.extend_round(mut keys)
+    let initial = keys.len()
+    let lookup_bytes = 0u64
     let kept = Shared.with(server, { s => s.engine.together({ =>
-        for i in 0..keys.len() {
+        let i = 0u64
+        while i < keys.len() {
             let key = keys[i]
             let next: Next = .Wait
             let _ = try r.seats.update(key, { mut seat =>
-                if i < arrived {
+                if i < arrived || (i >= ready && i < initial) {
                     match seat.peer.take_in() {
                         .Some => {}
                         .Late => return
@@ -302,11 +334,19 @@ fn Reactor.round(mut r: Reactor, server: Shared<Server>, keys: Vec<std.SlotMap.K
                         }
                     }
                 }
-                next = s.look(mut seat, now)
+                let lookups_only = reads_first && i < initial
+                // Avoid accumulating many large GET results in the reactor.
+                let allow_lookup = if lookups_only { lookup_bytes < LETTER_BYTES } else { answered.len() == 0 }
+                next = s.look(mut seat, now, allow_lookup, lookups_only)
             })
+            i += 1
             match move next {
+                .AfterLookups => keys.push(key)
                 .Wait => {}
-                .Send(outcome) => answered.push(Answered { key, outcome })
+                .Send(outcome) => {
+                    lookup_bytes += outcome.reply.body.len()
+                    answered.push(Answered { key, outcome })
+                }
                 .Hand { request, since } => handed.push((key, request, since))
                 .Close => over.push(key)
             }
@@ -324,10 +364,11 @@ fn Reactor.round(mut r: Reactor, server: Shared<Server>, keys: Vec<std.SlotMap.K
 }
 
 /// Gives the post the responses it can send; the others are returned. A single
-/// one is quicker sent than passed on, unless the post is busy anyway.
+/// peer can send directly. With other peers we can overlap the sync with
+/// their work even when this round only has one response.
 fn Reactor.mail(mut r: Reactor, server: Shared<Server>, move answered: Vec<Answered>) -> Vec<Answered> needs { Reacting } {
     let idle = Shared.with(server, { s => s.post.done.load(.SeqCst) == r.posted })
-    if !r.staffed || (answered.len() < 2 && idle) { return answered }
+    if !r.staffed || (answered.len() < 2 && idle && r.seats.len() <= 1) { return answered }
     let rest: Vec<Answered> = []
     let letters: Vec<Letter> = []
     let number = r.posted + 1
@@ -506,8 +547,16 @@ fn react(server: Shared<Server>, listener: std.os.Fd, stop: i32, stopped: () -> 
             }
         }
         let arrived = keys.len()
-        for key in std.mem.take(mut r.unread) { keys.push(key) }
-        if keys.len() > 0 { r.round(server, keys, arrived) }
+        if r.unread.len() > 0 {
+            // Pipelined bytes and a fresh readiness event can name the same
+            // peer. Never schedule two requests from it in the same round.
+            let seen: Map<u64, bool> = Map.new()
+            for key in keys { seen.insert(key.raw(), true) }
+            for key in std.mem.take(mut r.unread) {
+                if (try seen.get(key.raw())) is .Err(_) { keys.push(key) }
+            }
+        }
+        if keys.len() > 0 { r.round(server, move keys, arrived) }
         let later = mono_ms()
         // First: it frees slots.
         if later >= r.sweep_at { r.sweep(server, later, limit != NEVER) }
