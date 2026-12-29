@@ -2,7 +2,7 @@
 
 [English](development.md) · **日本語** · [ドキュメント](README.ja.md)
 
-> Blood 製の SQLite 実装 [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/bsqlite) を使います。**新規 DB（スキーマ 1002）が必要です。** [旧版からの切り替え](operations.ja.md#データの保持とアップグレード) · [性能測定](bsqlite-performance.ja.md)
+> Blood 製の SQLite 実装 [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite) を使います。**新規 DB（スキーマ 1002）が必要です。** [旧版からの切り替え](operations.ja.md#データの保持とアップグレード) · [性能測定](bsqlite-performance.ja.md)
 
 chibitempo 自体を開発するためのタスク、リポジトリの構成、CI、フォーマッタとリンタをまとめます。
 

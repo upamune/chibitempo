@@ -166,16 +166,16 @@ fn Engine.settle(e: Engine, mut w: Writer) -> Option<Error> needs { Host } {
 
 /// Runs `job` in a write transaction and returns its result once that has been
 /// committed.
-fn Engine.write<T>(e: Engine, job: (mut Tx) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
+fn Engine.write<T: std.Storable>(e: Engine, job: (mut Tx) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
     e.guarded(.Savepoint, job)?
 }
 
 /// `write` for a job that fails, if it does, before its first write.
-fn Engine.write_checked<T>(e: Engine, job: (mut Tx) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
+fn Engine.write_checked<T: std.Storable>(e: Engine, job: (mut Tx) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
     e.guarded(.Checked, job)?
 }
 
-fn Engine.guarded<T>(e: Engine, guard: Guard, job: (mut Tx) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
+fn Engine.guarded<T: std.Storable>(e: Engine, guard: Guard, job: (mut Tx) -> Result<T, Error> from {}) -> T needs { Host } fails { Error } {
     let out: Option<T> = .None
     e.transact(guard, { mut tx =>
         let result = job(mut tx)

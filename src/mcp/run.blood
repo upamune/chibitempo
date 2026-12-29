@@ -17,7 +17,7 @@ fn run_tool(s: Mcp, call: ToolCall) -> Doc needs { Answering } fails { CliError 
     for t in all_tools() {
         if t.name != call.tool { continue }
         let known: Vec<str> = []
-        let definition = Doc { raw: t.json }
+        let definition = Doc { raw: t.json.clone() }
         for (k, _) in definition.get("inputSchema").get("properties").members() { known.push(k.clone()) }
         for (k, _) in a.doc.members() {
             if !one_of(k, known) { fail CliError.usage("unknown argument ${quote(k)}; ${t.name} takes ${if known.len() == 0 { "no arguments" } else { std.text.join(known, ", ") }}") }

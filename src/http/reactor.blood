@@ -294,8 +294,7 @@ fn Server.look(s: Server, mut seat: Seat, now: i64, allow_lookup: bool, lookups_
 fn Reactor.extend_round(r: Reactor, mut keys: Vec<std.SlotMap.Key<Seat>>) {
     if keys.len() >= r.seats.len() || r.seats.len() > SMALL_ROUND { return }
     for k in r.seats.keys_view() {
-        let seen = false
-        for key in keys { if key.raw() == k.raw() { seen = true; break } }
+        let seen = for key in keys { if key.raw() == k.raw() { break true } } else { false }
         if !seen { keys.push(k) }
     }
 }
