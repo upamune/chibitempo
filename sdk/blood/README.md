@@ -6,7 +6,7 @@ Use chibitempo from a Blood application over HTTP. A client starts a run and rea
 
 ## Run the example
 
-Use Blood 0.0.23 and a [running server](../../README.md#manual-quickstart). The [example](example/main.blood) defaults to `http://127.0.0.1:7777`. For a different server, set `CHIBITEMPO_URL` and supply `CHIBITEMPO_AUTH_TOKEN` through your environment if required. Use an isolated development server for this example.
+Use Blood 0.0.26 and a [running server](../../README.md#manual-quickstart). The [example](example/main.blood) defaults to `http://127.0.0.1:7777`. For a different server, set `CHIBITEMPO_URL` and supply `CHIBITEMPO_AUTH_TOKEN` through your environment if required. Use an isolated development server for this example.
 
 Copy [package.blood](example/package.blood) and [main.blood](example/main.blood) into an empty directory. Run the following commands there.
 

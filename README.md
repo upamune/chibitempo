@@ -12,7 +12,7 @@
 Write workflows with the [Blood SDK](sdk/blood/README.md) or the [TypeScript SDK](sdk/typescript/README.md), or run shell jobs. chibitempo saves each completed step's result in a local SQLite file.
 When a worker restarts, it reuses those results and picks up where it left off.
 
-> chibitempo uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](docs/operations.md#retention-and-upgrades) · [Benchmarks](docs/bsqlite-performance.md)
+> chibitempo uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](docs/operations.md#retention-and-upgrades) · [Benchmarks](docs/bsqlite-performance.md)
 
 ## Get started with an AI agent
 
