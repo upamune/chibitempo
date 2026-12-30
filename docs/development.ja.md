@@ -77,7 +77,7 @@ Apple Silicon で検証したいときだけ `gh workflow run native.yml --ref m
 成功した実行から対応するファイルをダウンロードできます。手元でビルドする場合は `make blood`、`export PATH="$HOME/.blood/bin:$PATH"`、`make build` を順に実行します。
 Linux と macOS では複数のサーバーが同じ DB を同時に使わないように、データベースと同じ場所に `.pulse-lock` ファイルを作ります。このファイルは削除せずに残してください。
 `python3 scripts/test-install.py --binary build/pulse` で公開済みの npm SDK と日英の README のサンプルを使って、停止したワーカーが処理を再開できるか確認します。
-[毎日のインストールテスト](../.github/workflows/install.yml) では、公開済みの Linux x86_64 版をダウンロードして SHA-256 を照合し、同じテストを実行します。
+[毎日のインストールテスト](../.github/workflows/install.yml) では、mise で署名済みの Linux 版を検証・インストールし、同じテストを実行します。
 
 ドキュメントをプレビューするには `npm ci --prefix website --ignore-scripts` の後に、空の出力先を指定して `python3 scripts/build-site.py build/preview` を実行します。
 `python3 -m http.server --bind 127.0.0.1 --directory build/preview` で表示を確認できます。ビルド時にリンクを検査し、日英のガイドから検索データと `llms.txt`、`llms-full.txt` を生成します。
@@ -88,6 +88,10 @@ Linux と macOS では複数のサーバーが同じ DB を同時に使わない
 `package.blood` のバージョンと `CHANGELOG.md` を確認し、merge commit または squash でマージすると、`vX.Y.Z` タグが付きます。
 このタグで [Release](../.github/workflows/release.yml) が Linux x86_64 と ARM64 の静的バイナリをビルドし、各アーカイブの動作と SHA-256 を検証します。
 両方が成功するとビルド証明を作成し、アーカイブとチェックサムを [GitHub Releases](https://github.com/upamune/pulse/releases) に公開します。
+署名ジョブは両アーカイブのビルド証明を [Packslip](https://packslip.dev/) のマニフェストから参照します。
+公開ジョブは署名済みの `packslip.sigstore.json` をアーカイブと一緒に公開します。
+このファイルを含むリリースでは、Packslip 対応の mise で `mise use -g packslip:github.com/upamune/pulse` を実行すると、
+Linux の CPU に合うバイナリが入ります。`mise skills sync --dir .agents/skills` で同梱の Pulse スキルにリンクを張れます。
 [Docker image](../.github/workflows/docker.yml) は別途イメージを GHCR に公開します。
 
 未公開のタグを現在のワークフローで再試行するには `gh workflow run release.yml --ref main -f tag=vX.Y.Z` を実行します。

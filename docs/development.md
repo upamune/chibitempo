@@ -73,8 +73,8 @@ Download the matching artifact from a successful run or build locally with `make
 `export PATH="$HOME/.blood/bin:$PATH"` and `make build`. On both Linux and macOS, keep the
 `.pulse-lock` file beside the database. It prevents two servers from using the same database.
 Run `python3 scripts/test-install.py --binary build/pulse` to try both README examples with the
-published npm SDK. The [daily installation test](../.github/workflows/install.yml) downloads the
-published Linux x86_64 archive and checks its SHA-256 before running the same recovery test.
+published npm SDK. The [daily installation test](../.github/workflows/install.yml) uses mise to verify and install
+the signed Linux release before running the same recovery test.
 
 To preview the documentation, run `npm ci --prefix website --ignore-scripts` and
 `python3 scripts/build-site.py build/preview` with an empty destination. Serve the result with
@@ -92,6 +92,10 @@ Review `package.blood` and `CHANGELOG.md`, then merge with a merge commit or squ
 `vX.Y.Z` tag. [Release](../.github/workflows/release.yml) builds static Linux binaries for x86_64 and ARM64.
 After both archives pass their installation tests and SHA-256 checks, it attests them and publishes
 the archives and checksums to [GitHub Releases](https://github.com/upamune/pulse/releases).
+The signing job links the existing build attestations in a [Packslip](https://packslip.dev/) manifest.
+The publish job attaches `packslip.sigstore.json` alongside the archives. For releases that include it,
+`mise use -g packslip:github.com/upamune/pulse` installs the matching Linux binary with a Packslip-capable
+version of mise. Run `mise skills sync --dir .agents/skills` to link the bundled Pulse skill.
 [Docker image](../.github/workflows/docker.yml) publishes to GHCR separately.
 
 To retry an unpublished tag with the current workflow, run `gh workflow run release.yml --ref main -f tag=vX.Y.Z`.

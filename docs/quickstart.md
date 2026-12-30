@@ -6,16 +6,11 @@ This job builds a report, then logs a simulated delivery. Each operation has its
 
 ## Start the server
 
-Use Linux on x86_64, Node.js 22.18 or later, and npm. Download the [release](https://github.com/upamune/pulse/releases)
-or [build from source](development.md).
+Use Linux (x86_64 or ARM64), [mise](https://mise.jdx.dev/) 2026.9.10 or newer, Node.js 22.18 or newer, and npm.
+mise verifies the [Packslip](https://packslip.dev/) signature and the digest of the archive for your CPU before starting the server.
 
 ```sh
-VERSION=v0.1.2
-NAME="pulse-$VERSION-x86_64-linux-static"
-BASE="https://github.com/upamune/pulse/releases/download/$VERSION"
-curl -fsSLO "$BASE/$NAME.tar.gz"
-curl -fsSLO "$BASE/$NAME.tar.gz.sha256"
-sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/pulse" serve
+mise exec packslip:github.com/upamune/pulse@0.1.2 -- pulse serve
 ```
 
 The server writes `pulse.db` in the current directory. Open the [dashboard](http://127.0.0.1:7777/) or the [API reference](http://127.0.0.1:7777/docs).

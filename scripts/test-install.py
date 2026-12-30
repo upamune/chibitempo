@@ -1,7 +1,6 @@
-"""Exercise the two README examples using the public npm package and a released or local binary."""
+"""Exercise the two README examples using the public npm package and a Packslip or local binary."""
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,19 +15,6 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def download(directory, version):
-    name = f"pulse-{version}-x86_64-linux-static"
-    archive = f"{name}.tar.gz"
-    base = f"https://github.com/upamune/pulse/releases/download/{version}"
-    for file in [archive, archive + ".sha256"]:
-        subprocess.run(["curl", "-fsSLO", "--retry", "3", f"{base}/{file}"], cwd=directory, check=True)
-    digest, filename = (directory / (archive + ".sha256")).read_text().split()
-    if filename != archive or hashlib.sha256((directory / archive).read_bytes()).hexdigest() != digest:
-        raise RuntimeError(f"Release checksum mismatch for {archive}")
-    subprocess.run(["tar", "-xzf", archive, f"{name}/pulse"], cwd=directory, check=True)
-    return directory / name / "pulse"
 
 
 def wait_for(fn, process, seconds=10):
@@ -71,7 +57,7 @@ def exercise(binary, directory, readme, version):
     with subprocess.Popen([binary, "serve", "--listen", address], env=env, cwd=directory) as server:
         try:
             stats = wait_for(lambda: get("/v1/stats"), server)
-            assert stats["version"] == version.removeprefix("v"), stats["version"]
+            assert stats["version"] == version, stats["version"]
             cmd = ["node", "welcome.ts"]
             with subprocess.Popen(cmd, cwd=directory, env=env, stdout=subprocess.PIPE, text=True) as worker:
                 try:
@@ -105,14 +91,23 @@ def exercise(binary, directory, readme, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, help="Use a native build instead of the published Linux x86_64 binary")
+    parser.add_argument("--binary", type=Path, help="Use a native build instead of the published Linux binary")
     args = parser.parse_args()
     guides = [ROOT / "README.md", ROOT / "README.ja.md"]
-    versions = {re.search(r"^VERSION=(v\d+\.\d+\.\d+)$", p.read_text(), re.M)[1] for p in guides}
-    version, = versions
+    recipe = r"^mise exec (packslip:github\.com/upamune/pulse@(\d+\.\d+\.\d+)) -- pulse serve$"
+    (tool, version), = {re.search(recipe, p.read_text(), re.M).groups() for p in guides}
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        binary = args.binary.resolve() if args.binary else download(directory, version)
+        if args.binary:
+            binary = args.binary.resolve()
+        else:
+            subprocess.run(["mise", "use", "--pin", "--path", "mise.toml", tool], cwd=directory, check=True)
+            binary = Path(subprocess.check_output(
+                ["mise", "which", "pulse"], cwd=directory, text=True,
+            ).strip())
+            subprocess.run(["mise", "skills", "sync", "--dir", ".agents/skills"], cwd=directory, check=True)
+            if not (directory / ".agents/skills/pulse/SKILL.md").is_file():
+                raise RuntimeError("Published Pulse skill is missing")
         (directory / "package.json").write_text('{"private":true,"type":"module"}\n')
         subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-online",
                         "--registry=https://registry.npmjs.org", "@upamune/pulse"], cwd=directory, check=True)

@@ -6,15 +6,11 @@
 
 ## サーバーを起動する
 
-Linux(x86_64)、Node.js 22.18 以上、npm が必要です。[リリース](https://github.com/upamune/pulse/releases)のバイナリをダウンロードして起動します。
+Linux（x86_64 または ARM64）、[mise](https://mise.jdx.dev/) 2026.9.10 以上、Node.js 22.18 以上、npm を使います。
+mise が [Packslip](https://packslip.dev/) の署名と CPU に合う配布物のダイジェストを検証してからサーバーを起動します。
 
 ```sh
-VERSION=v0.1.2
-NAME="pulse-$VERSION-x86_64-linux-static"
-BASE="https://github.com/upamune/pulse/releases/download/$VERSION"
-curl -fsSLO "$BASE/$NAME.tar.gz"
-curl -fsSLO "$BASE/$NAME.tar.gz.sha256"
-sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/pulse" serve
+mise exec packslip:github.com/upamune/pulse@0.1.2 -- pulse serve
 ```
 
 データはカレントディレクトリの `pulse.db` に保存されます。起動中は[ダッシュボード](http://127.0.0.1:7777/)と [API リファレンス](http://127.0.0.1:7777/docs)を利用できます。

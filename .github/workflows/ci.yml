@@ -226,7 +226,8 @@ jobs:
         run: |
           bin=build/static/pulse
           file "$bin"
-          if readelf --program-headers "$bin" | grep -q INTERP || readelf --dynamic "$bin" | grep -q NEEDED; then
+          elf=$(readelf --program-headers --dynamic "$bin")
+          if grep -Eq 'INTERP|NEEDED' <<< "$elf"; then
             echo "not statically linked" >&2
             exit 1
           fi
