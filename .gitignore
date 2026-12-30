@@ -10,14 +10,14 @@ dist/
 coverage/
 *.tgz
 
-# SQLite databases (`chibitempo serve` defaults to ./chibitempo.db) with their
-# WAL, shared-memory and journal files, and what `chibitempo restore` leaves
+# SQLite databases (`pulse serve` defaults to ./pulse.db) with their
+# WAL, shared-memory and journal files, and what `pulse restore` leaves
 # next to them: <db>.pre-restore[-wal|-shm] and, if interrupted, <db>.restore-tmp.
 *.db
 *.db-wal
 *.db-shm
 *.db-journal
-*.chibitempo-lock
+*.pulse-lock
 *.pre-restore
 *.pre-restore-wal
 *.pre-restore-shm
@@ -50,6 +50,3 @@ auth-token
 # Nix: the result of `nix build`, and direnv.
 /result
 /.direnv/
-
-# Blender's numbered backup files next to the editable Chibi source.
-/assets/brand/model/*.blend[0-9]*

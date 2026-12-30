@@ -7,7 +7,7 @@
 /// have moved one of them. All work happens in bounded batches, one write job
 /// per batch, so the writer is never held for long. Retention is also bounded
 /// per pass. A large backlog is worked off over consecutive passes.
-namespace chibitempo
+namespace pulse
 
 /// Longest sleep between two passes.
 const MAX_SLEEP_MS: i64 = 30000

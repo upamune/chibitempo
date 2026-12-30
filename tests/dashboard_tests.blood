@@ -1,5 +1,5 @@
 /// The dashboard's page as text: colours, what it loads and what it asks the API.
-namespace chibitempo.dashboard
+namespace pulse.dashboard
 
 const STATUSES: [str; 7] = ["pending", "running", "suspended", "completed", "failed", "cancelled", "retrying"]
 
@@ -8,7 +8,7 @@ const AA: f64 = 4.5
 
 struct Broken { why: str }
 
-fn page() -> str { chibitempo.embedded.ui.TEXT }
+fn page() -> str { pulse.embedded.ui.TEXT }
 
 /// The text after the first `mark`, up to `end`.
 fn part(text: str, mark: str, end: str) -> str fails { Broken } {
@@ -246,7 +246,7 @@ fn is_path(spec: str, path: str) -> bool {
 }
 
 test "every API request is a documented operation" {
-    let spec = chibitempo.cli.Doc { raw: chibitempo.embedded.openapi.TEXT }
+    let spec = pulse.cli.Doc { raw: pulse.embedded.openapi.TEXT }
     let paths = spec.get("paths").members()
     let all = requests()?
     assert all.len() > 15

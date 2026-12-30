@@ -2,7 +2,7 @@
 /// the cancellation of descendants and the propagation to the parent), waking,
 /// and the client operations `cancel`, `retry`, `delete` and `send_signal`
 /// (docs/DESIGN.md §4.1, §4.4).
-namespace chibitempo
+namespace pulse
 
 /// When a new run becomes claimable.
 @derive(Copy)

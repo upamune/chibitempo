@@ -4,7 +4,7 @@
 /// `@path` (a file) or `-` (standard input). They are checked here and sent to
 /// the server as the exact text given, so numbers and key order reach it
 /// unchanged.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// Deepest nesting of a JSON argument: answers embed it a few levels down and
 /// readers commonly stop at 127.
@@ -56,8 +56,8 @@ fn checked_json(flag: str, source: str, text: str) -> str fails { CliError } {
     if trimmed.len() == 0 { fail CliError.usage("$flag: $source is empty; expected a JSON value (use null for none)") }
     let at: u64 = 0
     try {
-        chibitempo.json.skip_value(trimmed, mut at)?
-        chibitempo.json.finish(trimmed, at)?
+        pulse.json.skip_value(trimmed, mut at)?
+        pulse.json.finish(trimmed, at)?
     } catch {
         e => {
             let message = "$flag: invalid JSON in $source: ${e.describe(trimmed)}"
@@ -240,7 +240,7 @@ pub fn format_duration(ms: i64) -> str {
 
 /// An RFC 3339 time (any offset) as epoch milliseconds.
 pub fn parse_timestamp(s: str) -> i64 fails { Unreadable } {
-    chibitempo.json.parse_time(s.trim()) catch {
+    pulse.json.parse_time(s.trim()) catch {
         _ => fail Unreadable { why: "invalid timestamp ${std.text.fmt_quoted(s)}; expected RFC 3339, e.g. 2026-09-25T09:00:00Z" }
     }
 }

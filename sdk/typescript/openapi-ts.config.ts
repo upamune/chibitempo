@@ -23,7 +23,7 @@ export default defineConfig({
       name: '@hey-api/sdk',
       operations: {
         strategy: 'single',
-        containerName: 'ChibitempoApi',
+        containerName: 'PulseApi',
         methods: 'instance',
       },
     },

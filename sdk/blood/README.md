@@ -2,11 +2,11 @@
 
 **English** · [日本語](README.ja.md) · [Documentation](../../docs/README.md)
 
-Use chibitempo from a Blood application over HTTP. A client starts a run and reads its result. A worker executes a workflow and saves each step on the server. The SDK has no SQLite dependency and needs no FFI grant.
+Use Pulse from a Blood application over HTTP. A client starts a run and reads its result. A worker executes a workflow and saves each step on the server. The SDK has no SQLite dependency and needs no FFI grant.
 
 ## Run the example
 
-Use Blood 0.0.26 and a [running server](../../README.md#manual-quickstart). The [example](example/main.blood) defaults to `http://127.0.0.1:7777`. For a different server, set `CHIBITEMPO_URL` and supply `CHIBITEMPO_AUTH_TOKEN` through your environment if required. Use an isolated development server for this example.
+Use Blood 0.0.26 and a [running server](../../README.md#manual-quickstart). The [example](example/main.blood) defaults to `http://127.0.0.1:7777`. For a different server, set `PULSE_URL` and supply `PULSE_AUTH_TOKEN` through your environment if required. Use an isolated development server for this example.
 
 Copy [package.blood](example/package.blood) and [main.blood](example/main.blood) into an empty directory. Run the following commands there.
 
@@ -30,7 +30,7 @@ Package {
     entry: "app.main"
     version: "0.1.0"
     deps: [
-        Dep { name: "chibitempo", source: .Git { url: "https://github.com/upamune/chibitempo", branch: "main", path: "sdk/blood" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pulse", source: .Git { url: "https://github.com/upamune/pulse", branch: "main", path: "sdk/blood" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
@@ -54,7 +54,7 @@ struct Input { name: str }
 @derive(std.Json)
 struct Greeting { text: str }
 
-fn welcome(mut ctx: chibitempo.Context) -> Greeting needs { http.Client, std.sys.Stdio } fails { chibitempo.Error } {
+fn welcome(mut ctx: pulse.Context) -> Greeting needs { http.Client, std.sys.Stdio } fails { pulse.Error } {
     let input: Input = ctx.input()?
     let greeting: Greeting = ctx.step("greet", { info =>
         std.sys.Stdio.eprintln("Creating greeting (${info.idempotency_key})")
@@ -72,15 +72,15 @@ For an external write, send `info.idempotency_key` to the destination. A worker 
 ## Run a worker
 
 ```blood
-pub fn main() fails { chibitempo.Error, std.sys.IoError } {
+pub fn main() fails { pulse.Error, std.sys.IoError } {
     // Explicitly allow the local development server.
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { std.sys.Host, http.DnsLookup, http.ClientFetch(config) } {
-        let url = std.sys.Env.var("CHIBITEMPO_URL") ?? "http://127.0.0.1:7777"
-        let client = chibitempo.Client.new(url, std.sys.Env.var("CHIBITEMPO_AUTH_TOKEN"))?
-        let options = chibitempo.Start { idempotency_key: .Some("welcome:ada") }
+        let url = std.sys.Env.var("PULSE_URL") ?? "http://127.0.0.1:7777"
+        let client = pulse.Client.new(url, std.sys.Env.var("PULSE_AUTH_TOKEN"))?
+        let options = pulse.Start { idempotency_key: .Some("welcome:ada") }
         let run = client.start("welcome", Input { name: "Ada" }, options)?
-        let worker = chibitempo.Worker.new(client, "welcome")?
+        let worker = pulse.Worker.new(client, "welcome")?
         if run.status != "completed" {
             let tick = worker.tick(5000, { mut ctx => try welcome(mut ctx) })?
             worker.shutdown()?

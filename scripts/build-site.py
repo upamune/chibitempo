@@ -1,4 +1,4 @@
-"""Build the bilingual project pages with Python 3 and esbuild."""
+"""Build the bilingual project pages with Python 3 and Node.js."""
 
 import html
 from html.parser import HTMLParser
@@ -19,17 +19,9 @@ if out.exists() and any(out.iterdir()):
 out.mkdir(parents=True, exist_ok=True)
 (out / "ja").mkdir()
 (out / ".nojekyll").touch()
-shutil.copytree(assets, out / "assets", ignore=shutil.ignore_patterns("*.blend*", "*.glb", "*.bin"))
-for name in ("site.js", "site.css", "turntable.js", "turntable.css"):
+shutil.copytree(assets, out / "assets")
+for name in ("site.js", "site.css"):
     shutil.copyfile(web / name, out / name)
-
-# Inline the packed mesh in the lazy module so the site needs no fetch or CDN.
-modules = web / "node_modules"
-subprocess.run([
-    modules / ".bin/esbuild", web / "chibi.js", "--bundle", "--minify", "--format=esm",
-    "--loader:.bin=binary", f"--outfile={out / 'chibi.js'}",
-], check=True)
-shutil.copyfile(modules / "three/LICENSE", out / "three-LICENSE.txt")
 
 
 def render(source, values):
@@ -37,12 +29,15 @@ def render(source, values):
         return values[match[1]]
     return re.sub(r"\{\{(\w+)\}\}", lookup, source)
 
-chibi = (assets / "system/chibi.html").read_text().strip().split(">", 1)[1].removesuffix("</template>")
-chibi = chibi.replace('class="chibi ct-chibi"', 'class="chibi ct-chibi" data-mood="awake"')
-turntable = (web / "turntable.html").read_text().strip()
+pulse = (assets / "system/pulse.html").read_text().strip().split(">", 1)[1].removesuffix("</template>")
+marks = {
+    f"pulse_{mood}": pulse.replace('class="pulse"', f'class="pulse" data-mood="{mood}"', 1)
+    for mood in ("awake", "happy", "worried", "sleep", "confused", "guard")
+}
+hero = (web / "hero.svg").read_text().strip()
 external_icon = (web / "external-link.svg").read_text().strip()
 template = (web / "template.html").read_text()
-repo = "https://github.com/upamune/chibitempo"
+repo = "https://github.com/upamune/pulse"
 for lang in ("en", "ja"):
     jp = lang == "ja"
     suffix = ".ja" if jp else ""
@@ -60,11 +55,11 @@ for lang in ("en", "ja"):
         repo=repo, setupGuide=setup_guide,
         prompt=html.escape(prompts[0].removesuffix("\n" + setup_guide)),
         externalIcon=external_icon,
-        chibi=chibi, base="../" if jp else "./",
+        base="../" if jp else "./",
         locale="ja/" if jp else "", otherLang="en" if jp else "ja",
         otherLink="../" if jp else "./ja/",
     )
-    values["turntable"] = render(turntable, values)
+    values.update(marks, hero=render(hero, values))
     page = render(template.replace('<html lang="en">', f'<html lang="{lang}">'), values)
     for path in re.findall(rf'href="{re.escape(repo)}/blob/main/([^"#]+\.md)(?:#[^"]*)?"', page):
         if path.endswith(".ja.md") != jp or not (root / path).is_file():
@@ -74,7 +69,7 @@ for lang in ("en", "ja"):
 subprocess.run(["node", web / "build-docs.mjs", out.resolve()], cwd=root, check=True)
 
 # Check every generated page, including links from search results and the landing pages.
-site = 'https://upamune.github.io/chibitempo/'
+site = 'https://upamune.github.io/pulse/'
 
 class Links(HTMLParser):
     def __init__(self, path):

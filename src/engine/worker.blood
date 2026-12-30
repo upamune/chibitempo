@@ -1,6 +1,6 @@
 /// The worker protocol inside write jobs: claiming runs, lease checks and the
 /// transitions of steps and runs that need a lease (docs/DESIGN.md §4.2).
-namespace chibitempo
+namespace pulse
 
 /// A workflow of a validated poll request.
 struct Polled {

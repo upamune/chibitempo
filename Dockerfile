@@ -1,15 +1,15 @@
 # syntax=docker/dockerfile:1
 #
-# chibitempo server image: one statically linked binary on an empty base.
+# Pulse server image: one statically linked binary on an empty base.
 #
-#   docker build -t chibitempo .
-#   docker run -d --name chibitempo -p 127.0.0.1:7777:7777 -v chibitempo:/data \
+#   docker build -t pulse .
+#   docker run -d --name pulse -p 127.0.0.1:7777:7777 -v pulse:/data \
 #     --read-only --cap-drop ALL --security-opt no-new-privileges \
-#     -e CHIBITEMPO_AUTH_TOKEN=change-me chibitempo
+#     -e PULSE_AUTH_TOKEN=change-me pulse
 #
-# Runtime contents: /usr/local/bin/chibitempo, /etc/passwd + /etc/group (for
+# Runtime contents: /usr/local/bin/pulse, /etc/passwd + /etc/group (for
 # the unprivileged user 65532), an empty /data volume, and in
-# /usr/share/doc/chibitempo LICENSE and THIRD_PARTY_LICENSES (the notices of
+# /usr/share/doc/pulse LICENSE and THIRD_PARTY_LICENSES (the notices of
 # what is compiled into the binary: Blood's runtime and packages, glibc
 # and the time zone database) with the text of the LGPL. No shell, no libc files, no package manager.
 # The time zone database used by cron schedules is compiled into the binary.
@@ -18,8 +18,8 @@
 #
 # The image listens on 0.0.0.0 and therefore refuses to start without an auth
 # token (anyone who can reach the port would control the server). Pass
-# CHIBITEMPO_AUTH_TOKEN, or mount a token file and set
-# CHIBITEMPO_AUTH_TOKEN_FILE. CHIBITEMPO_INSECURE_NO_AUTH=true runs it without
+# PULSE_AUTH_TOKEN, or mount a token file and set
+# PULSE_AUTH_TOKEN_FILE. PULSE_INSECURE_NO_AUTH=true runs it without
 # one; only do that on a network nobody else can reach.
 #
 # Use a new local data volume for bsqlite (schema 1002). Stop the server
@@ -54,33 +54,33 @@ ENV BLOOD_CPU=generic BLOOD_CC=/src/scripts/static-cc.sh
 
 COPY scripts/static-cc.sh scripts/
 COPY src ./src
-RUN blood build -o /chibitempo \
+RUN blood build -o /pulse \
  # Refuse to ship a binary that needs a dynamic loader or shared libraries.
- && if readelf --program-headers /chibitempo | grep -q INTERP \
-       || readelf --dynamic /chibitempo | grep -q NEEDED; then \
-      echo "chibitempo is not statically linked" >&2; exit 1; \
+ && if readelf --program-headers /pulse | grep -q INTERP \
+       || readelf --dynamic /pulse | grep -q NEEDED; then \
+      echo "pulse is not statically linked" >&2; exit 1; \
     fi \
- && /chibitempo --version \
- && install -D -m 0755 /chibitempo /rootfs/usr/local/bin/chibitempo \
+ && /pulse --version \
+ && install -D -m 0755 /pulse /rootfs/usr/local/bin/pulse \
  && install -d -m 0700 -o 65532 -g 65532 /rootfs/data \
  && install -d -m 0755 /rootfs/etc \
- && echo 'chibitempo:x:65532:65532:chibitempo:/data:/sbin/nologin' > /rootfs/etc/passwd \
- && echo 'chibitempo:x:65532:' > /rootfs/etc/group
+ && echo 'pulse:x:65532:65532:pulse:/data:/sbin/nologin' > /rootfs/etc/passwd \
+ && echo 'pulse:x:65532:' > /rootfs/etc/group
 
 COPY LICENSE ./
 COPY scripts/third-party-licenses.sh scripts/
-RUN install -D -m 0644 LICENSE /rootfs/usr/share/doc/chibitempo/LICENSE \
- && sh scripts/third-party-licenses.sh /rootfs/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES
+RUN install -D -m 0644 LICENSE /rootfs/usr/share/doc/pulse/LICENSE \
+ && sh scripts/third-party-licenses.sh /rootfs/usr/share/doc/pulse/THIRD_PARTY_LICENSES
 
 FROM scratch
 
 ARG VERSION=dev
 ARG REVISION=unknown
 ARG CREATED
-LABEL org.opencontainers.image.title="chibitempo" \
+LABEL org.opencontainers.image.title="Pulse" \
       org.opencontainers.image.description="A single-node durable workflow engine written in Blood with bsqlite storage" \
-      org.opencontainers.image.source="https://github.com/upamune/chibitempo" \
-      org.opencontainers.image.documentation="https://github.com/upamune/chibitempo#readme" \
+      org.opencontainers.image.source="https://github.com/upamune/pulse" \
+      org.opencontainers.image.documentation="https://github.com/upamune/pulse#readme" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
@@ -88,14 +88,14 @@ LABEL org.opencontainers.image.title="chibitempo" \
 
 COPY --from=build /rootfs/ /
 
-ENV CHIBITEMPO_LISTEN=0.0.0.0:7777 \
-    CHIBITEMPO_DB=/data/chibitempo.db
+ENV PULSE_LISTEN=0.0.0.0:7777 \
+    PULSE_DB=/data/pulse.db
 USER 65532:65532
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 7777
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["/usr/local/bin/chibitempo", "healthcheck"]
-ENTRYPOINT ["/usr/local/bin/chibitempo"]
+  CMD ["/usr/local/bin/pulse", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/pulse"]
 CMD ["serve"]

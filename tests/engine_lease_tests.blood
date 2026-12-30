@@ -1,5 +1,5 @@
 /// Leases of the engine: extension, expiry, back-off and poison runs.
-namespace chibitempo
+namespace pulse
 
 test "calls and heartbeats extend a lease" {
     provide { std.sys.Host, disk.Statvfs } {

@@ -1,4 +1,4 @@
-namespace chibitempo
+namespace pulse
 
 test "bsqlite refuses previous and unrelated schemas" {
     provide { std.sys.Host } {

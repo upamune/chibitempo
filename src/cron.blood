@@ -5,7 +5,7 @@
 /// local time is skipped, right after the gap; when it is repeated, at the
 /// first of the two. A job with a wildcard or list in its time fields runs at
 /// every real occurrence.
-namespace chibitempo.cron
+namespace pulse.cron
 
 const ALL: u8 = 1
 /// Bits 1 to 5: the first to fifth such weekday of the month.
@@ -285,7 +285,7 @@ fn parse_expression(expr: str, move zone: time.TimeZone) -> Spec fails { Refused
 /// The embedded zone called `name`, exactly as the IANA database spells it.
 pub fn zone(name: str) -> Option<time.TimeZone> {
     if name.len() == 0 || name.contains(" ") || name.contains("\n") { return .None }
-    let index = chibitempo.embedded.tz.INDEX
+    let index = pulse.embedded.tz.INDEX
     let at: u64 = 0
     let key = "$name "
     if !index.starts_with(key) {
@@ -299,17 +299,17 @@ pub fn zone(name: str) -> Option<time.TimeZone> {
     let length = std.text.parse_u64(parts[2]) ?? 0
     let from = offset / 3 * 4
     let to = from + (length + 2) / 3 * 4
-    let data = std.enc.base64_decode_vec(chibitempo.embedded.tz.DATA[from..to], .Standard) catch { _ => return .None }
+    let data = std.enc.base64_decode_vec(pulse.embedded.tz.DATA[from..to], .Standard) catch { _ => return .None }
     data.truncate(length)
     (try time.TimeZone.parse(data)).ok()
 }
 
 /// Parses `expr`, evaluated in the time zone called `timezone`.
-pub fn parse(expr: str, timezone: str) -> Spec fails { chibitempo.Error } {
+pub fn parse(expr: str, timezone: str) -> Spec fails { pulse.Error } {
     let found = zone(timezone)
     let known = found is .Some(_)
-    let spec = parse_expression(expr, move found ?? time.TimeZone.utc()) catch { e => fail chibitempo.Error.invalid("invalid cron expression ${chibitempo.quoted(expr)}: ${e.message}") }
-    if !known { fail chibitempo.Error.invalid("unknown time zone ${chibitempo.quoted(timezone)}") }
+    let spec = parse_expression(expr, move found ?? time.TimeZone.utc()) catch { e => fail pulse.Error.invalid("invalid cron expression ${pulse.quoted(expr)}: ${e.message}") }
+    if !known { fail pulse.Error.invalid("unknown time zone ${pulse.quoted(timezone)}") }
     spec
 }
 
@@ -507,16 +507,16 @@ fn Spec.find(s: Spec, origin: i64, inclusive: bool, forward: bool) -> Option<i64
 /// The first occurrence after `ms`.
 pub fn Spec.next_after(s: Spec, ms: i64) -> Option<i64> {
     let found = s.find(ms, false, true)
-    if (found ?? 0) > chibitempo.MAX_TIMESTAMP_MS { .None } else { found }
+    if (found ?? 0) > pulse.MAX_TIMESTAMP_MS { .None } else { found }
 }
 
 /// The last occurrence at or before `ms`.
 pub fn Spec.latest_at_or_before(s: Spec, ms: i64) -> Option<i64> { s.find(ms, true, false) }
 
 /// The next `n` occurrences after `start`.
-priv fn occurrences(expr: str, timezone: str, start: str, n: u64) -> str fails { chibitempo.Error, std.Malformed } {
+priv fn occurrences(expr: str, timezone: str, start: str, n: u64) -> str fails { pulse.Error, std.Malformed } {
     let spec = parse(expr, timezone)?
-    let t = chibitempo.json.parse_time(start)?
+    let t = pulse.json.parse_time(start)?
     let out: str = ""
     for _i in 0..n {
         let next = spec.next_after(t) ?? 0
@@ -524,7 +524,7 @@ priv fn occurrences(expr: str, timezone: str, start: str, n: u64) -> str fails {
         assert next > t && (spec.latest_at_or_before(next) ?? 0) == next
         assert (spec.latest_at_or_before(next + 999) ?? 0) == next
         t = next
-        out.push("${chibitempo.json.format_time(t)[..16]} ")
+        out.push("${pulse.json.format_time(t)[..16]} ")
     }
     out
 }

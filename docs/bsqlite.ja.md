@@ -21,7 +21,7 @@
 
 ## 比較条件
 
-Apple M3（8 コア、24 GiB）、macOS 27.2、Blood 0.0.23、Python 3.13.5 を使いました。比較元は [9b0e128](https://github.com/upamune/chibitempo/commit/9b0e128)、移植版のサーバーコードは [3561728](https://github.com/upamune/chibitempo/commit/3561728) です。どちらも `blood build` でビルドしました。
+Apple M3（8 コア、24 GiB）、macOS 27.2、Blood 0.0.23、Python 3.13.5 を使いました。比較元は [9b0e128](https://github.com/upamune/pulse/commit/9b0e128)、移植版のサーバーコードは [3561728](https://github.com/upamune/pulse/commit/3561728) です。どちらも `blood build` でビルドしました。
 
 1. 毎回ローカルに空の DB を作り、`--synchronous full`、WAL、読み取り接続 2 本、接続ごとのページキャッシュ設定 4,096 KiB、プリペアドステートメント上限 192 件で起動します。試行ごとに実行順を入れ替えます。
 2. クライアントごとにキューを分け、10 件ずつウォームアップします。続いて全クライアント合計 1,000 件を計測します。各クライアントは 1 件が終わってから次を開始します。
@@ -47,10 +47,10 @@ base=$(mktemp -d)
 git archive 9b0e128 | tar -x -C "$base"
 port=$(mktemp -d)
 git archive 6ebb342 | tar -x -C "$port"
-make -C "$base" build
-make -C "$port" build
+(cd "$base" && mkdir -p build && blood build -o build/pulse)
+(cd "$port" && mkdir -p build && blood build -o build/pulse)
 python3 "$port/scripts/bench-storage.py" \
-  --sqlite "$base/build/chibitempo" --bsqlite "$port/build/chibitempo" \
+  --sqlite "$base/build/pulse" --bsqlite "$port/build/pulse" \
   --runs 1000 --warmup 10 --lanes 1 4 --repeat 6 --recovery 3 \
   --out "$base/results.json"
 ```

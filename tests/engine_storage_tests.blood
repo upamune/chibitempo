@@ -1,6 +1,6 @@
 /// What the engine keeps in the database: numbered steps, derived counters,
 /// retention and the free space on the disk.
-namespace chibitempo
+namespace pulse
 
 test "schema initialization runs once and newer schemas are refused" {
     provide { std.sys.Host, disk.Statvfs } {
@@ -307,8 +307,8 @@ test "statistics, gauges and workers" {
             let g = e.gauges() catch { why => fail lab_error(why) }
             assert g.db_size_bytes > 0
             let text = e.metrics.render(g)
-            assert text.contains("chibitempo_runs_created_total 3")
-            assert text.contains("chibitempo_db_write_batches_total")
+            assert text.contains("pulse_runs_created_total 3")
+            assert text.contains("pulse_db_write_batches_total")
             assert e.ok("GET /v1/workers", "")?.at("items.0").j("workflows") == js("['b']")
             // Workers are forgotten after a while.
             e.advance(WORKER_TTL_MS + 1)

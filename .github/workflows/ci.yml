@@ -224,7 +224,7 @@ jobs:
       - run: make static
       - name: Check that the binary is static
         run: |
-          bin=build/static/chibitempo
+          bin=build/static/pulse
           file "$bin"
           if readelf --program-headers "$bin" | grep -q INTERP || readelf --dynamic "$bin" | grep -q NEEDED; then
             echo "not statically linked" >&2

@@ -1,6 +1,6 @@
 /// The command line client's commands for schedules, workers and the server,
 /// its named environments and tokens, against a real server.
-namespace chibitempo
+namespace pulse
 
 test "schedules from the command line" {
     provide { std.sys.Host } {
@@ -171,7 +171,7 @@ test "unreachable servers" {
         let e = c.refused("run list --address http://127.0.0.1:1", 6)?
         assert e.s("code") == "connection_failed"
         assert e.s("message").contains("server start-dev")
-        c.with(["CHIBITEMPO_URL=http://127.0.0.1:1"]).run("server status -o text")?.must(6)?.shows(["unreachable"])?
+        c.with(["PULSE_URL=http://127.0.0.1:1"]).run("server status -o text")?.must(6)?.shows(["unreachable"])?
         assert c.refused("run list --url 127.0.0.1:7777", 2)?.s("message").contains("http://")
     }
 }
@@ -217,7 +217,7 @@ test "tokens are sent and never printed" {
         defer { app.drop() }
         let bare = Console.at(app.dir)
         let url = app.url()
-        let c = bare.with(["CHIBITEMPO_URL=$url"])
+        let c = bare.with(["PULSE_URL=$url"])
 
         assert c.refused("run list", 5)?.s("code") == "unauthorized"
         assert c.run("server status")?.must(5)?.json()?.s("auth") == "unauthorized"
@@ -227,8 +227,8 @@ test "tokens are sent and never printed" {
         let file = "${app.dir}/token"
         write_file(file, "$TOKEN\n")?
         c.run("run list --token-file $file")?.must(0)?
-        c.with(["CHIBITEMPO_AUTH_TOKEN_FILE=$file"]).run("run list")?.must(0)?
-        let with_token = c.with(["CHIBITEMPO_AUTH_TOKEN=$TOKEN"])
+        c.with(["PULSE_AUTH_TOKEN_FILE=$file"]).run("run list")?.must(0)?
+        let with_token = c.with(["PULSE_AUTH_TOKEN=$TOKEN"])
         with_token.run("run list")?.must(0)?
         assert c.json("server status --token $TOKEN")?.j("token_sent") == "true"
 
@@ -255,9 +255,9 @@ test "tokens are sent and never printed" {
         assert bare.json("env set local --url $url --token-file $file")?.j("has_token") == "false"
         assert std.sys.Fs.stat(bare.config)?.mode & 0x1ff == 0x180
         bare.run("run list --env local")?.must(0)?
-        bare.with(["CHIBITEMPO_ENV=local"]).run("run list")?.must(0)?
+        bare.with(["PULSE_ENV=local"]).run("run list")?.must(0)?
         // --env replaces the variables; explicit options win over it.
-        bare.with(["CHIBITEMPO_URL=http://127.0.0.1:1"]).run("run list --env local")?.must(0)?
+        bare.with(["PULSE_URL=http://127.0.0.1:1"]).run("run list --env local")?.must(0)?
         bare.run("run list --env local --address http://127.0.0.1:1")?.must(6)?
         let got = bare.json("env get local")?
         assert got.s("url") == url
@@ -303,18 +303,18 @@ test "a token stays with the server it was configured for" {
         let f = Fake.new()?
         defer { f.close() }
         let bare = Console.at(dir)
-        // `during` points CHIBITEMPO_URL at the scripted server: the other
+        // `during` points PULSE_URL at the scripted server: the other
         // server is what the named environment and the options say.
         let here = f.url()
         let other = "http://127.0.0.1:1"
         write_file("$dir/token", "FILETOKEN\n")?
         bare.run("env set prod --url $here --token PRODTOKEN")?.must(0)?
         bare.run("env set away --url $other --token AWAYTOKEN")?.must(0)?
-        let exported = bare.with(["CHIBITEMPO_AUTH_TOKEN=EXPORTED"])
+        let exported = bare.with(["PULSE_AUTH_TOKEN=EXPORTED"])
 
         // Not sent to another server, ...
         assert f.token_of(bare, "run list --env away --address $here")? == "-"
-        assert f.token_of(bare.with(["CHIBITEMPO_ENV=away"]), "run list --address $here")? == "-"
+        assert f.token_of(bare.with(["PULSE_ENV=away"]), "run list --address $here")? == "-"
         // ... unless given on the command line.
         assert f.token_of(bare, "run list --env away --address $here --token FLAG")? == "Bearer FLAG"
         assert f.token_of(bare, "run list --env away --address $here --token-file $dir/token")? == "Bearer FILETOKEN"
@@ -338,13 +338,13 @@ test "a withheld token explains the refusal" {
         assert hint.contains("environment \"local\"")
         assert hint.contains("--token-file")
         // Variables without a URL, or with another one, are for that one.
-        for env in [["CHIBITEMPO_AUTH_TOKEN=$TOKEN", "CHIBITEMPO_URL=${app.url()}"], ["CHIBITEMPO_AUTH_TOKEN=$TOKEN", "X=1"]] {
+        for env in [["PULSE_AUTH_TOKEN=$TOKEN", "PULSE_URL=${app.url()}"], ["PULSE_AUTH_TOKEN=$TOKEN", "X=1"]] {
             let o = bare.with(env).run("run list --address $other_spelling -o text")?.must(5)?
-            o.notes(["hint: the token from CHIBITEMPO_AUTH_TOKEN"])?
+            o.notes(["hint: the token from PULSE_AUTH_TOKEN"])?
             assert !o.stderr.contains(TOKEN)
         }
         // A withheld token's file is not even read.
-        bare.with(["CHIBITEMPO_AUTH_TOKEN_FILE=/nonexistent/token"]).run("run list --address $other_spelling")?.must(5)?
+        bare.with(["PULSE_AUTH_TOKEN_FILE=/nonexistent/token"]).run("run list --address $other_spelling")?.must(5)?
         ()
     }
 }
@@ -370,7 +370,7 @@ test "the development server runs on a temporary database" {
             if t.starts_with("Database") { db = t[8..].clone().trim().split(" ")[0].clone() }
         }
         assert url.starts_with("http://127.0.0.1:")
-        let c = bare.with(["CHIBITEMPO_URL=$url"])
+        let c = bare.with(["PULSE_URL=$url"])
         c.run("run start -w hello")?.must(0)?
         assert c.json("server status")?.n("runs.pending") == 1
         assert std.sys.Fs.exists(db)?

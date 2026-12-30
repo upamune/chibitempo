@@ -1,6 +1,6 @@
 /// JSON answers, kept as the text the server sent: members are found by
 /// scanning, so numbers and strings come out exactly as they went in.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// Valid JSON text of one value.
 @derive(Eq)
@@ -18,14 +18,14 @@ pub fn quote(s: str) -> str {
 }
 
 /// Reads one JSON document; an empty one is `null`.
-pub fn Doc.parse(body: [u8]) -> Doc fails { chibitempo.json.Fault } {
+pub fn Doc.parse(body: [u8]) -> Doc fails { pulse.json.Fault } {
     let at: u64 = 0
-    chibitempo.json.skip_space(body, mut at)
+    pulse.json.skip_space(body, mut at)
     if at == body.len() { return Doc.null() }
     let from = at
-    chibitempo.json.skip_value(body, mut at)?
-    chibitempo.json.finish(body, at)?
-    let raw = std.bytes.to_str(body[from..at]) catch { _ => fail chibitempo.json.Fault { data: false, path: "", message: "invalid unicode code point", at: from } }
+    pulse.json.skip_value(body, mut at)?
+    pulse.json.finish(body, at)?
+    let raw = std.bytes.to_str(body[from..at]) catch { _ => fail pulse.json.Fault { data: false, path: "", message: "invalid unicode code point", at: from } }
     Doc { raw }
 }
 
@@ -45,7 +45,7 @@ fn Doc.parts(d: Doc, only: Option<str>) -> Vec<Part> {
     let src = std.bytes.of_str(d.raw)
     let at: u64 = 1
     loop {
-        chibitempo.json.skip_space(src, mut at)
+        pulse.json.skip_space(src, mut at)
         let c = src[at]
         if c == '}' || c == ']' { return out }
         if c == ',' {
@@ -54,13 +54,13 @@ fn Doc.parts(d: Doc, only: Option<str>) -> Vec<Part> {
         }
         let key: str = ""
         if open == '{' {
-            key = chibitempo.json.read_string(src, mut at) ?? ""
-            chibitempo.json.skip_space(src, mut at)
+            key = pulse.json.read_string(src, mut at) ?? ""
+            pulse.json.skip_space(src, mut at)
             at += 1
-            chibitempo.json.skip_space(src, mut at)
+            pulse.json.skip_space(src, mut at)
         }
         let from = at
-        chibitempo.json.skip_value(src, mut at) ?? ()
+        pulse.json.skip_value(src, mut at) ?? ()
         let wanted = match only { .Some(k) => k == key, .None => true }
         if wanted { out.push(Part { key, from, to: at }) }
     }
@@ -94,7 +94,7 @@ pub fn Doc.members(d: Doc) -> Vec<(str, Doc)> {
 pub fn Doc.as_text(d: Doc) -> Option<str> {
     if !d.is_text() { return .None }
     let at: u64 = 0
-    (try chibitempo.json.read_string(d.raw, mut at)).ok()
+    (try pulse.json.read_string(d.raw, mut at)).ok()
 }
 
 pub fn Doc.as_whole(d: Doc) -> Option<i64> {
@@ -108,7 +108,7 @@ pub fn Doc.word(d: Doc, key: str) -> str { d.get(key).as_text() ?? "" }
 /// A time field as epoch milliseconds.
 pub fn Doc.as_time(d: Doc) -> Option<i64> {
     match d.as_text() {
-        .Some(s) => (try chibitempo.json.parse_time(s)).ok()
+        .Some(s) => (try pulse.json.parse_time(s)).ok()
         .None => .None
     }
 }
@@ -140,7 +140,7 @@ pub fn Doc.same(a: Doc, b: Doc) -> bool {
 
 /// A copy with the member `key` set to `value`.
 pub fn Doc.set(d: Doc, key: str, value: Doc) -> Doc {
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     let found = false
     for (k, v) in d.members() {
         if k == key {
@@ -157,7 +157,7 @@ pub fn Doc.set(d: Doc, key: str, value: Doc) -> Doc {
 /// A copy without the members called `key`.
 pub fn Doc.without(d: Doc, key: str) -> Doc {
     if !d.is_object() || !d.has(key) { return d.clone() }
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     for (k, v) in d.members() { if k != key { o.raw(k, v.raw) } }
     Doc { raw: o.finish() }
 }
@@ -193,7 +193,7 @@ pub fn reindent(raw: str, pretty: bool) -> str {
             continue
         }
         if c == '{' || c == '[' {
-            chibitempo.json.skip_space(src, mut i)
+            pulse.json.skip_space(src, mut i)
             out.push_byte(c)
             if src[i] == '}' || src[i] == ']' {
                 out.push_byte(src[i])

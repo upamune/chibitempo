@@ -1,5 +1,5 @@
-/// Client for the chibitempo JSON API. The application supplies http.Client.
-namespace chibitempo
+/// Client for the Pulse JSON API. The application supplies http.Client.
+namespace pulse
 
 /// A Workflow failure is permanent. Transport and protocol failures must never
 /// be recorded as the result of executing application code.

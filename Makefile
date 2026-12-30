@@ -11,15 +11,15 @@
 # The compiler; package.blood names its version (`make blood` installs it).
 BLOOD ?= $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
 BUILD := build
-BIN := $(BUILD)/chibitempo
+BIN := $(BUILD)/pulse
 SDK_DIR := sdk/typescript
 # The SDK's npm dependencies (Biome among them), installed by `npm ci` when
 # package.json or package-lock.json is newer than this stamp. Every target
 # that needs them depends on it, so `make -j` installs once, before them.
 NODE_MODULES := $(SDK_DIR)/node_modules/.make-stamp
 BIOME := $(SDK_DIR)/node_modules/.bin/biome
-STATIC_BIN := $(BUILD)/static/chibitempo
-IMAGE ?= chibitempo:dev
+STATIC_BIN := $(BUILD)/static/pulse
+IMAGE ?= pulse:dev
 VERSION := $(shell sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -n 1)
 # What the binary is built from.
 SOURCES := package.blood package.lock $(shell find src -type f)
@@ -40,13 +40,13 @@ help: ## Show this help
 blood: ## Install the Blood release that package.blood names into ~/.blood (checked against scripts/blood.sha256)
 	sh scripts/install-blood.sh
 
-build: $(BIN) ## Optimized build of the server (build/chibitempo)
+build: $(BIN) ## Optimized build of the server (build/pulse)
 
 $(BIN): $(SOURCES)
 	@mkdir -p $(@D)
 	$(BLOOD) build -o $@
 
-static: $(STATIC_BIN) ## Fully static binary (glibc; runs on any Linux with this CPU architecture) -> build/static/chibitempo
+static: $(STATIC_BIN) ## Fully static binary (glibc; runs on any Linux with this CPU architecture) -> build/static/pulse
 	@ls -l $(STATIC_BIN)
 
 # BLOOD_CPU: Blood's default needs a CPU with AVX2.
@@ -54,23 +54,23 @@ $(STATIC_BIN): $(SOURCES) scripts/static-cc.sh
 	@mkdir -p $(@D)
 	BLOOD_CPU=generic BLOOD_CC=$(CURDIR)/scripts/static-cc.sh $(BLOOD) build -o $@
 
-docker: ## Build the Docker image (IMAGE=chibitempo:dev)
+docker: ## Build the Docker image (IMAGE=pulse:dev)
 	docker build \
 	  --build-arg VERSION=$(VERSION) \
 	  --build-arg REVISION=$$(git rev-parse HEAD 2>/dev/null || echo unknown) \
 	  --build-arg CREATED=$$(date -u +%Y-%m-%dT%H:%M:%SZ) \
 	  -t $(IMAGE) .
 
-docker-run: ## Run the image hardened on 127.0.0.1:7777 (needs CHIBITEMPO_AUTH_TOKEN)
-	@test -n "$$CHIBITEMPO_AUTH_TOKEN" || { echo "set CHIBITEMPO_AUTH_TOKEN" >&2; exit 1; }
-	docker run --rm -it --name chibitempo \
+docker-run: ## Run the image hardened on 127.0.0.1:7777 (needs PULSE_AUTH_TOKEN)
+	@test -n "$$PULSE_AUTH_TOKEN" || { echo "set PULSE_AUTH_TOKEN" >&2; exit 1; }
+	docker run --rm -it --name pulse \
 	  --read-only --cap-drop ALL --security-opt no-new-privileges \
-	  -p 127.0.0.1:7777:7777 -v chibitempo:/data \
-	  -e CHIBITEMPO_AUTH_TOKEN $(IMAGE)
+	  -p 127.0.0.1:7777:7777 -v pulse:/data \
+	  -e PULSE_AUTH_TOKEN $(IMAGE)
 
 # Many tests drive the binary: they start servers and run commands.
 test: $(BIN) ## Tests of the server, the CLI and the MCP server
-	CHIBITEMPO_BIN=$(CURDIR)/$(BIN) BLOOD='$(BLOOD)' sh scripts/test.sh
+	PULSE_BIN=$(CURDIR)/$(BIN) BLOOD='$(BLOOD)' sh scripts/test.sh
 
 verify: $(NODE_MODULES) ## Recovery proofs, model-based engine tests and SDK properties (Linux, Lean 4)
 	cd verification && npm ci --ignore-scripts
@@ -121,7 +121,7 @@ lint-text: ## Spelling (typos), .editorconfig rules, the SDK's copy of LICENSE
 	editorconfig-checker
 	@cmp -s LICENSE $(SDK_DIR)/LICENSE || { echo "$(SDK_DIR)/LICENSE differs from LICENSE: copy it over" >&2; exit 1; }
 
-lint-versions: ## Check the Blood toolchain and chibitempo release versions
+lint-versions: ## Check the Blood toolchain and Pulse release versions
 	sh scripts/check-tool-versions.sh
 	python3 scripts/sync-version.py --check
 
@@ -164,7 +164,7 @@ sdk-test: $(NODE_MODULES) ## SDK unit tests and type tests
 	cd $(SDK_DIR) && npm test
 
 e2e: $(BIN) sdk-build ## SDK end-to-end tests against the server binary
-	cd $(SDK_DIR) && CHIBITEMPO_BIN=$(CURDIR)/$(BIN) node_modules/.bin/vitest run -c vitest.e2e.config.ts
+	cd $(SDK_DIR) && PULSE_BIN=$(CURDIR)/$(BIN) node_modules/.bin/vitest run -c vitest.e2e.config.ts
 
 # ---- All checks ----
 
@@ -173,7 +173,7 @@ check: lint test test-scripts openapi-check sdk sdk-test blood-sdk-test e2e ## S
 check-all: check lint-all static licenses ## check, lint-all, static, licenses (run verify separately)
 
 run: $(BIN) ## Run a development server on 127.0.0.1:7777
-	$(BIN) serve --db chibitempo.db
+	$(BIN) serve --db pulse.db
 
 clean: ## Remove build outputs
 	rm -rf $(BUILD) $(SDK_DIR)/dist

@@ -4,8 +4,8 @@ import GithubSlugger from 'github-slugger';
 import { Marked } from 'marked';
 
 const output = process.argv[2];
-const site = 'https://upamune.github.io/chibitempo/';
-const repo = 'https://github.com/upamune/chibitempo';
+const site = 'https://upamune.github.io/pulse/';
+const repo = 'https://github.com/upamune/pulse';
 const blob = `${repo}/blob/main/`;
 const template = readFileSync('website/docs.html', 'utf8');
 const external = readFileSync('website/external-link.svg', 'utf8');
@@ -87,7 +87,7 @@ for (const ja of [false, true]) {
     'A durable workflow engine written in Blood. Run Blood, TypeScript and shell jobs on one machine. Completed steps are saved in SQLite and reused after a restart.',
     'Blood で書かれた、1 台で動くワークフローエンジンです。Blood、TypeScript、シェルのジョブを実行し、再起動後は SQLite に保存したステップの結果を再利用します。',
   );
-  const index = ['# chibitempo', `> ${summary}`];
+  const index = ['# Pulse', `> ${summary}`];
   const full = [index.join('\n\n')];
   let last = '';
   for (const [i, page] of pages.entries()) {
@@ -109,7 +109,7 @@ for (const ja of [false, true]) {
       index.push(`## ${group}`);
       last = group;
     }
-    const markdown = `https://raw.githubusercontent.com/upamune/chibitempo/main/${source}`;
+    const markdown = `https://raw.githubusercontent.com/upamune/pulse/main/${source}`;
     index.push(`- [${title}](${markdown})`);
 
     function resolve(href) {
@@ -207,7 +207,7 @@ for (const ja of [false, true]) {
       description: encodeHtml((key ? plain(html) : summary).slice(0, 165)),
       intro: key
         ? ''
-        : `<p class="summary">${summary}</p><img class="walk" alt="" width="164" height="164" src="${root}assets/chibi/chibi-walk.png">`,
+        : `<p class="summary">${summary}</p><img class="mark" alt="" width="164" height="164" src="${root}assets/logo/mark-classic.svg">`,
       html,
       source: blob + source,
       raw: markdown,

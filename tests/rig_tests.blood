@@ -1,10 +1,10 @@
-/// What the end-to-end tests stand on: real `chibitempo` processes on
+/// What the end-to-end tests stand on: real `pulse` processes on
 /// temporary databases, a plain HTTP client, and shorthands for the API and
 /// its JSON.
 ///
-/// The binary is `$CHIBITEMPO_BIN` or `build/chibitempo` (`make test` builds
+/// The binary is `$PULSE_BIN` or `build/pulse` (`make test` builds
 /// it). JSON is written with `'` for `"` in the tests.
-namespace chibitempo
+namespace pulse
 
 /// Why a test could not go on.
 struct Broken { why: str }
@@ -22,10 +22,10 @@ fn js(s: str) -> str { s.replace("'", "\"") }
 
 fn doc(s: str) -> cli.Doc { cli.Doc { raw: js(s) } }
 
-fn chibitempo.log.Logger.silent() -> log.Logger { log.Logger { json: false, color: false, level: .Error, quiet: true } }
+fn pulse.log.Logger.silent() -> log.Logger { log.Logger { json: false, color: false, level: .Error, quiet: true } }
 
 /// The value at a path such as `runs.0.id`; null if there is none.
-fn chibitempo.cli.Doc.at(d: cli.Doc, path: str) -> cli.Doc {
+fn pulse.cli.Doc.at(d: cli.Doc, path: str) -> cli.Doc {
     let at = d.clone()
     if path.len() == 0 { return at }
     for part in path.split(".") {
@@ -42,29 +42,29 @@ fn chibitempo.cli.Doc.at(d: cli.Doc, path: str) -> cli.Doc {
 }
 
 /// The string at a path; anything else as `<JSON>`, equal to no expected text.
-fn chibitempo.cli.Doc.s(d: cli.Doc, path: str) -> str {
+fn pulse.cli.Doc.s(d: cli.Doc, path: str) -> str {
     let v = d.at(path)
     v.as_text() ?? "<${v.compact()}>"
 }
 
 /// The JSON at a path, without spaces.
-fn chibitempo.cli.Doc.j(d: cli.Doc, path: str) -> str { d.at(path).compact() }
+fn pulse.cli.Doc.j(d: cli.Doc, path: str) -> str { d.at(path).compact() }
 
 /// The integer at a path; `i64` minimum if it is none.
-fn chibitempo.cli.Doc.n(d: cli.Doc, path: str) -> i64 { d.at(path).as_whole() ?? -9223372036854775807 }
+fn pulse.cli.Doc.n(d: cli.Doc, path: str) -> i64 { d.at(path).as_whole() ?? -9223372036854775807 }
 
 /// The list at a path.
-fn chibitempo.cli.Doc.list(d: cli.Doc, path: str) -> Vec<cli.Doc> { d.at(path).items() }
+fn pulse.cli.Doc.list(d: cli.Doc, path: str) -> Vec<cli.Doc> { d.at(path).items() }
 
 /// The strings at `field` of each item of the list at a path.
-fn chibitempo.cli.Doc.column(d: cli.Doc, path: str, field: str) -> Vec<str> {
+fn pulse.cli.Doc.column(d: cli.Doc, path: str, field: str) -> Vec<str> {
     let out: Vec<str> = []
     for i in d.list(path) { out.push(i.s(field)) }
     out
 }
 
 /// The time at a path, which must be UTC with a `Z`, in ms; -1 if it is none.
-fn chibitempo.cli.Doc.ms(d: cli.Doc, path: str) -> i64 {
+fn pulse.cli.Doc.ms(d: cli.Doc, path: str) -> i64 {
     if !d.s(path).ends_with("Z") { return -1 }
     d.at(path).as_time() ?? -1
 }
@@ -215,13 +215,13 @@ fn request_text(method: str, uri: str, headers: str, body: Option<str>) -> str {
 
 // ----- processes ------------------------------------------------------------
 
-fn binary() -> str needs { std.sys.Env } { std.sys.Env.var("CHIBITEMPO_BIN") ?? "build/chibitempo" }
+fn binary() -> str needs { std.sys.Env } { std.sys.Env.var("PULSE_BIN") ?? "build/pulse" }
 
 /// A new empty directory.
 fn temp_dir() -> str needs { std.sys.Fs, std.sys.Random } fails { Broken } {
     let name = ""
     for b in std.sys.Random.bytes(8) catch { _ => fail Broken { why: "no random bytes" } } { name.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
-    let dir = "/tmp/chibitempo-test-$name"
+    let dir = "/tmp/pulse-test-$name"
     std.sys.Fs.make_dir_all(dir) catch { e => fail broken("creating $dir", e) }
     dir
 }
@@ -233,7 +233,7 @@ fn free_port() -> u16 needs { std.sys.Net } fails { Broken } {
     port
 }
 
-/// The variables of this process without `CHIBITEMPO_*` and the like, and with
+/// The variables of this process without `PULSE_*` and the like, and with
 /// `extra`.
 fn clean_env(extra: [str]) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = ["PATH=${std.sys.Env.var("PATH") ?? ""}", "HOME=/nonexistent"]
@@ -298,7 +298,7 @@ fn App.with(o: Setup) -> App needs { Rig } fails { Broken } {
     }
     for a in o.args { args.push(a.clone()) }
     let env: Vec<str> = []
-    if o.token.len() > 0 { env.push("CHIBITEMPO_AUTH_TOKEN=${o.token}") }
+    if o.token.len() > 0 { env.push("PULSE_AUTH_TOKEN=${o.token}") }
     let out: std.sys.Stream = if o.log.len() > 0 { .File { path: o.log.clone() } } else { .Null }
     let child = spawn_command(args, env, .Null, out, .Inherit, true)?
     let pid = match move child.detach() {
@@ -385,7 +385,7 @@ fn App.delete(a: App, uri: str) -> Answer needs { Rig } fails { Broken } { a.cal
 /// The value of a metric, given its name with labels and without the prefix.
 fn App.metric(a: App, name: str) -> i64 needs { Rig } fails { Broken } {
     for l in a.get("/metrics")?.body.split("\n") {
-        if l.starts_with("chibitempo_$name ") { return std.num.parse_i64(l[12 + name.len()..].trim()) ?? -1 }
+        if l.starts_with("pulse_$name ") { return std.num.parse_i64(l[7 + name.len()..].trim()) ?? -1 }
     }
     fail Broken { why: "no metric $name" }
 }

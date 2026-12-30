@@ -8,7 +8,7 @@
 /// here until its response has been serialized; a claim that does not fit
 /// leases nothing more and the poll waits for a release. The responses of
 /// `wait_runs` and `list_steps` reserve theirs the same way.
-namespace chibitempo
+namespace pulse
 
 pub struct Budget {
     used: std.sync.Atomic<i64>

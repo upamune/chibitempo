@@ -1,5 +1,5 @@
 /**
- * chibitempo TypeScript SDK: define durable workflows, run them on workers and
+ * Pulse TypeScript SDK: define durable workflows, run them on workers and
  * start / inspect runs from clients.
  *
  * @packageDocumentation
@@ -25,7 +25,6 @@ export {
 export { type Duration, toMillis } from './duration.js';
 export {
   ApiError,
-  ChibitempoError,
   ChildRunFailedError,
   ConnectionError,
   IdempotencyConflictError,
@@ -34,6 +33,7 @@ export {
   LeaseLostError,
   NonDeterminismError,
   NonRetryableError,
+  PulseError,
   RunCancelledError,
   RunFailedError,
   SerializationError,

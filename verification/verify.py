@@ -86,7 +86,7 @@ def main():
             os.environ.get("BLOOD", "blood"), "test", "--slot", "verify", "--exact",
             "-k", "recovery matches the reference model",
         ], cwd=HERE.parent, check=True, env={
-            **os.environ, "CHIBITEMPO_TRACES": str(path), "BLOOD_NO_VERDICT_CACHE": "1",
+            **os.environ, "PULSE_TRACES": str(path), "BLOOD_NO_VERDICT_CACHE": "1",
         })
         # A renamed test, filtered environment or cached verdict must not pass.
         if (work / "traces.checked").read_text() != str(len(traces)):

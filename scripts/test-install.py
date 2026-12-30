@@ -19,16 +19,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def download(directory, version):
-    name = f"chibitempo-{version}-x86_64-linux-static"
+    name = f"pulse-{version}-x86_64-linux-static"
     archive = f"{name}.tar.gz"
-    base = f"https://github.com/upamune/chibitempo/releases/download/{version}"
+    base = f"https://github.com/upamune/pulse/releases/download/{version}"
     for file in [archive, archive + ".sha256"]:
         subprocess.run(["curl", "-fsSLO", "--retry", "3", f"{base}/{file}"], cwd=directory, check=True)
     digest, filename = (directory / (archive + ".sha256")).read_text().split()
     if filename != archive or hashlib.sha256((directory / archive).read_bytes()).hexdigest() != digest:
         raise RuntimeError(f"Release checksum mismatch for {archive}")
-    subprocess.run(["tar", "-xzf", archive, f"{name}/chibitempo"], cwd=directory, check=True)
-    return directory / name / "chibitempo"
+    subprocess.run(["tar", "-xzf", archive, f"{name}/pulse"], cwd=directory, check=True)
+    return directory / name / "pulse"
 
 
 def wait_for(fn, process, seconds=10):
@@ -55,8 +55,8 @@ def exercise(binary, directory, readme, version):
         address = "127.0.0.1:" + str(sock.getsockname()[1])
     url = "http://" + address
     token = secrets.token_hex(32)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CHIBITEMPO_")}
-    env.update(CHIBITEMPO_URL=url, CHIBITEMPO_AUTH_TOKEN=token)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PULSE_")}
+    env.update(PULSE_URL=url, PULSE_AUTH_TOKEN=token)
 
     def get(path):
         req = Request(url + path, headers={"Authorization": "Bearer " + token})
@@ -115,9 +115,9 @@ def main():
         binary = args.binary.resolve() if args.binary else download(directory, version)
         (directory / "package.json").write_text('{"private":true,"type":"module"}\n')
         subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-online",
-                        "--registry=https://registry.npmjs.org", "chibitempo"], cwd=directory, check=True)
-        actual = json.loads((directory / "node_modules/chibitempo/package.json").read_text())["version"]
-        print(f"Testing {version} with chibitempo@{actual}", flush=True)
+                        "--registry=https://registry.npmjs.org", "@upamune/pulse"], cwd=directory, check=True)
+        actual = json.loads((directory / "node_modules/@upamune/pulse/package.json").read_text())["version"]
+        print(f"Testing {version} with @upamune/pulse@{actual}", flush=True)
         for guide in guides:
             exercise(binary, directory / guide.stem, guide, version)
 

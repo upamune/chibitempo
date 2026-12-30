@@ -1,4 +1,4 @@
-# Install chibitempo with a coding agent
+# Install Pulse with a coding agent
 
 **English** · [日本語](agent-setup.ja.md) · [Documentation](README.md)
 
@@ -11,7 +11,7 @@ Check for an existing binary, service, data directory or listener on port 7777 f
 
 ## Verify the release
 
-Use the latest stable [GitHub release](https://github.com/upamune/chibitempo/releases/latest). In a private temporary directory, download the archive for the host and verify its checksum before extracting it.
+Use the latest stable [GitHub release](https://github.com/upamune/pulse/releases/latest). In a private temporary directory, download the archive for the host and verify its checksum before extracting it.
 
 ```bash
 set -euo pipefail
@@ -19,7 +19,7 @@ set +x
 umask 077
 work=$(mktemp -d)
 cd "$work"
-repo=https://github.com/upamune/chibitempo
+repo=https://github.com/upamune/pulse
 url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")
 version=${url##*/}
 [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -28,47 +28,47 @@ case "$(uname -m)" in
   aarch64|arm64) arch=arm64 ;;
   *) exit 1 ;;
 esac
-name="chibitempo-$version-$arch-linux-static"
+name="pulse-$version-$arch-linux-static"
 for file in "$name.tar.gz" "$name.tar.gz.sha256"; do
   curl -fsSLO --retry 3 "$repo/releases/download/$version/$file"
 done
 sha256sum -c "$name.tar.gz.sha256"
-tar -xzf "$name.tar.gz" "$name/chibitempo" "$name/deploy/systemd/chibitempo.service"
+tar -xzf "$name.tar.gz" "$name/pulse" "$name/deploy/systemd/pulse.service"
 cd "$name"
-./chibitempo --version
+./pulse --version
 ```
 
-Check that the binary version matches the release. Stop if verification fails. If GitHub CLI is available, also run `gh attestation verify "$work/$name.tar.gz" --repo upamune/chibitempo`.
+Check that the binary version matches the release. Stop if verification fails. If GitHub CLI is available, also run `gh attestation verify "$work/$name.tar.gz" --repo upamune/pulse`.
 
 ## Start the service
 
-For a fresh installation, continue in the same shell. Keep any existing token private and unchanged. The unit reads it through `LoadCredential` and stores the database in `/var/lib/chibitempo`.
+For a fresh installation, continue in the same shell. Keep any existing token private and unchanged. The unit reads it through `LoadCredential` and stores the database in `/var/lib/pulse`.
 
 ```bash
-sudo install -m 0755 chibitempo /usr/local/bin/chibitempo
-sudo install -d -m 0700 /etc/chibitempo
-if ! sudo test -e /etc/chibitempo/auth-token; then
+sudo install -m 0755 pulse /usr/local/bin/pulse
+sudo install -d -m 0755 /etc/pulse
+if ! sudo test -e /etc/pulse/auth-token; then
   openssl rand -hex 32 > "$work/token"
-  sudo install -o root -g root -m 0600 "$work/token" /etc/chibitempo/auth-token
+  sudo install -o root -g root -m 0600 "$work/token" /etc/pulse/auth-token
   rm "$work/token"
 fi
-sudo install -m 0644 deploy/systemd/chibitempo.service /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/pulse.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now chibitempo
+sudo systemctl enable --now pulse
 ```
 
 ## Check the result
 
 ```bash
-systemctl is-active chibitempo
+systemctl is-active pulse
 sudo ss -ltnp 'sport = :7777'
 base=http://127.0.0.1:7777
 curl -fsS --retry 5 --retry-connrefused -o /dev/null -w 'readyz %{http_code}\n' "$base/readyz"
 curl -sS -o /dev/null -w 'anonymous %{http_code}\n' "$base/v1/stats"
-printf 'Authorization: Bearer %s\n' "$(sudo cat /etc/chibitempo/auth-token)" |
+printf 'Authorization: Bearer %s\n' "$(sudo cat /etc/pulse/auth-token)" |
   curl -fsS -H @- -o /dev/null -w 'authenticated %{http_code}\n' "$base/v1/stats"
 ```
 
-Confirm that chibitempo listens only on `127.0.0.1:7777` and that the checks return **200, 401, 200** in order. Report the version, binding, status codes and [dashboard URL](http://127.0.0.1:7777/). If a check fails, report which one and omit credentials.
+Confirm that Pulse listens only on `127.0.0.1:7777` and that the checks return **200, 401, 200** in order. Report the version, binding, status codes and [dashboard URL](http://127.0.0.1:7777/). If a check fails, report which one and omit credentials.
 
-Run `chibitempo guide` to explore the CLI. See [CLI and MCP](cli.md) for client authentication and [the agent skill](../skills/chibitempo/SKILL.md) for working with jobs.
+Run `pulse guide` to explore the CLI. See [CLI and MCP](cli.md) for client authentication and [the agent skill](../skills/pulse/SKILL.md) for working with jobs.

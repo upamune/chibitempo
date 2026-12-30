@@ -1,6 +1,6 @@
 /// The command line client's commands for runs, against a real server: every
 /// output format and exit code.
-namespace chibitempo
+namespace pulse
 
 test "the guide, the skill and the catalog of commands" {
     provide { std.sys.Host } {
@@ -8,11 +8,11 @@ test "the guide, the skill and the catalog of commands" {
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let c = Console.at(dir)
         let guide = c.run("guide")?.must(0)?.stdout
-        assert guide.starts_with("# chibitempo CLI guide")
+        assert guide.starts_with("# Pulse CLI guide")
         assert guide.contains("| 124 |")
         let skill = c.run("guide --skill")?.must(0)?.stdout
-        assert skill == (std.sys.Fs.read_text("skills/chibitempo/SKILL.md") ?? "")
-        assert skill.starts_with("---\nname: chibitempo\ndescription: ")
+        assert skill == (std.sys.Fs.read_text("skills/pulse/SKILL.md") ?? "")
+        assert skill.starts_with("---\nname: pulse\ndescription: ")
 
         let catalog = c.json("commands --json")?
         let commands = catalog.list("commands")
@@ -24,7 +24,7 @@ test "the guide, the skill and the catalog of commands" {
             leaves += 1
             // Every client command is explained in the guide.
             let name = k.s("command")
-            if !cli.one_of(name, ["chibitempo serve", "chibitempo openapi", "chibitempo healthcheck"]) && !guide.contains(name) {
+            if !cli.one_of(name, ["pulse serve", "pulse openapi", "pulse healthcheck"]) && !guide.contains(name) {
                 fail Broken { why: "the guide does not mention $name" }
             }
         }
@@ -32,7 +32,7 @@ test "the guide, the skill and the catalog of commands" {
         assert catalog.list("exit_codes").len() == 8
         // JSON when piped, a table in text mode.
         c.json("commands")?
-        c.text("commands")?.shows(["chibitempo run execute"])?
+        c.text("commands")?.shows(["pulse run execute"])?
         assert c.run("commands -o jsonl")?.must(0)?.lines()?.len() == commands.len()
         c.run("run --help")?.must(0)?.shows(["execute"])?
     }

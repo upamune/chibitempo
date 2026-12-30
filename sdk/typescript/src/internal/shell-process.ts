@@ -4,7 +4,7 @@ import { access, readFile, stat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
-import { ChibitempoError } from '../errors.js';
+import { PulseError } from '../errors.js';
 import { setLongTimeout } from './async.js';
 
 /** Default number of bytes of stdout / stderr kept for the step output (each). */
@@ -26,7 +26,7 @@ const SHELL = '/bin/sh';
 const DEFAULT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
 /**
- * The orphan guard, run as `/bin/sh -c GUARD_SCRIPT chibitempo-guard <kill
+ * The orphan guard, run as `/bin/sh -c GUARD_SCRIPT pulse-guard <kill
  * grace in s> <oom_score_adj or ""> <program> <args...>` with fd 3 a pipe
  * (socket) to this process that only this process holds the other end of.
  *
@@ -53,7 +53,7 @@ IFS= read -r v <&3; [ "$v" = ok ] || { kill -s TERM 0; sleep "$g" || sleep "\${g
 exec 3<&-; exec "$@"`;
 
 /** The `$0` of the guard shell (shown by `ps`). */
-const GUARD_NAME = 'chibitempo-guard';
+const GUARD_NAME = 'pulse-guard';
 
 /**
  * The arguments of `/bin/sh` that run `file` with `args` under the orphan
@@ -81,7 +81,7 @@ export function guardArgs(
  * timed out or could not be started. Retryable like any other step error;
  * `data` carries the exit code, signal and the tails of its output.
  */
-export class ShellCommandFailed extends ChibitempoError {
+export class ShellCommandFailed extends PulseError {
   /** Structured details, stored with the step error. */
   readonly data: ShellCommandFailure;
 
@@ -125,11 +125,11 @@ export interface ShellCommandResult {
 
 /**
  * Environment variables of the worker's process that commands do not
- * inherit: the worker's own credentials. (`CHIBITEMPO_AUTH_TOKEN_FILE` and
- * `CHIBITEMPO_URL` stay, so that a command can start other runs with a
+ * inherit: the worker's own credentials. (`PULSE_AUTH_TOKEN_FILE` and
+ * `PULSE_URL` stay, so that a command can start other runs with a
  * token the operator chose to share through a file.)
  */
-export const WITHHELD_ENV: readonly string[] = ['CHIBITEMPO_AUTH_TOKEN'];
+export const WITHHELD_ENV: readonly string[] = ['PULSE_AUTH_TOKEN'];
 
 /** `process.env` without the {@link WITHHELD_ENV} variables. */
 export function inheritedEnv(): Record<string, string | undefined> {
@@ -148,7 +148,7 @@ export interface ShellCommandOptions {
   readonly cwd?: string | undefined;
   /**
    * The complete environment of the command. Default: `process.env` without
-   * `CHIBITEMPO_AUTH_TOKEN` (the worker's API token is not handed to
+   * `PULSE_AUTH_TOKEN` (the worker's API token is not handed to
    * commands; pass it here explicitly if a command needs it).
    */
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;

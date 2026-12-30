@@ -1,7 +1,7 @@
 // Worker process used by the end-to-end tests (runs the built SDK from dist/).
 //
 // Environment:
-//   CHIBITEMPO_URL        server URL
+//   PULSE_URL        server URL
 //   SIDE_CHANNEL          file that step functions append progress lines to
 //   HANG_STEP             if "1", the step `two` never finishes (so the test can kill -9 the process)
 //   MAX_BLOCK_MS          the Worker's maxEventLoopBlockMs

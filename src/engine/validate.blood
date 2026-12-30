@@ -1,6 +1,6 @@
 /// Request validation shared by all operations (docs/DESIGN.md §4). Every
 /// failure is an `invalid_request` (HTTP 400).
-namespace chibitempo
+namespace pulse
 
 fn check_text(field: str, value: str, max: u64, control: bool) fails { Error } {
     let count: u64 = 0

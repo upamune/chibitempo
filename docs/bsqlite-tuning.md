@@ -58,13 +58,13 @@ work=$(mktemp -d)
 for revision in 9b0e128 6ebb342 37a089a; do
   mkdir "$work/$revision"
   git archive "$revision" | tar -x -C "$work/$revision"
-  make -C "$work/$revision" build
+  (cd "$work/$revision" && mkdir -p build && blood build -o build/pulse)
 done
 compare_storage() {
   python3 scripts/bench-storage.py \
-    --sqlite "$work/9b0e128/build/chibitempo" \
-    --previous-bsqlite "$work/6ebb342/build/chibitempo" \
-    --bsqlite "$work/37a089a/build/chibitempo" "$@"
+    --sqlite "$work/9b0e128/build/pulse" \
+    --previous-bsqlite "$work/6ebb342/build/pulse" \
+    --bsqlite "$work/37a089a/build/pulse" "$@"
 }
 compare_storage --out "$work/small.json"
 compare_storage --payload-bytes 16384 --lanes 4 --runs 300 --recovery 0 \

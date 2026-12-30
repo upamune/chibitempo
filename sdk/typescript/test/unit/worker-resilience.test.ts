@@ -65,7 +65,7 @@ describe('resilience', () => {
       }
       return h.server.fetch(request);
     };
-    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: fetchWithHungHeartbeat });
+    const client = new Client({ baseUrl: 'http://pulse.test', fetch: fetchWithHungHeartbeat });
     let executions = 0;
     const wf = defineWorkflow({
       name: 'hung-heartbeat',
@@ -227,7 +227,7 @@ describe('requests the server did not process (503 / 507)', () => {
   it('stops, rejecting run(), when the server rejects a schedule registered later', async () => {
     let upserts = 0;
     const client = new Client({
-      baseUrl: 'http://chibitempo.test',
+      baseUrl: 'http://pulse.test',
       fetch: async (input, init) => {
         const request = input instanceof Request ? input : new Request(input, init);
         if (new URL(request.url).pathname.startsWith('/v1/schedules/') && ++upserts <= 2) {
@@ -248,7 +248,7 @@ describe('requests the server did not process (503 / 507)', () => {
   it("waits for the server's Retry-After before polling again", async () => {
     const polls: number[] = [];
     const client = new Client({
-      baseUrl: 'http://chibitempo.test',
+      baseUrl: 'http://pulse.test',
       fetch: (input, init) => {
         const request = input instanceof Request ? input : new Request(input, init);
         if (new URL(request.url).pathname === '/v1/worker/poll') {
@@ -297,7 +297,7 @@ describe('workflow timeouts in polls', () => {
         if (JSON.stringify(body).includes('default_timeout_ms')) {
           return new Response(
             JSON.stringify({
-              type: 'https://chibitempo.dev/problems/invalid_request',
+              type: 'https://upamune.github.io/pulse/problems/invalid_request',
               title: 'Bad Request',
               status: 400,
               detail:
@@ -310,7 +310,7 @@ describe('workflow timeouts in polls', () => {
       }
       return h.server.fetch(request);
     };
-    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: olderServer });
+    const client = new Client({ baseUrl: 'http://pulse.test', fetch: olderServer });
     const logs: LogEntry[] = [];
     const wf = defineWorkflow({ name: 'timed', timeout: '1m', run: () => 'ok' });
     const worker = new Worker({

@@ -9,9 +9,9 @@ import { isolated } from './suite.js';
 
 const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 /** The built command (`npm run test:e2e` builds first). */
-const CLI = join(PACKAGE_DIR, 'dist/bin/chibitempo-shell.js');
+const CLI = join(PACKAGE_DIR, 'dist/bin/pulse-shell.js');
 
-/** `chibitempo-shell` running as a worker in a child process. */
+/** `pulse-shell` running as a worker in a child process. */
 class ShellWorker {
   private readonly child: ChildProcess;
   private readonly exited: Promise<number | null>;
@@ -24,7 +24,7 @@ class ShellWorker {
     env: Readonly<Record<string, string>> = {},
   ) {
     this.child = spawn(process.execPath, [CLI, '--config', config, '--lease', '2s', ...args], {
-      env: { ...process.env, CHIBITEMPO_URL: serverUrl, CHIBITEMPO_LOG_LEVEL: 'info', ...env },
+      env: { ...process.env, PULSE_URL: serverUrl, PULSE_LOG_LEVEL: 'info', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     this.child.stdout?.on('data', (d: Buffer) => {
@@ -69,14 +69,14 @@ function isRunning(pid: number): boolean {
   }
 }
 
-/** Runs `chibitempo-shell <args>` to completion. */
+/** Runs `pulse-shell <args>` to completion. */
 function cli(
   serverUrl: string,
   args: readonly string[],
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolveRun) => {
     const child = spawn(process.execPath, [CLI, ...args], {
-      env: { ...process.env, CHIBITEMPO_URL: serverUrl },
+      env: { ...process.env, PULSE_URL: serverUrl },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -92,7 +92,7 @@ function cli(
 }
 
 const it = isolated()
-  /** Starts `chibitempo-shell` as a worker, which is stopped after the test. */
+  /** Starts `pulse-shell` as a worker, which is stopped after the test. */
   .extend('worker', ({ server }, { onCleanup }) => {
     const workers: ShellWorker[] = [];
     onCleanup(async () => {
@@ -117,7 +117,7 @@ const it = isolated()
         readLines(join(side, 'log')),
   );
 
-describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', { concurrent: true }, () => {
+describe.skipIf(!serverAvailable)('pulse-shell (real server)', { concurrent: true }, () => {
   it('runs a three-step job whose second step fails once and succeeds on its retry', async ({
     server,
     client,
@@ -195,9 +195,9 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', { concurrent
           {
             name: 'two',
             run: [
-              'echo "two-start $CHIBITEMPO_ATTEMPT $CHIBITEMPO_RUN_ATTEMPT" >> "$SIDE/log"',
+              'echo "two-start $PULSE_ATTEMPT $PULSE_RUN_ATTEMPT" >> "$SIDE/log"',
               `trap 'echo two-stopped >> "$SIDE/log"; exit 143' TERM`,
-              'if [ "$CHIBITEMPO_RUN_ATTEMPT" = 1 ]; then sleep 60 & echo "$$ $!" > "$SIDE/pids.tmp"; mv "$SIDE/pids.tmp" "$SIDE/pids"; wait; fi',
+              'if [ "$PULSE_RUN_ATTEMPT" = 1 ]; then sleep 60 & echo "$$ $!" > "$SIDE/pids.tmp"; mv "$SIDE/pids.tmp" "$SIDE/pids"; wait; fi',
               'echo two-done >> "$SIDE/log"',
             ].join('; '),
           },
@@ -349,7 +349,7 @@ describe.skipIf(!serverAvailable)('chibitempo-shell (real server)', { concurrent
       },
     ]);
     // The worker gets its server by option only (the environment points nowhere).
-    worker(config, ['--url', server.url], { CHIBITEMPO_URL: 'http://127.0.0.1:9' });
+    worker(config, ['--url', server.url], { PULSE_URL: 'http://127.0.0.1:9' });
     const started = await cli(server.url, ['start', 'e2e-parent', '--config', config, '--wait', '--timeout', '30s']);
     expect(started.code, started.stderr).toBe(0);
     expect(lines()).toEqual(['child of parent']);

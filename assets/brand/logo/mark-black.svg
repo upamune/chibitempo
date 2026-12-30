@@ -1,3 +1,3 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-50 -10 540 540" role="img" aria-label="chibitempo">
-<path fill="#000000" fill-rule="evenodd" d="M51 304C37 272 16 202 9 164L60 124 2 86C2 30 35 -6 79 -6C146 -6 158 72 173 251C267 243 364 286 362 396C361 474 292 524 184 524C73 524 5 477 6 394C6 357 25 322 51 304ZM85 370q0 -15 15 -15t15 15v65q0 15 -15 15t-15 -15ZM256 370q0 -15 15 -15t15 15v65q0 15 -15 15t-15 -15Z"/><path fill="#000000" d="M212 282Q239 211 252 183L373 249L309 322Z M306 84Q365 -3 419 38Q447 65 407 142L306 84Z M275 104Q278 99 286 103L413 172Q422 178 417 186L397 219Q393 227 385 222L250 151Q245 149 249 143Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Pulse">
+<path fill="none" stroke="#000000" stroke-width="50" stroke-linecap="round" stroke-linejoin="round" d="M42 278H136L206 92L308 420L352 278"/><circle fill="#000000" cx="444" cy="278" r="40"/>
 </svg>

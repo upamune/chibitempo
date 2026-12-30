@@ -1,5 +1,5 @@
 /// What each tool does.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// Longest long-poll of a wait: cancellation and the closing of standard
 /// input are noticed between two.

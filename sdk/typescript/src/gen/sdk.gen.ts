@@ -36,7 +36,7 @@ class HeyApiRegistry<T> {
     get(key?: string): T {
         const instance = this.instances.get(key ?? this.defaultKey);
         if (!instance) {
-            throw new Error(`No SDK client found. Create one with "new ChibitempoApi()" to fix this error.`);
+            throw new Error(`No SDK client found. Create one with "new PulseApi()" to fix this error.`);
         }
         return instance;
     }
@@ -46,15 +46,15 @@ class HeyApiRegistry<T> {
     }
 }
 
-export class ChibitempoApi extends HeyApiClient {
-    public static readonly __registry: HeyApiRegistry<ChibitempoApi> = new HeyApiRegistry<ChibitempoApi>();
+export class PulseApi extends HeyApiClient {
+    public static readonly __registry: HeyApiRegistry<PulseApi> = new HeyApiRegistry<PulseApi>();
     
     constructor(args?: {
         client?: Client;
         key?: string;
     }) {
         super(args);
-        ChibitempoApi.__registry.set(this, args?.key);
+        PulseApi.__registry.set(this, args?.key);
     }
     
     /**

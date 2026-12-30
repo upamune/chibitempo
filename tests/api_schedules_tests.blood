@@ -1,5 +1,5 @@
 /// Cron schedules through the API (DESIGN §4.5).
-namespace chibitempo
+namespace pulse
 
 fn daily(workflow: str) -> str { "{'cron':'0 3 * * *','workflow':'$workflow'}" }
 

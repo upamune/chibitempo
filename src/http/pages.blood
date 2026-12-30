@@ -4,7 +4,7 @@
 /// and gzip-compressed (scripts/embed.py). Clients that accept gzip get the
 /// compressed copy. Every response carries a strong `ETag` and
 /// `Cache-Control: no-cache`, so a reload revalidates and costs a 304.
-namespace chibitempo
+namespace pulse
 
 const UI_CSP: str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
 
@@ -95,7 +95,7 @@ const DOCS_CSP: str = "default-src 'none'; script-src $SCALAR_SCRIPT; style-src 
 const DOCS_HTML: str = "<!doctype html>
 <html>
   <head>
-    <title>chibitempo API</title>
+    <title>Pulse API</title>
     <meta charset=\"utf-8\" />
     <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
   </head>

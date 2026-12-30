@@ -5,31 +5,29 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="theme-color" content="#1B101E" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'" />
-    <title>chibitempo — {{title}}</title>
+    <title>Pulse — {{title}}</title>
     <meta name="description" content="{{intro}}" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="chibitempo — {{title}}" />
+    <meta property="og:title" content="Pulse — {{title}}" />
     <meta property="og:description" content="{{intro}}" />
-    <meta property="og:image" content="https://upamune.github.io/chibitempo/assets/artwork/social-1280x640.png" />
-    <meta property="og:url" content="https://upamune.github.io/chibitempo/{{locale}}" />
+    <meta property="og:image" content="https://upamune.github.io/pulse/assets/artwork/social-1280x640.png" />
+    <meta property="og:url" content="https://upamune.github.io/pulse/{{locale}}" />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="canonical" href="https://upamune.github.io/chibitempo/{{locale}}" />
-    <link rel="alternate" hreflang="en" href="https://upamune.github.io/chibitempo/" />
-    <link rel="alternate" hreflang="ja" href="https://upamune.github.io/chibitempo/ja/" />
-    <link rel="alternate" hreflang="x-default" href="https://upamune.github.io/chibitempo/" />
+    <link rel="canonical" href="https://upamune.github.io/pulse/{{locale}}" />
+    <link rel="alternate" hreflang="en" href="https://upamune.github.io/pulse/" />
+    <link rel="alternate" hreflang="ja" href="https://upamune.github.io/pulse/ja/" />
+    <link rel="alternate" hreflang="x-default" href="https://upamune.github.io/pulse/" />
     <link rel="icon" href="{{base}}assets/icons/favicon.svg" />
     <link rel="stylesheet" href="{{base}}assets/system/tokens.css" />
-    <link rel="stylesheet" href="{{base}}assets/system/chibi.css?v=2" />
-    <link rel="stylesheet" href="{{base}}site.css?v=10" />
-    <link rel="stylesheet" href="{{base}}turntable.css?v=2" />
-    <script src="{{base}}turntable.js?v=5" type="module"></script>
-    <script src="{{base}}site.js?v=8" defer></script>
+    <link rel="stylesheet" href="{{base}}assets/system/pulse.css?v=1" />
+    <link rel="stylesheet" href="{{base}}site.css?v=11" />
+    <script src="{{base}}site.js?v=9" defer></script>
   </head>
   <body>
     <a class="skip" href="#main">{{skip}}</a>
     <header class="top">
       <div class="wrap nav">
-        <a href="./" class="name"><img src="{{base}}assets/logo/lockup-reverse.svg" width="182" height="41" alt="chibitempo" /></a>
+        <a href="./" class="name"><img src="{{base}}assets/logo/lockup-reverse.svg" width="123" height="36" alt="Pulse" /></a>
         <nav aria-label="{{menu}}">
           <a href="#workflow">{{demo}}</a>
           <a href="#setup">{{setup}}</a>
@@ -57,7 +55,7 @@
             </div>
           </div>
         </div>
-        <div class="clearing">{{turntable}}</div>
+        <div class="clearing">{{hero}}</div>
       </section>
       <section id="workflow" class="wrap section">
         <div class="demo-top">
@@ -67,10 +65,10 @@
             <p class="intro">{{demoIntro}}</p>
           </div>
           <fieldset class="moments" aria-label="{{moments}}" hidden>
-            <button type="button" aria-pressed="true"><img src="{{base}}assets/chibi/awake-classic.svg" alt="" width="66" height="66" />{{running}}</button>
-            <button type="button" aria-pressed="false"><img src="{{base}}assets/chibi/worried-classic.svg" alt="" width="66" height="66" />{{stopped}}</button>
-            <button type="button" aria-pressed="false"><img src="{{base}}assets/chibi/sleep-classic.svg" alt="" width="66" height="66" />{{resumed}}</button>
-            <button type="button" aria-pressed="false"><img src="{{base}}assets/chibi/happy-classic.svg" alt="" width="66" height="66" />{{success}}</button>
+            <button type="button" aria-pressed="true">{{pulse_awake}}{{running}}</button>
+            <button type="button" aria-pressed="false">{{pulse_worried}}{{stopped}}</button>
+            <button type="button" aria-pressed="false">{{pulse_sleep}}{{resumed}}</button>
+            <button type="button" aria-pressed="false">{{pulse_happy}}{{success}}</button>
           </fieldset>
         </div>
         <div class="runner">
@@ -112,7 +110,7 @@
             <li data-step="verify"><span>04</span><code>verify</code><small>{{pending}}</small></li>
           </ol>
           <div class="console">
-            {{chibi}}
+            {{pulse_awake}}
             <div class="narration" aria-live="polite" aria-atomic="true">
               <article data-frame="archive" hidden>
                 <h3>{{frameArchive}}</h3><p>{{msgArchive}}</p>
@@ -140,7 +138,7 @@
           </div>
           <details>
             <summary>{{codeTitle}}</summary>
-            <pre dir="ltr"><code><em>import</em> { defineWorkflow } <em>from</em> <strong>'chibitempo'</strong>;
+            <pre dir="ltr"><code><em>import</em> { defineWorkflow } <em>from</em> <strong>'@upamune/pulse'</strong>;
 <em>import</em> { buildArchive, upload, verify } <em>from</em> <strong>'./backup.ts'</strong>;
 
 <em>export</em> <em>const</em> nightlyBackup = defineWorkflow({
@@ -159,19 +157,19 @@
       </section>
       <section class="wrap resources" aria-label="{{resources}}">
         <div>
-          <img src="{{base}}assets/chibi/awake-classic.svg" width="52" height="52" alt="" />
+          {{pulse_awake}}
           <h3>{{workflows}}</h3><p>{{write}}</p>
           <a href="{{base}}{{locale}}docs/blood/">Blood SDK{{externalIcon}}</a>
           <a href="{{base}}{{locale}}docs/sdk/">TypeScript SDK{{externalIcon}}</a>
           <a href="{{base}}{{locale}}docs/shell-jobs/">Shell{{externalIcon}}</a>
         </div>
         <div>
-          <img src="{{base}}assets/chibi/confused-classic.svg" width="52" height="52" alt="" />
+          {{pulse_confused}}
           <h3>{{observe}}</h3><p>{{inspect}}</p>
           <a href="{{base}}{{locale}}docs/web-ui/">Web UI{{externalIcon}}</a>
         </div>
         <div>
-          <img src="{{base}}assets/chibi/guard-classic.svg" width="52" height="52" alt="" />
+          {{pulse_guard}}
           <h3>{{host}}</h3><p>{{backup}}</p>
           <a href="{{base}}{{locale}}docs/operations/">{{operations}}{{externalIcon}}</a>
         </div>
@@ -202,9 +200,9 @@
       </div>
     </main>
     <footer class="wrap nav">
-      <a class="name" href="./"><img src="{{base}}assets/logo/lockup-classic.svg" alt="chibitempo" width="145" height="33" /></a>
+      <a class="name" href="./"><img src="{{base}}assets/logo/lockup-classic.svg" alt="Pulse" width="112" height="33" /></a>
       <a href="{{repo}}/blob/main/LICENSE">MIT</a>
-      <a href="https://www.npmjs.com/package/chibitempo">npm{{externalIcon}}</a>
+      <a href="https://www.npmjs.com/package/@upamune/pulse">npm{{externalIcon}}</a>
       <a href="{{repo}}">GitHub{{externalIcon}}</a>
     </footer>
   </body>

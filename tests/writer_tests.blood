@@ -1,5 +1,5 @@
 /// Group commit: jobs of many threads share a transaction, each with its own outcome.
-namespace chibitempo
+namespace pulse
 
 /// A row to insert, and whether the job fails after that.
 @derive(Copy)

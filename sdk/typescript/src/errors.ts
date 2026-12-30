@@ -1,7 +1,7 @@
 import type { ErrorCode, ErrorInfo, Problem, RunStatus } from './gen/types.gen.js';
 
 /** Base class of every error thrown by this SDK. `name` is the concrete class name. */
-export class ChibitempoError extends Error {
+export class PulseError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = new.target.name;
@@ -16,7 +16,7 @@ export class ChibitempoError extends Error {
  * server did not process the request; both usually carry a `Retry-After`
  * ({@link ApiError.retryAfterMs}).
  */
-export class ApiError extends ChibitempoError {
+export class ApiError extends PulseError {
   /** HTTP status code. */
   readonly status: number;
   /**
@@ -46,14 +46,14 @@ export class ApiError extends ChibitempoError {
  * while the body of a success response was read (the server may have
  * processed the request). Always transient.
  */
-export class ConnectionError extends ChibitempoError {}
+export class ConnectionError extends PulseError {}
 
 /**
  * A step failed permanently (its retry policy was exhausted or it threw a
  * non-retryable error). Thrown into workflow code by `ctx.step`; the workflow
  * may catch it and compensate.
  */
-export class StepFailedError extends ChibitempoError {
+export class StepFailedError extends PulseError {
   /** Key of the failed step (including any `#n` suffix). */
   readonly stepKey: string;
   /** Number of attempts that were made. */
@@ -103,7 +103,7 @@ export class ChildRunFailedError extends StepFailedError {
 }
 
 /** Thrown by `RunHandle.result()` when the run failed (including the server-set `RunTimedOut` and `LeaseExpiredRepeatedly`). */
-export class RunFailedError extends ChibitempoError {
+export class RunFailedError extends PulseError {
   /** Id of the failed run. */
   readonly runId: string;
   /** The run's error as stored by the server. */
@@ -120,7 +120,7 @@ export class RunFailedError extends ChibitempoError {
 }
 
 /** Thrown by `RunHandle.result()` when the run was cancelled. */
-export class RunCancelledError extends ChibitempoError {
+export class RunCancelledError extends PulseError {
   /** Id of the cancelled run. */
   readonly runId: string;
   /** The cancellation details (`name: "RunCancelled"`, `message`: the reason). */
@@ -137,7 +137,7 @@ export class RunCancelledError extends ChibitempoError {
 }
 
 /** Thrown by `RunHandle.result({ timeout })` when the run did not finish in time. */
-export class WaitTimeoutError extends ChibitempoError {
+export class WaitTimeoutError extends PulseError {
   /** Id of the run that was waited for (it keeps going). */
   readonly runId: string;
   /** The timeout that elapsed, in milliseconds. */
@@ -156,7 +156,7 @@ export class WaitTimeoutError extends ChibitempoError {
  * @example
  * throw new NonRetryableError('invalid account id', { data: { accountId } });
  */
-export class NonRetryableError extends ChibitempoError {
+export class NonRetryableError extends PulseError {
   /** Structured details stored with the step error (must be JSON-serializable). */
   readonly data: unknown;
 
@@ -171,7 +171,7 @@ export class NonRetryableError extends ChibitempoError {
  * finished elsewhere, deleted, or the lease expired and another worker took
  * over. Used as the `AbortSignal` reason; the execution stops silently.
  */
-export class LeaseLostError extends ChibitempoError {
+export class LeaseLostError extends PulseError {
   /** Id of the run whose lease was lost. */
   readonly runId: string;
   /** The run's status as reported by the server, if known (`null` if deleted). */
@@ -185,7 +185,7 @@ export class LeaseLostError extends ChibitempoError {
 }
 
 /** `AbortSignal` reason used when a worker shuts down while a run is still executing. */
-export class WorkerShutdownError extends ChibitempoError {
+export class WorkerShutdownError extends PulseError {
   constructor() {
     super('worker is shutting down');
   }
@@ -195,7 +195,7 @@ export class WorkerShutdownError extends ChibitempoError {
  * Workflow code is not deterministic: a step key was reused with a different
  * kind of step (server `409 step_conflict`). The run fails with this error.
  */
-export class NonDeterminismError extends ChibitempoError {
+export class NonDeterminismError extends PulseError {
   /** The step key that was reused with another kind of step. */
   readonly stepKey: string;
   /** Structured details stored with the run's error. */
@@ -209,7 +209,7 @@ export class NonDeterminismError extends ChibitempoError {
 }
 
 /** A step attempt exceeded its `timeout`. Retried according to the step's retry policy. */
-export class StepTimeoutError extends ChibitempoError {
+export class StepTimeoutError extends PulseError {
   /** Key of the step whose attempt timed out. */
   readonly stepKey: string;
   /** The step's `timeout` in milliseconds. */
@@ -229,7 +229,7 @@ export class StepTimeoutError extends ChibitempoError {
  * Thrown into workflow code by `ctx.waitForSignal(name, { timeout })` when no
  * signal arrived in time. The timeout is recorded, so replays throw it again.
  */
-export class SignalTimeoutError extends ChibitempoError {
+export class SignalTimeoutError extends PulseError {
   /** Name of the signal that was waited for. */
   readonly signalName: string;
   /** Key of the signal step (including any `#n` suffix). */
@@ -255,7 +255,7 @@ export class SignalTimeoutError extends ChibitempoError {
  * run of another workflow. Idempotency keys are unique per server, across all
  * workflows; include the workflow name in the key to keep them apart.
  */
-export class IdempotencyConflictError extends ChibitempoError {
+export class IdempotencyConflictError extends PulseError {
   /** The key that is already taken. */
   readonly idempotencyKey: string;
   /** The workflow `start()` was asked to start. */
@@ -296,7 +296,7 @@ export class IdempotencyConflictError extends ChibitempoError {
  * {@link StepFailedError} whose `info.name` is `"StepOutputTooLargeError"`.
  * Return large data by reference (e.g. a key in a blob store) instead.
  */
-export class StepOutputTooLargeError extends ChibitempoError {
+export class StepOutputTooLargeError extends PulseError {
   /** Key of the step whose output was rejected. */
   readonly stepKey: string;
   /** Structured details stored with the step error (`detail`: the server's explanation). */
@@ -310,7 +310,7 @@ export class StepOutputTooLargeError extends ChibitempoError {
 }
 
 /** A value that must be stored (input, step output, run output, payload) is not JSON-serializable. */
-export class SerializationError extends ChibitempoError {}
+export class SerializationError extends PulseError {}
 
 /** Maximum stored length of stack traces, to keep error payloads small. */
 const MAX_STACK_CHARS = 16 * 1024;

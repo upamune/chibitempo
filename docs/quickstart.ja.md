@@ -6,18 +6,18 @@
 
 ## サーバーを起動する
 
-Linux(x86_64)、Node.js 22.18 以上、npm が必要です。[リリース](https://github.com/upamune/chibitempo/releases)のバイナリをダウンロードして起動します。
+Linux(x86_64)、Node.js 22.18 以上、npm が必要です。[リリース](https://github.com/upamune/pulse/releases)のバイナリをダウンロードして起動します。
 
 ```sh
 VERSION=v0.1.2
-NAME="chibitempo-$VERSION-x86_64-linux-static"
-BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
+NAME="pulse-$VERSION-x86_64-linux-static"
+BASE="https://github.com/upamune/pulse/releases/download/$VERSION"
 curl -fsSLO "$BASE/$NAME.tar.gz"
 curl -fsSLO "$BASE/$NAME.tar.gz.sha256"
-sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/chibitempo" serve
+sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/pulse" serve
 ```
 
-データはカレントディレクトリの `chibitempo.db` に保存されます。起動中は[ダッシュボード](http://127.0.0.1:7777/)と [API リファレンス](http://127.0.0.1:7777/docs)を利用できます。
+データはカレントディレクトリの `pulse.db` に保存されます。起動中は[ダッシュボード](http://127.0.0.1:7777/)と [API リファレンス](http://127.0.0.1:7777/docs)を利用できます。
 
 ソースからビルドする場合は[開発環境](development.ja.md)を参照してください。
 
@@ -29,12 +29,12 @@ sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/chibit
 mkdir my-jobs && cd my-jobs
 npm init -y
 npm pkg set type=module
-npm install chibitempo
+npm install @upamune/pulse
 ```
 
 ```ts
 // workflows.ts
-import { defineWorkflow } from 'chibitempo';
+import { defineWorkflow } from '@upamune/pulse';
 
 export const sendReport = defineWorkflow({
   name: 'send-report',
@@ -52,7 +52,7 @@ async function sendMail(report: { rows: string[] }, options: { idempotencyKey: s
 
 ```ts
 // worker.ts(常駐プロセス。SIGINT / SIGTERM / SIGHUP で graceful shutdown)
-import { Client, Worker } from 'chibitempo';
+import { Client, Worker } from '@upamune/pulse';
 import { sendReport } from './workflows.ts';
 
 await new Worker({ client: new Client(), workflows: [sendReport], concurrency: 4 }).run();
@@ -68,10 +68,10 @@ node worker.ts
 
 ```ts
 // client.ts
-import { Client } from 'chibitempo';
+import { Client } from '@upamune/pulse';
 import { sendReport } from './workflows.ts';
 
-const client = new Client(); // CHIBITEMPO_URL / CHIBITEMPO_AUTH_TOKEN を参照
+const client = new Client(); // PULSE_URL / PULSE_AUTH_TOKEN を参照
 const handle = await client.start(sendReport, { userId: 'u-1' }, { idempotencyKey: 'report:u-1:2026-09' });
 console.log(await handle.result()); // { rows: number } 型
 ```

@@ -5,7 +5,7 @@
 /// *before* it queries the database, so a commit that lands between the query
 /// and the wait is never missed: the slot's semaphore keeps the permit.
 /// Topics exist only while somebody waits for them.
-namespace chibitempo
+namespace pulse
 
 struct Topics {
     /// The slots waiting for each topic.

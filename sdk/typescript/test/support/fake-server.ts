@@ -1,5 +1,5 @@
 /**
- * An in-memory implementation of the chibitempo HTTP API, exposed as a
+ * An in-memory implementation of the Pulse HTTP API, exposed as a
  * `fetch` function. It follows the operation semantics of docs/DESIGN.md §4
  * closely enough to exercise the SDK's client, worker and executor without a
  * real server, and supports fault injection.
@@ -1367,7 +1367,7 @@ function problem(
 ): Response {
   return new Response(
     JSON.stringify({
-      type: `https://chibitempo.dev/problems/${code}`,
+      type: `https://upamune.github.io/pulse/problems/${code}`,
       title: 'Error',
       status,
       detail,

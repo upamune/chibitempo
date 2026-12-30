@@ -387,8 +387,8 @@ function warnAboutRetryStorm(where: string, retry: RetryPolicy | undefined): voi
   const problem = retryStormProblem(resolveRetryPolicy(retry));
   if (problem !== undefined) {
     globalThis.process?.emitWarning?.(`${where}: ${problem}`, {
-      type: 'ChibitempoWarning',
-      code: 'CHIBITEMPO_RETRY_STORM',
+      type: 'PulseWarning',
+      code: 'PULSE_RETRY_STORM',
     });
   }
 }

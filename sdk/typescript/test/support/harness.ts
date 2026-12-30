@@ -34,7 +34,7 @@ export interface Harness {
 
 export function createHarness(): Harness {
   const server = new FakeServer();
-  const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: server.fetch });
+  const client = new Client({ baseUrl: 'http://pulse.test', fetch: server.fetch });
   const logs: LogEntry[] = [];
   const workers: Worker[] = [];
   return {

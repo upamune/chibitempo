@@ -1,5 +1,5 @@
 /// The endpoints (docs/DESIGN.md §5, openapi.json).
-namespace chibitempo
+namespace pulse
 
 /// Every endpoint, named by its operation id where it has one.
 @derive(Copy, Eq)

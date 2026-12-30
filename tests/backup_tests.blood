@@ -1,4 +1,4 @@
-namespace chibitempo
+namespace pulse
 
 test "unsupported backup and restore fail before touching any file" {
     provide { std.sys.Host } {

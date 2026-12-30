@@ -57,7 +57,7 @@
   "overrides": [
     {
       // These component styles target distinct parents, e.g. .console and .run-tools.
-      "includes": ["website/site.css", "website/turntable.css", "assets/brand/system/components.css"],
+      "includes": ["website/site.css", "assets/brand/system/components.css"],
       "linter": { "rules": { "style": { "noDescendingSpecificity": "off" } } }
     },
     {

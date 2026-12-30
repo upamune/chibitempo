@@ -33,7 +33,7 @@ const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 let dir: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'chibitempo-shell-'));
+  dir = mkdtempSync(join(tmpdir(), 'pulse-shell-'));
 });
 
 afterEach(() => {
@@ -270,25 +270,25 @@ describe('runShellCommand', () => {
   });
 
   it("withholds the worker's API token from the default environment", async () => {
-    const saved = process.env['CHIBITEMPO_AUTH_TOKEN'];
-    process.env['CHIBITEMPO_AUTH_TOKEN'] = 'worker-secret';
+    const saved = process.env['PULSE_AUTH_TOKEN'];
+    process.env['PULSE_AUTH_TOKEN'] = 'worker-secret';
     try {
       const inherited = await runShellCommand({
-        run: 'echo "token=$CHIBITEMPO_AUTH_TOKEN"; [ -n "$PATH" ] && echo path',
+        run: 'echo "token=$PULSE_AUTH_TOKEN"; [ -n "$PATH" ] && echo path',
       });
       // The rest of the environment is inherited.
       expect(inherited.stdoutTail).toBe('token=\npath\n');
       // An explicit environment is used as given.
       const explicit = await runShellCommand({
-        run: 'echo "token=$CHIBITEMPO_AUTH_TOKEN"',
-        env: { CHIBITEMPO_AUTH_TOKEN: 'given' },
+        run: 'echo "token=$PULSE_AUTH_TOKEN"',
+        env: { PULSE_AUTH_TOKEN: 'given' },
       });
       expect(explicit.stdoutTail).toBe('token=given\n');
     } finally {
       if (saved === undefined) {
-        delete process.env['CHIBITEMPO_AUTH_TOKEN'];
+        delete process.env['PULSE_AUTH_TOKEN'];
       } else {
-        process.env['CHIBITEMPO_AUTH_TOKEN'] = saved;
+        process.env['PULSE_AUTH_TOKEN'] = saved;
       }
     }
   });
@@ -688,7 +688,7 @@ describe('job files', () => {
     ],
     ['bad env name', job({ env: { 'BAD-NAME': 'x' } }), 'jobs[0].env.BAD-NAME: invalid environment variable name'],
     ['env value', job({ env: { N: 1 } }), 'jobs[0].env.N: expected a string'],
-    ['reserved env', job({ env: { CHIBITEMPO_RUN_ID: 'x' } }), 'jobs[0].env.CHIBITEMPO_RUN_ID: is set by the runner'],
+    ['reserved env', job({ env: { PULSE_RUN_ID: 'x' } }), 'jobs[0].env.PULSE_RUN_ID: is set by the runner'],
     ['bad inputEnv', job({ inputEnv: 'TARGET' }), 'jobs[0].inputEnv: expected an array of environment variable names'],
     ['bad inputEnv name', job({ inputEnv: ['A B'] }), 'jobs[0].inputEnv[0]: expected an environment variable name'],
     [
@@ -814,7 +814,7 @@ describe('job files', () => {
   });
 });
 
-describe('chibitempo-shell (no server)', () => {
+describe('pulse-shell (no server)', () => {
   async function cli(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
     let stdout = '';
     let stderr = '';
@@ -866,14 +866,14 @@ describe('chibitempo-shell (no server)', () => {
     for (const args of cases) {
       const result = await cli(...args);
       expect(result.code, args.join(' ')).toBe(EXIT.usage);
-      expect(result.stderr, args.join(' ')).toMatch(/^chibitempo-shell: /);
+      expect(result.stderr, args.join(' ')).toMatch(/^pulse-shell: /);
     }
   });
 
   it('prints help and version', async () => {
     const help = await cli('--help');
     expect(help.code).toBe(EXIT.ok);
-    expect(help.stdout).toContain('chibitempo-shell start <job>');
+    expect(help.stdout).toContain('pulse-shell start <job>');
     const version = await cli('--version');
     expect(version.stdout).toMatch(/^\d+\.\d+\.\d+/);
   });
@@ -916,7 +916,7 @@ describe('chibitempo-shell (no server)', () => {
 
 describe('defineShellWorkflow', () => {
   let h: Harness;
-  const savedToken = process.env['CHIBITEMPO_AUTH_TOKEN'];
+  const savedToken = process.env['PULSE_AUTH_TOKEN'];
 
   beforeEach(() => {
     h = createHarness();
@@ -925,14 +925,14 @@ describe('defineShellWorkflow', () => {
   afterEach(async () => {
     await h.cleanup();
     if (savedToken === undefined) {
-      delete process.env['CHIBITEMPO_AUTH_TOKEN'];
+      delete process.env['PULSE_AUTH_TOKEN'];
     } else {
-      process.env['CHIBITEMPO_AUTH_TOKEN'] = savedToken;
+      process.env['PULSE_AUTH_TOKEN'] = savedToken;
     }
   });
 
   it('runs the steps in order as durable steps with the run context in their environment', async () => {
-    process.env['CHIBITEMPO_AUTH_TOKEN'] = 'worker-secret';
+    process.env['PULSE_AUTH_TOKEN'] = 'worker-secret';
     const wf = defineShellWorkflow({
       name: 'shell-env',
       env: { LAYER: 'definition', FROM_DEF: 'd' },
@@ -941,7 +941,7 @@ describe('defineShellWorkflow', () => {
         {
           name: 'show',
           env: { LAYER: 'step' },
-          run: 'echo "$CHIBITEMPO_RUN_ID|$CHIBITEMPO_WORKFLOW|$CHIBITEMPO_STEP_KEY|$CHIBITEMPO_ATTEMPT|$CHIBITEMPO_RUN_ATTEMPT|$CHIBITEMPO_IDEMPOTENCY_KEY"; echo "$LAYER $FROM_DEF token=$CHIBITEMPO_AUTH_TOKEN"',
+          run: 'echo "$PULSE_RUN_ID|$PULSE_WORKFLOW|$PULSE_STEP_KEY|$PULSE_ATTEMPT|$PULSE_RUN_ATTEMPT|$PULSE_IDEMPOTENCY_KEY"; echo "$LAYER $FROM_DEF token=$PULSE_AUTH_TOKEN"',
         },
         { name: 'second', run: ['echo', 'two'] },
       ],
@@ -1118,7 +1118,7 @@ describe('defineShellWorkflow', () => {
     expect(h.server.callsOf('failStep')).toHaveLength(0);
   });
 
-  it('passes the run attempt: CHIBITEMPO_ATTEMPT does not count an attempt cut short, CHIBITEMPO_RUN_ATTEMPT does', async () => {
+  it('passes the run attempt: PULSE_ATTEMPT does not count an attempt cut short, PULSE_RUN_ATTEMPT does', async () => {
     const seen = join(dir, 'seen');
     const wf = defineShellWorkflow({
       name: 'shell-run-attempt',
@@ -1126,7 +1126,7 @@ describe('defineShellWorkflow', () => {
       steps: [
         {
           name: 'long',
-          run: `echo "$CHIBITEMPO_ATTEMPT $CHIBITEMPO_RUN_ATTEMPT" >> "${seen}"; [ "$CHIBITEMPO_RUN_ATTEMPT" -gt 1 ] || sleep 30`,
+          run: `echo "$PULSE_ATTEMPT $PULSE_RUN_ATTEMPT" >> "${seen}"; [ "$PULSE_RUN_ATTEMPT" -gt 1 ] || sleep 30`,
         },
       ],
     });

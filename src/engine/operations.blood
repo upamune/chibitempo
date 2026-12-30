@@ -1,6 +1,6 @@
 /// The operations of the engine, as the HTTP API offers them: each validates
 /// its request and runs one or more jobs.
-namespace chibitempo
+namespace pulse
 
 /// Limits of requests.
 const DEFAULT_POLL_WAIT_MS: i64 = 30000

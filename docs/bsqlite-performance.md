@@ -1,10 +1,10 @@
-# Tuning chibitempo with an unchanged bsqlite
+# Tuning Pulse with an unchanged bsqlite
 
-**English** · [日本語](bsqlite-performance.ja.md) · [All 108 trials](../verification/bsqlite-tuning/chibitempo.csv) · [First tuning pass](bsqlite-tuning.md) · [Initial port and feature differences](bsqlite.md)
+**English** · [日本語](bsqlite-performance.ja.md) · [All 108 trials](../verification/bsqlite-tuning/pulse.csv) · [First tuning pass](bsqlite-tuning.md) · [Initial port and feature differences](bsqlite.md)
 
 **With four clients, throughput rose from 1,246 to 1,587 jobs/s and p95 latency fell from 5.53 to 3.20 ms.** Both improved over the previous port in every round. Bundled SQLite handled 1,537 jobs/s. Its range overlaps the tuned port's, so the two were comparable on this workload.
 
-chibitempo uses bsqlite from Blood v0.0.23, WAL, 4 KiB pages, a 4,000-page auto-checkpoint threshold and `--synchronous full`. Use a fresh database. The new layout uses schema 1002 and rejects both schema 1001 and databases from the original SQLite server without migrating them.
+Pulse uses bsqlite from Blood v0.0.23, WAL, 4 KiB pages, a 4,000-page auto-checkpoint threshold and `--synchronous full`. Use a fresh database. The new layout uses schema 1002 and rejects both schema 1001 and databases from the original SQLite server without migrating them.
 
 ## One-step jobs over HTTP
 
@@ -46,13 +46,13 @@ work=$(mktemp -d)
 for revision in 9b0e128 35ab968 5a1c133 0f5d4d5; do
   mkdir "$work/$revision"
   git archive "$revision" | tar -x -C "$work/$revision"
-  make -C "$work/$revision" build
+  (cd "$work/$revision" && mkdir -p build && blood build -o build/pulse)
 done
 compare_storage() {
   python3 scripts/bench-storage.py \
-    --sqlite "$work/9b0e128/build/chibitempo" \
-    --previous-bsqlite "$work/35ab968/build/chibitempo" \
-    --bsqlite "$work/5a1c133/build/chibitempo" "$@"
+    --sqlite "$work/9b0e128/build/pulse" \
+    --previous-bsqlite "$work/35ab968/build/pulse" \
+    --bsqlite "$work/5a1c133/build/pulse" "$@"
 }
 compare_storage --runs 4000 --lanes 4 16 --out "$work/parallel.json"
 compare_storage --runs 1000 --lanes 1 --recovery 0 --out "$work/serial.json"
@@ -61,9 +61,9 @@ compare_storage --runs 300 --lanes 4 --recovery 0 --payload-bytes 16384 \
 compare_storage --runs 600 --lanes 4 --recovery 0 --held 256 \
   --out "$work/leases.json"
 python3 scripts/bench-storage.py \
-  --sqlite "$work/9b0e128/build/chibitempo" \
-  --previous-bsqlite "$work/35ab968/build/chibitempo" \
-  --bsqlite "$work/0f5d4d5/build/chibitempo" \
+  --sqlite "$work/9b0e128/build/pulse" \
+  --previous-bsqlite "$work/35ab968/build/pulse" \
+  --bsqlite "$work/0f5d4d5/build/pulse" \
   --lanes 16 --runs 400 --recovery 0 --held 8 --payload-bytes 16384 \
   --out "$work/combined.json"
 ```

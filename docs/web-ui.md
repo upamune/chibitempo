@@ -4,7 +4,7 @@
 
 Start the server and open <http://127.0.0.1:7777/> or <http://127.0.0.1:7777/ui>.
 The dashboard ships in the server binary as one precompressed HTML file with an ETag. It loads no external resources.
-To disable it, set `--no-ui` or `CHIBITEMPO_NO_UI`. The [API reference](http://127.0.0.1:7777/docs) stays available.
+To disable it, set `--no-ui` or `PULSE_NO_UI`. The [API reference](http://127.0.0.1:7777/docs) stays available.
 
 ## Find a run
 
@@ -26,9 +26,9 @@ Inspect the input, output, errors, children, and event history. You can send a s
 
 - **Workers** shows a heartbeat trace per worker. A flat line indicates a stopped worker.
 - **Schedules** shows the time left until the next firing. You can pause, resume, edit, or trigger a schedule.
-- **Chibi** swings faster as more runs start, jumps on completion, sweats on failure, and sleeps when idle.
+- **The mark** in the header beats faster as more runs start, jumps on completion, turns red on failure, and goes nearly flat when idle.
 
-![Chibi reacting to activity](images/chibi-moods.png)
+![States of the mark](images/pulse-states.png)
 
 The layout adapts to phones and supports light and dark themes. Animations pause in hidden tabs.
 Enable reduced motion in your operating system to turn them off.

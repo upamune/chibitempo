@@ -1,6 +1,6 @@
-/// `chibitempo commands`: every command with its arguments, from the same
+/// `pulse commands`: every command with its arguments, from the same
 /// definitions as the parser.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// Value names and the types they stand for; other values are strings.
 const VALUE_TYPES: [(str, str); 8] = [
@@ -24,7 +24,7 @@ fn type_of(a: Arg) -> str {
 fn non_empty(s: str) -> Option<str> { if s.len() > 0 { .Some(s.clone()) } else { .None } }
 
 fn arg_json(a: Arg) -> str {
-    let o = chibitempo.json.Object.sized(400)
+    let o = pulse.json.Object.sized(400)
     let flag = a.value.len() == 0
     o.text("name", a.id)
     o.opt_text("long", if a.positional { .None } else { .Some("--${a.long()}") })
@@ -56,7 +56,7 @@ fn arg_json(a: Arg) -> str {
 /// Adds `c` and the commands below it to `commands`.
 fn describe(c: Command, above: str, inherited: Vec<Arg>, mut commands: Vec<Doc>, mut shared: Vec<Arg>) {
     let path = "$above ${c.name}"
-    let o = chibitempo.json.Object.sized(4096)
+    let o = pulse.json.Object.sized(4096)
     let other_names = c.aliases.clone()
     for a in c.hidden { other_names.push(a.clone()) }
     let names: Vec<str> = []
@@ -91,10 +91,10 @@ fn catalog() -> (Doc, Vec<Doc>) {
     let root = program()
     let commands: Vec<Doc> = []
     let shared: Vec<Arg> = []
-    for s in root.subs { describe(s, "chibitempo", [], mut commands, mut shared) }
-    let o = chibitempo.json.Object.sized(65536)
-    o.text("name", "chibitempo")
-    o.text("version", chibitempo.VERSION)
+    for s in root.subs { describe(s, "pulse", [], mut commands, mut shared) }
+    let o = pulse.json.Object.sized(65536)
+    o.text("name", "pulse")
+    o.text("version", pulse.VERSION)
     o.text("summary", root.about)
     o.raw("commands", list_of(commands).raw)
     o.open_list("shared_options")

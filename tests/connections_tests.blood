@@ -1,5 +1,5 @@
 /// How the server shares its connection slots, and how it shuts down.
-namespace chibitempo
+namespace pulse
 
 /// What the thread of a server needs.
 linear struct Hosting { server: Shared<Server>, listener: std.os.Fd, stop: i32 }

@@ -1,11 +1,11 @@
-/// The command line client: operate a running chibitempo server from a shell,
+/// The command line client: operate a running Pulse server from a shell,
 /// a script or an AI agent.
 ///
 /// * `grammar`, `args`: the commands, and reading command lines.
 /// * `client`: HTTP requests with timeouts, retries and the token.
 /// * `ops`: one function per API operation, shared with the MCP server.
 /// * `commands`: what each command prints.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// Whether `word` is an option of the client, and if so whether its value is
 /// the next word rather than attached to it.
@@ -20,9 +20,9 @@ fn client_option(word: str) -> Option<bool> {
     if word.starts_with("-o") { .Some(word.len() == 2) } else { .None }
 }
 
-/// Moves client options written before the command (`chibitempo -o json run
+/// Moves client options written before the command (`pulse -o json run
 /// list`) to just after it, where they belong. The server commands are left
-/// alone, so such options before them stay errors: `chibitempo --token x
+/// alone, so such options before them stay errors: `pulse --token x
 /// serve` must not start a server without authentication.
 pub fn normalized(words: Vec<str>) -> Vec<str> {
     let i: u64 = 0
@@ -53,7 +53,7 @@ pub fn normalized(words: Vec<str>) -> Vec<str> {
 /// Whether errors of this command line are reported as JSON, before it could
 /// be parsed.
 fn errors_as_json(words: Vec<str>) -> bool needs { std.sys.Env, std.sys.Stdio } {
-    let format = std.sys.Env.var("CHIBITEMPO_OUTPUT") ?? ""
+    let format = std.sys.Env.var("PULSE_OUTPUT") ?? ""
     for i in 0..words.len() {
         let w = words[i].clone()
         if w == "--" { break }
@@ -72,13 +72,13 @@ fn errors_as_json(words: Vec<str>) -> bool needs { std.sys.Env, std.sys.Stdio } 
 fn command_hint(word: str) -> Option<str> {
     let w = word.lower()
     match w {
-        "status" | "stats" | "health" | "ping" | "info" => .Some("the server's status and run counts: `chibitempo server status` (or `chibitempo api GET /v1/stats`)")
-        "workflow" | "workflows" | "wf" | "job" | "jobs" | "execution" | "executions" => .Some("an execution of a workflow is a run: `chibitempo run list`, `chibitempo run start -w <workflow>`")
-        "start" | "execute" | "describe" | "get" | "list" | "ls" | "show" | "result" | "wait" | "cancel" | "terminate" | "retry" | "delete" | "signal" | "steps" | "trace" | "count" => .Some("did you mean `chibitempo run $w`?")
-        "task-queue" | "queue" | "queues" | "poller" | "pollers" => .Some("workers and the queues they poll: `chibitempo worker list`")
-        "cron" | "crons" => .Some("cron schedules: `chibitempo schedule list`")
-        "version" => .Some("`chibitempo --version`")
-        "config" | "login" | "context" => .Some("server URLs and tokens by name: `chibitempo env set <name> --url <url>`")
+        "status" | "stats" | "health" | "ping" | "info" => .Some("the server's status and run counts: `pulse server status` (or `pulse api GET /v1/stats`)")
+        "workflow" | "workflows" | "wf" | "job" | "jobs" | "execution" | "executions" => .Some("an execution of a workflow is a run: `pulse run list`, `pulse run start -w <workflow>`")
+        "start" | "execute" | "describe" | "get" | "list" | "ls" | "show" | "result" | "wait" | "cancel" | "terminate" | "retry" | "delete" | "signal" | "steps" | "trace" | "count" => .Some("did you mean `pulse run $w`?")
+        "task-queue" | "queue" | "queues" | "poller" | "pollers" => .Some("workers and the queues they poll: `pulse worker list`")
+        "cron" | "crons" => .Some("cron schedules: `pulse schedule list`")
+        "version" => .Some("`pulse --version`")
+        "config" | "login" | "context" => .Some("server URLs and tokens by name: `pulse env set <name> --url <url>`")
         _ => .None
     }
 }
@@ -135,7 +135,7 @@ pub fn report(m: Mistake, words: Vec<str>) needs { std.sys.Env, std.sys.Stdio } 
         if command_hint(m.unknown) is .Some(h) { tips.insert(0, h) ?? () }
     }
     if m.words.len() == 1 && m.path.len() == 1 && m.path[0] == "api" && m.words[0].starts_with("/") {
-        message = "METHOD missing: did you mean `chibitempo api GET ${m.words[0]}`?"
+        message = "METHOD missing: did you mean `pulse api GET ${m.words[0]}`?"
     }
     let json = words.len() > 0 && errors_as_json(words)
     if m.help.len() > 0 && !json {

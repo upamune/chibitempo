@@ -1,5 +1,5 @@
 /**
- * `chibitempo-shell`: runs the shell jobs of a JSON file as durable
+ * `pulse-shell`: runs the shell jobs of a JSON file as durable
  * workflows, and starts runs of them from the command line.
  */
 
@@ -51,21 +51,21 @@ export const EXIT = {
  * `start` takes the job's queue and timeout from it when `--config` is not
  * given, so that a step can start another job of the same file.
  */
-export const CONFIG_ENV = 'CHIBITEMPO_SHELL_CONFIG';
+export const CONFIG_ENV = 'PULSE_SHELL_CONFIG';
 
 /** Default number of runs a worker executes at once (per queue). */
 const DEFAULT_CONCURRENCY = 4;
 
 const USAGE = `Usage:
-  chibitempo-shell [run] --config <file> [options]   run the jobs of <file> (a worker)
-  chibitempo-shell start <job> [options]             start a run of <job>
-  chibitempo-shell validate --config <file>          check <file> and exit
-  chibitempo-shell --help | --version
+  pulse-shell [run] --config <file> [options]   run the jobs of <file> (a worker)
+  pulse-shell start <job> [options]             start a run of <job>
+  pulse-shell validate --config <file>          check <file> and exit
+  pulse-shell --help | --version
 
 Connection:
-  --url <url>              server URL (env CHIBITEMPO_URL, default http://127.0.0.1:7777)
-  --token <token>          bearer token (env CHIBITEMPO_AUTH_TOKEN); visible in ps, prefer --token-file
-  --token-file <file>      file holding the token (env CHIBITEMPO_AUTH_TOKEN_FILE)
+  --url <url>              server URL (env PULSE_URL, default http://127.0.0.1:7777)
+  --token <token>          bearer token (env PULSE_AUTH_TOKEN); visible in ps, prefer --token-file
+  --token-file <file>      file holding the token (env PULSE_AUTH_TOKEN_FILE)
 
 run:
   -c, --config <file>      job file (JSON)
@@ -76,12 +76,12 @@ run:
                            second SIGTERM / SIGINT stops them at once, a third kills them)
   --lease <time>           lease duration (default 30s)
   --worker-id <id>         worker id (default <hostname>:<pid>:<random>)
-  --log-level <level>      debug, info, warn or error (env CHIBITEMPO_LOG_LEVEL, default info)
+  --log-level <level>      debug, info, warn or error (env PULSE_LOG_LEVEL, default info)
   --log-format <format>    text or json (default text)
 
 start <job>:
   -c, --config <file>      take the job's queue and timeout from this file (and check the input);
-                           default: env CHIBITEMPO_SHELL_CONFIG (set for the commands of a worker)
+                           default: env PULSE_SHELL_CONFIG (set for the commands of a worker)
   --queue <queue>          queue of the run (default: from the job file, else "default")
   --input <json>           run input, e.g. '{"env":{"TARGET":"/srv/data"}}'
   -e, --env <KEY=VALUE>    add a variable to the input's env (repeatable)
@@ -116,18 +116,18 @@ export async function main(args: readonly string[], io: CliIo = processIo): Prom
     return await dispatch(args, io);
   } catch (err) {
     if (err instanceof UsageError) {
-      io.stderr(`chibitempo-shell: ${err.message}\nRun chibitempo-shell --help for usage.\n`);
+      io.stderr(`pulse-shell: ${err.message}\nRun pulse-shell --help for usage.\n`);
       return EXIT.usage;
     }
     if (err instanceof ShellConfigError) {
-      io.stderr(`chibitempo-shell: ${err.message}\n`);
+      io.stderr(`pulse-shell: ${err.message}\n`);
       return EXIT.usage;
     }
     if (err instanceof ApiError || err instanceof ConnectionError || err instanceof IdempotencyConflictError) {
-      io.stderr(`chibitempo-shell: ${err.message}\n`);
+      io.stderr(`pulse-shell: ${err.message}\n`);
       return EXIT.server;
     }
-    io.stderr(`chibitempo-shell: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
+    io.stderr(`pulse-shell: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
     return EXIT.failed;
   }
 }
@@ -461,7 +461,7 @@ function exitCode(results: ReadonlyArray<PromiseSettledResult<void>>, io: CliIo)
   const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
   if (failure !== undefined) {
     const err = failure.reason;
-    io.stderr(`chibitempo-shell: worker failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    io.stderr(`pulse-shell: worker failed: ${err instanceof Error ? err.message : String(err)}\n`);
     return err instanceof ApiError || err instanceof ConnectionError ? EXIT.server : EXIT.failed;
   }
   return EXIT.ok;
@@ -469,9 +469,9 @@ function exitCode(results: ReadonlyArray<PromiseSettledResult<void>>, io: CliIo)
 
 /**
  * Makes the worker's connection and job file known to its commands, whose
- * environment is the worker's (without `CHIBITEMPO_AUTH_TOKEN`): the
+ * environment is the worker's (without `PULSE_AUTH_TOKEN`): the
  * `--url` and `--token-file` given as options, and the job file as
- * `CHIBITEMPO_SHELL_CONFIG`. A step can then run `chibitempo-shell start
+ * `PULSE_SHELL_CONFIG`. A step can then run `pulse-shell start
  * <job>` against the same server, and the run gets the job's queue and
  * timeout.
  */
@@ -480,10 +480,10 @@ function exportToCommands(values: Values): void {
     process.env[CONFIG_ENV] = resolve(values.config);
   }
   if (values.url !== undefined) {
-    process.env['CHIBITEMPO_URL'] = values.url;
+    process.env['PULSE_URL'] = values.url;
   }
   if (values['token-file'] !== undefined) {
-    process.env['CHIBITEMPO_AUTH_TOKEN_FILE'] = resolve(values['token-file']);
+    process.env['PULSE_AUTH_TOKEN_FILE'] = resolve(values['token-file']);
   }
 }
 
@@ -505,7 +505,7 @@ async function start(name: string, values: Values, io: CliIo): Promise<number> {
   }
   if (job === undefined && values.queue === undefined) {
     io.stderr(
-      `chibitempo-shell: no job file (--config) with ${JSON.stringify(name)} and no --queue: the run goes to queue "default", without the job's timeout\n`,
+      `pulse-shell: no job file (--config) with ${JSON.stringify(name)} and no --queue: the run goes to queue "default", without the job's timeout\n`,
     );
   }
   const input = startInput(values, job);
@@ -538,15 +538,15 @@ async function start(name: string, values: Values, io: CliIo): Promise<number> {
     return EXIT.ok;
   } catch (err) {
     if (err instanceof RunFailedError || err instanceof RunCancelledError) {
-      io.stderr(`chibitempo-shell: ${err.message}\n`);
+      io.stderr(`pulse-shell: ${err.message}\n`);
       return EXIT.failed;
     }
     if (err instanceof WaitTimeoutError) {
-      io.stderr(`chibitempo-shell: ${err.message}; it keeps going\n`);
+      io.stderr(`pulse-shell: ${err.message}; it keeps going\n`);
       return EXIT.timeout;
     }
     if (interrupted.signal.aborted) {
-      io.stderr(`chibitempo-shell: stopped waiting for run ${handle.id}; it keeps going\n`);
+      io.stderr(`pulse-shell: stopped waiting for run ${handle.id}; it keeps going\n`);
       return EXIT.interrupted;
     }
     throw err;

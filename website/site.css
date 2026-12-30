@@ -3,16 +3,16 @@
 }
 body {
   margin: 0;
-  background: var(--ct-brand-paper);
-  color: var(--ct-fg);
-  font: 16px / 1.65 var(--ct-font-sans);
+  background: var(--pulse-brand-paper);
+  color: var(--pulse-fg);
+  font: 16px / 1.65 var(--pulse-font-sans);
   -webkit-font-smoothing: antialiased;
 }
 :root {
   --forest: #1b101e;
-  --cream: var(--ct-brand-paper);
-  --blood: var(--ct-brand-blood);
-  --mono: var(--ct-font-mono);
+  --cream: var(--pulse-brand-paper);
+  --blood: var(--pulse-brand-blood);
+  --mono: var(--pulse-font-mono);
 }
 a {
   color: inherit;
@@ -94,27 +94,38 @@ footer .name {
 }
 .clearing {
   position: absolute;
-  inset: 0 0 0 50%;
-  display: grid;
-  justify-items: center;
-  grid-template-rows: 100%;
-  grid-template-columns: 100%;
-}
-.clearing::before {
-  content: "";
-  position: absolute;
   z-index: -1;
-  inset: 0 -30%;
-  background: url("./assets/artwork/moonrise.svg") no-repeat center / auto 100%;
-  mask-image: linear-gradient(to right, transparent, #000 34%);
+  inset: 0 0 0 46%;
+  mask-image: linear-gradient(to right, transparent, #000 24%);
 }
-.clearing .turntable {
+.trace {
+  display: block;
+  width: 100%;
   height: 100%;
-  max-width: 102%;
+  fill: none;
+  stroke: var(--cream);
+  stroke-width: 9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-.clearing :where(.turntable img, .turntable canvas) {
-  object-fit: contain;
-  object-position: center bottom;
+.trace .paper {
+  stroke: #3a2740;
+  stroke-width: 1.5;
+}
+.trace .gap {
+  stroke: #8a7a92;
+  stroke-width: 5;
+  stroke-dasharray: 1 17;
+}
+.trace .saved {
+  fill: var(--forest);
+  stroke-width: 6;
+}
+.trace .now {
+  fill: var(--blood);
+  stroke: none;
+  transform-box: fill-box;
+  transform-origin: center;
 }
 .copy {
   display: flex;
@@ -132,21 +143,20 @@ footer .name {
   text-transform: uppercase;
 }
 .kicker a {
-  color: var(--ct-brand-dusk);
+  color: var(--pulse-brand-dusk);
   text-transform: none;
   letter-spacing: 0;
-  font: 650 14px / 1.5 var(--ct-font-sans);
+  font: 650 14px / 1.5 var(--pulse-font-sans);
 }
 .kicker {
   gap: 10px;
 }
 .kicker i {
   display: inline-block;
-  width: 19px;
-  height: 8px;
+  width: 9px;
+  height: 9px;
   background: var(--blood);
-  transform: rotate(26deg);
-  border-radius: 2px;
+  border-radius: 50%;
 }
 h1,
 h2,
@@ -189,7 +199,7 @@ h1 span {
   text-underline-offset: 5px;
 }
 .button {
-  font: 650 15px / 1.5 var(--ct-font-sans);
+  font: 650 15px / 1.5 var(--pulse-font-sans);
   display: inline-flex;
   gap: 18px;
   align-items: center;
@@ -199,22 +209,22 @@ h1 span {
   min-height: 48px;
   border: 0;
   cursor: pointer;
-  background: var(--ct-action);
-  color: var(--ct-on-action);
+  background: var(--pulse-action);
+  color: var(--pulse-on-action);
 }
 .button:hover {
   text-decoration: none;
-  background: var(--ct-hover);
+  background: var(--pulse-hover);
 }
 .button:focus-visible {
-  outline-color: var(--ct-focus);
+  outline-color: var(--pulse-focus);
 }
 .button.primary {
   background: var(--cream);
   color: var(--forest);
 }
 .button.primary:hover {
-  background: var(--ct-brand-dusk);
+  background: var(--pulse-brand-dusk);
 }
 .button.primary:focus-visible {
   outline-color: var(--cream);
@@ -237,7 +247,7 @@ h2 {
   text-wrap: pretty;
   max-width: 740px;
   font-size: 17px;
-  color: var(--ct-muted);
+  color: var(--pulse-muted);
 }
 .runner {
   background: #fffcf7;
@@ -253,12 +263,12 @@ h2 {
   gap: 18px;
 }
 .runhead {
-  border-bottom: 1px solid var(--ct-line);
+  border-bottom: 1px solid var(--pulse-line);
 }
 .runhead {
   font: 600 15px / 1.5 var(--mono);
 }
-.console .ct-chibi {
+.console .pulse {
   --size: 66px;
 }
 /* Every message takes the space of the longest, so the page holds still. */
@@ -279,17 +289,17 @@ h2 {
   gap: 14px;
 }
 .run-tools button {
-  font: 600 13px / 1.5 var(--ct-font-sans);
+  font: 600 13px / 1.5 var(--pulse-font-sans);
   min-width: 88px;
   padding: 6px 12px;
-  color: var(--ct-action);
+  color: var(--pulse-action);
   background: transparent;
-  border: 1px solid var(--ct-outline);
+  border: 1px solid var(--pulse-outline);
   border-radius: 8px;
   cursor: pointer;
 }
 .run-tools button:hover {
-  background: var(--ct-selected);
+  background: var(--pulse-selected);
 }
 .stage {
   display: grid;
@@ -299,7 +309,7 @@ h2 {
   max-width: 640px;
   margin: 38px auto 2px;
   padding: 26px 30px 20px;
-  border: 1px solid var(--ct-line);
+  border: 1px solid var(--pulse-line);
   border-radius: 16px;
 }
 .host {
@@ -311,7 +321,7 @@ h2 {
   align-items: center;
   gap: 6px;
   padding-inline: 10px;
-  color: var(--ct-muted);
+  color: var(--pulse-muted);
   background: #fffcf7;
   font-size: 13px;
   font-weight: 600;
@@ -335,9 +345,9 @@ h2 {
   width: 52px;
   height: 52px;
   border-radius: 14px;
-  border: 2px solid var(--ct-line);
-  background: var(--ct-subtle);
-  color: var(--ct-muted);
+  border: 2px solid var(--pulse-line);
+  background: var(--pulse-subtle);
+  color: var(--pulse-muted);
 }
 .worker-icon svg {
   width: 60%;
@@ -356,7 +366,7 @@ h2 {
 }
 .node small,
 .wire small {
-  color: var(--ct-muted);
+  color: var(--pulse-muted);
   font-weight: 500;
 }
 /* The red thread is the lease. It shrinks away when the heartbeats stop. */
@@ -364,7 +374,7 @@ h2 {
   position: relative;
   height: 28px;
   margin-left: 20px;
-  background: linear-gradient(var(--ct-line) 0 0) center / 100% 2px no-repeat;
+  background: linear-gradient(var(--pulse-line) 0 0) center / 100% 2px no-repeat;
 }
 .wire small {
   position: absolute;
@@ -406,7 +416,7 @@ h2 {
   width: 28px;
   height: 28px;
   border-radius: 28px;
-  background: var(--ct-status-completed-fg);
+  background: var(--pulse-status-completed-fg);
   color: white;
   font: 600 12px var(--mono);
 }
@@ -435,14 +445,14 @@ h2 {
 }
 .store [data-state="saved"] {
   border: 0;
-  background: var(--ct-status-completed-fg);
+  background: var(--pulse-status-completed-fg);
   color: white;
 }
 .runhead .example,
 .fine,
 .resources p,
 .console p {
-  color: var(--ct-muted);
+  color: var(--pulse-muted);
 }
 .steps {
   display: grid;
@@ -464,10 +474,10 @@ h2 {
   left: 50%;
   width: 100%;
   height: 2px;
-  background: var(--ct-line);
+  background: var(--pulse-line);
 }
 .steps li[data-state="saved"]::before {
-  background: var(--ct-status-completed-fg);
+  background: var(--pulse-status-completed-fg);
 }
 .steps span {
   border-radius: 100px;
@@ -476,40 +486,40 @@ h2 {
   position: relative;
   height: 44px;
   width: 44px;
-  background: var(--ct-subtle);
-  color: var(--ct-muted);
+  background: var(--pulse-subtle);
+  color: var(--pulse-muted);
   font: 600 15px var(--mono);
   margin-bottom: 6px;
 }
 .steps [data-state="saved"] span {
-  background: var(--ct-status-completed-fg);
+  background: var(--pulse-status-completed-fg);
   color: white;
 }
 .steps [data-state="error"] span {
-  background: var(--ct-danger);
+  background: var(--pulse-danger);
   color: white;
 }
 .steps [data-state="current"] span {
-  background: var(--ct-action);
+  background: var(--pulse-action);
   color: white;
-  box-shadow: 0 0 0 6px var(--ct-selected);
+  box-shadow: 0 0 0 6px var(--pulse-selected);
 }
 .steps small {
-  color: var(--ct-muted);
+  color: var(--pulse-muted);
   font-weight: 500;
 }
 .node[data-state="working"] .worker-icon {
-  border-color: var(--ct-action);
-  background: var(--ct-action);
+  border-color: var(--pulse-action);
+  background: var(--pulse-action);
   color: white;
 }
 .node[data-state="down"] .worker-icon {
-  border: 2px dashed var(--ct-danger);
-  background: var(--ct-status-failed-bg);
-  color: var(--ct-danger);
+  border: 2px dashed var(--pulse-danger);
+  background: var(--pulse-status-failed-bg);
+  color: var(--pulse-danger);
 }
 .node[data-state="down"] small {
-  color: var(--ct-danger);
+  color: var(--pulse-danger);
 }
 .stage[data-lease="held"] .wire > :where(i, small),
 .stage[data-lease="expiring"] .wire small {
@@ -521,7 +531,7 @@ code {
   font-size: 15px;
 }
 .console {
-  border-top: 1px solid var(--ct-line);
+  border-top: 1px solid var(--pulse-line);
   min-height: 136px;
 }
 .console button {
@@ -566,7 +576,7 @@ h3 {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  color: var(--ct-brand-dusk);
+  color: var(--pulse-brand-dusk);
   border-bottom: 1px solid #4c4156;
   padding-bottom: 16px;
   margin-bottom: 16px;
@@ -577,7 +587,7 @@ h3 {
   justify-content: center;
   gap: 8px;
   background: var(--cream);
-  font: 650 14px var(--ct-font-sans);
+  font: 650 14px var(--pulse-font-sans);
   color: var(--forest);
   border: 0;
   border-radius: 9px;
@@ -586,7 +596,7 @@ h3 {
   cursor: pointer;
 }
 .prompt-head button:hover {
-  background: var(--ct-brand-dusk);
+  background: var(--pulse-brand-dusk);
 }
 .prompt-head button:focus-visible {
   outline-color: var(--cream);
@@ -609,7 +619,7 @@ pre code {
 }
 .prompt a {
   font-size: 0.9em;
-  color: var(--ct-brand-dusk);
+  color: var(--pulse-brand-dusk);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -626,9 +636,10 @@ pre code {
 }
 .resources a,
 .fine a {
-  color: var(--ct-action);
+  color: var(--pulse-action);
 }
-.resources img {
+.resources .pulse {
+  --size: 52px;
   display: block;
   margin: 0 0 14px -5px;
 }
@@ -662,37 +673,36 @@ pre code {
   display: grid;
   justify-items: center;
   align-items: end;
-  font: 600 14px / 1.5 var(--ct-font-sans);
+  font: 600 14px / 1.5 var(--pulse-font-sans);
   background: transparent;
   padding: 14px 2px 10px;
   gap: 8px;
-  color: var(--ct-muted);
+  color: var(--pulse-muted);
   border-radius: 14px;
   border: 1px solid transparent;
   cursor: pointer;
 }
-.moments img {
-  width: clamp(48px, 5.1vw, 75px);
-  height: auto;
+.moments .pulse {
+  --size: clamp(48px, 5.1vw, 75px);
 }
 .moments button:hover {
   background: #ebe0d2;
 }
 .moments [aria-pressed="true"] {
   background: #fffcf7;
-  color: var(--ct-fg);
+  color: var(--pulse-fg);
   border-color: #cebfad;
   box-shadow: 0 3px 0 #dbcaba;
 }
 details {
-  border-top: 1px solid var(--ct-line);
+  border-top: 1px solid var(--pulse-line);
 }
 summary {
   padding: 16px 30px;
   width: fit-content;
   cursor: pointer;
   font-size: 14px;
-  color: var(--ct-action);
+  color: var(--pulse-action);
   font-weight: 650;
 }
 summary:hover {
@@ -719,7 +729,7 @@ details [data-state="error"] {
   background: #802131;
 }
 .runner :where(details) p {
-  color: var(--ct-muted);
+  color: var(--pulse-muted);
   font-size: 14px;
   padding: 16px 30px;
 }
@@ -743,7 +753,7 @@ details [data-state="error"] {
       transform: translateY(8px);
     }
   }
-  .moments img,
+  .moments .pulse,
   .button,
   .steps span,
   .steps li::before {
@@ -752,8 +762,8 @@ details [data-state="error"] {
       transform 200ms,
       box-shadow 200ms;
   }
-  .moments :where(button:hover) img {
-    transform: translateY(-4px) rotate(-5deg);
+  .moments :where(button:hover) .pulse {
+    transform: translateY(-4px);
   }
   .worker-icon,
   .store i {
@@ -807,7 +817,7 @@ details [data-state="error"] {
       position: absolute;
       inset: -6px;
       border: 3px solid transparent;
-      border-top-color: var(--ct-action);
+      border-top-color: var(--pulse-action);
       border-radius: 100px;
       animation: turn 1.2s linear 4;
     }
@@ -832,24 +842,51 @@ details [data-state="error"] {
   .button:active {
     transform: translateY(2px);
   }
-  .resources img {
+  .resources .pulse {
     animation: peek linear both;
     animation-timeline: view();
     animation-range: entry 0% entry 100%;
   }
   @keyframes peek {
     from {
-      transform: translateY(8px) rotate(-8deg);
+      transform: translateY(8px);
+    }
+  }
+  .trace [pathLength] {
+    stroke-dasharray: 1 2;
+    animation: draw 900ms ease-in-out both;
+  }
+  .trace .after {
+    animation-delay: 1100ms;
+  }
+  @keyframes draw {
+    from {
+      stroke-dashoffset: 1;
+      opacity: 0;
+    }
+    1% {
+      opacity: 1;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+  .trace .now {
+    animation: beat 1.2s ease-in-out 1.9s 4 alternate backwards;
+  }
+  @keyframes beat {
+    from {
+      transform: scale(0.7);
+    }
+    to {
+      transform: scale(1.15);
     }
   }
 }
 @media (min-width: 1750px) {
   .clearing {
     right: calc(50% - 875px);
-  }
-  .clearing::before {
-    inset-inline: -26%;
-    mask-image: linear-gradient(to right, transparent, #000 26%, #000 74%, transparent);
+    mask-image: linear-gradient(to right, transparent, #000 24%, #000 80%, transparent);
   }
 }
 @media (max-width: 1050px) {
@@ -876,9 +913,6 @@ details [data-state="error"] {
   .copy p {
     max-width: 43vw;
   }
-  .clearing::before {
-    mask-image: linear-gradient(to right, transparent 15%, #000 40%);
-  }
   .actions {
     gap: 18px;
   }
@@ -891,7 +925,7 @@ details [data-state="error"] {
     margin-left: 0;
   }
   .name img {
-    width: 148px;
+    width: 112px;
     height: auto;
   }
   .demo-top {
@@ -909,7 +943,7 @@ details [data-state="error"] {
     gap: 14px;
   }
   .name img {
-    width: 132px;
+    width: 102px;
     max-width: 100%;
   }
   .name {
@@ -932,9 +966,6 @@ details [data-state="error"] {
     inset: auto;
     height: min(84vw, 432px);
     margin-top: 4px;
-  }
-  .clearing::before {
-    inset: 0;
     mask-image: none;
   }
   .copy {
@@ -975,11 +1006,10 @@ details [data-state="error"] {
     padding-block: 44px;
     gap: 38px;
   }
-  .resources img {
+  .resources .pulse {
+    --size: 40px;
     float: left;
     margin: 0 12px 0 -4px;
-    width: 40px;
-    height: 40px;
   }
   h3 {
     font-size: 18px;
@@ -998,7 +1028,7 @@ details [data-state="error"] {
     grid-template-columns: auto 1fr;
     gap: 14px;
   }
-  .console .ct-chibi {
+  .console .pulse {
     --size: 48px;
     align-self: start;
   }

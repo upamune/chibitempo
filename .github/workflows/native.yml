@@ -86,7 +86,7 @@ jobs:
           case "$(uname -sm)" in
             "Linux aarch64"|"Linux x86_64")
               make static
-              bin=build/static/chibitempo
+              bin=build/static/pulse
               if readelf --program-headers "$bin" | grep -q INTERP || readelf --dynamic "$bin" | grep -q NEEDED; then
                 echo "not statically linked" >&2
                 exit 1
@@ -100,16 +100,16 @@ jobs:
         run: |
           mkdir build/package
           tar xzf dist/*.tar.gz -C build/package --strip-components 1
-          export CHIBITEMPO_BIN="$PWD/build/package/chibitempo"
-          file "$CHIBITEMPO_BIN"
-          python3 scripts/test-install.py --binary "$CHIBITEMPO_BIN"
-          python3 scripts/test-blood-sdk.py --binary "$CHIBITEMPO_BIN"
+          export PULSE_BIN="$PWD/build/package/pulse"
+          file "$PULSE_BIN"
+          python3 scripts/test-install.py --binary "$PULSE_BIN"
+          python3 scripts/test-blood-sdk.py --binary "$PULSE_BIN"
           blood test tests/backup_tests.blood
           blood test tests/connections_tests.blood
           blood test tests/api_runs_tests.blood
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ runner.os }}-${{ runner.arch }}
-          path: dist/chibitempo-*.tar.gz*
+          path: dist/pulse-*.tar.gz*
           if-no-files-found: error
           retention-days: 7

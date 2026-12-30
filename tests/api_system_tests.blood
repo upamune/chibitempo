@@ -1,5 +1,5 @@
 /// Authentication, the system endpoints and HTTP plumbing (DESIGN §4.6, §5).
-namespace chibitempo
+namespace pulse
 
 /// Header lines from `(name, value)` pairs.
 fn header_lines(all: [(str, str)]) -> str {
@@ -32,7 +32,7 @@ test "the token guards the API and the metrics" {
             }
         }
         // Every 401 carries the challenge (RFC 9110 §15.5.2).
-        assert app.with_auth("/v1/runs", "-")?.header("www-authenticate") == "Bearer realm=\"chibitempo\""
+        assert app.with_auth("/v1/runs", "-")?.header("www-authenticate") == "Bearer realm=\"pulse\""
         // Mutations too, before the body is even looked at.
         for body in ["{\"workflow\":\"w\"}", "garbage"] { app.send("POST", "/v1/runs", "", .Some(body.clone()))?.problem(401, "unauthorized")? }
         // With the token it works.

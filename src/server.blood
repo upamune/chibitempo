@@ -1,5 +1,5 @@
 /// Running the server: `serve` and `server start-dev`.
-namespace chibitempo
+namespace pulse
 
 /// File descriptors kept free for the database files, the listener and the
 /// like when `--max-connections` is limited by the open file limit.
@@ -24,7 +24,7 @@ fn is_loopback(a: std.sys.SocketAddr) -> bool {
 /// operator explicitly accepts it.
 fn check_exposure(listen: std.sys.SocketAddr, has_token: bool, insecure: bool) fails { Error } {
     if has_token || insecure || is_loopback(listen) { return }
-    fail Error.internal("refusing to listen on ${listen.text()} without an auth token: anyone who can reach this port would control the server. Set --auth-token / --auth-token-file (CHIBITEMPO_AUTH_TOKEN / CHIBITEMPO_AUTH_TOKEN_FILE), listen on 127.0.0.1, or pass --insecure-no-auth (CHIBITEMPO_INSECURE_NO_AUTH=true) to accept the risk")
+    fail Error.internal("refusing to listen on ${listen.text()} without an auth token: anyone who can reach this port would control the server. Set --auth-token / --auth-token-file (PULSE_AUTH_TOKEN / PULSE_AUTH_TOKEN_FILE), listen on 127.0.0.1, or pass --insecure-no-auth (PULSE_INSECURE_NO_AUTH=true) to accept the risk")
 }
 
 /// `--max-connections`, lowered to leave `RESERVED_FDS` of the open file limit
@@ -73,7 +73,7 @@ fn serve_until(c: ServeConfig, signals: std.sys.SignalWatcher, has_token: bool, 
     }
     let local = c.listen.with_port(std.sys.Net.local_port(listener) ?? c.listen.port())
     let address = local.text()
-    c.log.info("chibitempo listening", [.Str("listen", address), .Str("db", config.db.path), .Bool("auth", has_token), .Str("version", VERSION)])
+    c.log.info("pulse listening", [.Str("listen", address), .Str("db", config.db.path), .Bool("auth", has_token), .Str("version", VERSION)])
     if !has_token && !is_loopback(c.listen) {
         c.log.warn("listening on a non-loopback address without an auth token (--insecure-no-auth); anyone who can reach this port controls the server", [])
     }

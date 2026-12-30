@@ -3,12 +3,12 @@
 # JavaScript, e.g. /opt/jobs/worker.js (Node.js 22.18 or later can also run
 # worker.ts as is: override ExecStart in a drop-in, see docs/operations.md):
 #
-#   sudo systemctl enable --now chibitempo-worker@jobs
+#   sudo systemctl enable --now pulse-worker@jobs
 #
 # Workers run user workflow code and its npm dependencies on inputs that API
 # clients choose, so the unit runs them as an unprivileged dynamic user with a
 # read-only view of the system. Grant exactly what the jobs need with a
-# drop-in (`systemctl edit chibitempo-worker@jobs`), for example:
+# drop-in (`systemctl edit pulse-worker@jobs`), for example:
 #
 #   [Service]
 #   ReadWritePaths=/srv/backups
@@ -24,23 +24,23 @@
 # kills whatever is left in the unit's cgroup before the unit restarts.
 
 [Unit]
-Description=chibitempo worker (%i)
-After=network.target chibitempo.service
-Wants=chibitempo.service
+Description=pulse worker (%i)
+After=network.target pulse.service
+Wants=pulse.service
 
 [Service]
 Type=exec
 WorkingDirectory=/opt/%i
-Environment=CHIBITEMPO_URL=http://127.0.0.1:7777
+Environment=PULSE_URL=http://127.0.0.1:7777
 Environment=NODE_ENV=production
-# Auth token: the server's, /etc/chibitempo/auth-token (mode 0600, root; see
-# chibitempo.service). systemd hands the file to the service as a credential
+# Auth token: the server's, /etc/pulse/auth-token (mode 0600, root; see
+# pulse.service). systemd hands the file to the service as a credential
 # (readable only by the service, under $CREDENTIALS_DIRECTORY = %d) and the
-# SDK reads the token from the file CHIBITEMPO_AUTH_TOKEN_FILE names, so the
+# SDK reads the token from the file PULSE_AUTH_TOKEN_FILE names, so the
 # token itself appears neither in the unit nor in the environment. Remove
 # both lines only if the server runs without a token.
-LoadCredential=auth-token:/etc/chibitempo/auth-token
-Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
+LoadCredential=auth-token:/etc/pulse/auth-token
+Environment=PULSE_AUTH_TOKEN_FILE=%d/auth-token
 ExecStart=/usr/bin/env node --enable-source-maps worker.js
 Restart=always
 RestartSec=2s
@@ -51,8 +51,8 @@ KillMode=mixed
 # stop). If the worker itself is killed, Restart= starts it again.
 OOMPolicy=continue
 
-# Scratch space the jobs may use (/var/lib/chibitempo-worker-<name>).
-StateDirectory=chibitempo-worker-%i
+# Scratch space the jobs may use (/var/lib/pulse-worker-<name>).
+StateDirectory=pulse-worker-%i
 StateDirectoryMode=0700
 
 # Resource guard rails; adjust to the jobs.

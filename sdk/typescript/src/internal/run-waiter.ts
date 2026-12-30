@@ -416,7 +416,7 @@ const LONE_SURROGATE = /\p{Surrogate}/u;
 function notFound(runId: string): ApiError {
   const detail = `run ${runId} not found`;
   return new ApiError(404, {
-    type: 'https://chibitempo.dev/problems/not_found',
+    type: 'https://upamune.github.io/pulse/problems/not_found',
     title: 'Not Found',
     status: 404,
     detail,

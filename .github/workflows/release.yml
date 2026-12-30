@@ -91,7 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           for target in x86_64-linux-static arm64-linux-static; do
-            archive="chibitempo-$TAG-$target.tar.gz"
+            archive="pulse-$TAG-$target.tar.gz"
             test -s "$archive"
             test -s "$archive.sha256"
             test "$(sha256sum "$archive")" = "$(cat "$archive.sha256")"

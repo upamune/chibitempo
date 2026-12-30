@@ -4,7 +4,7 @@
 /// `code`: the server's problem code (`not_found`, `invalid_state`, ...) when
 /// it answered with an RFC 9457 problem, otherwise one of the client's own
 /// (`usage`, `connection_failed`, `run_failed`, `wait_timeout`, ...).
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// Process exit codes. Stable: scripts and agents branch on them.
 @derive(Copy, Eq)
@@ -131,7 +131,7 @@ pub fn CliError.from_response(status: u16, body: [u8]) -> CliError {
 
 /// The error object: `{"code", "status", "message", ...}`.
 pub fn CliError.object(e: CliError) -> str {
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     o.text("code", e.code)
     o.opt_int("status", match e.status { .Some(s) => .Some(s.to_i64()), .None => .None })
     o.text("message", e.message)

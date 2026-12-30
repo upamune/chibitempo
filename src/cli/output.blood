@@ -7,7 +7,7 @@
 ///
 /// Strings from the server have their control characters escaped before text
 /// output: an escape sequence could otherwise rewrite the terminal.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// What the commands use of the machine, besides the network.
 pub bundle Shell = { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
@@ -158,7 +158,7 @@ pub fn Out.time(o: Out, d: Doc) -> str needs { std.sys.Clock } {
 /// `2026-01-02T12:04:05.678+09:00`
 fn local_time(ms: i64) -> str needs { std.sys.Clock } {
     let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1000000 }) ?? 0
-    let there = chibitempo.json.format_time(ms + offset * 1000)
+    let there = pulse.json.format_time(ms + offset * 1000)
     let minutes = (if offset < 0 { 0 - offset } else { offset }) / 60
     let suffix = "${if offset < 0 { "-" } else { "+" }}${two(minutes / 60)}:${two(minutes % 60)}"
     "${there[0..there.len() - 1]}$suffix"

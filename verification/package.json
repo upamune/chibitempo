@@ -1,5 +1,5 @@
 {
-  "name": "chibitempo-verification",
+  "name": "pulse-verification",
   "private": true,
   "type": "module",
   "devDependencies": {

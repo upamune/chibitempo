@@ -1,14 +1,14 @@
 /// Pure Blood adapter. A connection is owned by the writer or lent to one
 /// reader at a time. No C handles, global connection table or FFI.
-namespace chibitempo.sqlite
+namespace pulse.sqlite
 
 pub bundle Sqlite = { std.sys.Fs }
 
 @derive(Copy)
 pub enum Mode { ReadOnly, ReadWrite }
 
-fn failure(op: str, e: bsqlite.Error) -> chibitempo.Error {
-    chibitempo.Error.internal("bsqlite $e: $op")
+fn failure(op: str, e: bsqlite.Error) -> pulse.Error {
+    pulse.Error.internal("bsqlite $e: $op")
 }
 
 const CACHE_CAPACITY: u64 = 192
@@ -20,13 +20,13 @@ pub linear struct Conn {
     priv plans: Vec<bsqlite.Statement>
 }
 
-pub fn Conn.open(path: str, mode: Mode) -> Conn needs { Sqlite } fails { chibitempo.Error } {
+pub fn Conn.open(path: str, mode: Mode) -> Conn needs { Sqlite } fails { pulse.Error } {
     let db = match mode {
         .ReadOnly => bsqlite.Database.open(path) catch { e => fail failure("open reader", e) }
         .ReadWrite => bsqlite.Database.open_rw(path) catch {
             e => {
                 if e is .Unsupported {
-                    fail chibitempo.Error.internal("unsupported database format (bsqlite $e). Use --db with a new path or open this file with its original server version")
+                    fail pulse.Error.internal("unsupported database format (bsqlite $e). Use --db with a new path or open this file with its original server version")
                 }
                 fail failure("open writer", e)
             }
@@ -56,11 +56,11 @@ pub fn Conn.autocommit(c: Conn) -> bool { !c.db.is_in_transaction() }
 pub fn Conn.total_changes(c: Conn) -> i64 { c.db.total_changes() }
 pub fn Conn.changes(c: Conn) -> i64 { c.db.changes() }
 
-pub fn Conn.batch(mut c: Conn, sql: str) needs { Sqlite } fails { chibitempo.Error } {
+pub fn Conn.batch(mut c: Conn, sql: str) needs { Sqlite } fails { pulse.Error } {
     let _ = c.db.exec(sql) catch { e => fail failure(sql, e) }
 }
 
-pub fn Conn.control(mut c: Conn, sql: str) needs { Sqlite } fails { chibitempo.Error } {
+pub fn Conn.control(mut c: Conn, sql: str) needs { Sqlite } fails { pulse.Error } {
     let q = Stmt.new(sql)
     let _ = q.exec(mut c)?
 }
@@ -76,30 +76,30 @@ pub fn Stmt.new(sql: str) -> Stmt {
     Stmt { sql: sql.clone(), params: [], rows: [], pos: 0 }
 }
 
-pub fn Conn.scalar(mut c: Conn, sql: str) -> i64 needs { Sqlite } fails { chibitempo.Error } {
+pub fn Conn.scalar(mut c: Conn, sql: str) -> i64 needs { Sqlite } fails { pulse.Error } {
     let q = Stmt.new(sql)
     if q.step(mut c)? { q.get_int(0) } else { 0 }
 }
 
-pub fn Conn.scalar_text(mut c: Conn, sql: str) -> str needs { Sqlite } fails { chibitempo.Error } {
+pub fn Conn.scalar_text(mut c: Conn, sql: str) -> str needs { Sqlite } fails { pulse.Error } {
     let q = Stmt.new(sql)
     if q.step(mut c)? { q.get_text(0)? } else { "" }
 }
 
-fn Stmt.bind(mut q: Stmt, at: i32, move v: bsqlite.OwnedVal) fails { chibitempo.Error } {
-    if at < 1 || at > 32766 { fail chibitempo.Error.internal("invalid bind index") }
+fn Stmt.bind(mut q: Stmt, at: i32, move v: bsqlite.OwnedVal) fails { pulse.Error } {
+    if at < 1 || at > 32766 { fail pulse.Error.internal("invalid bind index") }
     while q.params.len() < at.to_u64() { q.params.push(.Null) }
     q.params[at.to_u64() - 1] = move v
 }
 
-pub fn Stmt.int(mut q: Stmt, at: i32, value: i64) fails { chibitempo.Error } { q.bind(at, .Int(value))? }
-pub fn Stmt.opt_int(mut q: Stmt, at: i32, value: Option<i64>) fails { chibitempo.Error } {
+pub fn Stmt.int(mut q: Stmt, at: i32, value: i64) fails { pulse.Error } { q.bind(at, .Int(value))? }
+pub fn Stmt.opt_int(mut q: Stmt, at: i32, value: Option<i64>) fails { pulse.Error } {
     if value is .Some(v) { q.int(at, v)? } else { q.bind(at, .Null)? }
 }
-pub fn Stmt.text(mut q: Stmt, at: i32, value: str) fails { chibitempo.Error } {
+pub fn Stmt.text(mut q: Stmt, at: i32, value: str) fails { pulse.Error } {
     q.bind(at, .Text(std.bytes.of_str(value)))?
 }
-pub fn Stmt.opt_text(mut q: Stmt, at: i32, value: Option<str>) fails { chibitempo.Error } {
+pub fn Stmt.opt_text(mut q: Stmt, at: i32, value: Option<str>) fails { pulse.Error } {
     if value is .Some(v) { q.text(at, v)? } else { q.bind(at, .Null)? }
 }
 
@@ -122,7 +122,7 @@ fn Conn.clear_cache(mut c: Conn) needs { Sqlite } {
     c.slots = Map.new()
 }
 
-fn Stmt.execute(mut q: Stmt, mut c: Conn) needs { Sqlite } fails { chibitempo.Error } {
+fn Stmt.execute(mut q: Stmt, mut c: Conn) needs { Sqlite } fails { pulse.Error } {
     let slot = if (try c.slots.get(q.sql)) is .Ok(i) { i } else {
         if c.plans.len_linear() >= CACHE_CAPACITY {
             c.clear_cache()
@@ -139,7 +139,7 @@ fn Stmt.execute(mut q: Stmt, mut c: Conn) needs { Sqlite } fails { chibitempo.Er
     } }
 }
 
-pub fn Stmt.step(mut q: Stmt, mut c: Conn) -> bool needs { Sqlite } fails { chibitempo.Error } {
+pub fn Stmt.step(mut q: Stmt, mut c: Conn) -> bool needs { Sqlite } fails { pulse.Error } {
     if q.pos == 0 { q.execute(mut c)? }
     q.pos += 1
     q.pos <= q.rows.len()
@@ -147,11 +147,11 @@ pub fn Stmt.step(mut q: Stmt, mut c: Conn) -> bool needs { Sqlite } fails { chib
 
 pub fn Stmt.done(mut q: Stmt) { q.rows = [] }
 
-pub fn Stmt.exec(mut q: Stmt, mut c: Conn) -> i64 needs { Sqlite } fails { chibitempo.Error } {
+pub fn Stmt.exec(mut q: Stmt, mut c: Conn) -> i64 needs { Sqlite } fails { pulse.Error } {
     q.execute(mut c)?
     c.changes()
 }
-pub fn Stmt.exists(mut q: Stmt, mut c: Conn) -> bool needs { Sqlite } fails { chibitempo.Error } { q.step(mut c)? }
+pub fn Stmt.exists(mut q: Stmt, mut c: Conn) -> bool needs { Sqlite } fails { pulse.Error } { q.step(mut c)? }
 
 pub fn Stmt.is_null(q: Stmt, at: i32) -> bool {
     if q.rows[q.pos - 1].get_view(at.to_u64()) is .Some(v) { return v is .Null }
@@ -165,14 +165,14 @@ pub fn Stmt.get_bool(q: Stmt, at: i32) -> bool { q.get_int(at) != 0 }
 pub fn Stmt.get_opt_int(q: Stmt, at: i32) -> Option<i64> {
     if q.is_null(at) { .None } else { .Some(q.get_int(at)) }
 }
-pub fn Stmt.get_text(q: Stmt, at: i32) -> str fails { chibitempo.Error } {
+pub fn Stmt.get_text(q: Stmt, at: i32) -> str fails { pulse.Error } {
     if q.rows[q.pos - 1].get_view(at.to_u64()) is .Some(v) {
-        if v is .Text(bytes) { return std.bytes.to_str(bytes) catch { _ => fail chibitempo.Error.internal("invalid UTF-8") } }
+        if v is .Text(bytes) { return std.bytes.to_str(bytes) catch { _ => fail pulse.Error.internal("invalid UTF-8") } }
         if v is .Int(n) { return "$n" }
         if v is .Null { return "" }
     }
-    fail chibitempo.Error.internal("unexpected result column $at")
+    fail pulse.Error.internal("unexpected result column $at")
 }
-pub fn Stmt.get_opt_text(q: Stmt, at: i32) -> Option<str> fails { chibitempo.Error } {
+pub fn Stmt.get_opt_text(q: Stmt, at: i32) -> Option<str> fails { pulse.Error } {
     if q.is_null(at) { .None } else { .Some(q.get_text(at)?) }
 }

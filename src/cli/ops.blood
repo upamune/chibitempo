@@ -1,7 +1,7 @@
-/// Operations on a chibitempo server, shared by the commands and the MCP
+/// Operations on a Pulse server, shared by the commands and the MCP
 /// server. Each returns the server's JSON unchanged, or a documented wrapper
 /// where the API has no body or several calls are combined.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// Most items `--all` and batch operations collect.
 pub const LIST_CAP: u64 = 10000
@@ -118,19 +118,19 @@ pub struct StartRun {
 }
 
 /// Members that are left out when there is no value.
-fn put_text(mut o: chibitempo.json.Object, key: str, v: Option<str>) { if v is .Some(x) { o.text(key, x) } }
-fn put_raw(mut o: chibitempo.json.Object, key: str, v: Option<str>) { if v is .Some(x) { o.raw(key, x) } }
-fn put_int(mut o: chibitempo.json.Object, key: str, v: Option<i64>) { if v is .Some(x) { o.int(key, x) } }
+fn put_text(mut o: pulse.json.Object, key: str, v: Option<str>) { if v is .Some(x) { o.text(key, x) } }
+fn put_raw(mut o: pulse.json.Object, key: str, v: Option<str>) { if v is .Some(x) { o.raw(key, x) } }
+fn put_int(mut o: pulse.json.Object, key: str, v: Option<i64>) { if v is .Some(x) { o.int(key, x) } }
 
 /// Starts a run: the API's `{run, created}` plus `dashboard_url`. Retried on
 /// transient failures only with an idempotency key.
 pub fn start_run(c: Client, r: StartRun) -> Doc needs { Caller } fails { CliError } {
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     o.text("workflow", r.workflow)
     put_text(mut o, "queue", r.queue)
     put_raw(mut o, "input", r.input)
     put_text(mut o, "idempotency_key", r.idempotency_key)
-    if r.start_at is .Some(at) { o.text("start_at", chibitempo.json.format_time(at)) }
+    if r.start_at is .Some(at) { o.text("start_at", pulse.json.format_time(at)) }
     put_int(mut o, "delay_ms", r.delay_ms)
     put_int(mut o, "timeout_ms", r.timeout_ms)
     put_raw(mut o, "metadata", r.metadata)
@@ -283,7 +283,7 @@ pub fn delete_run(c: Client, id: str) -> Doc needs { Caller } fails { CliError }
 }
 
 pub fn send_signal(c: Client, id: str, name: str, payload: Option<str>, key: Option<str>) -> Doc needs { Caller } fails { CliError } {
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     o.text("name", name)
     put_raw(mut o, "payload", payload)
     put_text(mut o, "idempotency_key", key)
@@ -385,7 +385,7 @@ pub fn batch_apply(c: Client, action: BatchAction, targets: Vec<Doc>, dry_run: b
     let ok: i64 = 0
     let failed: i64 = 0
     for t in targets {
-        let o = chibitempo.json.Object.new()
+        let o = pulse.json.Object.new()
         let id = t.word("id")
         o.text("run_id", id)
         if dry_run {
@@ -419,7 +419,7 @@ pub fn batch_apply(c: Client, action: BatchAction, targets: Vec<Doc>, dry_run: b
         }
         results.push(Doc { raw: o.finish() })
     }
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     o.text("action", action.name())
     o.bool("dry_run", dry_run)
     o.int("matched", targets.len().to_i64())
@@ -513,7 +513,7 @@ pub fn get_schedule_spec(c: Client, id: str) -> ScheduleSpec needs { Caller } fa
 
 /// The schedule and whether it was created.
 pub fn upsert_schedule(c: Client, id: str, s: ScheduleSpec) -> (Doc, bool) needs { Caller } fails { CliError } {
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     o.text("cron", s.cron)
     put_text(mut o, "timezone", s.timezone)
     o.text("workflow", s.workflow)
@@ -575,7 +575,7 @@ pub fn count_runs(stats: Doc, workflow: Option<str>, by_workflow: bool) -> Doc {
         counts = Doc { raw: "{\"pending\":0,\"running\":0,\"suspended\":0,\"completed\":0,\"failed\":0,\"cancelled\":0}" }
         for s in all { if s.word("workflow") == w { counts = s.get("counts") } }
     }
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     o.int("total", total(counts))
     o.raw("counts", counts.raw)
     if workflow is .Some(w) { o.text("workflow", w) }
@@ -592,7 +592,7 @@ pub fn count_runs(stats: Doc, workflow: Option<str>, by_workflow: bool) -> Doc {
 /// Probes the server: its status, and the error that describes a problem, if
 /// any. `degraded` is null, or why a ready server refuses new work.
 pub fn server_status(c: Client) -> (Doc, Option<CliError>) needs { Caller } {
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     o.text("url", c.base)
     o.bool("reachable", false)
     o.bool("ready", false)

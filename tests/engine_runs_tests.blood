@@ -1,6 +1,6 @@
 /// Runs, steps, signals and children in the engine: what the tests of the API
 /// don't reach because it takes a clock, many children or a look inside.
-namespace chibitempo
+namespace pulse
 
 test "a repeated report of a failed step is ignored" {
     provide { std.sys.Host, disk.Statvfs } {

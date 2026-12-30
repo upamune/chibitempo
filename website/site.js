@@ -3,7 +3,7 @@ const moments = document.querySelector('.moments');
 const faces = [...moments.querySelectorAll('button')];
 const steps = [...document.querySelectorAll('[data-step]')];
 const next = document.querySelector('#next');
-const bunny = document.querySelector('.ct-chibi');
+const mark = document.querySelector('.console .pulse');
 const labels = next.dataset.labels.split('|');
 const [saved, sending, pending, interrupted, reused, waiting, done, creating, verifying] =
   next.dataset.states.split('|');
@@ -137,7 +137,7 @@ function draw(beat) {
 
 function narrate(name) {
   for (const frame of frames) frame.hidden = frame.dataset.frame !== name;
-  bunny.dataset.mood = name === 'resume' || name === 'verify' ? 'awake' : scenes[index].mood;
+  mark.dataset.mood = name === 'resume' || name === 'verify' ? 'awake' : scenes[index].mood;
 }
 
 function run(at) {
@@ -159,7 +159,7 @@ function show(scene, moving = true) {
   next.textContent = labels[index];
   const still = !moving || reduced.matches;
   stage.parentElement.toggleAttribute('data-still', still);
-  bunny.toggleAttribute('data-swing', index === 0 && !still);
+  mark.toggleAttribute('data-swing', index === 0 && !still);
   run(still ? scenes[index].beats.length - 1 : 0);
 }
 

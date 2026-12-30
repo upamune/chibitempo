@@ -1,3 +1,3 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 720" role="img" aria-label="chibitempo">
-<rect x="0" y="0" width="720" height="720" rx="0" fill="#16141B"/><g transform="translate(141 100)"><path fill="#F4EDE3" fill-rule="evenodd" d="M51 304C37 272 16 202 9 164L60 124 2 86C2 30 35 -6 79 -6C146 -6 158 72 173 251C267 243 364 286 362 396C361 474 292 524 184 524C73 524 5 477 6 394C6 357 25 322 51 304ZM85 370q0 -15 15 -15t15 15v65q0 15 -15 15t-15 -15ZM256 370q0 -15 15 -15t15 15v65q0 15 -15 15t-15 -15Z"/><path fill="#F4EDE3" d="M212 282C241 207 294 103 326 63C358 22 391 17 419 38C451 61 424 117 405 151L304 321Z"/><path fill="#EB3D3F" d="M266 104Q272 92 286 98Q355 128 416 168Q427 175 420 188L400 223Q393 235 379 228Q311 190 251 161Q239 155 246 142Z"/></g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 720" role="img" aria-label="Pulse">
+<rect width="720" height="720" fill="#16141B"/><g transform="translate(104 92)"><path fill="none" stroke="#F4EDE3" stroke-width="50" stroke-linecap="round" stroke-linejoin="round" d="M42 278H136L206 92L308 420L352 278"/><circle fill="#EB3D3F" cx="444" cy="278" r="40"/></g>
 </svg>

@@ -2,37 +2,37 @@
 
 **English** · [日本語](cli.ja.md) · [Documentation](README.md)
 
-Use the same `chibitempo` binary to run a server and to control it from a terminal, script, or
-coding agent. Run `chibitempo guide` for [examples and JSON responses](../src/cli/guide.md),
-or `chibitempo commands --json` for a machine-readable command and option list.
+Use the same `pulse` binary to run a server and to control it from a terminal, script, or
+coding agent. Run `pulse guide` for [examples and JSON responses](../src/cli/guide.md),
+or `pulse commands --json` for a machine-readable command and option list.
 See the [CLI specification](DESIGN.md#7-command-line-client-and-mcp-server-srccli-srcmcp) for details.
 
 ## Common commands
 
 ```sh
-chibitempo server status
-chibitempo run start -w send-report -i '{"userId":"u-1"}' --idempotency-key report:u-1
-chibitempo run execute -w nightly-backup --command-timeout 30m
-chibitempo run list --status failed -o json                # {"items": [...], "next_cursor": ...}
-chibitempo run list --unfinished
-chibitempo run list -s pending,suspended
-chibitempo run describe <run-id>
-chibitempo run steps <run-id>
-chibitempo run steps <run-id> -s waiting,retrying
-chibitempo run show <run-id> --follow
-chibitempo run trace <run-id>
-chibitempo run result <run-id> --timeout 5m
-chibitempo run wait <id1> <id2> --timeout 10m
-chibitempo run signal <run-id> --name approve -i '{"ok":true}'
-chibitempo run cancel <run-id> --reason 'wrong input'
-chibitempo run retry <run-id>
-chibitempo run cancel --workflow import --status pending --dry-run
-chibitempo schedule create nightly --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
-chibitempo schedule upsert nightly --cron '0 4 * * *' -w nightly-backup
-chibitempo schedule pause nightly --reason 'Disk migration'
-chibitempo worker list
-chibitempo worker deregister <worker-id>
-chibitempo api GET '/v1/runs?status=failed&limit=5'
+pulse server status
+pulse run start -w send-report -i '{"userId":"u-1"}' --idempotency-key report:u-1
+pulse run execute -w nightly-backup --command-timeout 30m
+pulse run list --status failed -o json                # {"items": [...], "next_cursor": ...}
+pulse run list --unfinished
+pulse run list -s pending,suspended
+pulse run describe <run-id>
+pulse run steps <run-id>
+pulse run steps <run-id> -s waiting,retrying
+pulse run show <run-id> --follow
+pulse run trace <run-id>
+pulse run result <run-id> --timeout 5m
+pulse run wait <id1> <id2> --timeout 10m
+pulse run signal <run-id> --name approve -i '{"ok":true}'
+pulse run cancel <run-id> --reason 'wrong input'
+pulse run retry <run-id>
+pulse run cancel --workflow import --status pending --dry-run
+pulse schedule create nightly --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
+pulse schedule upsert nightly --cron '0 4 * * *' -w nightly-backup
+pulse schedule pause nightly --reason 'Disk migration'
+pulse worker list
+pulse worker deregister <worker-id>
+pulse api GET '/v1/runs?status=failed&limit=5'
 ```
 
 `run execute` starts a run, streams its history, and prints the result. Use `run describe --summary`
@@ -92,22 +92,22 @@ For code 6, check the error name. A `response_unreadable` write succeeded, so av
 
 | Flag | Environment | Default |
 |---|---|---|
-| `--address` or `--url` | `CHIBITEMPO_URL` | `http://127.0.0.1:7777` |
-| `--token` | `CHIBITEMPO_AUTH_TOKEN` | Unset |
-| `--token-file` | `CHIBITEMPO_AUTH_TOKEN_FILE` | Unset |
-| `--env` | `CHIBITEMPO_ENV` | Unset |
-| `--command-timeout` | `CHIBITEMPO_COMMAND_TIMEOUT` | Unset |
-| `-o` or `--output` | `CHIBITEMPO_OUTPUT` | `auto` |
-| `--time-format` | `CHIBITEMPO_TIME_FORMAT` | `relative`, also accepts `iso` or `raw` |
-| `--color` | `CHIBITEMPO_COLOR` | `auto`, respects `NO_COLOR` |
+| `--address` or `--url` | `PULSE_URL` | `http://127.0.0.1:7777` |
+| `--token` | `PULSE_AUTH_TOKEN` | Unset |
+| `--token-file` | `PULSE_AUTH_TOKEN_FILE` | Unset |
+| `--env` | `PULSE_ENV` | Unset |
+| `--command-timeout` | `PULSE_COMMAND_TIMEOUT` | Unset |
+| `-o` or `--output` | `PULSE_OUTPUT` | `auto` |
+| `--time-format` | `PULSE_TIME_FORMAT` | `relative`, also accepts `iso` or `raw` |
+| `--color` | `PULSE_COLOR` | `auto`, respects `NO_COLOR` |
 
 The SDK and shell worker share the connection variables. Tokens stay out of output and errors.
 Prefer `--token-file` because command-line values may appear in process listings.
 
-Save a target with `chibitempo env set prod --url https://jobs.example.com --token-file /etc/chibitempo/token`.
-Select it with `--env prod` or `CHIBITEMPO_ENV=prod`. Flags take precedence over the selected
-environment, then environment variables. Settings live in `~/.config/chibitempo/cli.json` with
-mode 0600. Set `XDG_CONFIG_HOME` to change the base directory or `CHIBITEMPO_CONFIG_FILE` to
+Save a target with `pulse env set prod --url https://jobs.example.com --token-file /etc/pulse/token`.
+Select it with `--env prod` or `PULSE_ENV=prod`. Flags take precedence over the selected
+environment, then environment variables. Settings live in `~/.config/pulse/cli.json` with
+mode 0600. Set `XDG_CONFIG_HOME` to change the base directory or `PULSE_CONFIG_FILE` to
 override the path. Only an explicit `--token` stores the token itself.
 
 Tokens are scoped to the configured URL. Changing `--address` to another server requires an explicit
@@ -124,29 +124,29 @@ has not undergone a third-party audit. An SSH tunnel to loopback is another opti
 
 ## Temporal CLI equivalents
 
-chibitempo uses server-generated run IDs and separate idempotency keys. It has no namespaces.
+Pulse uses server-generated run IDs and separate idempotency keys. It has no namespaces.
 Filter runs with flags.
 
-| Temporal CLI | chibitempo |
+| Temporal CLI | Pulse |
 |---|---|
-| `temporal server start-dev` | `chibitempo server start-dev` |
-| `temporal workflow start --type T --task-queue Q --workflow-id ID --input '{...}'` | `chibitempo run start -w T -q Q --idempotency-key ID -i '{...}'` |
-| `temporal workflow execute ...` | `chibitempo run execute ...` |
-| `temporal workflow describe -w ID` | `chibitempo run describe <run-id>` |
-| `temporal workflow list --query '...'` | `chibitempo run list --status ... --workflow ... --queue ...` |
-| `temporal workflow count` | `chibitempo run count [--by-workflow]` |
-| `temporal workflow show -w ID --follow` | `chibitempo run show <run-id> --follow` |
-| `temporal workflow result -w ID` | `chibitempo run result <run-id>` |
-| `temporal workflow trace -w ID` | `chibitempo run trace <run-id>` |
-| `temporal workflow signal -w ID --name N --input '{...}'` | `chibitempo run signal <run-id> --name N -i '{...}'` |
-| `temporal workflow cancel` / `terminate` | `chibitempo run cancel` |
-| `temporal workflow reset` | `chibitempo run retry` |
-| `temporal workflow delete` | `chibitempo run delete` |
-| `temporal workflow cancel --query '...' --yes` | `chibitempo run cancel --status ... --workflow ... --yes` |
-| `temporal schedule create / update / describe / list / delete / toggle / trigger` | `chibitempo schedule ...` |
-| `temporal task-queue describe` | `chibitempo worker list` |
-| `temporal operator cluster health` | `chibitempo server status` |
-| `temporal env set / get / list / delete` | `chibitempo env set / get / list / delete` |
+| `temporal server start-dev` | `pulse server start-dev` |
+| `temporal workflow start --type T --task-queue Q --workflow-id ID --input '{...}'` | `pulse run start -w T -q Q --idempotency-key ID -i '{...}'` |
+| `temporal workflow execute ...` | `pulse run execute ...` |
+| `temporal workflow describe -w ID` | `pulse run describe <run-id>` |
+| `temporal workflow list --query '...'` | `pulse run list --status ... --workflow ... --queue ...` |
+| `temporal workflow count` | `pulse run count [--by-workflow]` |
+| `temporal workflow show -w ID --follow` | `pulse run show <run-id> --follow` |
+| `temporal workflow result -w ID` | `pulse run result <run-id>` |
+| `temporal workflow trace -w ID` | `pulse run trace <run-id>` |
+| `temporal workflow signal -w ID --name N --input '{...}'` | `pulse run signal <run-id> --name N -i '{...}'` |
+| `temporal workflow cancel` / `terminate` | `pulse run cancel` |
+| `temporal workflow reset` | `pulse run retry` |
+| `temporal workflow delete` | `pulse run delete` |
+| `temporal workflow cancel --query '...' --yes` | `pulse run cancel --status ... --workflow ... --yes` |
+| `temporal schedule create / update / describe / list / delete / toggle / trigger` | `pulse schedule ...` |
+| `temporal task-queue describe` | `pulse worker list` |
+| `temporal operator cluster health` | `pulse server status` |
+| `temporal env set / get / list / delete` | `pulse env set / get / list / delete` |
 
 `--id` is an alias for `--idempotency-key`. `run cancel` terminates immediately and accepts
 the alias `run terminate`. `run retry` resumes at the failed step. For schedules, you can also
@@ -154,7 +154,7 @@ use `upsert`, `pause`, and `unpause`.
 
 ## MCP server
 
-`chibitempo mcp` runs a Model Context Protocol server over stdio using JSON-RPC 2.0.
+`pulse mcp` runs a Model Context Protocol server over stdio using JSON-RPC 2.0.
 It shares CLI operations and returns API JSON in `structuredContent`. Each tool declares a
 JSON Schema and `readOnlyHint`, `destructiveHint`, and `idempotentHint`. Pass `--read-only`
 to expose only read operations.
@@ -168,9 +168,9 @@ to expose only read operations.
 For Claude Code, choose one of these registrations.
 
 ```sh
-claude mcp add chibitempo -- chibitempo mcp                     # Claude Code
-claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 \
-  -e CHIBITEMPO_AUTH_TOKEN_FILE="$HOME/.config/chibitempo/token" -- chibitempo mcp --read-only
+claude mcp add pulse -- pulse mcp                     # Claude Code
+claude mcp add pulse -e PULSE_URL=http://127.0.0.1:7777 \
+  -e PULSE_AUTH_TOKEN_FILE="$HOME/.config/pulse/token" -- pulse mcp --read-only
 ```
 
 If the binary is outside `PATH`, use its absolute path after `--`. The user running Claude Code
@@ -180,7 +180,7 @@ must be able to read the token file. For a root-owned system token, follow the
 Other clients can use this stdio server configuration.
 
 ```json
-{"command":"chibitempo","args":["mcp"],"env":{"CHIBITEMPO_URL":"http://127.0.0.1:7777"}}
+{"command":"pulse","args":["mcp"],"env":{"PULSE_URL":"http://127.0.0.1:7777"}}
 ```
 
 - The server runs up to 16 tools concurrently and queues another 256. Additional requests get a
@@ -200,12 +200,12 @@ for validation, batches, request IDs, and shutdown.
 
 ## Claude Code skill
 
-The [skill](../skills/chibitempo/SKILL.md) describes safe CLI use, common workflows, and exit codes.
+The [skill](../skills/pulse/SKILL.md) describes safe CLI use, common workflows, and exit codes.
 The first two commands install the embedded skill for all projects. The last installs a project
 copy from the repository instead.
 
 ```sh
-mkdir -p ~/.claude/skills/chibitempo
-chibitempo guide --skill > ~/.claude/skills/chibitempo/SKILL.md
-mkdir -p .claude/skills/chibitempo && cp skills/chibitempo/SKILL.md .claude/skills/chibitempo/
+mkdir -p ~/.claude/skills/pulse
+pulse guide --skill > ~/.claude/skills/pulse/SKILL.md
+mkdir -p .claude/skills/pulse && cp skills/pulse/SKILL.md .claude/skills/pulse/
 ```

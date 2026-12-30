@@ -1,5 +1,5 @@
 #!/bin/sh
-# Writes the license notices of what the static chibitempo binary is built
+# Writes the license notices of what the static Pulse binary is built
 # from into OUTPUT (THIRD_PARTY_LICENSES): Blood's runtime, standard library
 # and packages, the GNU C Library and the time zone database; and, in
 # the same directory, LGPL-2.1 (the license of glibc) and glibc-copyright
@@ -62,9 +62,9 @@ section() {
 
 {
   cat <<EOF
-Third-party software in chibitempo
+Third-party software in Pulse
 
-chibitempo itself is distributed under the MIT License (LICENSE). Its binary
+Pulse itself is distributed under the MIT License (LICENSE). Its binary
 also contains the software below.
 EOF
   section "Blood $blood_version (MIT): runtime, standard library, packages bsqlite, http, html, schedule, time and tls"
@@ -101,15 +101,15 @@ Lesser General Public License for more details.
     Ubuntu; all their versions are archived at
     https://snapshot.debian.org/package/glibc/ and
     https://launchpad.net/ubuntu/+source/glibc).
-  - Relinking with a modified glibc (LGPL-2.1, section 6): chibitempo's
+  - Relinking with a modified glibc (LGPL-2.1, section 6): Pulse's
     complete source code, including the build of the static binary (\`make
-    static\`, the Dockerfile), is at https://github.com/upamune/chibitempo,
+    static\`, the Dockerfile), is at https://github.com/upamune/pulse,
     tagged for each release. Build it with the modified library to get a
     modified executable. For at least three years after each release, the
-    chibitempo maintainers also provide these materials on request, for no
+    Pulse maintainers also provide these materials on request, for no
     more than the cost of providing them: the source code of that release and
     of the glibc version it was built with (ask at
-    https://github.com/upamune/chibitempo/issues).
+    https://github.com/upamune/pulse/issues).
 EOF
   fi
   section "IANA time zone database $tz_version (public domain)"

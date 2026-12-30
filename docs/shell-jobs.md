@@ -1,4 +1,4 @@
-# Run shell jobs with chibitempo-shell
+# Run shell jobs with pulse-shell
 
 **English** · [日本語](shell-jobs.ja.md) · [Documentation](README.md)
 
@@ -8,8 +8,8 @@ Use cron schedules, cancellation, and the [dashboard](web-ui.md) without writing
 
 ## Install
 
-Install Node.js 22 or later and run `npm install chibitempo`. The package includes `chibitempo-shell`.
-Use `npx chibitempo-shell` in the project directory or [install a service](#run-under-systemd).
+Install Node.js 22 or later and run `npm install @upamune/pulse`. The package includes `pulse-shell`.
+Use `npx pulse-shell` in the project directory or [install a service](#run-under-systemd).
 
 ## Define a job
 
@@ -27,9 +27,9 @@ Save this example as `jobs.json`. It expects a source directory at `/srv/app/dat
       "schedules": [{ "cron": "30 3 * * *", "timezone": "Asia/Tokyo" }],
       "steps": [
         { "name": "archive", "timeout": "1h",
-          "run": "tar -czf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
+          "run": "tar -czf \"$BACKUP_DIR/data-$PULSE_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
         { "name": "upload", "retry": { "maxAttempts": 8 },
-          "run": "rclone copy \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" offsite:backups" },
+          "run": "rclone copy \"$BACKUP_DIR/data-$PULSE_RUN_ID.tar.gz\" offsite:backups" },
         { "name": "prune", "continueOnError": true,
           "run": ["find", "/var/backups/app", "-name", "data-*.tar.gz", "-mtime", "+14", "-delete"] }
       ]
@@ -43,14 +43,14 @@ Save this example as `jobs.json`. It expects a source directory at `/srv/app/dat
 Validate the file before you start a worker. The worker registers the schedules when it starts.
 
 ```sh
-npx chibitempo-shell validate --config jobs.json
-npx chibitempo-shell --config jobs.json
+npx pulse-shell validate --config jobs.json
+npx pulse-shell --config jobs.json
 ```
 
 In another terminal, start the job once and wait for the result. The exit code indicates the outcome.
 
 ```sh
-npx chibitempo-shell start nightly-backup --config jobs.json --wait
+npx pulse-shell start nightly-backup --config jobs.json --wait
 ```
 
 ## What happens to commands
@@ -60,7 +60,7 @@ Each command gets a process group. Cancellation, timeout, and worker shutdown se
 then SIGKILL after the grace period. During a normal shutdown the worker finishes stopping the command before
 returning the run. It starts no new steps. An interruption for shutdown does not count as a failure.
 
-On Linux, `chibitempo-guard` watches a pipe to the worker. If the worker dies, the guard signals the group,
+On Linux, `pulse-guard` watches a pipe to the worker. If the worker dies, the guard signals the group,
 then force-stops survivors after `killGracePeriod`. Keep that period shorter than `--lease`.
 Commands run with `oom_score_adj` set to 500 so the kernel tends to kill them before the worker.
 
@@ -77,9 +77,9 @@ The worker streams up to 100 lines per second per step, with bursts of 1,000, an
 It discards excess lines and reports counts every five seconds, such as `1234 lines suppressed (stdout)`.
 Set `logOutput` to `"stderr"` or `false` to limit streaming. This leaves the stored tails unchanged.
 
-Use `CHIBITEMPO_RUN_ID`, `CHIBITEMPO_STEP_KEY`, and `CHIBITEMPO_IDEMPOTENCY_KEY` to identify the work.
-`CHIBITEMPO_ATTEMPT` counts step attempts with recorded outcomes. A crash can leave this number unchanged.
-`CHIBITEMPO_RUN_ATTEMPT` counts claims of the run, including a new claim after a crash.
+Use `PULSE_RUN_ID`, `PULSE_STEP_KEY`, and `PULSE_IDEMPOTENCY_KEY` to identify the work.
+`PULSE_ATTEMPT` counts step attempts with recorded outcomes. A crash can leave this number unchanged.
+`PULSE_RUN_ATTEMPT` counts claims of the run, including a new claim after a crash.
 
 When several jobs share a queue, a job without its own `concurrency` gets at most `--concurrency` minus one slots, with a minimum of one.
 The worker warns about jobs with no job or step timeout because a stuck command can occupy a slot indefinitely.
@@ -91,9 +91,9 @@ Keep variables that control program loading, such as `PATH` and `LD_PRELOAD`, ou
 To restrict values, use a pattern such as `{ "KEEP": "[1-9][0-9]{0,2}" }`.
 Quote expansions. Keep untrusted input out of `eval` and arithmetic expressions.
 
-A step can call `chibitempo-shell start other-job`. The worker supplies `CHIBITEMPO_URL`,
-`CHIBITEMPO_AUTH_TOKEN_FILE`, and `CHIBITEMPO_SHELL_CONFIG`. The new run uses the other job's queue and timeout.
-In TypeScript, import `defineShellWorkflow` from `chibitempo/shell`.
+A step can call `pulse-shell start other-job`. The worker supplies `PULSE_URL`,
+`PULSE_AUTH_TOKEN_FILE`, and `PULSE_SHELL_CONFIG`. The new run uses the other job's queue and timeout.
+In TypeScript, import `defineShellWorkflow` from `@upamune/pulse/shell`.
 
 ## Prevent overlapping attempts
 
@@ -106,9 +106,9 @@ Publish a complete archive with `mv`.
 ```sh
 #!/bin/sh
 set -eu
-exec 9>"${LOCK_DIR:-/tmp}/chibitempo-$(printf %s "$CHIBITEMPO_IDEMPOTENCY_KEY" | tr / _).lock"
+exec 9>"${LOCK_DIR:-/tmp}/pulse-$(printf %s "$PULSE_IDEMPOTENCY_KEY" | tr / _).lock"
 flock 9
-out="$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz"
+out="$BACKUP_DIR/data-$PULSE_RUN_ID.tar.gz"
 [ -s "$out" ] && exit 0
 tar -czf "$out.tmp" -C "$SOURCE" .
 mv "$out.tmp" "$out"
@@ -117,31 +117,31 @@ mv "$out.tmp" "$out"
 Every process that inherits descriptor 9 keeps the lock, including an orphaned `tar`.
 All workers that can run the step must see the same lock file. With `PrivateTmp=yes`, `/tmp` works within one systemd unit.
 For separate units or manually started workers, allow a shared directory with `ReadWritePaths=` and set `LOCK_DIR`.
-For external API calls, pass `CHIBITEMPO_IDEMPOTENCY_KEY` to the service.
+For external API calls, pass `PULSE_IDEMPOTENCY_KEY` to the service.
 
 ## Run under systemd
 
-The [shell service](../deploy/systemd/chibitempo-shell.service) loads `/etc/chibitempo/jobs.json`.
-Create the [server token](operations.md#systemd) first. The unit requires `/etc/chibitempo/auth-token`.
+The [shell service](../deploy/systemd/pulse-shell.service) loads `/etc/pulse/jobs.json`.
+Create the [server token](operations.md#systemd) first. The unit requires `/etc/pulse/auth-token`.
 
 ```sh
-sudo npm install --prefix /opt/chibitempo-shell chibitempo
-sudo install -D -m 0644 jobs.json /etc/chibitempo/jobs.json
-/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell validate --config /etc/chibitempo/jobs.json
-sudo install -m 0644 deploy/systemd/chibitempo-shell.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo-shell
+sudo npm install --prefix /opt/pulse-shell @upamune/pulse
+sudo install -D -m 0644 jobs.json /etc/pulse/jobs.json
+/opt/pulse-shell/node_modules/.bin/pulse-shell validate --config /etc/pulse/jobs.json
+sudo install -m 0644 deploy/systemd/pulse-shell.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now pulse-shell
 ```
 
-The unit passes the token through `LoadCredential` and `CHIBITEMPO_AUTH_TOKEN_FILE`.
+The unit passes the token through `LoadCredential` and `PULSE_AUTH_TOKEN_FILE`.
 It uses `KillMode=mixed` to let commands stop before returning the run.
-By default a temporary user has a private `/tmp` and `/var/tmp` and a state directory at `/var/lib/chibitempo-shell`.
+By default a temporary user has a private `/tmp` and `/var/tmp` and a state directory at `/var/lib/pulse-shell`.
 
-For writes elsewhere, use `sudo systemctl edit chibitempo-shell`. Choose an account that already has the needed permissions.
+For writes elsewhere, use `sudo systemctl edit pulse-shell`. Choose an account that already has the needed permissions.
 `ReadWritePaths` changes the sandbox view. File permissions still apply.
 Use `BindPaths` for host paths under `/var/tmp` and `BindReadOnlyPaths` for read-only sources.
 
 ```ini
-# sudo systemctl edit chibitempo-shell
+# sudo systemctl edit pulse-shell
 [Service]
 DynamicUser=no
 User=backup
@@ -151,7 +151,7 @@ BindReadOnlyPaths=/srv/app/data
 ```
 
 The sandbox allows group changes by tools such as `cp -a`. Blocked system calls return EPERM.
-Restart with `sudo systemctl restart chibitempo-shell` after editing the job file. The new worker resumes interrupted work.
+Restart with `sudo systemctl restart pulse-shell` after editing the job file. The new worker resumes interrupted work.
 
 Systemd cleans up the whole cgroup before restart, even after a worker crash. Outside systemd, use Ctrl+C or SIGTERM.
 A second signal skips the grace period and a third force-stops commands. After SIGKILL the run must wait for lease expiry.

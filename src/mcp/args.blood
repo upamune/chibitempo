@@ -1,5 +1,5 @@
 /// The arguments of tool calls and the results of tools.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// The arguments of a tool call: a JSON object. `null` counts as not given.
 struct ToolArgs { doc: Doc }
@@ -132,7 +132,7 @@ fn slim_runs(runs: Vec<Doc>) -> Vec<Doc> {
 
 fn without_stacks(d: Doc) -> Doc {
     if d.is_object() {
-        let o = chibitempo.json.Object.new()
+        let o = pulse.json.Object.new()
         for (k, v) in d.members() { if !(k == "stack" && v.is_text()) { o.raw(k, without_stacks(v).raw) } }
         return Doc { raw: o.finish() }
     }
@@ -157,7 +157,7 @@ fn tool_result(outcome: Result<Doc, CliError>) -> str {
     }
 }
 
-priv fn given(json: str) -> ToolArgs fails { chibitempo.json.Fault } { ToolArgs { doc: Doc.parse(json)? } }
+priv fn given(json: str) -> ToolArgs fails { pulse.json.Fault } { ToolArgs { doc: Doc.parse(json)? } }
 
 test "tool arguments" {
     let a = given("{\"s\":\"x\",\"n\":3.0,\"z\":null,\"d\":\"5m\",\"zero\":0,\"sixty\":60,\"b\":true,\"half\":1.5,\"status\":[\"failed\",\"failed\"]}")?

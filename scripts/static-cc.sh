@@ -3,7 +3,7 @@
 # static glibc, position-independent, and passes everything else to clang.
 #
 # Blood itself links static binaries only against musl, whose allocator and
-# string routines cost chibitempo about a third of its throughput. Static
+# string routines cost Pulse about a third of its throughput. Static
 # glibc can resolve host names without shared libraries since 2.34.
 for arg in "$@"; do
   case $arg in
