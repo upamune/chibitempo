@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.1.3](https://github.com/upamune/pulse/compare/v0.1.2...v0.1.3) - 2026-12-30
+
+### Other Changes
+- Upgrade Blood toolchain from 0.0.23 to 0.0.26 by @upamune in https://github.com/upamune/pulse/pull/52
+- プロジェクト名を Pulse に変更し、ロゴを差し替える by @upamune in https://github.com/upamune/pulse/pull/53
+- Publish signed Pulse releases and the matching skill with Packslip by @upamune in https://github.com/upamune/pulse/pull/54
+
 ## Unreleased
 
 ### Project name
