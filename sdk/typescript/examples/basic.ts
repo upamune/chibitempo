@@ -2,7 +2,7 @@
  * A basic job: two checkpointed steps and a durable sleep, with the worker and
  * the client in one process.
  *
- *   chibitempo serve &              # start the server (http://127.0.0.1:7777)
+ *   pulse serve &              # start the server (http://127.0.0.1:7777)
  *   npm run build
  *   node examples/basic.ts          # Node.js >= 22.18 runs TypeScript directly
  *
@@ -10,7 +10,7 @@
  * the sleep without repeating the first step.
  */
 
-import { Client, defineWorkflow, Worker } from 'chibitempo';
+import { Client, defineWorkflow, Worker } from '@upamune/pulse';
 
 export const welcome = defineWorkflow({
   name: 'example-welcome',

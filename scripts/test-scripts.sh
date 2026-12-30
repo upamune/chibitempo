@@ -234,38 +234,38 @@ deploy_case() {
 }
 
 units=$repo/deploy/systemd
-server_unit=$units/chibitempo.service
-shell_unit=$units/chibitempo-shell.service
-worker_unit=$units/chibitempo-worker@.service
+server_unit=$units/pulse.service
+shell_unit=$units/pulse-shell.service
+worker_unit=$units/pulse-worker@.service
 
 # The worker unit's stop timeout covers shutdownGraceMs (30 s) +
 # stepStopTimeoutMs (15 s) + handing runs back (about 7 s); the shell unit's
 # --shutdown-grace (30 s) + killGracePeriod (10 s) + about 10 s.
-deploy_case "chibitempo-worker@: TimeoutStopSec >= 60s" \
+deploy_case "pulse-worker@: TimeoutStopSec >= 60s" \
   test "$(seconds "$(setting "$worker_unit" TimeoutStopSec)")" -ge 60
-deploy_case "chibitempo-shell: TimeoutStopSec >= 50s" \
+deploy_case "pulse-shell: TimeoutStopSec >= 50s" \
   test "$(seconds "$(setting "$shell_unit" TimeoutStopSec)")" -ge 50
 # One job's OOM kill must not stop the unit (and every other job).
-deploy_case "chibitempo-shell: OOMPolicy=continue" test "$(setting "$shell_unit" OOMPolicy)" = continue
-deploy_case "chibitempo-worker@: OOMPolicy=continue" test "$(setting "$worker_unit" OOMPolicy)" = continue
+deploy_case "pulse-shell: OOMPolicy=continue" test "$(setting "$shell_unit" OOMPolicy)" = continue
+deploy_case "pulse-worker@: OOMPolicy=continue" test "$(setting "$worker_unit" OOMPolicy)" = continue
 # The jobs yield CPU and IO to the server.
 deploy_case "CPUWeight: server > shell jobs" \
   test "$(setting "$server_unit" CPUWeight)" -gt "$(setting "$shell_unit" CPUWeight)"
 deploy_case "IOWeight: server > shell jobs" \
   test "$(setting "$server_unit" IOWeight)" -gt "$(setting "$shell_unit" IOWeight)"
-deploy_case "chibitempo.service: MemoryLow" test -n "$(setting "$server_unit" MemoryLow)"
+deploy_case "pulse.service: MemoryLow" test -n "$(setting "$server_unit" MemoryLow)"
 # The server waits for the clock where time-sync.target does.
-deploy_case "chibitempo.service: Wants=time-sync.target" \
+deploy_case "pulse.service: Wants=time-sync.target" \
   grep -q '^Wants=.*time-sync\.target' "$server_unit"
-deploy_case "chibitempo.service: After=time-sync.target" \
+deploy_case "pulse.service: After=time-sync.target" \
   grep -q '^After=.*time-sync\.target' "$server_unit"
 # The server runs a thread for each of up to 256 connections (the default of
 # --max-connections).
-deploy_case "chibitempo.service: TasksMax > 256" test "$(setting "$server_unit" TasksMax)" -gt 256
-deploy_case "chibitempo.service: loopback only" \
-  grep -qxF 'Environment=CHIBITEMPO_LISTEN=127.0.0.1:7777' "$server_unit"
-deploy_case "chibitempo.service: token credential" \
-  grep -qxF 'LoadCredential=auth-token:/etc/chibitempo/auth-token' "$server_unit"
+deploy_case "pulse.service: TasksMax > 256" test "$(setting "$server_unit" TasksMax)" -gt 256
+deploy_case "pulse.service: loopback only" \
+  grep -qxF 'Environment=PULSE_LISTEN=127.0.0.1:7777' "$server_unit"
+deploy_case "pulse.service: token credential" \
+  grep -qxF 'LoadCredential=auth-token:/etc/pulse/auth-token' "$server_unit"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures of $cases script tests failed" >&2

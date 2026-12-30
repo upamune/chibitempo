@@ -5,7 +5,7 @@
 ## Report a vulnerability
 
 Email the maintainer privately using the contact address on [@upamune’s GitHub profile](https://github.com/upamune).
-Use “chibitempo security report” in the subject. Please keep details out of public issues, pull requests,
+Use “Pulse security report” in the subject. Please keep details out of public issues, pull requests,
 and discussions until a fix or mitigation is available.
 
 Include the affected server and SDK versions, the operating system, how you deploy the service, the
@@ -14,8 +14,8 @@ private URLs from logs. A database or token file is never required for a report.
 
 ## Supported versions
 
-Security fixes target the latest stable [server release](https://github.com/upamune/chibitempo/releases/latest)
-and [npm SDK](https://www.npmjs.com/package/chibitempo). Their release cycles are independent.
+Security fixes target the latest stable [server release](https://github.com/upamune/pulse/releases/latest)
+and [npm SDK](https://www.npmjs.com/package/@upamune/pulse). Their release cycles are independent.
 Older versions and development builds have no separate maintenance branch.
 
 ## Operating a server

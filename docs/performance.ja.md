@@ -33,7 +33,7 @@
 ```sh
 make build
 # サーバー単体
-BENCH_RUNS=2000 CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/stress_tests.blood -k benchmark --show-output   # BENCH_WORKERS=64 で並列数を変更
-./build/chibitempo serve --db /tmp/bench.db &
+BENCH_RUNS=2000 PULSE_BIN=$PWD/build/pulse blood test tests/stress_tests.blood -k benchmark --show-output   # BENCH_WORKERS=64 で並列数を変更
+./build/pulse serve --db /tmp/bench.db &
 cd sdk/typescript && npm run bench                                   # HTTP + SDK(RUNS / STEPS / CONCURRENCY で調整)
 ```

@@ -2,11 +2,11 @@
 
 [English](README.md) · **日本語** · [ドキュメント](../../docs/README.ja.md)
 
-Blood アプリから HTTP 経由で chibitempo を利用できます。クライアントはジョブの起動と結果の取得を、ワーカーはワークフローの実行とステップごとの結果の保存を担当します。SDK は SQLite に依存せず、FFI の許可も不要です。
+Blood アプリから HTTP 経由で Pulse を利用できます。クライアントはジョブの起動と結果の取得を、ワーカーはワークフローの実行とステップごとの結果の保存を担当します。SDK は SQLite に依存せず、FFI の許可も不要です。
 
 ## サンプルを動かす
 
-Blood 0.0.26 と[起動済みのサーバー](../../README.ja.md#手動で試す)を用意します。[サンプル](example/main.blood)の接続先は既定で `http://127.0.0.1:7777` です。別の開発用サーバーを使う場合は `CHIBITEMPO_URL` を設定し、認証が必要なら環境変数 `CHIBITEMPO_AUTH_TOKEN` にトークンを渡してください。
+Blood 0.0.26 と[起動済みのサーバー](../../README.ja.md#手動で試す)を用意します。[サンプル](example/main.blood)の接続先は既定で `http://127.0.0.1:7777` です。別の開発用サーバーを使う場合は `PULSE_URL` を設定し、認証が必要なら環境変数 `PULSE_AUTH_TOKEN` にトークンを渡してください。
 
 空のディレクトリに [package.blood](example/package.blood) と [main.blood](example/main.blood) をコピーし、次のコマンドを実行します。
 
@@ -30,7 +30,7 @@ Package {
     entry: "app.main"
     version: "0.1.0"
     deps: [
-        Dep { name: "chibitempo", source: .Git { url: "https://github.com/upamune/chibitempo", branch: "main", path: "sdk/blood" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pulse", source: .Git { url: "https://github.com/upamune/pulse", branch: "main", path: "sdk/blood" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
@@ -54,7 +54,7 @@ struct Input { name: str }
 @derive(std.Json)
 struct Greeting { text: str }
 
-fn welcome(mut ctx: chibitempo.Context) -> Greeting needs { http.Client, std.sys.Stdio } fails { chibitempo.Error } {
+fn welcome(mut ctx: pulse.Context) -> Greeting needs { http.Client, std.sys.Stdio } fails { pulse.Error } {
     let input: Input = ctx.input()?
     let greeting: Greeting = ctx.step("greet", { info =>
         std.sys.Stdio.eprintln("Creating greeting (${info.idempotency_key})")
@@ -72,15 +72,15 @@ fn welcome(mut ctx: chibitempo.Context) -> Greeting needs { http.Client, std.sys
 ## ワーカーを実行する
 
 ```blood
-pub fn main() fails { chibitempo.Error, std.sys.IoError } {
+pub fn main() fails { pulse.Error, std.sys.IoError } {
     // Explicitly allow the local development server.
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { std.sys.Host, http.DnsLookup, http.ClientFetch(config) } {
-        let url = std.sys.Env.var("CHIBITEMPO_URL") ?? "http://127.0.0.1:7777"
-        let client = chibitempo.Client.new(url, std.sys.Env.var("CHIBITEMPO_AUTH_TOKEN"))?
-        let options = chibitempo.Start { idempotency_key: .Some("welcome:ada") }
+        let url = std.sys.Env.var("PULSE_URL") ?? "http://127.0.0.1:7777"
+        let client = pulse.Client.new(url, std.sys.Env.var("PULSE_AUTH_TOKEN"))?
+        let options = pulse.Start { idempotency_key: .Some("welcome:ada") }
         let run = client.start("welcome", Input { name: "Ada" }, options)?
-        let worker = chibitempo.Worker.new(client, "welcome")?
+        let worker = pulse.Worker.new(client, "welcome")?
         if run.status != "completed" {
             let tick = worker.tick(5000, { mut ctx => try welcome(mut ctx) })?
             worker.shutdown()?

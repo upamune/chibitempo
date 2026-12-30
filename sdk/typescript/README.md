@@ -1,8 +1,8 @@
-# chibitempo TypeScript SDK
+# Pulse TypeScript SDK
 
-**English** · [日本語](https://github.com/upamune/chibitempo/blob/main/sdk/typescript/README.ja.md)
+**English** · [日本語](https://github.com/upamune/pulse/blob/main/sdk/typescript/README.ja.md)
 
-Write an async function and give each unit of work a key. [chibitempo](https://github.com/upamune/chibitempo)
+Write an async function and give each unit of work a key. [Pulse](https://github.com/upamune/pulse)
 stores completed steps in SQLite. When a worker restarts after a crash or deployment, it can pick up
 the run at the first unfinished step.
 
@@ -19,23 +19,23 @@ and no runtime dependencies. `defineWorkflow` carries your input and result type
 ## Install
 
 ```sh
-npm install chibitempo
+npm install @upamune/pulse
 ```
 
 Start the server on the same machine, using a writable database directory.
 
 ```sh
-chibitempo serve --db /var/lib/chibitempo/chibitempo.db
+pulse serve --db /var/lib/pulse/pulse.db
 ```
 
 The SDK reads the following environment variables by default.
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `CHIBITEMPO_URL` | Server URL | `http://127.0.0.1:7777` |
-| `CHIBITEMPO_AUTH_TOKEN` | Bearer token for a server with authentication enabled | Unset |
-| `CHIBITEMPO_AUTH_TOKEN_FILE` | Token file, such as a systemd credential. Used if neither `token` nor `CHIBITEMPO_AUTH_TOKEN` is set. The SDK trims whitespace and rejects empty or unreadable files. | Unset |
-| `CHIBITEMPO_LOG_LEVEL` | Console log level, one of `debug`, `info`, `warn`, or `error` | `info` |
+| `PULSE_URL` | Server URL | `http://127.0.0.1:7777` |
+| `PULSE_AUTH_TOKEN` | Bearer token for a server with authentication enabled | Unset |
+| `PULSE_AUTH_TOKEN_FILE` | Token file, such as a systemd credential. Used if neither `token` nor `PULSE_AUTH_TOKEN` is set. The SDK trims whitespace and rejects empty or unreadable files. | Unset |
+| `PULSE_LOG_LEVEL` | Console log level, one of `debug`, `info`, `warn`, or `error` | `info` |
 
 ## Quickstart
 
@@ -43,7 +43,7 @@ Define the workflow in `workflows.ts`. The worker and the calling application sh
 
 ```ts
 // workflows.ts
-import { defineWorkflow } from 'chibitempo';
+import { defineWorkflow } from '@upamune/pulse';
 
 export const sendReport = defineWorkflow({
   name: 'send-report',
@@ -61,7 +61,7 @@ export const sendReport = defineWorkflow({
 Start a worker in `worker.ts` and leave it running.
 
 ```ts
-import { Client, Worker } from 'chibitempo';
+import { Client, Worker } from '@upamune/pulse';
 import { sendReport } from './workflows.js';
 
 const worker = new Worker({ client: new Client(), workflows: [sendReport], concurrency: 4 });
@@ -71,7 +71,7 @@ await worker.run();
 Start a run from `client.ts` in a second terminal.
 
 ```ts
-import { Client } from 'chibitempo';
+import { Client } from '@upamune/pulse';
 import { sendReport } from './workflows.js';
 
 const client = new Client();
@@ -85,11 +85,11 @@ or later, change `./workflows.js` to `./workflows.ts` in both files. `defineWork
 names, queue, concurrency, retry options, durations, and schedules when the module loads.
 Invalid options throw `RangeError` or `TypeError` before the worker starts.
 
-For a runnable version, follow the [quickstart](https://github.com/upamune/chibitempo/blob/main/docs/quickstart.md).
+For a runnable version, follow the [quickstart](https://github.com/upamune/pulse/blob/main/docs/quickstart.md).
 In a checkout, run `npm run build` from `sdk/typescript`, then `node examples/basic.ts` on
-Node.js 22.18 or later. See [basic.ts](https://github.com/upamune/chibitempo/blob/main/sdk/typescript/examples/basic.ts)
-for durable sleep, [backup.ts](https://github.com/upamune/chibitempo/blob/main/sdk/typescript/examples/backup.ts)
-for scheduled backups with timeouts, and [approval.ts](https://github.com/upamune/chibitempo/blob/main/sdk/typescript/examples/approval.ts)
+Node.js 22.18 or later. See [basic.ts](https://github.com/upamune/pulse/blob/main/sdk/typescript/examples/basic.ts)
+for durable sleep, [backup.ts](https://github.com/upamune/pulse/blob/main/sdk/typescript/examples/backup.ts)
+for scheduled backups with timeouts, and [approval.ts](https://github.com/upamune/pulse/blob/main/sdk/typescript/examples/approval.ts)
 for signal-based approval.
 
 ## Replay and determinism
@@ -204,7 +204,7 @@ It stores the step as `retrying` and wakes the suspended run when the delay expi
 Even a long delay frees the worker slot.
 
 ```ts
-import { NonRetryableError } from 'chibitempo';
+import { NonRetryableError } from '@upamune/pulse';
 
 await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['ValidationError'] } }, async () => {
   if (!validCard) throw new NonRetryableError('card rejected', { data: { reason: 'expired' } });
@@ -213,8 +213,8 @@ await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['Valid
 ```
 
 - Avoid `maxAttempts: Infinity` with an `initialInterval` under one second. A persistent failure
-  can consume server write capacity. A workflow definition triggers a `ChibitempoWarning` with code
-  `CHIBITEMPO_RETRY_STORM`. A step override logs a warning once per workflow and key.
+  can consume server write capacity. A workflow definition triggers a `PulseWarning` with code
+  `PULSE_RETRY_STORM`. A step override logs a warning once per workflow and key.
 - Throw `NonRetryableError` or list an `error.name` in `nonRetryableErrors` to stop retries immediately.
   Invalid JSON results also fail immediately.
 - A result beyond `--max-body-bytes` or `--max-history-bytes` causes HTTP 413
@@ -231,7 +231,7 @@ See [Client API](#client-api) for retry behavior outside a worker.
 ## Signals
 
 ```ts
-import { SignalTimeoutError } from 'chibitempo';
+import { SignalTimeoutError } from '@upamune/pulse';
 
 const approval = defineWorkflow({
   name: 'approval',
@@ -294,7 +294,7 @@ the client for those workflows.
 ## Child workflows
 
 ```ts
-import { ChildRunFailedError } from 'chibitempo';
+import { ChildRunFailedError } from '@upamune/pulse';
 
 const parent = defineWorkflow({
   name: 'parent',
@@ -389,7 +389,7 @@ plain text and forwards the message to the logger after recovery.
 With `heartbeatThread: false`, a custom `fetch`, a non-Node runtime, or a thread that fails to start
 or exits, the main loop sends heartbeats. Blocking it for roughly two thirds of `leaseMs` (20 seconds
 by default) can cost every active lease. Avoid synchronous calls such as `execSync`. Use
-`runShellCommand` from `chibitempo/shell` for external commands.
+`runShellCommand` from `@upamune/pulse/shell` for external commands.
 
 ### Graceful shutdown
 
@@ -413,7 +413,7 @@ cause `run()` to throw `RangeError`. A failed workflow affects only its own run.
 
 ## Shell jobs
 
-The bundled `chibitempo-shell` worker reads a JSON file and runs each command as a durable step.
+The bundled `pulse-shell` worker reads a JSON file and runs each command as a durable step.
 You can schedule jobs, inspect individual command results, and cancel or retry runs from the dashboard.
 
 Save the following definition as `jobs.json`.
@@ -429,9 +429,9 @@ Save the following definition as `jobs.json`.
       "schedules": [{ "cron": "30 3 * * *", "timezone": "Asia/Tokyo" }],
       "steps": [
         { "name": "archive", "timeout": "1h",
-          "run": "tar -czf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
+          "run": "tar -czf \"$BACKUP_DIR/data-$PULSE_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
         { "name": "upload", "retry": { "maxAttempts": 8 },
-          "run": "rclone copy \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" offsite:backups" },
+          "run": "rclone copy \"$BACKUP_DIR/data-$PULSE_RUN_ID.tar.gz\" offsite:backups" },
         { "name": "prune", "continueOnError": true,
           "run": ["find", "/var/backups/app", "-name", "data-*.tar.gz", "-mtime", "+14", "-delete"] }
       ]
@@ -444,16 +444,16 @@ Validate the file and start the worker. Run the last command in another terminal
 immediately and wait for its exit status.
 
 ```sh
-chibitempo-shell validate --config jobs.json
-chibitempo-shell --config jobs.json
+pulse-shell validate --config jobs.json
+pulse-shell --config jobs.json
 
 # In another terminal
-chibitempo-shell start nightly-backup --config jobs.json --wait
+pulse-shell start nightly-backup --config jobs.json --wait
 ```
 
-See [examples/jobs.json](https://github.com/upamune/chibitempo/blob/main/sdk/typescript/examples/jobs.json)
+See [examples/jobs.json](https://github.com/upamune/pulse/blob/main/sdk/typescript/examples/jobs.json)
 for backups, cleanup, and health checks. To keep the worker running, see the
-[systemd instructions](https://github.com/upamune/chibitempo/blob/main/docs/shell-jobs.md#run-under-systemd).
+[systemd instructions](https://github.com/upamune/pulse/blob/main/docs/shell-jobs.md#run-under-systemd).
 
 ### Job file
 
@@ -520,7 +520,7 @@ Cancellation, lease loss, and shutdown send SIGTERM to the group, followed by SI
 `killGracePeriod`. These interruptions do not count as failed attempts. During graceful shutdown
 the worker lets the current step finish before returning the run and starts no new steps.
 
-A guard process (`chibitempo-guard`) watches a pipe to the worker. If the worker dies abruptly, the
+A guard process (`pulse-guard`) watches a pipe to the worker. If the worker dies abruptly, the
 guard stops the group using the same signals. Keep `killGracePeriod` shorter than `--lease` to reduce
 overlap with a retry. The guard cannot stop detached processes, remote SSH commands, or containers
 started through Docker. It is disabled if `/bin/sh` is absent or the worker runs as PID 1 in a container.
@@ -530,30 +530,30 @@ comes first, then the job's `env`, the step's `env`, and finally permitted run i
 
 | Variable | Value |
 |---|---|
-| `CHIBITEMPO_RUN_ID` | Run ID |
-| `CHIBITEMPO_WORKFLOW` | Job name |
-| `CHIBITEMPO_STEP_KEY` | Step name |
-| `CHIBITEMPO_ATTEMPT` | Step attempt starting at 1. Only recorded failures advance it. |
-| `CHIBITEMPO_RUN_ATTEMPT` | Lease count starting at 1, including recovery after a crash |
-| `CHIBITEMPO_IDEMPOTENCY_KEY` | `<runId>:<stepKey>`, stable across retries and resumptions |
-| `CHIBITEMPO_SHELL_CONFIG` | Absolute job file path, also the default for `start --config` in this worker |
+| `PULSE_RUN_ID` | Run ID |
+| `PULSE_WORKFLOW` | Job name |
+| `PULSE_STEP_KEY` | Step name |
+| `PULSE_ATTEMPT` | Step attempt starting at 1. Only recorded failures advance it. |
+| `PULSE_RUN_ATTEMPT` | Lease count starting at 1, including recovery after a crash |
+| `PULSE_IDEMPOTENCY_KEY` | `<runId>:<stepKey>`, stable across retries and resumptions |
+| `PULSE_SHELL_CONFIG` | Absolute job file path, also the default for `start --config` in this worker |
 
 Commands may run more than once. Use the run ID or idempotency key to name finished artifacts,
-and [use a lock to prevent overlapping attempts](https://github.com/upamune/chibitempo/blob/main/docs/shell-jobs.md#prevent-overlapping-attempts).
-Use `CHIBITEMPO_RUN_ATTEMPT` to limit repeated takeovers after crashes.
+and [use a lock to prevent overlapping attempts](https://github.com/upamune/pulse/blob/main/docs/shell-jobs.md#prevent-overlapping-attempts).
+Use `PULSE_RUN_ATTEMPT` to limit repeated takeovers after crashes.
 
-The worker passes `CHIBITEMPO_URL` and `CHIBITEMPO_AUTH_TOKEN_FILE` to commands, including values
-from `--url` and `--token-file`. It strips its own `CHIBITEMPO_AUTH_TOKEN`. A worker configured
+The worker passes `PULSE_URL` and `PULSE_AUTH_TOKEN_FILE` to commands, including values
+from `--url` and `--token-file`. It strips its own `PULSE_AUTH_TOKEN`. A worker configured
 only with `--token` cannot pass that credential to nested commands. A step can call
-`chibitempo-shell start other-job` to reuse the same server and job file. The bundled service
-installs the CLI at `/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell`.
+`pulse-shell start other-job` to reuse the same server and job file. The bundled service
+installs the CLI at `/opt/pulse-shell/node_modules/.bin/pulse-shell`.
 
 ### Shell CLI
 
 ```text
-chibitempo-shell [run] --config <file> [options]   Run the worker
-chibitempo-shell start <job> [options]             Start a run
-chibitempo-shell validate --config <file>          Validate the job file
+pulse-shell [run] --config <file> [options]   Run the worker
+pulse-shell start <job> [options]             Start a run
+pulse-shell validate --config <file>          Validate the job file
 ```
 
 | Option | Meaning |
@@ -564,7 +564,7 @@ chibitempo-shell validate --config <file>          Validate the job file
 | `--shutdown-grace <time>` | Wait for active steps on SIGTERM, SIGINT, or SIGHUP, default 30s. A second signal stops the wait. |
 | `--lease <time>`, `--worker-id <id>` | Lease duration (default 30s) and unique worker ID |
 | `--log-level`, `--log-format` | `debug`, `info`, `warn`, or `error` and `text` or `json` |
-| `start --config <file>` | Validate input and read queue and timeout from the file. Defaults to `CHIBITEMPO_SHELL_CONFIG`. |
+| `start --config <file>` | Validate input and read queue and timeout from the file. Defaults to `PULSE_SHELL_CONFIG`. |
 | `start --queue <queue>` | Override the file's queue. Without a file or flag, runs go to `default`, where a worker on another queue cannot pick them up. |
 | `start --input <json>`, `-e KEY=VALUE` | Send `{"env":{...}}` or repeat `-e` |
 | `start --idempotency-key <key>` | Return an existing run on repeated starts |
@@ -583,20 +583,20 @@ An interrupted wait exits with 130. In both cases the run continues.
   Quote expansions such as `"$KEEP"`. Avoid `eval`, unquoted expansions, and shell arithmetic on
   untrusted values. Some shells evaluate arithmetic inputs as expressions.
 - Enable server authentication and supply worker credentials through `--token-file` or
-  `CHIBITEMPO_AUTH_TOKEN_FILE`. Use the systemd unit with `KillMode=mixed` to stop the entire cgroup.
+  `PULSE_AUTH_TOKEN_FILE`. Use the systemd unit with `KillMode=mixed` to stop the entire cgroup.
 
 ### Run shell commands from TypeScript
 
 ```ts
-import { Client, Worker } from 'chibitempo';
-import { defineShellWorkflow } from 'chibitempo/shell';
+import { Client, Worker } from '@upamune/pulse';
+import { defineShellWorkflow } from '@upamune/pulse/shell';
 
 const backup = defineShellWorkflow({
   name: 'backup',
   retry: { maxAttempts: 5 },
   schedules: [{ id: 'backup-nightly', cron: '0 3 * * *', timezone: 'Asia/Tokyo' }],
   steps: [
-    { name: 'dump', run: 'pg_dump mydb > "/srv/backup/mydb-$CHIBITEMPO_RUN_ID.sql"', timeout: '30m' },
+    { name: 'dump', run: 'pg_dump mydb > "/srv/backup/mydb-$PULSE_RUN_ID.sql"', timeout: '30m' },
     { name: 'upload', run: ['rclone', 'copy', '/srv/backup', 'remote:backup'] },
   ],
 });
@@ -670,20 +670,20 @@ deletion, schedule operations except `trigger`, and starts or signals with an id
 It waits for the longer of backoff and `Retry-After`, up to the `retryUnavailableFor` budget
 (default `"30s"`, zero disables retries). Starts and signals without keys fail immediately.
 
-The generated client in `chibitempo/api` returns `{ data, error, response }` for HTTP responses.
+The generated client in `@upamune/pulse/api` returns `{ data, error, response }` for HTTP responses.
 
 ```ts
-import { ChibitempoApi, createClient, createConfig } from 'chibitempo/api';
+import { PulseApi, createClient, createConfig } from '@upamune/pulse/api';
 
-const api = new ChibitempoApi({
-  client: createClient(createConfig({ baseUrl: 'http://127.0.0.1:7777', auth: process.env.CHIBITEMPO_AUTH_TOKEN })),
+const api = new PulseApi({
+  client: createClient(createConfig({ baseUrl: 'http://127.0.0.1:7777', auth: process.env.PULSE_AUTH_TOKEN })),
 });
 const { data, error } = await api.getStats();
 ```
 
 ## Errors
 
-All SDK errors extend `ChibitempoError`. Their `name` matches the class name.
+All SDK errors extend `PulseError`. Their `name` matches the class name.
 
 | Class | When it occurs | Fields |
 |---|---|---|
@@ -714,7 +714,7 @@ Here is an adapter for pino.
 
 ```ts
 import pino from 'pino';
-import type { Logger } from 'chibitempo';
+import type { Logger } from '@upamune/pulse';
 
 const p = pino();
 const logger: Logger = {
@@ -764,15 +764,15 @@ npm run test:e2e
 npm run format
 ```
 
-Unit tests use `test/support/fake-server.ts`. End-to-end tests launch `CHIBITEMPO_BIN`
-(default `../../build/chibitempo`) on a free port with a temporary database and skip if the binary
+Unit tests use `test/support/fake-server.ts`. End-to-end tests launch `PULSE_BIN`
+(default `../../build/pulse`) on a free port with a temporary database and skip if the binary
 is missing. They cover crashes, restarts, replay, parallel steps, signals, retries, cancellation,
 children, schedules, concurrency, shutdown, authentication, size limits, and the shell CLI.
-On failure, inspect `CHIBITEMPO_E2E_LOG_DIR` (default `build/e2e-logs/` at the repository root).
-Set `CHIBITEMPO_E2E_SERVER_LOG` to adjust server logging.
+On failure, inspect `PULSE_E2E_LOG_DIR` (default `build/e2e-logs/` at the repository root).
+Set `PULSE_E2E_SERVER_LOG` to adjust server logging.
 
 ## License
 
-[MIT](LICENSE), like chibitempo. The generated HTTP runtime in `src/gen/client/` and `src/gen/core/`
+[MIT](LICENSE), like Pulse. The generated HTTP runtime in `src/gen/client/` and `src/gen/core/`
 (distributed under `dist/gen/`) is © Hey API, also under MIT. The npm package includes the full
 license in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

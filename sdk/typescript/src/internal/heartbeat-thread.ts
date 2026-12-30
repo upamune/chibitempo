@@ -28,7 +28,7 @@ import https from 'node:https';
 import { isMainThread, type MessagePort, parentPort, workerData } from 'node:worker_threads';
 
 /** Key in `workerData` that marks a heartbeat thread (holding its {@link HeartbeatThreadConfig}). */
-export const HEARTBEAT_THREAD_KEY = 'chibitempoHeartbeatThread';
+export const HEARTBEAT_THREAD_KEY = 'pulseHeartbeatThread';
 
 /** Configuration of a heartbeat thread (its `workerData[HEARTBEAT_THREAD_KEY]`). */
 export interface HeartbeatThreadConfig {

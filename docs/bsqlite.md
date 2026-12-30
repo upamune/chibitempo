@@ -23,7 +23,7 @@ A separate diagnostic pass used macOS `sample` and per-request timings over 4,00
 
 ## Method
 
-The test machine was an Apple M3 with eight cores and 24 GiB of memory running macOS 27.2. We used Python 3.13.5 and Blood 0.0.23. Both [the baseline](https://github.com/upamune/chibitempo/commit/9b0e128) and [the port](https://github.com/upamune/chibitempo/commit/3561728) used `blood build`.
+The test machine was an Apple M3 with eight cores and 24 GiB of memory running macOS 27.2. We used Python 3.13.5 and Blood 0.0.23. Both [the baseline](https://github.com/upamune/pulse/commit/9b0e128) and [the port](https://github.com/upamune/pulse/commit/3561728) used `blood build`.
 
 1. Start each trial with a fresh local database, `--synchronous full`, WAL, two readers, a 4,096 KiB page cache setting and up to 192 cached statements per connection. Alternate which server runs first.
 2. Use a separate queue per client. Warm up with ten runs per client, then time 1,000 runs in total. Each client finishes a run before starting another.
@@ -49,10 +49,10 @@ base=$(mktemp -d)
 git archive 9b0e128 | tar -x -C "$base"
 port=$(mktemp -d)
 git archive 6ebb342 | tar -x -C "$port"
-make -C "$base" build
-make -C "$port" build
+(cd "$base" && mkdir -p build && blood build -o build/pulse)
+(cd "$port" && mkdir -p build && blood build -o build/pulse)
 python3 "$port/scripts/bench-storage.py" \
-  --sqlite "$base/build/chibitempo" --bsqlite "$port/build/chibitempo" \
+  --sqlite "$base/build/pulse" --bsqlite "$port/build/pulse" \
   --runs 1000 --warmup 10 --lanes 1 4 --repeat 6 --recovery 3 \
   --out "$base/results.json"
 ```

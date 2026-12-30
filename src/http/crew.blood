@@ -1,7 +1,7 @@
 /// The threads that do what the reactor must not wait for: long-polls, large
 /// bodies, reads, and clients that are slow to read a response. There are as
 /// many as are needed at once; one that has nothing to do for a while ends.
-namespace chibitempo
+namespace pulse
 
 /// The stack of such a thread. Only what is touched takes memory.
 const STACK_BYTES: u64 = 524288

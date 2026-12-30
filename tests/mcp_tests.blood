@@ -1,8 +1,8 @@
-/// `chibitempo mcp`: the real binary speaking JSON-RPC over its standard
+/// `pulse mcp`: the real binary speaking JSON-RPC over its standard
 /// streams, against a real server.
-namespace chibitempo
+namespace pulse
 
-/// A running `chibitempo mcp` and the client end of its streams.
+/// A running `pulse mcp` and the client end of its streams.
 linear struct Client { child: std.sys.IoChild, unread: std.bytes.Bytes, last: i64 }
 
 fn Console.mcp(c: Console, options: str) -> Client needs { Rig } fails { Broken } {
@@ -69,7 +69,7 @@ fn Client.hello(mut m: Client, version: str) -> cli.Doc needs { std.sys.Clock } 
     r
 }
 
-/// Starts `chibitempo mcp` and initializes it.
+/// Starts `pulse mcp` and initializes it.
 fn Console.client(c: Console, options: str) -> Client needs { Rig } fails { Broken } {
     let m = c.mcp(options)?
     errdefer { m.drop() }
@@ -129,7 +129,7 @@ test "MCP: initializing and listing the tools" {
         defer { m.drop() }
         let init = m.hello("2025-06-18")?
         assert init.j("result.capabilities.tools.listChanged") == "false"
-        assert init.s("result.serverInfo.name") == "chibitempo"
+        assert init.s("result.serverInfo.name") == "pulse"
         assert init.s("result.instructions").contains("idempotency_key")
         m.ping()?
         let tools = m.ask("tools/list", "{}")?.list("result.tools")
@@ -341,7 +341,7 @@ test "MCP: read-only servers and tokens" {
         // The token from the environment is used.
         m.call("get_stats", "{}")?
         // Without it: the server's 401.
-        let anon = Console.at(app.dir).with(["CHIBITEMPO_URL=${app.url()}"]).client("")?
+        let anon = Console.at(app.dir).with(["PULSE_URL=${app.url()}"]).client("")?
         defer { anon.drop() }
         let denied = anon.failed("list_runs", "{}")?
         assert denied.s("code") == "unauthorized"
@@ -382,7 +382,7 @@ test "MCP: the variable an agent may have set for the CLI bounds each call" {
         let app = App.new()?
         defer { app.drop() }
         let id = app.start_simple("idle")?
-        let env = app.console().with(["CHIBITEMPO_COMMAND_TIMEOUT=2s"]).client("")?
+        let env = app.console().with(["PULSE_COMMAND_TIMEOUT=2s"]).client("")?
         defer { env.drop() }
         env.check_limit(id)?
     }
@@ -482,7 +482,7 @@ test "MCP: cancelled calls that are blocked in a request free their slot" {
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let f = Fake.new()?
         defer { f.close() }
-        let m = Console.at(dir).with(["CHIBITEMPO_URL=${f.url()}"]).client("")?
+        let m = Console.at(dir).with(["PULSE_URL=${f.url()}"]).client("")?
         defer { m.drop() }
         for i in 0u64..16 { m.start("'h$i'", "get_stats", "{}")? }
         // Every slot is held by a call blocked in its request: this one waits.

@@ -1,5 +1,5 @@
 /// Cron schedules. Input is encoded using the same codec as Client.start.
-namespace chibitempo
+namespace pulse
 
 pub struct Schedule {
     pub id: str

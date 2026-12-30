@@ -984,7 +984,7 @@ describe('retry storm warnings', () => {
         expect.stringMatching(
           /^workflow "storm": retry.maxAttempts is Infinity with an initialInterval of 200 ms: .*initialInterval of at least 1s/,
         ),
-        { type: 'ChibitempoWarning', code: 'CHIBITEMPO_RETRY_STORM' },
+        { type: 'PulseWarning', code: 'PULSE_RETRY_STORM' },
       );
     } finally {
       emitted.mockRestore();

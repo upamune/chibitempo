@@ -2,19 +2,19 @@
 # Package an already-built binary. Keep the archive layout identical across systems.
 set -eu
 case "$(uname -sm)" in
-  "Linux x86_64") platform=x86_64-linux-static; binary=build/static/chibitempo ;;
-  "Linux aarch64") platform=arm64-linux-static; binary=build/static/chibitempo ;;
-  "Darwin arm64") platform=arm64-macos; binary=build/chibitempo ;;
+  "Linux x86_64") platform=x86_64-linux-static; binary=build/static/pulse ;;
+  "Linux aarch64") platform=arm64-linux-static; binary=build/static/pulse ;;
+  "Darwin arm64") platform=arm64-macos; binary=build/pulse ;;
   *) echo "Unsupported platform" >&2; exit 1 ;;
 esac
 version=$("$binary" --version | awk '{print $2}')
 python3 scripts/sync-version.py --check --tag "v$version"
-name=chibitempo-v$version-$platform
+name=pulse-v$version-$platform
 mkdir -p dist
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 out=$stage/$name
-mkdir -p "$out/sdk/blood/example" "$out/sdk/typescript" "$out/assets/brand/logo" "$out/src/cli" "$out/skills/chibitempo"
+mkdir -p "$out/sdk/blood/example" "$out/sdk/typescript" "$out/assets/brand/logo" "$out/src/cli" "$out/skills/pulse"
 cp "$binary" LICENSE README.md README.ja.md SECURITY.md SECURITY.ja.md openapi.json "$out/"
 sh scripts/third-party-licenses.sh "$out/THIRD_PARTY_LICENSES"
 cp -R docs "$out/"
@@ -25,7 +25,7 @@ cp sdk/typescript/README.md sdk/typescript/README.ja.md sdk/typescript/LICENSE s
 cp sdk/blood/README.md sdk/blood/README.ja.md "$out/sdk/blood/"
 cp sdk/blood/example/main.blood sdk/blood/example/package.blood "$out/sdk/blood/example/"
 cp src/cli/guide.md "$out/src/cli/"
-cp skills/chibitempo/SKILL.md "$out/skills/chibitempo/"
+cp skills/pulse/SKILL.md "$out/skills/pulse/"
 COPYFILE_DISABLE=1 tar -C "$stage" -czf "dist/$name.tar.gz" "$name"
 cd dist
 if command -v sha256sum >/dev/null; then

@@ -1,6 +1,6 @@
 /// A new database starts at SCHEMA_VERSION. Refuse other layouts before
 /// changing the journal mode or running any schema statements.
-namespace chibitempo.db
+namespace pulse.db
 
 pub const SCHEMA_VERSION: i64 = 1002
 
@@ -147,15 +147,15 @@ CREATE TRIGGER steps_history_update AFTER UPDATE OF output, error ON steps BEGIN
 END;
 "#
 
-pub fn needs_schema(mut c: chibitempo.sqlite.Conn) -> bool needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
+pub fn needs_schema(mut c: pulse.sqlite.Conn) -> bool needs { pulse.sqlite.Sqlite } fails { pulse.Error } {
     let current = c.scalar("PRAGMA user_version")?
     if current == SCHEMA_VERSION { return false }
     if current != 0 || c.scalar("SELECT COUNT(*) FROM sqlite_master")? != 0 {
-        fail chibitempo.Error.internal("incompatible database schema $current (expected $SCHEMA_VERSION). Use --db with a new path or open this file with its original server version")
+        fail pulse.Error.internal("incompatible database schema $current (expected $SCHEMA_VERSION). Use --db with a new path or open this file with its original server version")
     }
     true
 }
 
-pub fn create_schema(mut c: chibitempo.sqlite.Conn) needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
+pub fn create_schema(mut c: pulse.sqlite.Conn) needs { pulse.sqlite.Sqlite } fails { pulse.Error } {
     c.batch("BEGIN; $SCHEMA PRAGMA user_version = $SCHEMA_VERSION; COMMIT")?
 }

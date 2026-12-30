@@ -6,19 +6,19 @@ This job builds a report, then logs a simulated delivery. Each operation has its
 
 ## Start the server
 
-Use Linux on x86_64, Node.js 22.18 or later, and npm. Download the [release](https://github.com/upamune/chibitempo/releases)
+Use Linux on x86_64, Node.js 22.18 or later, and npm. Download the [release](https://github.com/upamune/pulse/releases)
 or [build from source](development.md).
 
 ```sh
 VERSION=v0.1.2
-NAME="chibitempo-$VERSION-x86_64-linux-static"
-BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
+NAME="pulse-$VERSION-x86_64-linux-static"
+BASE="https://github.com/upamune/pulse/releases/download/$VERSION"
 curl -fsSLO "$BASE/$NAME.tar.gz"
 curl -fsSLO "$BASE/$NAME.tar.gz.sha256"
-sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/chibitempo" serve
+sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/pulse" serve
 ```
 
-The server writes `chibitempo.db` in the current directory. Open the [dashboard](http://127.0.0.1:7777/) or the [API reference](http://127.0.0.1:7777/docs).
+The server writes `pulse.db` in the current directory. Open the [dashboard](http://127.0.0.1:7777/) or the [API reference](http://127.0.0.1:7777/docs).
 
 ## Write the workflow and worker
 
@@ -28,14 +28,14 @@ Open a second terminal. Create the project and install the SDK.
 mkdir my-jobs && cd my-jobs
 npm init -y
 npm pkg set type=module
-npm install chibitempo
+npm install @upamune/pulse
 ```
 
 Save the workflow in `workflows.ts`. Replace the two functions at the end with your own report builder and mail service when you are ready.
 
 ```ts
 // workflows.ts
-import { defineWorkflow } from 'chibitempo';
+import { defineWorkflow } from '@upamune/pulse';
 
 export const sendReport = defineWorkflow({
   name: 'send-report',
@@ -53,7 +53,7 @@ async function sendMail(report: { rows: string[] }, options: { idempotencyKey: s
 Save the long-running worker in `worker.ts`. It handles SIGINT, SIGTERM, and SIGHUP with a graceful shutdown.
 
 ```ts
-import { Client, Worker } from 'chibitempo';
+import { Client, Worker } from '@upamune/pulse';
 import { sendReport } from './workflows.ts';
 
 await new Worker({ client: new Client(), workflows: [sendReport], concurrency: 4 }).run();
@@ -67,11 +67,11 @@ node worker.ts
 
 ## Submit a job
 
-Open another terminal in `my-jobs`. Save this file as `client.ts`. The client reads `CHIBITEMPO_URL` and `CHIBITEMPO_AUTH_TOKEN` if set.
+Open another terminal in `my-jobs`. Save this file as `client.ts`. The client reads `PULSE_URL` and `PULSE_AUTH_TOKEN` if set.
 
 ```ts
 // client.ts
-import { Client } from 'chibitempo';
+import { Client } from '@upamune/pulse';
 import { sendReport } from './workflows.ts';
 
 const client = new Client();

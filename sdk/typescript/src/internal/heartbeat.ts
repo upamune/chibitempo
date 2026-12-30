@@ -120,7 +120,7 @@ export class HeartbeatThread {
       stderr: options.stderr,
     };
     this.thread = new ThreadWorker(script, {
-      name: 'chibitempo-heartbeat',
+      name: 'pulse-heartbeat',
       workerData: { [HEARTBEAT_THREAD_KEY]: config },
     });
     this.ticker = setInterval(() => this.tick(), TICK_MS);

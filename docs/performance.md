@@ -39,7 +39,7 @@ increase HTTP concurrency. The SDK benchmark accepts `RUNS`, `STEPS`, and `CONCU
 
 ```sh
 make build
-BENCH_RUNS=2000 CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/stress_tests.blood -k benchmark --show-output
-./build/chibitempo serve --db /tmp/bench.db &
+BENCH_RUNS=2000 PULSE_BIN=$PWD/build/pulse blood test tests/stress_tests.blood -k benchmark --show-output
+./build/pulse serve --db /tmp/bench.db &
 cd sdk/typescript && npm run bench
 ```

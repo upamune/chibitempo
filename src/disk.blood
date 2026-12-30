@@ -8,7 +8,7 @@
 ///
 /// The timer loop samples the free space; requests only read the last sample.
 /// A failed sample counts as unknown, which never refuses anything.
-namespace chibitempo.disk
+namespace pulse.disk
 
 pub const SAMPLE_INTERVAL_MS: i64 = 10000
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 268435456
@@ -61,9 +61,9 @@ pub fn Watermark.free_bytes(w: Watermark) -> Option<u64> {
 pub fn Watermark.is_low(w: Watermark) -> bool { w.low.load(.Acquire) }
 
 /// Refuses new work while the free space is below the watermark.
-pub fn Watermark.check(w: Watermark) fails { chibitempo.Error } {
+pub fn Watermark.check(w: Watermark) fails { pulse.Error } {
     if w.is_low() {
-        fail chibitempo.Error.InsufficientStorage { free_bytes: w.free_bytes() ?? 0, min_free_bytes: w.min_free }
+        fail pulse.Error.InsufficientStorage { free_bytes: w.free_bytes() ?? 0, min_free_bytes: w.min_free }
     }
 }
 
@@ -76,7 +76,7 @@ pub fn Watermark.degraded_reason(w: Watermark) -> Option<str> {
 }
 
 /// Samples the free space.
-pub fn Watermark.sample(w: Watermark, log: chibitempo.log.Logger) needs { Statvfs, std.sys.Clock, std.sys.Stdio } {
+pub fn Watermark.sample(w: Watermark, log: pulse.log.Logger) needs { Statvfs, std.sys.Clock, std.sys.Stdio } {
     let free = available(w.dir)
     let failed = free is .None
     if w.failing.swap(failed, .AcqRel) != failed {
@@ -90,12 +90,12 @@ pub fn Watermark.sample(w: Watermark, log: chibitempo.log.Logger) needs { Statvf
 }
 
 /// Records a sample and logs when the state changes.
-pub fn Watermark.record(w: Watermark, free: Option<u64>, log: chibitempo.log.Logger) needs { std.sys.Clock, std.sys.Stdio } {
+pub fn Watermark.record(w: Watermark, free: Option<u64>, log: pulse.log.Logger) needs { std.sys.Clock, std.sys.Stdio } {
     w.free.store(free ?? UNKNOWN, .Release)
     let low = w.min_free > 0 && (free ?? UNKNOWN) < w.min_free
     if w.low.swap(low, .AcqRel) == low { return }
-    let known = if free is .Some(b) { chibitempo.human_bytes(b) } else { "unknown" }
-    let least = chibitempo.human_bytes(w.min_free)
+    let known = if free is .Some(b) { pulse.human_bytes(b) } else { "unknown" }
+    let least = pulse.human_bytes(w.min_free)
     if low {
         log.warn("free disk space is below --min-free-disk: starting runs, sending signals and triggering or firing schedules is refused until space is freed (finishing, cancelling and deleting runs goes on)", [.Str("free", known), .Str("min_free", least), .Str("dir", w.dir)])
     } else {
@@ -105,7 +105,7 @@ pub fn Watermark.record(w: Watermark, free: Option<u64>, log: chibitempo.log.Log
 
 /// Parses a size such as `256MiB`, `1G`, `512K` or `1048576` (bytes). `K`,
 /// `M`, `G` and `T`, with or without `iB`, are powers of 1024.
-pub fn parse_size(text: str) -> u64 fails { chibitempo.Error } {
+pub fn parse_size(text: str) -> u64 fails { pulse.Error } {
     let s = text.trim()
     let split: u64 = 0
     while split < s.len() && std.text.is_ascii_digit(s.byte(split)) { split += 1 }
@@ -125,10 +125,10 @@ pub fn parse_size(text: str) -> u64 fails { chibitempo.Error } {
     }
     let n = std.text.parse_u64(s[..split]) catch { _ => 0xffffffffffffffff }
     if scale == 0 || split == 0 {
-        fail chibitempo.Error.invalid("invalid size ${chibitempo.quoted(s)}: expected bytes or a number with K, M, G or T (KiB, MiB, GiB, TiB; powers of 1024), e.g. 256M")
+        fail pulse.Error.invalid("invalid size ${pulse.quoted(s)}: expected bytes or a number with K, M, G or T (KiB, MiB, GiB, TiB; powers of 1024), e.g. 256M")
     }
     if n > 0xffffffffffffffff / scale || (n == 0xffffffffffffffff && s.len() < 20) {
-        fail chibitempo.Error.invalid("size ${chibitempo.quoted(s)} is too large")
+        fail pulse.Error.invalid("size ${pulse.quoted(s)} is too large")
     }
     n * scale
 }
@@ -144,7 +144,7 @@ test "sizes" {
 test "a low disk refuses new work" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null } {
         let w = Watermark.new(".", 1000)
-        let quiet = chibitempo.log.Logger { json: false, color: false, level: .Error, quiet: true }
+        let quiet = pulse.log.Logger { json: false, color: false, level: .Error, quiet: true }
         assert (try w.check()).is_ok()
         w.record(.Some(999), quiet)
         assert !(try w.check()).is_ok()

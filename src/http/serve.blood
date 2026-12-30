@@ -14,7 +14,7 @@
 ///   gets to see the answer. Small requests (heartbeats, polls, most step
 ///   results) never wait. A body larger than the whole budget reserves all of
 ///   it, so it proceeds alone.
-namespace chibitempo
+namespace pulse
 
 pub struct HttpConfig {
     /// Bearer token required on `/v1/*` and `/metrics`.

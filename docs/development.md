@@ -2,7 +2,7 @@
 
 **English** · [日本語](development.ja.md) · [Documentation](README.md)
 
-> chibitempo uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
+> Pulse uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
 
 Run `nix develop` at the repository root to put Blood, clang, lld, Node.js, Python 3, and the
 linters on your path. For [direnv](https://direnv.net/), put `use flake` in `.envrc`.
@@ -17,7 +17,7 @@ Run `make help` for the full list. Choose the target for your change.
 | Target | What it does |
 |---|---|
 | `make blood` | Install the pinned compiler in `~/.blood` outside the Nix shell |
-| `make build` | Build `build/chibitempo` |
+| `make build` | Build `build/pulse` |
 | `make test` | Build the binary and test the server, CLI, and MCP server |
 | `make verify` | Check the [recovery model and implementation](../verification/README.md) on Linux with Lean 4 |
 | `make fmt`, `make lint` | Format SDK code and JSON, or check Blood, embedded files, and Biome |
@@ -32,7 +32,7 @@ For a single test, rebuild after changes to `src/`, then run a matching test by 
 
 ```sh
 make build
-CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/api_runs_tests.blood -k substring
+PULSE_BIN=$PWD/build/pulse blood test tests/api_runs_tests.blood -k substring
 ```
 
 `scripts/test.sh` splits the suite across parallel Blood processes. `TEST_SHARD=1/2 make test`
@@ -51,7 +51,7 @@ Run `blood guide` for language and command help.
 | `src/cli/`, `src/mcp/` | CLI, HTTP client, shared operations, output, exit codes, agent guide, and MCP server |
 | `src/embedded/` | Generated files. Edit their sources and run `make embed`. |
 | `openapi.json` | Hand-maintained API definition |
-| `skills/chibitempo/` | Claude Code skill embedded in the binary |
+| `skills/pulse/` | Claude Code skill embedded in the binary |
 | `tests/` | API, CLI, MCP, durability, and stress tests and benchmarks |
 | `verification/` | Lean recovery model, Quint specification, and comparison scripts |
 | `sdk/typescript/` | Generated client and worker runtime |
@@ -71,8 +71,8 @@ CI runs the server tests in two shards.
 To test on Apple silicon, run `gh workflow run native.yml --ref main -f target=macos-arm64`.
 Download the matching artifact from a successful run or build locally with `make blood`,
 `export PATH="$HOME/.blood/bin:$PATH"` and `make build`. On both Linux and macOS, keep the
-`.chibitempo-lock` file beside the database. It prevents two servers from using the same database.
-Run `python3 scripts/test-install.py --binary build/chibitempo` to try both README examples with the
+`.pulse-lock` file beside the database. It prevents two servers from using the same database.
+Run `python3 scripts/test-install.py --binary build/pulse` to try both README examples with the
 published npm SDK. The [daily installation test](../.github/workflows/install.yml) downloads the
 published Linux x86_64 archive and checks its SHA-256 before running the same recovery test.
 
@@ -91,7 +91,7 @@ A push to `main` lets [tagpr](../.github/workflows/tagpr.yml) open or update a r
 Review `package.blood` and `CHANGELOG.md`, then merge with a merge commit or squash to create a
 `vX.Y.Z` tag. [Release](../.github/workflows/release.yml) builds static Linux binaries for x86_64 and ARM64.
 After both archives pass their installation tests and SHA-256 checks, it attests them and publishes
-the archives and checksums to [GitHub Releases](https://github.com/upamune/chibitempo/releases).
+the archives and checksums to [GitHub Releases](https://github.com/upamune/pulse/releases).
 [Docker image](../.github/workflows/docker.yml) publishes to GHCR separately.
 
 To retry an unpublished tag with the current workflow, run `gh workflow run release.yml --ref main -f tag=vX.Y.Z`.
@@ -135,7 +135,7 @@ statically. `scripts/third-party-licenses.sh` collects notices from the build en
 the Blood compiler directory and the glibc copyright file. Missing files fail the build.
 
 Run `make licenses` to generate `build/licenses/`. Releases include `THIRD_PARTY_LICENSES`,
-`LGPL-2.1`, and `glibc-copyright`. The image stores these under `/usr/share/doc/chibitempo/`.
+`LGPL-2.1`, and `glibc-copyright`. The image stores these under `/usr/share/doc/pulse/`.
 The glibc section explains how to obtain sources and relink. The generated SDK runtime from
 Hey API is covered by [the SDK notices](../sdk/typescript/THIRD_PARTY_NOTICES.md).
 
@@ -158,6 +158,6 @@ Commit both `package.json` and `package-lock.json`. When the manifest change rea
 a stable version newer than npm's `latest`, independently of server release tags. A manual run
 on `main` also publishes a qualifying version.
 
-Restrict npm Trusted Publishing to `upamune/chibitempo`, workflow `npm.yml`, and GitHub environment
+Restrict npm Trusted Publishing to `upamune/pulse`, workflow `npm.yml`, and GitHub environment
 `npm`. Only the publish job obtains an OIDC token. It publishes with provenance and requires
 no stored npm token.

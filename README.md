@@ -1,28 +1,28 @@
 <h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo/lockup-reverse.svg">
-    <img src="assets/brand/logo/lockup-classic.svg" alt="chibitempo" width="320">
+    <img src="assets/brand/logo/lockup-classic.svg" alt="Pulse" width="240">
   </picture>
 </h1>
 
-**English** · [日本語](README.ja.md) · [Try the recovery demo](https://upamune.github.io/chibitempo/#workflow)
+**English** · [日本語](README.ja.md) · [Try the recovery demo](https://upamune.github.io/pulse/#workflow)
 
 **A durable workflow engine written in [Blood](https://github.com/anomalyco/blood).**
 
-Write workflows with the [Blood SDK](sdk/blood/README.md) or the [TypeScript SDK](sdk/typescript/README.md), or run shell jobs. chibitempo saves each completed step's result in a local SQLite file.
+Write workflows with the [Blood SDK](sdk/blood/README.md) or the [TypeScript SDK](sdk/typescript/README.md), or run shell jobs. Pulse saves each completed step's result in a local SQLite file.
 When a worker restarts, it reuses those results and picks up where it left off.
 
-> chibitempo uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](docs/operations.md#retention-and-upgrades) · [Benchmarks](docs/bsqlite-performance.md)
+> Pulse uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](docs/operations.md#retention-and-upgrades) · [Benchmarks](docs/bsqlite-performance.md)
 
 ## Get started with an AI agent
 
 Paste this prompt into a coding agent that can run commands on your Linux host.
 
 ```text
-Follow the guide below to verify the official chibitempo binary and run it on this Linux host with systemd.
+Follow the guide below to verify the official Pulse binary and run it on this Linux host with systemd.
 Bind only to 127.0.0.1:7777. Enable authentication and keep the token secret.
 Check /readyz and authenticated /v1/stats. Report both status codes and the dashboard URL.
-https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.md
+https://github.com/upamune/pulse/blob/main/docs/agent-setup.md
 ```
 
 [Review the setup instructions](docs/agent-setup.md)
@@ -33,28 +33,28 @@ This example uses Linux (x86_64), Node.js 22.18 or later, and npm.
 
 ### 1. Start the server
 
-Download the [release](https://github.com/upamune/chibitempo/releases), check its SHA-256 checksum, and start the server.
+Download the [release](https://github.com/upamune/pulse/releases), check its SHA-256 checksum, and start the server.
 
 ```sh
 VERSION=v0.1.2
-NAME="chibitempo-$VERSION-x86_64-linux-static"
-BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
+NAME="pulse-$VERSION-x86_64-linux-static"
+BASE="https://github.com/upamune/pulse/releases/download/$VERSION"
 curl -fsSLO "$BASE/$NAME.tar.gz"
 curl -fsSLO "$BASE/$NAME.tar.gz.sha256"
-sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/chibitempo" serve
+sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/pulse" serve
 ```
 
-The server stores its data in `chibitempo.db` in the current directory. Open the [dashboard](http://127.0.0.1:7777/) to follow the run.
+The server stores its data in `pulse.db` in the current directory. Open the [dashboard](http://127.0.0.1:7777/) to follow the run.
 
 ### 2. Install the SDK
 
-In a second terminal, create a project and install the [TypeScript SDK](sdk/typescript/README.md) from [npm](https://www.npmjs.com/package/chibitempo).
+In a second terminal, create a project and install the [TypeScript SDK](sdk/typescript/README.md) from [npm](https://www.npmjs.com/package/@upamune/pulse).
 
 ```sh
 mkdir my-jobs && cd my-jobs
 npm init -y
 npm pkg set type=module
-npm install chibitempo
+npm install @upamune/pulse
 ```
 
 ### 3. Run a workflow and interrupt it
@@ -62,7 +62,7 @@ npm install chibitempo
 Save the following as `welcome.ts`. It creates a user ID, waits ten seconds, and logs a simulated email.
 
 ```ts
-import { Client, defineWorkflow, Worker } from 'chibitempo';
+import { Client, defineWorkflow, Worker } from '@upamune/pulse';
 
 const welcome = defineWorkflow({
   name: 'welcome',
@@ -109,4 +109,4 @@ Run `node welcome.ts` again. The worker reuses the saved user ID and logs the em
 
 A step can run again if the worker stops before its result is saved. Use the step's idempotency key for external writes.
 
-[Documentation](https://upamune.github.io/chibitempo/docs/) · [Markdown](docs/README.md) · [Design](docs/DESIGN.md) · [MIT license](LICENSE)
+[Documentation](https://upamune.github.io/pulse/docs/) · [Markdown](docs/README.md) · [Design](docs/DESIGN.md) · [MIT license](LICENSE)

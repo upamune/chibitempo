@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 const dir = fileURLToPath(new URL('.', import.meta.url));
 const { foundation, modes } = JSON.parse(readFileSync(`${dir}tokens.json`, 'utf8'));
 const key = (s) => s.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
-const decl = (obj, p = '--ct') =>
+const decl = (obj, p = '--pulse') =>
   Object.entries(obj)
     .map(([k, v]) => (typeof v === 'object' ? decl(v, `${p}-${key(k)}`) : `  ${p}-${key(k)}: ${v};`))
     .join('\n');
@@ -32,9 +32,10 @@ const map = {
   mono: 'font-mono',
   radius: 'radius-md',
   'ease-out': 'motion-ease',
-  'chibi-ink': 'brand-ink',
-  'chibi-face': 'brand-paper',
-  'chibi-weight': 'brand-blood',
+  'pulse-ink': 'mark-ink',
+  'pulse-dot': 'mark-dot',
+  'tr-ink': 'brand-ink',
+  'tr-win': 'brand-paper',
   'j-key': 'status-running-fg',
   'j-str': 'status-completed-fg',
   'j-num': 'status-cancelled-fg',
@@ -45,13 +46,13 @@ for (const s of Object.keys(modes.light.status)) {
   map[`${s}-b`] = `status-${s}-bg`;
 }
 const aliases = Object.entries(map)
-  .map(([k, v]) => `  --${k}: var(--ct-${v});`)
+  .map(([k, v]) => `  --${k}: var(--pulse-${v});`)
   .join('\n');
 writeFileSync(
   `${dir}legacy.css`,
   wrap(
     ':root, :root[data-theme="light"], :root[data-theme="dark"]',
-    `${aliases}\n  --glow: transparent;\n  --dots: color-mix(in srgb, var(--ct-fg) 8%, transparent);`,
+    `${aliases}\n  --glow: transparent;\n  --dots: color-mix(in srgb, var(--pulse-fg) 8%, transparent);`,
   ) +
-    '.brand .ct-name { width: 112px; display:block; color:var(--ct-fg) }\n@media (max-width: 640px){ .brand .ct-name { width: 98px } }\n',
+    '.brand .pulse-name { width: 112px; display:block; color:var(--pulse-fg) }\n@media (max-width: 640px){ .brand .pulse-name { width: 98px } }\n',
 );

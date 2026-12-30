@@ -58,7 +58,7 @@ export interface WorkerOptions {
    * its workflow's `concurrency` slot), and on shutdown it is handed back to
    * the server only afterwards, with its lease kept alive: so that the same
    * step is not started again while the attempt it replaces is still
-   * running. Default `15000`; shell workflows (`chibitempo/shell`) raise it
+   * running. Default `15000`; shell workflows (`@upamune/pulse/shell`) raise it
    * for their runs to their kill grace period plus a few seconds. Set it
    * above the time your step functions need to stop.
    */

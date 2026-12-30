@@ -1,0 +1,9 @@
+<svg class="trace" viewBox="0 0 860 720" preserveAspectRatio="xMidYMid slice" role="img" aria-label="{{alt}}">
+  <path class="paper" d="M0 60H860M0 120H860M0 180H860M0 240H860M0 300H860M0 360H860M0 420H860M0 480H860M0 540H860M0 600H860M0 660H860M40 0V720M100 0V720M160 0V720M220 0V720M280 0V720M340 0V720M400 0V720M460 0V720M520 0V720M580 0V720M640 0V720M700 0V720M760 0V720M820 0V720"/>
+  <path class="gap" d="M390 360H510"/>
+  <path class="before" pathLength="1" d="M0 360H150L198 214 268 506 310 360H366"/>
+  <path class="after" pathLength="1" d="M534 360H580L628 160 706 546 746 360"/>
+  <circle class="saved" cx="378" cy="360" r="13"/>
+  <circle class="saved" cx="522" cy="360" r="13"/>
+  <circle class="now" cx="800" cy="360" r="20"/>
+</svg>

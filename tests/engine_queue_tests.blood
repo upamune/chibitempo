@@ -1,5 +1,5 @@
 /// Handing out runs, long polls and the memory that responses may take.
-namespace chibitempo
+namespace pulse
 
 /// Starts a run and lets a millisecond pass, so that runs are told apart by
 /// when they became claimable.

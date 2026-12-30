@@ -5,7 +5,7 @@
 ## 脆弱性を報告する
 
 [@upamune の GitHub プロフィール](https://github.com/upamune) に記載のメールアドレスへ、件名に
-「chibitempo security report」と入れてご連絡ください。修正や回避策が用意できるまで、公開の Issue や
+「Pulse security report」と入れてご連絡ください。修正や回避策が用意できるまで、公開の Issue や
 プルリクエスト、ディスカッションへの詳細の投稿はお控えください。
 
 サーバーと SDK のバージョン、OS、運用方法、影響、架空のデータを使った最小限の再現手順をお知らせください。
@@ -14,8 +14,8 @@
 
 ## サポート対象
 
-[サーバー](https://github.com/upamune/chibitempo/releases/latest) と
-[npm SDK](https://www.npmjs.com/package/chibitempo) の最新安定版を対象に修正します。
+[サーバー](https://github.com/upamune/pulse/releases/latest) と
+[npm SDK](https://www.npmjs.com/package/@upamune/pulse) の最新安定版を対象に修正します。
 それぞれ独立してリリースします。旧版と開発版には専用の保守ブランチがありません。
 
 ## サーバーの運用

@@ -19,8 +19,8 @@ runs:
       with:
         path: |
           ~/.cache/blood
-          build/chibitempo
-          build/static/chibitempo
+          build/pulse
+          build/static/pulse
         key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'Makefile', 'scripts/*cc.sh') }}
         restore-keys: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-
     - id: restored
@@ -29,8 +29,8 @@ runs:
       with:
         path: |
           ~/.cache/blood
-          build/chibitempo
-          build/static/chibitempo
+          build/pulse
+          build/static/pulse
         key: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-${{ hashFiles('src/**', 'tests/**', 'Makefile', 'scripts/*cc.sh') }}
         restore-keys: blood-${{ inputs.cache }}-${{ hashFiles('package.blood', 'package.lock') }}-
     # Clang and lld link the binary. The runner has them, but not on
@@ -51,4 +51,4 @@ runs:
     - name: Keep the binaries if they are of this source
       if: steps.saved.outputs.cache-hit == 'true' || steps.restored.outputs.cache-hit == 'true'
       shell: bash
-      run: find build -name chibitempo -type f -exec touch {} +
+      run: find build -name pulse -type f -exec touch {} +

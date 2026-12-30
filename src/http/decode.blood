@@ -1,6 +1,6 @@
 /// Request bodies and query strings as the engine's requests. Unknown fields of
 /// a body are refused; unknown query parameters are ignored.
-namespace chibitempo
+namespace pulse
 
 fn decode_start_run(b: [u8]) -> StartRun fails { json.Fault } {
     let f = json.document(b, ["workflow", "queue", "input", "idempotency_key", "start_at", "delay_ms", "timeout_ms", "metadata"], "struct StartRunRequest")?

@@ -1,31 +1,31 @@
-# chibitempo-shell: runs the durable shell jobs of /etc/chibitempo/jobs.json
+# pulse-shell: runs the durable shell jobs of /etc/pulse/jobs.json
 # (see docs/shell-jobs.md, and the SDK README for the job file reference), sandboxed.
 #
-#   sudo npm install --prefix /opt/chibitempo-shell chibitempo
-#   sudo install -D -m 0644 jobs.json /etc/chibitempo/jobs.json
-#   /opt/chibitempo-shell/node_modules/.bin/chibitempo-shell validate \
-#     --config /etc/chibitempo/jobs.json                               # optional check
-#   sudo install -m 0644 deploy/systemd/chibitempo-shell.service /etc/systemd/system/
-#   sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo-shell
+#   sudo npm install --prefix /opt/pulse-shell @upamune/pulse
+#   sudo install -D -m 0644 jobs.json /etc/pulse/jobs.json
+#   /opt/pulse-shell/node_modules/.bin/pulse-shell validate \
+#     --config /etc/pulse/jobs.json                               # optional check
+#   sudo install -m 0644 deploy/systemd/pulse-shell.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pulse-shell
 #
-# The unit authenticates with the server's token, /etc/chibitempo/auth-token,
-# which chibitempo.service creates and loads (see there): without that file
+# The unit authenticates with the server's token, /etc/pulse/auth-token,
+# which pulse.service creates and loads (see there): without that file
 # the unit fails to start (status 243/CREDENTIALS). Anyone who can reach the
 # server without a token can start these jobs, so keep the token on.
 #
-# After editing jobs.json: `systemctl restart chibitempo-shell`. Running steps
+# After editing jobs.json: `systemctl restart pulse-shell`. Running steps
 # are handed back to the server and resumed by the new process; finished
 # steps are not run again.
 #
 # The job file is read by the service's (dynamic) user, so keep it world
 # readable and free of secrets. Commands get secrets from files, e.g.
-# LoadCredential=db-password:/etc/chibitempo/db-password below and
+# LoadCredential=db-password:/etc/pulse/db-password below and
 # `$CREDENTIALS_DIRECTORY/db-password` in the command.
 #
 # Commands run as an unprivileged dynamic user with a read-only view of the
 # system, a private /tmp and /var/tmp, and a writable state directory
 # (below). Grant exactly what the jobs need with a drop-in
-# (`systemctl edit chibitempo-shell`). ReadWritePaths= only makes a path
+# (`systemctl edit pulse-shell`). ReadWritePaths= only makes a path
 # writable in the unit's view; the file permissions still apply, and the
 # dynamic user owns nothing outside the state directory (its uid can change
 # between starts, so it must not own files elsewhere either). Jobs that
@@ -48,7 +48,7 @@
 # /var/backups/app /var/tmp/app-scratch`). systemd hands the state directory
 # to that account on the next start.
 #
-# Stopping: SIGTERM reaches only chibitempo-shell (KillMode=mixed). It stops
+# Stopping: SIGTERM reaches only pulse-shell (KillMode=mixed). It stops
 # polling and starting new steps, lets running steps finish for
 # --shutdown-grace (default 30s; a run whose step finished is handed back
 # before its next step), then sends SIGTERM to the process groups of the
@@ -61,7 +61,7 @@
 # --shutdown-grace + the longest killGracePeriod + about 10s: 60s fits the
 # defaults and a killGracePeriod of up to 20s; raise it with them.
 #
-# Killed instead (SIGKILL, the OOM killer, a crash), chibitempo-shell cannot
+# Killed instead (SIGKILL, the OOM killer, a crash), pulse-shell cannot
 # stop its commands, but systemd kills whatever is left in the unit's cgroup
 # (the commands too, even those in a session of their own) before Restart=
 # starts the runner again, so they do not keep running next to the step's
@@ -70,28 +70,28 @@
 # SIGTERM instead (see docs/operations.md).
 
 [Unit]
-Description=chibitempo shell jobs
-After=network-online.target chibitempo.service
-Wants=network-online.target chibitempo.service
+Description=pulse shell jobs
+After=network-online.target pulse.service
+Wants=network-online.target pulse.service
 
 [Service]
 Type=exec
-ExecStart=/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell --config /etc/chibitempo/jobs.json --log-format json
-Environment=CHIBITEMPO_URL=http://127.0.0.1:7777
+ExecStart=/opt/pulse-shell/node_modules/.bin/pulse-shell --config /etc/pulse/jobs.json --log-format json
+Environment=PULSE_URL=http://127.0.0.1:7777
 Environment=NODE_ENV=production
-# The auth token (the file the server's --auth-token-file / CHIBITEMPO_AUTH_TOKEN_FILE
+# The auth token (the file the server's --auth-token-file / PULSE_AUTH_TOKEN_FILE
 # names, mode 0600, root). systemd hands it to the service as a credential
 # (readable only by the service, under $CREDENTIALS_DIRECTORY = %d), so the
 # token appears neither in the unit, the environment nor `ps`. The commands do
-# not get CHIBITEMPO_AUTH_TOKEN; they do get CHIBITEMPO_AUTH_TOKEN_FILE,
-# CHIBITEMPO_URL and CHIBITEMPO_SHELL_CONFIG (the job file), so a step can
-# itself run `/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell start
+# not get PULSE_AUTH_TOKEN; they do get PULSE_AUTH_TOKEN_FILE,
+# PULSE_URL and PULSE_SHELL_CONFIG (the job file), so a step can
+# itself run `/opt/pulse-shell/node_modules/.bin/pulse-shell start
 # <job>` (not on PATH), which takes the job's queue and timeout from the same
 # file. Remove both lines only if the server runs without a token
-# (chibitempo.service without its credential lines), which lets every local
+# (pulse.service without its credential lines), which lets every local
 # user and process start these jobs.
-LoadCredential=auth-token:/etc/chibitempo/auth-token
-Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
+LoadCredential=auth-token:/etc/pulse/auth-token
+Environment=PULSE_AUTH_TOKEN_FILE=%d/auth-token
 Restart=always
 RestartSec=5s
 KillMode=mixed
@@ -102,10 +102,10 @@ TimeoutStopSec=60s
 OOMPolicy=continue
 
 # The commands' working directory unless a job sets cwd, and scratch space
-# (/var/lib/chibitempo-shell).
-StateDirectory=chibitempo-shell
+# (/var/lib/pulse-shell).
+StateDirectory=pulse-shell
 StateDirectoryMode=0700
-WorkingDirectory=%S/chibitempo-shell
+WorkingDirectory=%S/pulse-shell
 
 # Resource guard rails; adjust to the jobs (they share these limits with the
 # runner, which needs about 60 MB).
@@ -114,7 +114,7 @@ MemoryMax=1G
 TasksMax=512
 # Keep the host responsive while backups run: when the CPU or the disk is
 # contended, the jobs get a fifth of the share of an ordinary service (weight
-# 100) and a tenth of the server's (chibitempo.service: 200). IOWeight only
+# 100) and a tenth of the server's (pulse.service: 200). IOWeight only
 # takes effect with the BFQ I/O scheduler or io.cost on the device (see
 # docs/operations.md); CPUWeight always does.
 CPUWeight=20
@@ -128,7 +128,7 @@ Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 
-# Hardening, as for chibitempo-worker@.service. V8 needs writable + executable
+# Hardening, as for pulse-worker@.service. V8 needs writable + executable
 # memory (no MemoryDenyWriteExecute). Unlike there, @resources is allowed
 # (shell commands commonly use nice, ionice and ulimit) and so is @chown:
 # cp -a / cp -p, mv across file systems, tar -x and rsync -a set a file's

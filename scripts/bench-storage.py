@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check recovery, then compare fresh chibitempo servers over loopback HTTP."""
+"""Check recovery, then compare fresh Pulse servers over loopback HTTP."""
 import argparse
 import concurrent.futures
 import contextlib
@@ -9,6 +9,7 @@ import json
 import math
 import os
 import platform
+import re
 import socket
 import sqlite3
 import statistics
@@ -39,7 +40,7 @@ def server(binary, db):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         address = "127.0.0.1:%d" % s.getsockname()[1]
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CHIBITEMPO_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PULSE_")}
     process = subprocess.Popen([binary, "serve", "--db", db, "--listen", address,
                                 "--synchronous", "full"], env=env, cwd=db.parent)
     stats = {}
@@ -183,9 +184,9 @@ def sample(binary, lanes, warmup, count, payload_bytes=0, held=0):
             response = c.getresponse()
             require(response.status == 200, response.status)
             for line in response.read().decode().splitlines():
-                if line.startswith("chibitempo_db_write_"):
-                    metric, value = line.split()
-                    stats[metric.removeprefix("chibitempo_db_write_")] = float(value)
+                # The prefix is the project's name when that build was made.
+                if match := re.match(r"[a-z]+_db_write_(\w+) (\S+)$", line):
+                    stats[match[1]] = float(match[2])
         stats["page_bytes"] = check(db, total, held=held)
         return dict(stats, runs_s=round(count / elapsed, 2), median_ms=round(statistics.median(ms), 3),
                     p95_ms=round(sorted(ms)[math.ceil(.95 * count) - 1], 3),

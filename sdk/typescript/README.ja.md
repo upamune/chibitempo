@@ -1,8 +1,8 @@
-# chibitempo TypeScript SDK
+# Pulse TypeScript SDK
 
 [English](README.md) · **日本語**
 
-[chibitempo](https://github.com/upamune/chibitempo/blob/main/README.ja.md) は 1 台のマシンで動く Temporal 風の durable execution エンジンです。
+[Pulse](https://github.com/upamune/pulse/blob/main/README.ja.md) は 1 台のマシンで動く Temporal 風の durable execution エンジンです。
 この SDK を使うと、ジョブ(ワークフロー)を TypeScript の普通の async 関数として書くだけで、
 各ステップの結果がサーバー(SQLite)にチェックポイントされ、ワーカーのクラッシュ・デプロイ・再起動の後も
 **最後に完了したステップから再開**できます。
@@ -12,7 +12,7 @@
 - ステップの自動リトライ(指数バックオフ + ジッター、durable)、durable sleep、シグナル、子ワークフロー、cron スケジュール
 - ワーカーの同時実行数制限(全体 / ワークフロー単位)、専用スレッドからのリース heartbeat、SIGINT / SIGTERM / SIGHUP での graceful shutdown
 - 低レベル HTTP クライアントは OpenAPI から自動生成(`src/gen/`)
-- **シェルジョブ**: `chibitempo-shell` コマンドで、シェルスクリプトのジョブを JSON の定義だけで durable に(TypeScript 不要)
+- **シェルジョブ**: `pulse-shell` コマンドで、シェルスクリプトのジョブを JSON の定義だけで durable に(TypeScript 不要)
 
 ## 目次
 
@@ -26,7 +26,7 @@
 - [子ワークフロー](#子ワークフロー)
 - [キャンセル](#キャンセル)
 - [Worker と graceful shutdown](#worker-と-graceful-shutdown)
-- [シェルジョブ (chibitempo-shell)](#シェルジョブ-chibitempo-shell)
+- [シェルジョブ (pulse-shell)](#シェルジョブ-pulse-shell)
 - [Client API](#client-api)
 - [エラー型](#エラー型)
 - [ログ](#ログ)
@@ -38,29 +38,29 @@
 ## インストール
 
 ```sh
-npm install chibitempo
+npm install @upamune/pulse
 ```
 
 サーバーを起動しておきます(デフォルトは `http://127.0.0.1:7777`)。
 
 ```sh
-chibitempo serve --db /var/lib/chibitempo/chibitempo.db
+pulse serve --db /var/lib/pulse/pulse.db
 ```
 
 SDK は次の環境変数を既定値として使います。
 
 | 変数 | 意味 | 既定値 |
 |---|---|---|
-| `CHIBITEMPO_URL` | サーバーの URL | `http://127.0.0.1:7777` |
-| `CHIBITEMPO_AUTH_TOKEN` | Bearer トークン(サーバーを `--auth-token` 付きで起動した場合) | なし |
-| `CHIBITEMPO_AUTH_TOKEN_FILE` | トークンを読むファイル。`token` オプションも `CHIBITEMPO_AUTH_TOKEN` もない場合に使い、前後の空白は取り除く(systemd の `LoadCredential` 向け)。読めない・空の場合は `new Client()` がエラーを投げる | なし |
-| `CHIBITEMPO_LOG_LEVEL` | 既定のコンソールロガーのレベル (`debug` / `info` / `warn` / `error`) | `info` |
+| `PULSE_URL` | サーバーの URL | `http://127.0.0.1:7777` |
+| `PULSE_AUTH_TOKEN` | Bearer トークン(サーバーを `--auth-token` 付きで起動した場合) | なし |
+| `PULSE_AUTH_TOKEN_FILE` | トークンを読むファイル。`token` オプションも `PULSE_AUTH_TOKEN` もない場合に使い、前後の空白は取り除く(systemd の `LoadCredential` 向け)。読めない・空の場合は `new Client()` がエラーを投げる | なし |
+| `PULSE_LOG_LEVEL` | 既定のコンソールロガーのレベル (`debug` / `info` / `warn` / `error`) | `info` |
 
 ## クイックスタート
 
 ```ts
 // workflows.ts
-import { defineWorkflow } from 'chibitempo';
+import { defineWorkflow } from '@upamune/pulse';
 
 export const sendReport = defineWorkflow({
   name: 'send-report',
@@ -77,7 +77,7 @@ export const sendReport = defineWorkflow({
 
 ```ts
 // worker.ts — ワーカープロセス(常駐)
-import { Client, Worker } from 'chibitempo';
+import { Client, Worker } from '@upamune/pulse';
 import { sendReport } from './workflows.js';
 
 const worker = new Worker({ client: new Client(), workflows: [sendReport], concurrency: 4 });
@@ -86,7 +86,7 @@ await worker.run(); // SIGINT / SIGTERM / SIGHUP で graceful shutdown して re
 
 ```ts
 // client.ts — ジョブの投入と結果の取得
-import { Client } from 'chibitempo';
+import { Client } from '@upamune/pulse';
 import { sendReport } from './workflows.js';
 
 const client = new Client();
@@ -101,12 +101,12 @@ TypeScript をそのまま実行する場合は `'./workflows.ts'` を import �
 `timeout` などの Duration、スケジュールの `id` / `cron`)を検証し、不正なら `RangeError` / `TypeError` を投げます。
 設定ミスは各 run の実行時ではなく、モジュールの読み込み時(ワーカーの起動時)に分かります。
 
-リポジトリの [`sdk/typescript/examples/`](https://github.com/upamune/chibitempo/tree/HEAD/sdk/typescript/examples) に動かせるサンプルがあります(`npm run build` 後、Node.js 22.18 以降なら `node examples/basic.ts` で直接実行できます)。
+リポジトリの [`sdk/typescript/examples/`](https://github.com/upamune/pulse/tree/HEAD/sdk/typescript/examples) に動かせるサンプルがあります(`npm run build` 後、Node.js 22.18 以降なら `node examples/basic.ts` で直接実行できます)。
 
-- [`examples/basic.ts`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/basic.ts) — ステップ + durable sleep の基本形
-- [`examples/backup.ts`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/backup.ts) — `chibitempo/shell` の `runShellCommand` で `tar` を実行し、一時ファイルから `rename` で置くバックアップ。リトライ、ステップタイムアウト、cron スケジュール
-- [`examples/approval.ts`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/approval.ts) — シグナルを使った承認フロー
-- [`examples/jobs.json`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/jobs.json) — `chibitempo-shell` 用のシェルジョブ定義(バックアップ、一時ファイルの掃除、ヘルスチェック)
+- [`examples/basic.ts`](https://github.com/upamune/pulse/blob/HEAD/sdk/typescript/examples/basic.ts) — ステップ + durable sleep の基本形
+- [`examples/backup.ts`](https://github.com/upamune/pulse/blob/HEAD/sdk/typescript/examples/backup.ts) — `@upamune/pulse/shell` の `runShellCommand` で `tar` を実行し、一時ファイルから `rename` で置くバックアップ。リトライ、ステップタイムアウト、cron スケジュール
+- [`examples/approval.ts`](https://github.com/upamune/pulse/blob/HEAD/sdk/typescript/examples/approval.ts) — シグナルを使った承認フロー
+- [`examples/jobs.json`](https://github.com/upamune/pulse/blob/HEAD/sdk/typescript/examples/jobs.json) — `pulse-shell` 用のシェルジョブ定義(バックアップ、一時ファイルの掃除、ヘルスチェック)
 
 ## 実行モデルと決定性のルール
 
@@ -246,7 +246,7 @@ run は進みも suspend もせず、リースとワーカーのスロットを�
 ポリシーは `defaults ← defineWorkflow({ retry }) ← ctx.step(key, { retry })` の順にフィールド単位でマージされます。
 
 ```ts
-import { NonRetryableError } from 'chibitempo';
+import { NonRetryableError } from '@upamune/pulse';
 
 await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['ValidationError'] } }, async () => {
   if (!validCard) throw new NonRetryableError('card rejected', { data: { reason: 'expired' } }); // 即失敗
@@ -256,7 +256,7 @@ await ctx.step('charge', { retry: { maxAttempts: 10, nonRetryableErrors: ['Valid
 
 - `maxAttempts: Infinity` と 1 秒未満の `initialInterval` の組み合わせは避けてください。失敗し続けるステップが
   run の続く限り毎秒何度もリトライし、サーバーの書き込みとディスクを他のワークフローと奪い合います。`defineWorkflow` の
-  `retry` がそうなっていれば定義時にプロセス警告(`ChibitempoWarning`、コード `CHIBITEMPO_RETRY_STORM`)を出し、
+  `retry` がそうなっていれば定義時にプロセス警告(`PulseWarning`、コード `PULSE_RETRY_STORM`)を出し、
   `ctx.step` の `retry` オプションなら、ワークフローとステップキーごとに 1 回だけ警告をログに出します。
 - `NonRetryableError` を投げるか、`error.name` が `nonRetryableErrors` に含まれる場合は即座に失敗します。
 - ステップの戻り値が大きすぎてサーバーに拒否された場合(`413 payload_too_large`: リクエストボディの上限 `--max-body-bytes`、
@@ -280,7 +280,7 @@ run 実行中の呼び出し: ステップの記録、sleep / シグナル待ち
 ## シグナル
 
 ```ts
-import { SignalTimeoutError } from 'chibitempo';
+import { SignalTimeoutError } from '@upamune/pulse';
 
 const approval = defineWorkflow({
   name: 'approval',
@@ -347,7 +347,7 @@ const nightly = defineWorkflow({
 ## 子ワークフロー
 
 ```ts
-import { ChildRunFailedError } from 'chibitempo';
+import { ChildRunFailedError } from '@upamune/pulse';
 
 const parent = defineWorkflow({
   name: 'parent',
@@ -446,7 +446,7 @@ await worker.run();
   ときは(スレッドが異常終了したときもその時点から)、従来どおり event loop から heartbeat を送ります。この場合、
   ステップの中の同期処理(`execSync`、巨大な `JSON.parse`、zlib の `*Sync`)が event loop を約 2/3·`leaseMs`(既定で 20 秒)以上
   止めると、その Worker のすべての run がリースを失い、実行中のステップは最初からやり直しになります(別のワーカーがいれば、
-  止まっていた側の実行と並走することもあります)。外部コマンドは `chibitempo/shell` の `runShellCommand` で起動してください。
+  止まっていた側の実行と並走することもあります)。外部コマンドは `@upamune/pulse/shell` の `runShellCommand` で起動してください。
 - `leaseMs` を短くすると落ちたワーカーからの引き継ぎは速くなります(最後の heartbeat から 2/3〜1×`leaseMs`)が、
   スワップやネットワークの一時的な詰まり(スレッドを使わない場合は GC も)で誤ってリースを失いやすくなります。
 - ステップを始める前に、最後にサーバーが確認したリースの期限が過ぎていないか(または 1 秒以内に迫っていないか)を
@@ -464,7 +464,7 @@ await worker.run();
 - 中断(キャンセル、リースの喪失、停止)されたステップ関数が実際に戻るまで、run はワーカーのスロット(ワークフローの
   `concurrency` の枠も)を使い続け、停止時の返却もその後になります(その間もリースは延長されます)。同じステップの
   新しい試行が、止めている最中の古い試行と同時に動かないようにするためです。待つのは最大 `stepStopTimeoutMs`
-  (既定 15 秒。`chibitempo/shell` のワークフローは自動的に `killGracePeriod` + 3 秒以上になります)なので、
+  (既定 15 秒。`@upamune/pulse/shell` のワークフローは自動的に `killGracePeriod` + 3 秒以上になります)なので、
   ステップ関数は `signal` を尊重し、それより早く戻るようにしてください。`signal` を無視してそれより長く動くステップ関数は、
   run が返却された後もプロセスの中で動き続け、別のワーカーが始めた同じステップの次の試行と並走しえます。
   停止した時点でそういうステップ関数が残っていると、Worker はエラーをログに出し、シグナル(`handleSignals`)で停止した
@@ -478,10 +478,10 @@ await worker.run();
   同じプロセスで同じサーバーに対して同じ id の `Worker` が動いている間は、`run()` が `RangeError` で失敗します。
 - 1 つの run の失敗(例外、シリアライズできない値、同期的な throw、await する前に失敗したステップなど)でプロセスが落ちることはありません。
 
-## シェルジョブ (chibitempo-shell)
+## シェルジョブ (pulse-shell)
 
 シェルスクリプトで書かれたジョブは、TypeScript を書かずにそのまま durable にできます。
-パッケージに含まれる `chibitempo-shell` コマンドが JSON のジョブ定義を読み込んでワーカーとして動き、
+パッケージに含まれる `pulse-shell` コマンドが JSON のジョブ定義を読み込んでワーカーとして動き、
 各コマンドを 1 つの durable なステップとして実行します。
 
 - 完了したコマンドは記録され、ワーカーのクラッシュ・再起動・デプロイの後は**中断したステップから**再開します(完了済みのコマンドは再実行しません)
@@ -502,9 +502,9 @@ await worker.run();
       "schedules": [{ "cron": "30 3 * * *", "timezone": "Asia/Tokyo" }],
       "steps": [
         { "name": "archive", "timeout": "1h",
-          "run": "tar -czf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
+          "run": "tar -czf \"$BACKUP_DIR/data-$PULSE_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
         { "name": "upload", "retry": { "maxAttempts": 8 },
-          "run": "rclone copy \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" offsite:backups" },
+          "run": "rclone copy \"$BACKUP_DIR/data-$PULSE_RUN_ID.tar.gz\" offsite:backups" },
         { "name": "prune", "continueOnError": true,
           "run": ["find", "/var/backups/app", "-name", "data-*.tar.gz", "-mtime", "+14", "-delete"] }
       ]
@@ -514,15 +514,15 @@ await worker.run();
 ```
 
 ```sh
-chibitempo-shell validate --config jobs.json        # ファイルを検証するだけ
-chibitempo-shell --config jobs.json                 # ワーカーとして常駐(スケジュールも登録される)
+pulse-shell validate --config jobs.json        # ファイルを検証するだけ
+pulse-shell --config jobs.json                 # ワーカーとして常駐(スケジュールも登録される)
 
 # 別の端末・cron・CI から今すぐ 1 回実行し、終わるまで待つ(終了コードが結果を表す)
-chibitempo-shell start nightly-backup --config jobs.json --wait
+pulse-shell start nightly-backup --config jobs.json --wait
 ```
 
-より実践的な例(バックアップ・一時ファイルの掃除・ヘルスチェック)は [`examples/jobs.json`](https://github.com/upamune/chibitempo/blob/HEAD/sdk/typescript/examples/jobs.json)、
-systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo-shell.service` にあります(手順は [シェルジョブ](https://github.com/upamune/chibitempo/blob/HEAD/docs/shell-jobs.ja.md#systemd-で常駐させる))。
+より実践的な例(バックアップ・一時ファイルの掃除・ヘルスチェック)は [`examples/jobs.json`](https://github.com/upamune/pulse/blob/HEAD/sdk/typescript/examples/jobs.json)、
+systemd で動かすユニットはリポジトリの `deploy/systemd/pulse-shell.service` にあります(手順は [シェルジョブ](https://github.com/upamune/pulse/blob/HEAD/docs/shell-jobs.ja.md#systemd-で常駐させる))。
 
 ### ジョブ定義ファイル
 
@@ -594,9 +594,9 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
   この中断は失敗した試行としては数えられず、run は別のワーカー(再起動後のワーカー)で中断したステップから再開します。
   run が返却されるのはコマンドが終了した後なので、止めたコマンドとそのステップの次の試行が同時に動くことはありません
   (例外は、ワーカーがリースより長く止まったときと、次の項目の見張りが止められないプロセスが残ったとき。
-  [並走させたくないステップ](https://github.com/upamune/chibitempo/blob/HEAD/docs/shell-jobs.ja.md#並走させたくないステップ))。
+  [並走させたくないステップ](https://github.com/upamune/pulse/blob/HEAD/docs/shell-jobs.ja.md#並走させたくないステップ))。
 - ワーカー自身が `kill -9` や OOM killer で突然死んだ場合も、コマンドは残りません。コマンドのプロセスグループには小さな見張り
-  (`ps` では `/bin/sh -c ... chibitempo-guard`)がいて、ワーカーとの間のパイプが閉じたことに気づくと、グループ全体に SIGTERM を、
+  (`ps` では `/bin/sh -c ... pulse-guard`)がいて、ワーカーとの間のパイプが閉じたことに気づくと、グループ全体に SIGTERM を、
   `killGracePeriod` 後に SIGKILL を送ります(コマンドは見張りのシェルを置き換えて `exec` されるので、PID・終了コード・シグナルの扱いは
   見張りが無い場合と同じです)。run はリースが切れた後(既定で 20〜30 秒後)に別のワーカーで再実行されるので、SIGTERM で終わる
   コマンドは再実行と重なりません。SIGTERM を無視するコマンドが再実行と重ならないようにするには、`killGracePeriod` を `--lease` より
@@ -610,43 +610,43 @@ systemd で動かすユニットはリポジトリの `deploy/systemd/chibitempo
 
 | 変数 | 内容 |
 |---|---|
-| `CHIBITEMPO_RUN_ID` | run の ID |
-| `CHIBITEMPO_WORKFLOW` | ジョブ(ワークフロー)名 |
-| `CHIBITEMPO_STEP_KEY` | ステップキー(ステップ名) |
-| `CHIBITEMPO_ATTEMPT` | このステップの試行回数(1 から)。数えるのは結果(失敗)が記録された試行だけで、ワーカーのクラッシュやリースの喪失で中断した試行は数えません |
-| `CHIBITEMPO_RUN_ATTEMPT` | この run がワーカーに渡された回数(1 から、`ctx.attempt`)。クラッシュ後の引き継ぎのたびに増えるので、同じステップの再実行に気づけます |
-| `CHIBITEMPO_IDEMPOTENCY_KEY` | `<run ID>:<ステップキー>`。リトライや再開をまたいで同じ値 |
-| `CHIBITEMPO_SHELL_CONFIG` | ワーカーの定義ファイルの絶対パス(`chibitempo-shell` のワーカーのみ。`start` の `--config` の既定値) |
+| `PULSE_RUN_ID` | run の ID |
+| `PULSE_WORKFLOW` | ジョブ(ワークフロー)名 |
+| `PULSE_STEP_KEY` | ステップキー(ステップ名) |
+| `PULSE_ATTEMPT` | このステップの試行回数(1 から)。数えるのは結果(失敗)が記録された試行だけで、ワーカーのクラッシュやリースの喪失で中断した試行は数えません |
+| `PULSE_RUN_ATTEMPT` | この run がワーカーに渡された回数(1 から、`ctx.attempt`)。クラッシュ後の引き継ぎのたびに増えるので、同じステップの再実行に気づけます |
+| `PULSE_IDEMPOTENCY_KEY` | `<run ID>:<ステップキー>`。リトライや再開をまたいで同じ値 |
+| `PULSE_SHELL_CONFIG` | ワーカーの定義ファイルの絶対パス(`pulse-shell` のワーカーのみ。`start` の `--config` の既定値) |
 
 ステップは **at-least-once** です(コマンドが終わってから結果が記録されるまでの間にワーカーが落ちると、もう一度実行されます)。
-`CHIBITEMPO_RUN_ID` / `CHIBITEMPO_IDEMPOTENCY_KEY` を出力ファイル名や外部 API の冪等キーに使い、
+`PULSE_RUN_ID` / `PULSE_IDEMPOTENCY_KEY` を出力ファイル名や外部 API の冪等キーに使い、
 2 回実行されても問題ないスクリプトにしてください(例: `[ -s "$out" ] && exit 0` で完成済みの成果物を再利用する。
-並走したコピー同士にも効かせるには `flock` と組み合わせます: [並走させたくないステップ](https://github.com/upamune/chibitempo/blob/HEAD/docs/shell-jobs.ja.md#並走させたくないステップ))。
-ワーカーを落とすコマンドの再実行を打ち切るには、`CHIBITEMPO_ATTEMPT` ではなく `CHIBITEMPO_RUN_ATTEMPT` を見てください
-(例: `[ "$CHIBITEMPO_RUN_ATTEMPT" -le 5 ] || { echo "taken over too often" >&2; exit 1; }`)。
-ワーカー自身の `CHIBITEMPO_AUTH_TOKEN` はコマンドには渡されません。代わりに `chibitempo-shell` のワーカーは、接続先とトークンファイル
-(`--url` / `--token-file` で指定した場合も)を `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN_FILE` として、定義ファイルの絶対パスを
-`CHIBITEMPO_SHELL_CONFIG` としてコマンドに渡します。そのため、ステップから `chibitempo-shell start other-job` を呼ぶと、同じサーバーに、
-同じファイルのジョブのキューとタイムアウトで run を開始できます(`chibitempo-shell` が `PATH` に無ければフルパスで。同梱の systemd ユニットでは
-`/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell`)。トークンを `--token` で直接渡したワーカーのコマンドは認証できません。
+並走したコピー同士にも効かせるには `flock` と組み合わせます: [並走させたくないステップ](https://github.com/upamune/pulse/blob/HEAD/docs/shell-jobs.ja.md#並走させたくないステップ))。
+ワーカーを落とすコマンドの再実行を打ち切るには、`PULSE_ATTEMPT` ではなく `PULSE_RUN_ATTEMPT` を見てください
+(例: `[ "$PULSE_RUN_ATTEMPT" -le 5 ] || { echo "taken over too often" >&2; exit 1; }`)。
+ワーカー自身の `PULSE_AUTH_TOKEN` はコマンドには渡されません。代わりに `pulse-shell` のワーカーは、接続先とトークンファイル
+(`--url` / `--token-file` で指定した場合も)を `PULSE_URL` / `PULSE_AUTH_TOKEN_FILE` として、定義ファイルの絶対パスを
+`PULSE_SHELL_CONFIG` としてコマンドに渡します。そのため、ステップから `pulse-shell start other-job` を呼ぶと、同じサーバーに、
+同じファイルのジョブのキューとタイムアウトで run を開始できます(`pulse-shell` が `PATH` に無ければフルパスで。同梱の systemd ユニットでは
+`/opt/pulse-shell/node_modules/.bin/pulse-shell`)。トークンを `--token` で直接渡したワーカーのコマンドは認証できません。
 
 ### コマンドラインリファレンス
 
 ```text
-chibitempo-shell [run] --config <file> [options]   ジョブを実行するワーカー(SIGINT / SIGTERM で graceful shutdown)
-chibitempo-shell start <job> [options]             run を 1 つ開始する
-chibitempo-shell validate --config <file>          定義ファイルを検証して終了
+pulse-shell [run] --config <file> [options]   ジョブを実行するワーカー(SIGINT / SIGTERM で graceful shutdown)
+pulse-shell start <job> [options]             run を 1 つ開始する
+pulse-shell validate --config <file>          定義ファイルを検証して終了
 ```
 
 | オプション | 説明 |
 |---|---|
-| `--url` / `--token` / `--token-file` | 接続先とトークン(既定は `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN` / `CHIBITEMPO_AUTH_TOKEN_FILE`)。`--token` は `ps` から見えるので `--token-file` を推奨 |
+| `--url` / `--token` / `--token-file` | 接続先とトークン(既定は `PULSE_URL` / `PULSE_AUTH_TOKEN` / `PULSE_AUTH_TOKEN_FILE`)。`--token` は `ps` から見えるので `--token-file` を推奨 |
 | `--concurrency <n>` | 同時に実行する run の数(キューごと、既定 4)。ジョブが 2 つ以上あるキューでは、`concurrency` の無いジョブは 1 つ少ない数まで |
 | `--prune-schedules` | このファイルのジョブのスケジュールのうち、ファイルに無くなったものを起動時に削除する |
 | `--shutdown-grace <time>` | 停止時(SIGTERM / SIGINT / SIGHUP)に実行中のステップの完了を待つ時間(既定 30s)。この間は新しいステップを始めない。過ぎたらコマンドを止め、終了したら run をサーバーに返却する。2 回目の SIGTERM / SIGINT で猶予を打ち切り、3 回目で残ったコマンドを SIGKILL する |
 | `--lease <time>` / `--worker-id <id>` | リース期間(既定 30s)/ ワーカー ID |
 | `--log-level` / `--log-format` | `debug` / `info` / `warn` / `error`、`text` / `json`(journald なら `json` が便利) |
-| `start`: `--config <file>` | ジョブのキューとタイムアウトをファイルから取り、入力を事前に検証する(既定は `CHIBITEMPO_SHELL_CONFIG`。ワーカーのコマンドの中ではワーカーの定義ファイル) |
+| `start`: `--config <file>` | ジョブのキューとタイムアウトをファイルから取り、入力を事前に検証する(既定は `PULSE_SHELL_CONFIG`。ワーカーのコマンドの中ではワーカーの定義ファイル) |
 | `start`: `--queue <queue>` | run のキュー(既定: 定義ファイルのジョブの `queue`、無ければ `default`)。`default` 以外のキューのジョブは、定義ファイルか `--queue` が無いとどのワーカーにも実行されません(その場合は警告を表示) |
 | `start`: `--input <json>` / `-e KEY=VALUE` | run の入力(`{"env":{...}}`)。`-e` は繰り返し指定可 |
 | `start`: `--idempotency-key <key>` | 同じキーで 2 回目以降は既存の run を返す(cron からの二重起動防止) |
@@ -664,22 +664,22 @@ chibitempo-shell validate --config <file>          定義ファイルを検証�
   `{ "KEEP": "[1-9][0-9]{0,2}", "SOURCE": "/srv/app/[A-Za-z0-9_-]+" }`。一致しない値の run は失敗します)、
   コマンドの中では必ず `"$KEEP"` のように引用符で囲んでください。`$((KEEP + 1))` のような算術展開には使わないでください
   (`/bin/sh` が bash の環境では値が式として評価され、`KEEP='a[$(コマンド)]'` でコマンドが実行されます)。`eval` や引用符なしの展開も同様です。
-- サーバーは `--auth-token` 付きで起動し、ワーカーにはトークンを `--token-file` / `CHIBITEMPO_AUTH_TOKEN_FILE`(systemd の `LoadCredential`)で渡してください。
+- サーバーは `--auth-token` 付きで起動し、ワーカーにはトークンを `--token-file` / `PULSE_AUTH_TOKEN_FILE`(systemd の `LoadCredential`)で渡してください。
 - ワーカーを `kill -9` した場合、実行中のコマンドは見張りによって止められます(上記「コマンドの実行のされ方」)。グループの外に出たプロセスも
   含めて確実に止めるには systemd で動かしてください。ユニットの停止・再起動時に cgroup ごと止まります(同梱のユニットは `KillMode=mixed`)。
 
-### TypeScript から使う(`chibitempo/shell`)
+### TypeScript から使う(`@upamune/pulse/shell`)
 
 ```ts
-import { Client, Worker } from 'chibitempo';
-import { defineShellWorkflow } from 'chibitempo/shell';
+import { Client, Worker } from '@upamune/pulse';
+import { defineShellWorkflow } from '@upamune/pulse/shell';
 
 const backup = defineShellWorkflow({
   name: 'backup',
   retry: { maxAttempts: 5 },
   schedules: [{ id: 'backup-nightly', cron: '0 3 * * *', timezone: 'Asia/Tokyo' }],
   steps: [
-    { name: 'dump', run: 'pg_dump mydb > "/srv/backup/mydb-$CHIBITEMPO_RUN_ID.sql"', timeout: '30m' },
+    { name: 'dump', run: 'pg_dump mydb > "/srv/backup/mydb-$PULSE_RUN_ID.sql"', timeout: '30m' },
     { name: 'upload', run: ['rclone', 'copy', '/srv/backup', 'remote:backup'] },
   ],
 });
@@ -693,7 +693,7 @@ await new Worker({ client: new Client(), workflows: [backup] }).run();
 `ctx.step` の中で呼べます(プロセスグループの停止、見張り、`oom_score_adj`(`oomScoreAdj` で変更、`null` で継承のまま)、出力の末尾の記録、
 `ShellCommandFailed` は同じです)。ステップから子プロセスを起動するときは、`child_process` を直接使うよりこちらを使ってください。
 `spawn` の `signal` による中止は直接の子に SIGTERM を送るだけで、ワーカーが SIGKILL されると子は再実行と並んで動き続けます。
-`env` を省略した場合も、ワーカーの `CHIBITEMPO_AUTH_TOKEN` はコマンドに渡されません(必要なら `env` で明示的に渡してください)。
+`env` を省略した場合も、ワーカーの `PULSE_AUTH_TOKEN` はコマンドに渡されません(必要なら `env` で明示的に渡してください)。
 
 ## Client API
 
@@ -732,7 +732,7 @@ await client.schedules.upsert(id, options);  // get / list / delete / pause / re
 await client.schedules.pause(id, { reason: 'ディスク移行中' }); // 理由は再開まで Schedule.paused_reason に残る
 await client.workers();
 await client.stats();
-client.api;                                  // 生成された低レベル SDK (ChibitempoApi)
+client.api;                                  // 生成された低レベル SDK (PulseApi)
 ```
 
 レスポンスの型(`Run`, `Step`, `Schedule`, `ErrorInfo` など)は OpenAPI から生成されたもので、
@@ -754,20 +754,20 @@ client.api;                                  // 生成された低レベル SDK 
   `start()` すると `IdempotencyConflictError` になるので、`'send-report:u-123'` のようにワークフロー名を含めてください。
   同じワークフローなら既存の run が返り(`created === false`)、2 回目の `input` やオプションは無視されます。
 
-生成された低レベル SDK は `chibitempo/api` からも使えます。
+生成された低レベル SDK は `@upamune/pulse/api` からも使えます。
 
 ```ts
-import { ChibitempoApi, createClient, createConfig } from 'chibitempo/api';
+import { PulseApi, createClient, createConfig } from '@upamune/pulse/api';
 
-const api = new ChibitempoApi({
-  client: createClient(createConfig({ baseUrl: 'http://127.0.0.1:7777', auth: process.env.CHIBITEMPO_AUTH_TOKEN })),
+const api = new PulseApi({
+  client: createClient(createConfig({ baseUrl: 'http://127.0.0.1:7777', auth: process.env.PULSE_AUTH_TOKEN })),
 });
 const { data, error } = await api.getStats(); // HTTP エラーでも throw せず { data, error, response } を返す
 ```
 
 ## エラー型
 
-すべて `ChibitempoError` を継承しています(`error.name` はクラス名)。
+すべて `PulseError` を継承しています(`error.name` はクラス名)。
 
 | クラス | いつ | 主なフィールド |
 |---|---|---|
@@ -798,7 +798,7 @@ pino などを簡単に差し込めます。
 
 ```ts
 import pino from 'pino';
-import type { Logger } from 'chibitempo';
+import type { Logger } from '@upamune/pulse';
 
 const p = pino();
 const logger: Logger = {
@@ -845,18 +845,18 @@ npm run format      # Biome で整形と安全な自動修正(設定はリポジ
 
 - ユニットテスト(`test/unit/`)は HTTP API のインメモリ実装(`test/support/fake-server.ts`)に対して動き、
   サーバーは不要です。
-- E2E テスト(`test/e2e/`)は `CHIBITEMPO_BIN`(既定 `../../build/chibitempo`)のバイナリを空きポートと
+- E2E テスト(`test/e2e/`)は `PULSE_BIN`(既定 `../../build/pulse`)のバイナリを空きポートと
   一時 DB で起動し、ワーカーの `kill -9`、サーバーの再起動(SIGTERM / SIGKILL)、durable sleep、
   `Promise.all` による並列ステップ、シグナル、リトライ、キャンセル、子ワークフロー、cron スケジュール、
   同時実行数制限、タイムアウト、ワーカーの graceful shutdown、認証トークン、ボディサイズとステップ履歴の上限、
-  `chibitempo-shell`(リトライ、`kill -9` からの再開、cron、`start --wait` の終了コード)などを検証します。
+  `pulse-shell`(リトライ、`kill -9` からの再開、cron、`start --wait` の終了コード)などを検証します。
   バイナリが無い場合はスキップされます。先にリポジトリルートで `make build` してください。
-  テストが失敗すると、そのファイルのサーバーのログ(既定で 1 リクエスト 1 行。`CHIBITEMPO_E2E_SERVER_LOG` で変えられる)と
-  ワーカーのログを `CHIBITEMPO_E2E_LOG_DIR`(既定はリポジトリの `build/e2e-logs/`)に残します。
+  テストが失敗すると、そのファイルのサーバーのログ(既定で 1 リクエスト 1 行。`PULSE_E2E_SERVER_LOG` で変えられる)と
+  ワーカーのログを `PULSE_E2E_LOG_DIR`(既定はリポジトリの `build/e2e-logs/`)に残します。
 
 ## ライセンス
 
-[MIT License](LICENSE) です(chibitempo 本体と同じ)。
+[MIT License](LICENSE) です(Pulse 本体と同じ)。
 
 ただし `src/gen/client/` と `src/gen/core/`(ビルド後は `dist/gen/client/` と `dist/gen/core/`)は、`npm run generate` が
 [@hey-api/openapi-ts](https://github.com/hey-api/openapi-ts) からコピーする HTTP クライアントのランタイムで、

@@ -2,14 +2,14 @@
  * End-to-end throughput benchmark against a running server.
  *
  *   npm run build
- *   node bench/throughput.ts                       # uses CHIBITEMPO_URL / CHIBITEMPO_AUTH_TOKEN
+ *   node bench/throughput.ts                       # uses PULSE_URL / PULSE_AUTH_TOKEN
  *   RUNS=5000 STEPS=5 CONCURRENCY=128 node bench/throughput.ts
  *
  * Starts RUNS runs of a workflow with STEPS trivial steps, executes them with
  * one in-process Worker and waits for every result. Reports runs/s and
  * steps/s for the whole lifecycle (start → lease → steps → complete → result).
  */
-import { Client, defineWorkflow, silentLogger, Worker } from 'chibitempo';
+import { Client, defineWorkflow, silentLogger, Worker } from '@upamune/pulse';
 
 const RUNS = Number(process.env['RUNS'] ?? 2000);
 const STEPS = Number(process.env['STEPS'] ?? 3);

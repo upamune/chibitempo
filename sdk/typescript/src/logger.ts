@@ -24,7 +24,7 @@ export interface Logger {
 /** Options of {@link createConsoleLogger}. */
 export interface ConsoleLoggerOptions {
   /**
-   * Minimum level to print. Defaults to the `CHIBITEMPO_LOG_LEVEL` environment
+   * Minimum level to print. Defaults to the `PULSE_LOG_LEVEL` environment
    * variable, or `info`.
    */
   level?: LogLevel;
@@ -43,7 +43,7 @@ function isLogLevel(value: unknown): value is LogLevel {
  * stdout, `warn`/`error` to stderr).
  */
 export function createConsoleLogger(options: ConsoleLoggerOptions = {}): Logger {
-  const envLevel = globalThis.process?.env['CHIBITEMPO_LOG_LEVEL']?.toLowerCase();
+  const envLevel = globalThis.process?.env['PULSE_LOG_LEVEL']?.toLowerCase();
   const level = options.level ?? (isLogLevel(envLevel) ? envLevel : 'info');
   const threshold = LEVELS[level];
   const format = options.format ?? 'text';
@@ -79,7 +79,7 @@ export interface ConsoleLoggerSettings {
 }
 
 /** Key of the {@link ConsoleLoggerSettings} of a console logger (not part of the `Logger` interface). */
-const CONSOLE_LOGGER: unique symbol = Symbol('chibitempo.consoleLogger');
+const CONSOLE_LOGGER: unique symbol = Symbol('pulse.consoleLogger');
 
 /**
  * The settings of a logger made by {@link createConsoleLogger}, `undefined`

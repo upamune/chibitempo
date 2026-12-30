@@ -1,6 +1,6 @@
 /// One client connection: reading requests and writing responses with a time
 /// limit on every wait.
-namespace chibitempo
+namespace pulse
 
 /// Largest request head (request line and headers) a connection buffers;
 /// larger ones are answered with `431`.

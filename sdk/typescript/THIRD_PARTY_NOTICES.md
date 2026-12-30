@@ -1,6 +1,6 @@
 # Third-party notices
 
-The chibitempo TypeScript SDK is released under the MIT License (see
+The Pulse TypeScript SDK is released under the MIT License (see
 [LICENSE](LICENSE)). It includes code from the following project.
 
 ## Hey API (@hey-api/openapi-ts)

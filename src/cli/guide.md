@@ -1,8 +1,8 @@
-# chibitempo CLI guide (for AI agents and scripts)
+# Pulse CLI guide (for AI agents and scripts)
 
-chibitempo is a single-node durable execution engine. The `chibitempo` binary is
+Pulse is a single-node durable execution engine. The `pulse` binary is
 both the server and a client for it. This guide covers the client: operating a
-running server from a shell, a script or an AI agent. `chibitempo commands --json`
+running server from a shell, a script or an AI agent. `pulse commands --json`
 lists every command and option in machine-readable form.
 
 ## Concepts
@@ -13,7 +13,7 @@ lists every command and option in machine-readable form.
 | run | One execution of a workflow: input, status, steps, history, output or error. |
 | step | A durable checkpoint inside a run (`run` = user code, `sleep`, `signal` wait, `invoke` = child run). Completed steps are never executed again. |
 | queue | Runs are dispatched on a queue (default `default`); workers poll one queue. |
-| worker | A process (usually the TypeScript SDK or `chibitempo-shell`) that executes runs. **The CLI does not execute workflow code.** |
+| worker | A process (usually the TypeScript SDK or `pulse-shell`) that executes runs. **The CLI does not execute workflow code.** |
 | signal | A named event with an optional JSON payload sent to a run; buffered until the run waits for it. |
 | schedule | A cron definition that starts runs. |
 
@@ -26,7 +26,7 @@ pending ──> running <──> suspended ──> completed
 ```
 
 * `pending`: waiting for a worker (not before its `wake_at`). A run stays pending
-  forever if no worker polls its workflow on its queue: check `chibitempo worker list`
+  forever if no worker polls its workflow on its queue: check `pulse worker list`
   (the CLI also says so, see Pitfalls).
 * `running`: leased by a worker. `suspended`: sleeping, backing off before a step
   retry, or waiting for a signal or a child run (`run describe` says which).
@@ -40,44 +40,44 @@ pending ──> running <──> suspended ──> completed
 ## Connecting
 
 ```sh
-chibitempo server status                     # reachable? ready? token accepted? version, counts
-chibitempo server start-dev                  # a throwaway server on 127.0.0.1:7777 (Ctrl+C stops it)
+pulse server status                     # reachable? ready? token accepted? version, counts
+pulse server start-dev                  # a throwaway server on 127.0.0.1:7777 (Ctrl+C stops it)
 ```
 
 | Setting | Flag | Environment | Default |
 |---|---|---|---|
-| Server URL | `--address` (alias `--url`) | `CHIBITEMPO_URL` | `http://127.0.0.1:7777` |
-| Token | `--token` | `CHIBITEMPO_AUTH_TOKEN` | none |
-| Token file | `--token-file` | `CHIBITEMPO_AUTH_TOKEN_FILE` | none |
-| Named environment | `--env` | `CHIBITEMPO_ENV` | none |
-| Overall time limit | `--command-timeout` | `CHIBITEMPO_COMMAND_TIMEOUT` | none |
+| Server URL | `--address` (alias `--url`) | `PULSE_URL` | `http://127.0.0.1:7777` |
+| Token | `--token` | `PULSE_AUTH_TOKEN` | none |
+| Token file | `--token-file` | `PULSE_AUTH_TOKEN_FILE` | none |
+| Named environment | `--env` | `PULSE_ENV` | none |
+| Overall time limit | `--command-timeout` | `PULSE_COMMAND_TIMEOUT` | none |
 
-These are the variables the SDK and `chibitempo-shell` use. Precedence: flags, then
-`--env` (which replaces the `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN*` variables),
+These are the variables the SDK and `pulse-shell` use. Precedence: flags, then
+`--env` (which replaces the `PULSE_URL` / `PULSE_AUTH_TOKEN*` variables),
 then the variables. The token is never printed. Named environments:
-`chibitempo env set prod --url http://10.0.0.5:7777 --token-file /etc/chibitempo/token`,
-then `chibitempo run list --env prod`; also `chibitempo env list`,
-`chibitempo env get prod`, `chibitempo env delete prod [--key url|token-file|token]`.
+`pulse env set prod --url http://10.0.0.5:7777 --token-file /etc/pulse/token`,
+then `pulse run list --env prod`; also `pulse env list`,
+`pulse env get prod`, `pulse env delete prod [--key url|token-file|token]`.
 
 A token belongs to its server. The token of a named environment is sent only to
-that environment's URL, and `CHIBITEMPO_AUTH_TOKEN(_FILE)` only to `CHIBITEMPO_URL`
+that environment's URL, and `PULSE_AUTH_TOKEN(_FILE)` only to `PULSE_URL`
 (to `http://127.0.0.1:7777` when that is unset). With `--address` pointing at
 another server no token is sent unless `--token` or `--token-file` is on the command
 line; a 401 then says why (`hint`). To use another server with the exported
-variables, set `CHIBITEMPO_URL` instead of passing `--address`.
+variables, set `PULSE_URL` instead of passing `--address`.
 
 `https://` URLs are checked against the certificate store of the operating system
 (the Docker image has none). Over plain `http://` to a host that is
 not loopback, a token travels unencrypted: the CLI prints one `warning:` line on
 stderr; prefer an SSH tunnel to the loopback address.
 
-Options may come before or after the command noun: `chibitempo run list -o json`,
-`chibitempo run -o json list` and `chibitempo -o json run list` are the same.
+Options may come before or after the command noun: `pulse run list -o json`,
+`pulse run -o json list` and `pulse -o json run list` are the same.
 
 ## Conventions
 
 * Never interactive: no prompts, no pagers. Batch operations need `--yes`.
-* `-o, --output auto|text|json|jsonl|none` (`CHIBITEMPO_OUTPUT`). `auto` (default) is
+* `-o, --output auto|text|json|jsonl|none` (`PULSE_OUTPUT`). `auto` (default) is
   `text` on a terminal and `json` otherwise, so agents get JSON without asking.
   * `json`: the HTTP API's JSON (snake_case, keys in API order), or a wrapper
     documented below. Pretty-printed.
@@ -90,11 +90,11 @@ Options may come before or after the command noun: `chibitempo run list -o json`
     auto|always|never` (`NO_COLOR` honoured). Control characters in strings from
     the server (worker ids, error messages) are shown escaped (`\u{1b}`).
   * `none`: nothing on stdout; read the exit code.
-* Numbers: `chibitempo api` prints the server's JSON text as it is (only
+* Numbers: `pulse api` prints the server's JSON text as it is (only
   re-indented), and `schedule update` sends the stored `input` and `metadata`
   back byte for byte. Every other command reads the JSON into 64-bit numbers, so
   integers beyond the 64-bit range and decimals with more than about 17
-  significant digits come out rounded: use `chibitempo api GET /v1/runs/<id>` when
+  significant digits come out rounded: use `pulse api GET /v1/runs/<id>` when
   such values matter.
 * stdout carries results only; notes and errors go to stderr. A note is a line
   starting with `note:` (for example: no worker serves the run's workflow, an
@@ -134,7 +134,7 @@ Options may come before or after the command noun: `chibitempo run list -o json`
   as `--address`.
 * Answers larger than 64 MiB are refused (`response_too_large`); ask for less
   (`--summary`, a smaller `--limit`).
-* A closed stdout (`chibitempo run list | head -1`) ends the command quietly with
+* A closed stdout (`pulse run list | head -1`) ends the command quietly with
   exit 0.
 
 ### Exit codes
@@ -157,46 +157,46 @@ the write may have happened before the connection broke: look before repeating i
 
 ```sh
 # Start (prints the run and its dashboard URL; does not wait)
-chibitempo run start -w send-report -i '{"userId":"u-1"}' --idempotency-key report:u-1
-chibitempo run start -w nightly-backup --input-file params.json --queue backups
-chibitempo run start -w reminder --delay 10m            # or --start-at 2026-09-26T09:00:00Z
-chibitempo run start -w import --timeout 1h             # the RUN's timeout (fails it with RunTimedOut)
+pulse run start -w send-report -i '{"userId":"u-1"}' --idempotency-key report:u-1
+pulse run start -w nightly-backup --input-file params.json --queue backups
+pulse run start -w reminder --delay 10m            # or --start-at 2026-09-26T09:00:00Z
+pulse run start -w import --timeout 1h             # the RUN's timeout (fails it with RunTimedOut)
 
 # Start and follow to the end: exit 0 / 1. -o jsonl streams each event as it
 # happens, then the final Run; -o json (the default when piped) prints only the
 # final Run; -o text shows history lines and a result card.
-chibitempo run execute -w send-report -i @input.json --command-timeout 30m -o jsonl
+pulse run execute -w send-report -i @input.json --command-timeout 30m -o jsonl
 
 # Inspect
-chibitempo run describe <run-id>                        # card; -o json for the Run object
-chibitempo run describe <run-id> --summary              # without input/output
-chibitempo run list --status failed --workflow send-report --limit 20
-chibitempo run list --unfinished                        # pending, running or suspended: what is in flight
-chibitempo run list -s pending,suspended                # several statuses: comma-separated or -s repeated
-chibitempo run list --all -o jsonl                      # every run (up to 10000), one per line
-chibitempo run list --cursor <next_cursor>              # continue a listing
-chibitempo run count --by-workflow
-chibitempo run show <run-id>                            # history events; --follow tails until done
-chibitempo run steps <run-id>                           # checkpoints with output / error
-chibitempo run steps <run-id> -s waiting,retrying       # only the open steps: what it waits for
-chibitempo run trace <run-id> --follow                  # the run and its child runs as a tree
+pulse run describe <run-id>                        # card; -o json for the Run object
+pulse run describe <run-id> --summary              # without input/output
+pulse run list --status failed --workflow send-report --limit 20
+pulse run list --unfinished                        # pending, running or suspended: what is in flight
+pulse run list -s pending,suspended                # several statuses: comma-separated or -s repeated
+pulse run list --all -o jsonl                      # every run (up to 10000), one per line
+pulse run list --cursor <next_cursor>              # continue a listing
+pulse run count --by-workflow
+pulse run show <run-id>                            # history events; --follow tails until done
+pulse run steps <run-id>                           # checkpoints with output / error
+pulse run steps <run-id> -s waiting,retrying       # only the open steps: what it waits for
+pulse run trace <run-id> --follow                  # the run and its child runs as a tree
 
 # Wait
-chibitempo run result <run-id> --timeout 5m             # prints the output; exit 1 if failed/cancelled
-chibitempo run wait <id1> <id2> <id3> --timeout 10m     # one connection for all
+pulse run result <run-id> --timeout 5m             # prints the output; exit 1 if failed/cancelled
+pulse run wait <id1> <id2> <id3> --timeout 10m     # one connection for all
 
 # Control
-chibitempo run signal <run-id> --name approve -i '{"by":"alice"}' --idempotency-key approve:1
-chibitempo run cancel <run-id> --reason "wrong input"   # immediate; cascades to child runs; again: nothing changes
-chibitempo run retry <run-id>                           # failed/cancelled -> resume
-chibitempo run delete <run-id>                          # finished runs only; permanent
+pulse run signal <run-id> --name approve -i '{"by":"alice"}' --idempotency-key approve:1
+pulse run cancel <run-id> --reason "wrong input"   # immediate; cascades to child runs; again: nothing changes
+pulse run retry <run-id>                           # failed/cancelled -> resume
+pulse run delete <run-id>                          # finished runs only; permanent
 
 # Batch (filters instead of ids; --yes is required, --dry-run lists)
-chibitempo run cancel --workflow send-report --status pending --dry-run
-chibitempo run cancel --workflow send-report --status pending --yes
-chibitempo run retry --status failed --workflow import --yes
-chibitempo run cancel --unfinished --queue gpu --yes
-chibitempo run delete --status completed --schedule nightly-backup --yes
+pulse run cancel --workflow send-report --status pending --dry-run
+pulse run cancel --workflow send-report --status pending --yes
+pulse run retry --status failed --workflow import --yes
+pulse run cancel --unfinished --queue gpu --yes
+pulse run delete --status completed --schedule nightly-backup --yes
 ```
 
 Filters (`run list` and batch mode): `--status/-s`, `--workflow/-w`, `--queue/-q`,
@@ -215,23 +215,23 @@ by the server, the key is yours. Keys are global across workflows.
 
 What input does a workflow expect? The CLI cannot see the worker's code; look at a
 recent run of it:
-`chibitempo run list -w greet --limit 1 -o json | jq -r '.items[0].id'`, then
-`chibitempo run describe <id> -o json | jq .input`.
+`pulse run list -w greet --limit 1 -o json | jq -r '.items[0].id'`, then
+`pulse run describe <id> -o json | jq .input`.
 
 ## Schedules
 
 ```sh
-chibitempo schedule create nightly-backup --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
-chibitempo schedule update nightly-backup --cron '0 4 * * *'   # changes only what is given
-chibitempo schedule upsert nightly-backup --cron '0 4 * * *' -w nightly-backup  # full replace (not the paused state), idempotent
-chibitempo schedule describe nightly-backup
-chibitempo schedule list
-chibitempo schedule pause nightly-backup               # = toggle --pause
-chibitempo schedule unpause nightly-backup             # = toggle --unpause (alias: resume); missed occurrences are not caught up
-chibitempo schedule pause nightly-backup --reason "disk migration"   # stored as paused_reason until unpaused
-chibitempo schedule toggle nightly-backup --pause --reason "disk migration"  # the same
-chibitempo schedule trigger nightly-backup             # start a run now
-chibitempo schedule delete nightly-backup              # runs it started are kept
+pulse schedule create nightly-backup --cron '30 3 * * *' --tz Asia/Tokyo -w nightly-backup
+pulse schedule update nightly-backup --cron '0 4 * * *'   # changes only what is given
+pulse schedule upsert nightly-backup --cron '0 4 * * *' -w nightly-backup  # full replace (not the paused state), idempotent
+pulse schedule describe nightly-backup
+pulse schedule list
+pulse schedule pause nightly-backup               # = toggle --pause
+pulse schedule unpause nightly-backup             # = toggle --unpause (alias: resume); missed occurrences are not caught up
+pulse schedule pause nightly-backup --reason "disk migration"   # stored as paused_reason until unpaused
+pulse schedule toggle nightly-backup --pause --reason "disk migration"  # the same
+pulse schedule trigger nightly-backup             # start a run now
+pulse schedule delete nightly-backup              # runs it started are kept
 ```
 
 Options of create / upsert: `--cron` (5 fields, 6 with seconds, `@daily`, ...),
@@ -258,16 +258,16 @@ trigger`; it stays after that run is deleted (then `run describe` on it is exit 
 ## Other commands
 
 ```sh
-chibitempo worker list                        # workers seen in the last few minutes
-chibitempo worker deregister <worker-id>      # release the runs of a worker that died, at once
-chibitempo server status
-chibitempo server start-dev --port 0 --db ./dev.db
-chibitempo api GET '/v1/runs?status=failed&limit=5'     # any endpoint; body as returned
-chibitempo api POST /v1/runs -d '{"workflow":"send-report"}' --include   # {status, content_type, body}
-chibitempo env list
-chibitempo mcp                                # Model Context Protocol server on stdio
-chibitempo guide                              # this guide; --skill prints the Claude Code skill
-chibitempo commands --json                    # the command catalog
+pulse worker list                        # workers seen in the last few minutes
+pulse worker deregister <worker-id>      # release the runs of a worker that died, at once
+pulse server status
+pulse server start-dev --port 0 --db ./dev.db
+pulse api GET '/v1/runs?status=failed&limit=5'     # any endpoint; body as returned
+pulse api POST /v1/runs -d '{"workflow":"send-report"}' --include   # {status, content_type, body}
+pulse env list
+pulse mcp                                # Model Context Protocol server on stdio
+pulse guide                              # this guide; --skill prints the Claude Code skill
+pulse commands --json                    # the command catalog
 ```
 
 ## JSON shapes
@@ -329,8 +329,8 @@ unfinished runs) or, for `run execute`, `run show --follow` and `run trace
   a signal to a finished run is exit 4. The key names that one signal: using it
   for a signal of another name is exit 4 (`idempotency_conflict`).
 * **Start and get the result**: `run execute ... --command-timeout 10m`, or
-  `id=$(chibitempo run start -w x -o json | jq -r .run.id)` then
-  `chibitempo run result "$id" --timeout 10m`.
+  `id=$(pulse run start -w x -o json | jq -r .run.id)` then
+  `pulse run result "$id" --timeout 10m`.
 * **Fan out**: start several runs with keys, then one `run wait <ids...> --timeout`.
   Exit 0 only if all completed; `pending` lists the unfinished ones on exit 124.
 * **Investigate a failure**: `run describe <id>` (error), `run steps <id>` (which step
@@ -344,7 +344,7 @@ unfinished runs) or, for `run execute`, `run show --follow` and `run trace
   workers died that many times in a row while executing it: look for a crash or an
   out-of-memory kill in the worker's log before retrying).
 * **A worker died** (killed, crashed, its machine gone): its runs stay `running`
-  until their leases expire (30 s by default). `chibitempo worker deregister
+  until their leases expire (30 s by default). `pulse worker deregister
   <worker-id>` (the id from `worker list` or the run's `worker_id`) makes them
   pending at once, and another worker resumes them from their last completed step.
   Only for a worker that is gone: a live one loses those runs, and a step it is
@@ -398,7 +398,7 @@ unfinished runs) or, for `run execute`, `run show --follow` and `run trace
 
 ## MCP
 
-`chibitempo mcp` serves the same operations as Model Context Protocol tools on stdio:
+`pulse mcp` serves the same operations as Model Context Protocol tools on stdio:
 `list_runs`, `get_run`, `start_run` (optionally `wait`), `wait_runs`, `cancel_run`,
 `retry_run`, `delete_run`, `send_signal`, `list_steps`, `list_events`,
 `list_schedules`, `get_schedule`, `upsert_schedule`, `pause_schedule`,
@@ -407,14 +407,14 @@ unfinished runs) or, for `run execute`, `run show --follow` and `run trace
 another says it is not available in read-only mode).
 
 ```sh
-claude mcp add chibitempo -- chibitempo mcp
-claude mcp add chibitempo -e CHIBITEMPO_URL=http://127.0.0.1:7777 -e CHIBITEMPO_AUTH_TOKEN_FILE="$HOME/.config/chibitempo/token" -- chibitempo mcp
+claude mcp add pulse -- pulse mcp
+claude mcp add pulse -e PULSE_URL=http://127.0.0.1:7777 -e PULSE_AUTH_TOKEN_FILE="$HOME/.config/pulse/token" -- pulse mcp
 ```
 
 The token file must be readable by the user the MCP client runs as; a systemd
-server's `/etc/chibitempo/auth-token` is root's, so copy it (mode 0600) first.
+server's `/etc/pulse/auth-token` is root's, so copy it (mode 0600) first.
 
-* `--command-timeout` / `CHIBITEMPO_COMMAND_TIMEOUT` bound each tool call, not the
+* `--command-timeout` / `PULSE_COMMAND_TIMEOUT` bound each tool call, not the
   server's lifetime; a wait ends a little before that deadline (0.5 s, or a
   quarter of a shorter limit) with the runs still unfinished, and a `note` says
   it was cut short (`wait_runs` and `start_run` alike).

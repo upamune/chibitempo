@@ -11,18 +11,18 @@ import { e2eLogDir, recordFailure, recordingLogger, serverAvailable, TestServer 
  * instance of the harness module.
  */
 describe.skipIf(!serverAvailable)('e2e harness: logs of failed tests (real server)', () => {
-  const logDir = mkdtempSync(join(tmpdir(), 'chibitempo-e2e-logs-'));
-  const previous = process.env['CHIBITEMPO_E2E_LOG_DIR'];
+  const logDir = mkdtempSync(join(tmpdir(), 'pulse-e2e-logs-'));
+  const previous = process.env['PULSE_E2E_LOG_DIR'];
 
   beforeAll(() => {
-    process.env['CHIBITEMPO_E2E_LOG_DIR'] = logDir;
+    process.env['PULSE_E2E_LOG_DIR'] = logDir;
   });
 
   afterAll(() => {
     if (previous === undefined) {
-      delete process.env['CHIBITEMPO_E2E_LOG_DIR'];
+      delete process.env['PULSE_E2E_LOG_DIR'];
     } else {
-      process.env['CHIBITEMPO_E2E_LOG_DIR'] = previous;
+      process.env['PULSE_E2E_LOG_DIR'] = previous;
     }
     rmSync(logDir, { recursive: true, force: true });
   });

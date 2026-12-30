@@ -1,6 +1,6 @@
 /**
  * A nightly backup job that shells out to `tar` (with `runShellCommand` from
- * `chibitempo/shell`), with step retries, a step timeout and a cron
+ * `@upamune/pulse/shell`), with step retries, a step timeout and a cron
  * schedule.
  *
  *   BACKUP_SOURCE=$HOME/notes BACKUP_DIR=/tmp/backups node examples/backup.ts
@@ -13,8 +13,8 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { Client, defineWorkflow, NonRetryableError, Worker } from 'chibitempo';
-import { runShellCommand } from 'chibitempo/shell';
+import { Client, defineWorkflow, NonRetryableError, Worker } from '@upamune/pulse';
+import { runShellCommand } from '@upamune/pulse/shell';
 
 interface BackupInput {
   source: string;
@@ -25,7 +25,7 @@ interface BackupInput {
 /** Input of the nightly run (and of `--now`). */
 const nightly: BackupInput = {
   source: process.env['BACKUP_SOURCE'] ?? process.cwd(),
-  destination: process.env['BACKUP_DIR'] ?? '/tmp/chibitempo-backups',
+  destination: process.env['BACKUP_DIR'] ?? '/tmp/pulse-backups',
   keep: 7,
 };
 

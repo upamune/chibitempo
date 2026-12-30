@@ -1,5 +1,5 @@
 /// The worker protocol (DESIGN §3, §4.2, §4.3, §4.4).
-namespace chibitempo
+namespace pulse
 
 fn err(name: str, message: str) -> str { "{'name':'$name','message':'$message'}" }
 

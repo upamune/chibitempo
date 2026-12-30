@@ -1,7 +1,7 @@
 /// What the tests of the engine stand on: an engine in this process whose
 /// clock the test sets and whose timer passes it runs, asked through the
 /// endpoints without a server in between.
-namespace chibitempo
+namespace pulse
 
 /// 2026-01-01T00:00:30Z.
 const T0: i64 = 1767225630000

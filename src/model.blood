@@ -1,7 +1,7 @@
 /// The data of the API: runs, steps, events and schedules, as read from the
 /// database and written as JSON. Times are epoch milliseconds; payloads and
 /// errors stay the JSON text they were stored as.
-namespace chibitempo
+namespace pulse
 
 /// The latest accepted point in time: the end of the year 9999.
 pub const MAX_TIMESTAMP_MS: i64 = 253402300799999

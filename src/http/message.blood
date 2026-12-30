@@ -1,5 +1,5 @@
 /// HTTP/1.1 requests and responses as data.
-namespace chibitempo
+namespace pulse
 
 pub struct Header { pub name: str, pub value: str }
 

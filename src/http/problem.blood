@@ -1,5 +1,5 @@
 /// Errors as RFC 9457 problem documents.
-namespace chibitempo
+namespace pulse
 
 pub struct Problem {
     pub status: u16
@@ -48,14 +48,14 @@ pub fn Problem.of(e: Error) -> Problem {
 
 pub fn Problem.reply(p: Problem) -> Reply {
     let o = json.Object.new()
-    o.text("type", "https://chibitempo.dev/problems/${p.code.name()}")
+    o.text("type", "https://upamune.github.io/pulse/problems/${p.code.name()}")
     o.text("title", reason(p.status))
     o.int("status", p.status.to_i64())
     o.text("detail", p.detail)
     o.text("code", p.code.name())
     if p.run_id is .Some(id) { o.text("run_id", id) }
     let r = Reply.new(p.status, "application/problem+json", o.finish_bytes())
-    if p.code == .Unauthorized { r.with("www-authenticate", "Bearer realm=\"chibitempo\"") }
+    if p.code == .Unauthorized { r.with("www-authenticate", "Bearer realm=\"pulse\"") }
     if p.retry_after is .Some(s) { r.with("retry-after", "$s") }
     r.close = p.close
     r
@@ -63,7 +63,7 @@ pub fn Problem.reply(p: Problem) -> Reply {
 
 test "problems" {
     let p = Problem.of(Error.IdempotencyConflict { key: "k", run_id: "r1", workflow: "w" })
-    assert p.reply().body.into_str_lossy() == "{\"type\":\"https://chibitempo.dev/problems/idempotency_conflict\",\"title\":\"Conflict\",\"status\":409,\"detail\":\"idempotency key \\\"k\\\" is already used by run r1 of workflow \\\"w\\\"\",\"code\":\"idempotency_conflict\",\"run_id\":\"r1\"}"
+    assert p.reply().body.into_str_lossy() == "{\"type\":\"https://upamune.github.io/pulse/problems/idempotency_conflict\",\"title\":\"Conflict\",\"status\":409,\"detail\":\"idempotency key \\\"k\\\" is already used by run r1 of workflow \\\"w\\\"\",\"code\":\"idempotency_conflict\",\"run_id\":\"r1\"}"
     assert Problem.of(Error.internal("secret")).detail == "internal server error"
     assert Problem.new(.RequestTimeout, "").reply().close
 }

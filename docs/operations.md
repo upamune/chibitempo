@@ -2,7 +2,7 @@
 
 **English** · [日本語](operations.ja.md) · [Documentation](README.md)
 
-> chibitempo uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
+> Pulse uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
 
 - [Configuration](#configuration) and [security](#security)
 - [systemd](#systemd) and [Docker](#docker)
@@ -13,35 +13,35 @@
 
 ## Configuration
 
-Every `chibitempo serve` flag has an environment variable. For client options, see [Connections and tokens](cli.md#connections-and-tokens).
+Every `pulse serve` flag has an environment variable. For client options, see [Connections and tokens](cli.md#connections-and-tokens).
 
 | Flag | Environment variable | Default | Effect |
 |---|---|---|---|
-| `--listen` | `CHIBITEMPO_LISTEN` | `127.0.0.1:7777` | Bind address and port. |
-| `--db` | `CHIBITEMPO_DB` | `chibitempo.db` | SQLite database path. The server creates the file on first use. |
-| `--auth-token` | `CHIBITEMPO_AUTH_TOKEN` | unset | Bearer token for authenticated requests. |
-| `--auth-token-file` | `CHIBITEMPO_AUTH_TOKEN_FILE` | unset | Read the token from a file, for example a systemd credential. |
-| `--insecure-no-auth` | `CHIBITEMPO_INSECURE_NO_AUTH` | off | Explicitly allow unauthenticated access on a non-loopback address. |
-| `--allowed-hosts` | `CHIBITEMPO_ALLOWED_HOSTS` | unset | Comma-separated Host allowlist for requests without a token. |
-| `--max-connections` | `CHIBITEMPO_MAX_CONNECTIONS` | `256` | Concurrent connections. The server raises the open-file limit if possible and caps connections accordingly. Each long poll holds a thread. |
-| `--synchronous` | `CHIBITEMPO_SYNCHRONOUS` | `full` | SQLite sync mode. Use `full` for durability across power loss. With `normal`, recent commits can be lost. |
-| `--cache-size-kib` | `CHIBITEMPO_CACHE_SIZE_KIB` | `4096` | SQLite page cache per connection in KiB. |
-| `--read-connections` | `CHIBITEMPO_READ_CONNECTIONS` | `2` | Connections for reads. |
-| `--threads` | `CHIBITEMPO_THREADS` | `2` | Accepted for compatibility. The server sizes the thread pool automatically. |
-| `--lease-timeout` | `CHIBITEMPO_LEASE_TIMEOUT` | `30s` | Default lease duration. Workers can override it with `leaseMs`. |
-| `--retention` | `CHIBITEMPO_RETENTION` | `30d` | How long to keep finished runs. Set to `0` to keep them indefinitely. |
-| `--max-body-bytes` | `CHIBITEMPO_MAX_BODY_BYTES` | `4194304` | Maximum request body size in bytes. |
-| `--max-inflight-body-bytes` | `CHIBITEMPO_MAX_INFLIGHT_BODY_BYTES` | `33554432` | Total budget for concurrent bodies of at least 64 KiB. Wait up to 10 seconds for space. Zero disables the limit. |
-| `--body-deadline` | `CHIBITEMPO_BODY_DEADLINE` | `60s` | Deadline for receiving a body. Expired requests get HTTP 408. Zero disables the deadline. |
-| `--min-free-disk` | `CHIBITEMPO_MIN_FREE_DISK` | `256MiB` | Minimum free disk space. Below this limit the server rejects new work with HTTP 507. Zero disables the check. |
-| `--max-history-bytes` | `CHIBITEMPO_MAX_HISTORY_BYTES` | `33554432` | Per-run byte limit for recorded step results and errors. |
-| `--max-lease-expiries` | `CHIBITEMPO_MAX_LEASE_EXPIRIES` | `5` | Consecutive lease expiries before failing a run. Zero disables this check. |
-| `--no-lease-grace` | `CHIBITEMPO_NO_LEASE_GRACE` | off | Skip the grace period for active leases on restart. |
-| `--dispatch-order` | `CHIBITEMPO_DISPATCH_ORDER` | `fair` | Choose `fair` or `fifo` for dispatch. |
-| `--min-retry-delay` | `CHIBITEMPO_MIN_RETRY_DELAY` | `1s` | Lower bound on the retry delay. Use `0` to remove the floor. |
-| `--no-ui` | `CHIBITEMPO_NO_UI` | off | Disable the embedded dashboard. |
-| `--log-format` | `CHIBITEMPO_LOG_FORMAT` | `text` | Choose `text` or `json`. |
-| `--log` | `CHIBITEMPO_LOG` | `info` | Log filter. Takes precedence over `RUST_LOG`. Invalid filters prevent startup. |
+| `--listen` | `PULSE_LISTEN` | `127.0.0.1:7777` | Bind address and port. |
+| `--db` | `PULSE_DB` | `pulse.db` | SQLite database path. The server creates the file on first use. |
+| `--auth-token` | `PULSE_AUTH_TOKEN` | unset | Bearer token for authenticated requests. |
+| `--auth-token-file` | `PULSE_AUTH_TOKEN_FILE` | unset | Read the token from a file, for example a systemd credential. |
+| `--insecure-no-auth` | `PULSE_INSECURE_NO_AUTH` | off | Explicitly allow unauthenticated access on a non-loopback address. |
+| `--allowed-hosts` | `PULSE_ALLOWED_HOSTS` | unset | Comma-separated Host allowlist for requests without a token. |
+| `--max-connections` | `PULSE_MAX_CONNECTIONS` | `256` | Concurrent connections. The server raises the open-file limit if possible and caps connections accordingly. Each long poll holds a thread. |
+| `--synchronous` | `PULSE_SYNCHRONOUS` | `full` | SQLite sync mode. Use `full` for durability across power loss. With `normal`, recent commits can be lost. |
+| `--cache-size-kib` | `PULSE_CACHE_SIZE_KIB` | `4096` | SQLite page cache per connection in KiB. |
+| `--read-connections` | `PULSE_READ_CONNECTIONS` | `2` | Connections for reads. |
+| `--threads` | `PULSE_THREADS` | `2` | Accepted for compatibility. The server sizes the thread pool automatically. |
+| `--lease-timeout` | `PULSE_LEASE_TIMEOUT` | `30s` | Default lease duration. Workers can override it with `leaseMs`. |
+| `--retention` | `PULSE_RETENTION` | `30d` | How long to keep finished runs. Set to `0` to keep them indefinitely. |
+| `--max-body-bytes` | `PULSE_MAX_BODY_BYTES` | `4194304` | Maximum request body size in bytes. |
+| `--max-inflight-body-bytes` | `PULSE_MAX_INFLIGHT_BODY_BYTES` | `33554432` | Total budget for concurrent bodies of at least 64 KiB. Wait up to 10 seconds for space. Zero disables the limit. |
+| `--body-deadline` | `PULSE_BODY_DEADLINE` | `60s` | Deadline for receiving a body. Expired requests get HTTP 408. Zero disables the deadline. |
+| `--min-free-disk` | `PULSE_MIN_FREE_DISK` | `256MiB` | Minimum free disk space. Below this limit the server rejects new work with HTTP 507. Zero disables the check. |
+| `--max-history-bytes` | `PULSE_MAX_HISTORY_BYTES` | `33554432` | Per-run byte limit for recorded step results and errors. |
+| `--max-lease-expiries` | `PULSE_MAX_LEASE_EXPIRIES` | `5` | Consecutive lease expiries before failing a run. Zero disables this check. |
+| `--no-lease-grace` | `PULSE_NO_LEASE_GRACE` | off | Skip the grace period for active leases on restart. |
+| `--dispatch-order` | `PULSE_DISPATCH_ORDER` | `fair` | Choose `fair` or `fifo` for dispatch. |
+| `--min-retry-delay` | `PULSE_MIN_RETRY_DELAY` | `1s` | Lower bound on the retry delay. Use `0` to remove the floor. |
+| `--no-ui` | `PULSE_NO_UI` | off | Disable the embedded dashboard. |
+| `--log-format` | `PULSE_LOG_FORMAT` | `text` | Choose `text` or `json`. |
+| `--log` | `PULSE_LOG` | `info` | Log filter. Takes precedence over `RUST_LOG`. Invalid filters prevent startup. |
 
 For connection sizing and file descriptor limits, see [HTTP server](DESIGN.md#http-server).
 A large request can use four to six times its body size during processing. The default 32 MiB budget
@@ -63,49 +63,49 @@ Read about [dashboard token storage](web-ui.md#api-token) and [shell input restr
 
 ## systemd
 
-The [server unit](../deploy/systemd/chibitempo.service) uses `DynamicUser`, `StateDirectory`, a sandbox, and a memory limit.
+The [server unit](../deploy/systemd/pulse.service) uses `DynamicUser`, `StateDirectory`, a sandbox, and a memory limit.
 Run the following from a checkout with `make static` complete. For an existing installation, keep the current token.
 Generate a token only for a new installation.
 
 ```sh
-sudo install -m 0755 build/static/chibitempo /usr/local/bin/chibitempo
-sudo install -d -m 0755 /etc/chibitempo
-if ! sudo test -f /etc/chibitempo/auth-token; then
-  openssl rand -hex 32 | sudo install -m 0600 /dev/stdin /etc/chibitempo/auth-token
+sudo install -m 0755 build/static/pulse /usr/local/bin/pulse
+sudo install -d -m 0755 /etc/pulse
+if ! sudo test -f /etc/pulse/auth-token; then
+  openssl rand -hex 32 | sudo install -m 0600 /dev/stdin /etc/pulse/auth-token
 fi
-sudo install -m 0644 deploy/systemd/chibitempo.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo
-printf 'Authorization: Bearer %s\n' "$(sudo cat /etc/chibitempo/auth-token)" | curl -H @- http://127.0.0.1:7777/v1/stats
+sudo install -m 0644 deploy/systemd/pulse.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now pulse
+printf 'Authorization: Bearer %s\n' "$(sudo cat /etc/pulse/auth-token)" | curl -H @- http://127.0.0.1:7777/v1/stats
 ```
 
-`LoadCredential` reads `/etc/chibitempo/auth-token`. A missing file prevents startup with `243/CREDENTIALS`.
+`LoadCredential` reads `/etc/pulse/auth-token`. A missing file prevents startup with `243/CREDENTIALS`.
 The TypeScript and shell units read the same file. On a deliberately unauthenticated single-user installation,
-remove the `LoadCredential=` and `Environment=CHIBITEMPO_AUTH_TOKEN_FILE=` settings together.
+remove the `LoadCredential=` and `Environment=PULSE_AUTH_TOKEN_FILE=` settings together.
 
 For a local CLI or MCP client, make a private copy of the root-owned token and specify its path.
 
 ```sh
-mkdir -p ~/.config/chibitempo
-sudo install -o "$USER" -m 0600 /etc/chibitempo/auth-token ~/.config/chibitempo/token
-CHIBITEMPO_AUTH_TOKEN_FILE=~/.config/chibitempo/token chibitempo server status
+mkdir -p ~/.config/pulse
+sudo install -o "$USER" -m 0600 /etc/pulse/auth-token ~/.config/pulse/token
+PULSE_AUTH_TOKEN_FILE=~/.config/pulse/token pulse server status
 ```
 
 ### TypeScript workers
 
-The [template unit](../deploy/systemd/chibitempo-worker@.service) runs `worker.js` in `/opt/<instance>`.
+The [template unit](../deploy/systemd/pulse-worker@.service) runs `worker.js` in `/opt/<instance>`.
 For the [TypeScript example](quickstart.md#write-the-workflow-and-worker), copy the project including `node_modules`.
 With Node.js 22.18 or later, supply the drop-in below when `systemctl edit` opens.
 
 ```sh
 sudo cp -r ../my-jobs /opt/jobs
-sudo install -m 0644 deploy/systemd/chibitempo-worker@.service /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/pulse-worker@.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl edit chibitempo-worker@jobs
-sudo systemctl enable --now chibitempo-worker@jobs
+sudo systemctl edit pulse-worker@jobs
+sudo systemctl enable --now pulse-worker@jobs
 ```
 
 ```ini
-# sudo systemctl edit chibitempo-worker@jobs
+# sudo systemctl edit pulse-worker@jobs
 [Service]
 ExecStart=
 ExecStart=/usr/bin/env node worker.ts
@@ -116,37 +116,37 @@ Grant file access with `ReadWritePaths=` and `BindReadOnlyPaths=`. The unit incl
 
 ### Shell workers
 
-See [Run under systemd](shell-jobs.md#run-under-systemd) to install the [shell unit](../deploy/systemd/chibitempo-shell.service)
+See [Run under systemd](shell-jobs.md#run-under-systemd) to install the [shell unit](../deploy/systemd/pulse-shell.service)
 and expose the paths your commands need.
 
 ## Docker
 
-Set `CHIBITEMPO_IMAGE` to a published image such as `ghcr.io/upamune/chibitempo:0.1.2`.
+Set `PULSE_IMAGE` to a published image such as `ghcr.io/upamune/pulse:0.1.2`.
 Each publish gets a Tokyo timestamp and a seven-character commit ID in the form `YYYYMMDDHHmm-abcdef0`.
 Stable releases also get the full version, a `major.minor` tag, and `latest`. There is no `edge` or full-SHA tag.
 
 ```sh
-docker pull "$CHIBITEMPO_IMAGE"
+docker pull "$PULSE_IMAGE"
 ```
 
-To build locally, export a private `CHIBITEMPO_AUTH_TOKEN` and run the following commands.
+To build locally, export a private `PULSE_AUTH_TOKEN` and run the following commands.
 
 ```sh
 make docker
 
-docker run -d --name chibitempo --restart unless-stopped \
+docker run -d --name pulse --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -p 127.0.0.1:7777:7777 -v chibitempo:/data \
-  -e CHIBITEMPO_AUTH_TOKEN chibitempo:dev
+  -p 127.0.0.1:7777:7777 -v pulse:/data \
+  -e PULSE_AUTH_TOKEN pulse:dev
 ```
 
-The image uses `scratch`. It contains one static glibc binary and the license files in `/usr/share/doc/chibitempo/`.
+The image uses `scratch`. It contains one static glibc binary and the license files in `/usr/share/doc/pulse/`.
 There is no shell or package manager. The generic build runs without AVX2.
 
 - Container UID and GID are 65532. Keep `/data` writable by that user and on local storage.
   SQLite WAL relies on shared memory and locks. Avoid NFS and SMB.
-- Inside the container the server binds to `0.0.0.0`. Supply `CHIBITEMPO_AUTH_TOKEN` or `CHIBITEMPO_AUTH_TOKEN_FILE`.
-  Publish the host port on loopback. The container health check calls `chibitempo healthcheck`.
+- Inside the container the server binds to `0.0.0.0`. Supply `PULSE_AUTH_TOKEN` or `PULSE_AUTH_TOKEN_FILE`.
+  Publish the host port on loopback. The container health check calls `pulse healthcheck`.
 - Each long poll can take one thread. Set `--pids-limit` above `--max-connections`. When threads run out, requests queue and the server logs a warning.
 - Stop the container before [copying the data volume](#backup-and-restore). Keep it accessible to UID 65532.
 
@@ -162,7 +162,7 @@ Set `IMAGE` to the exact published image you intend to run.
 
 ```sh
 cosign verify "$IMAGE" \
-  --certificate-identity-regexp 'https://github.com/upamune/chibitempo/' \
+  --certificate-identity-regexp 'https://github.com/upamune/pulse/' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 gh attestation verify "oci://$IMAGE" --owner upamune
 ```
@@ -179,12 +179,12 @@ A third force-stops commands.
 
 With a 30-second lease, another worker typically takes over 20 to 30 seconds after a crash.
 Tune `leaseMs` or `--lease` cautiously. Values under 20 seconds make false expiry more likely during host stalls.
-If a worker will not return, check `worker_id` with `chibitempo run describe <run-id>`.
-Then use `chibitempo worker deregister <worker-id>` to release its work in about a second.
+If a worker will not return, check `worker_id` with `pulse run describe <run-id>`.
+Then use `pulse worker deregister <worker-id>` to release its work in about a second.
 
 Use a run timeout for jobs that might kill a worker. Crashes before a step result is saved do not consume `maxAttempts`.
-Track claims through `StepContext.runAttempt` or `CHIBITEMPO_RUN_ATTEMPT`. Use `StepContext.idempotencyKey` or
-`CHIBITEMPO_IDEMPOTENCY_KEY` for external effects. Write files to temporary paths before renaming and
+Track claims through `StepContext.runAttempt` or `PULSE_RUN_ATTEMPT`. Use `StepContext.idempotencyKey` or
+`PULSE_IDEMPOTENCY_KEY` for external effects. Write files to temporary paths before renaming and
 [serialize overlapping attempts](shell-jobs.md#prevent-overlapping-attempts).
 
 Keep `--synchronous full` for durability. Keep the clock synchronized. On machines without a reliable hardware clock,
@@ -201,23 +201,23 @@ enable `systemd-time-wait-sync` so `time-sync.target` precedes server startup.
 - Move CPU-heavy work to `worker_threads` or a subprocess. A blocked event loop pauses every run on that worker.
   The heartbeat thread renews leases for up to `maxEventLoopBlockMs`, five minutes by default.
   A stall longer than one third of `leaseMs` produces a warning.
-- Avoid short intervals with `maxAttempts: Infinity`. The SDK warns with `CHIBITEMPO_RETRY_STORM`.
+- Avoid short intervals with `maxAttempts: Infinity`. The SDK warns with `PULSE_RETRY_STORM`.
   Retention cannot clean up a run that never ends.
 - Limit shell output with `logOutput: false` or `"stderr"`. The worker limits streaming to 100 lines per second per step
   and 250 overall. Linux commands use `oom_score_adj` 500. Keep the database separate from busy backup volumes.
 
 | Supplied unit | Resource settings |
 |---|---|
-| `chibitempo.service` | `CPUWeight=200`, `IOWeight=200`, `MemoryLow=64M` |
-| `chibitempo-shell.service` | `CPUWeight=20`, `IOWeight=20`, `OOMPolicy=continue`, `MemoryMax=1G`, `TasksMax=512` |
-| `chibitempo-worker@.service` | `OOMPolicy=continue`, `MemoryMax=512M`, `TasksMax=256` |
+| `pulse.service` | `CPUWeight=200`, `IOWeight=200`, `MemoryLow=64M` |
+| `pulse-shell.service` | `CPUWeight=20`, `IOWeight=20`, `OOMPolicy=continue`, `MemoryMax=1G`, `TasksMax=512` |
+| `pulse-worker@.service` | `OOMPolicy=continue`, `MemoryMax=512M`, `TasksMax=256` |
 
 Weights govern contention between units. `Nice=` and `IOSchedulingPriority=` affect priority within a unit.
 For I/O weights, check for BFQ or io.cost. With `none` or `mq-deadline`, consider a device-specific latency target.
 Adjust this example to the device and its measured latency.
 
 ```ini
-# sudo systemctl edit chibitempo
+# sudo systemctl edit pulse
 [Service]
 IODeviceLatencyTargetSec=/dev/mmcblk0 50ms
 ```
@@ -237,24 +237,24 @@ The bsqlite server has no `backup` or `restore` command. Take a snapshot while t
 |---|---|
 | `GET /healthz` | Process liveness |
 | `GET /readyz` | Database access. Check the response body for degraded operation. |
-| `chibitempo healthcheck` | Container readiness |
-| `chibitempo server status` | Readiness, token acceptance, version, run counts, and degraded status |
+| `pulse healthcheck` | Container readiness |
+| `pulse server status` | Readiness, token acceptance, version, run counts, and degraded status |
 
 `GET /metrics` exposes Prometheus metrics, including these series.
 
 ```text
-chibitempo_runs{status}
-chibitempo_runs_created_total
-chibitempo_runs_finished_total{status}
-chibitempo_steps_completed_total
-chibitempo_steps_retried_total
-chibitempo_leases_expired_total
-chibitempo_schedule_fires_total
-chibitempo_db_write_batches_total
-chibitempo_db_write_jobs_total
-chibitempo_db_size_bytes
-chibitempo_wal_size_bytes
-chibitempo_disk_free_bytes
+pulse_runs{status}
+pulse_runs_created_total
+pulse_runs_finished_total{status}
+pulse_steps_completed_total
+pulse_steps_retried_total
+pulse_leases_expired_total
+pulse_schedule_fires_total
+pulse_db_write_batches_total
+pulse_db_write_jobs_total
+pulse_db_size_bytes
+pulse_wal_size_bytes
+pulse_disk_free_bytes
 process_resident_memory_bytes
 ```
 
@@ -268,7 +268,7 @@ Automatic firings pause. On recovery, only the latest missed occurrence within t
 Polls, heartbeats, step and run outcomes, release, cancellation, retry, deletion, deregistration, schedule edits,
 and retention continue. This lets workers register schedules and finish existing work.
 
-Watch `chibitempo_disk_free_bytes` and the transition logs. Free space on the volume, shorten retention,
+Watch `pulse_disk_free_bytes` and the transition logs. Free space on the volume, shorten retention,
 or remove unneeded runs after checking what you will delete. A completely full disk can also block cleanup writes.
 
 ## Retention and upgrades

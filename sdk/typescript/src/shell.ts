@@ -1,17 +1,17 @@
 /**
  * Durable shell jobs: workflows whose steps are shell commands
- * (`chibitempo/shell`).
+ * (`@upamune/pulse/shell`).
  *
  * Every command runs as a durable step: it is recorded once it succeeded, so
  * a run resumed after a crash, deploy or reboot skips the commands that
  * already ran; failed commands are retried with back-off; runs can be
  * scheduled with cron and cancelled from the dashboard or API. The
- * `chibitempo-shell` command runs such workflows from a JSON file without
+ * `pulse-shell` command runs such workflows from a JSON file without
  * writing TypeScript.
  *
  * @example
- * import { Client, Worker } from 'chibitempo';
- * import { defineShellWorkflow } from 'chibitempo/shell';
+ * import { Client, Worker } from '@upamune/pulse';
+ * import { defineShellWorkflow } from '@upamune/pulse/shell';
  *
  * const backup = defineShellWorkflow({
  *   name: 'backup',
@@ -202,14 +202,14 @@ export interface ShellWorkflowOptions {
  * `killGracePeriod`; so does a guard in the group if the worker process
  * dies (see {@link runShellCommand}).
  *
- * Commands get the worker's environment (without `CHIBITEMPO_AUTH_TOKEN`),
+ * Commands get the worker's environment (without `PULSE_AUTH_TOKEN`),
  * then `env` of the definition, of the step and of the run input (later
- * ones win), and `CHIBITEMPO_RUN_ID`, `CHIBITEMPO_WORKFLOW`,
- * `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT` (the attempt of the step,
+ * ones win), and `PULSE_RUN_ID`, `PULSE_WORKFLOW`,
+ * `PULSE_STEP_KEY`, `PULSE_ATTEMPT` (the attempt of the step,
  * counting only attempts whose failure was recorded: an attempt cut short
- * by a crash of the worker is not counted), `CHIBITEMPO_RUN_ATTEMPT` (how
+ * by a crash of the worker is not counted), `PULSE_RUN_ATTEMPT` (how
  * many times the run has been leased to a worker, `ctx.attempt`: it grows
- * with every take-over after a crash) and `CHIBITEMPO_IDEMPOTENCY_KEY`
+ * with every take-over after a crash) and `PULSE_IDEMPOTENCY_KEY`
  * (`<run id>:<step key>`, stable across attempts) so that scripts can make
  * their effects idempotent: a step runs at least once, and again if the
  * worker dies before its result is recorded.
@@ -288,12 +288,12 @@ export function defineShellWorkflow(
                   run: step.run,
                   cwd: step.cwd ?? options.cwd,
                   env: commandEnv([baseEnv, step.env, runEnv], {
-                    CHIBITEMPO_RUN_ID: runId,
-                    CHIBITEMPO_WORKFLOW: ctx.workflow,
-                    CHIBITEMPO_STEP_KEY: stepKey,
-                    CHIBITEMPO_ATTEMPT: String(attempt),
-                    CHIBITEMPO_RUN_ATTEMPT: String(ctx.attempt),
-                    CHIBITEMPO_IDEMPOTENCY_KEY: idempotencyKey,
+                    PULSE_RUN_ID: runId,
+                    PULSE_WORKFLOW: ctx.workflow,
+                    PULSE_STEP_KEY: stepKey,
+                    PULSE_ATTEMPT: String(attempt),
+                    PULSE_RUN_ATTEMPT: String(ctx.attempt),
+                    PULSE_IDEMPOTENCY_KEY: idempotencyKey,
                   }),
                   timeoutMs: step.timeout === undefined ? undefined : toMillis(step.timeout),
                   killGraceMs,

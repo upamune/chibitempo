@@ -1,17 +1,17 @@
-# chibitempo server as a hardened systemd service.
+# Pulse server as a hardened systemd service.
 #
-#   sudo install -m 0755 chibitempo /usr/local/bin/chibitempo
-#   sudo install -d -m 0755 /etc/chibitempo
-#   openssl rand -hex 32 | sudo install -m 0600 /dev/stdin /etc/chibitempo/auth-token
-#   sudo install -m 0644 deploy/systemd/chibitempo.service /etc/systemd/system/
-#   sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo
-#   curl -H "Authorization: Bearer $(sudo cat /etc/chibitempo/auth-token)" \
+#   sudo install -m 0755 pulse /usr/local/bin/pulse
+#   sudo install -d -m 0755 /etc/pulse
+#   openssl rand -hex 32 | sudo install -m 0600 /dev/stdin /etc/pulse/auth-token
+#   sudo install -m 0644 deploy/systemd/pulse.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pulse
+#   curl -H "Authorization: Bearer $(sudo cat /etc/pulse/auth-token)" \
 #     http://127.0.0.1:7777/v1/stats
 #
-# The database lives in /var/lib/chibitempo (StateDirectory). The API
-# requires the bearer token in /etc/chibitempo/auth-token (mode 0600, root);
+# The database lives in /var/lib/pulse (StateDirectory). The API
+# requires the bearer token in /etc/pulse/auth-token (mode 0600, root);
 # the worker units read the same file. Without a token every local user and
-# process could start runs, including the commands of chibitempo-shell
+# process could start runs, including the commands of pulse-shell
 # jobs, and read their output. To run without one anyway (a single-user
 # machine), remove the two credential lines below.
 #
@@ -19,8 +19,8 @@
 # before taking a snapshot of its state directory. See docs/operations.md.
 
 [Unit]
-Description=chibitempo durable execution engine
-Documentation=https://github.com/upamune/chibitempo
+Description=pulse durable execution engine
+Documentation=https://github.com/upamune/pulse
 # Leases, sleeps, schedules and timeouts use the wall clock. time-sync.target
 # waits for the clock to be synchronized only when a unit such as
 # systemd-time-wait-sync.service is enabled: do that on machines without a
@@ -31,21 +31,21 @@ After=network.target time-sync.target
 
 [Service]
 Type=exec
-ExecStart=/usr/local/bin/chibitempo serve
-Environment=CHIBITEMPO_DB=/var/lib/chibitempo/chibitempo.db
-Environment=CHIBITEMPO_LISTEN=127.0.0.1:7777
-Environment=CHIBITEMPO_LOG_FORMAT=json
+ExecStart=/usr/local/bin/pulse serve
+Environment=PULSE_DB=/var/lib/pulse/pulse.db
+Environment=PULSE_LISTEN=127.0.0.1:7777
+Environment=PULSE_LOG_FORMAT=json
 # Few malloc arenas, so that memory freed after a large request is reused
 # instead of staying resident.
 Environment=MALLOC_ARENA_MAX=2
 # The token file is handed to the service as a credential (readable only by
 # the service, under $CREDENTIALS_DIRECTORY = %d); a missing file stops the
 # unit from starting (status 243/CREDENTIALS).
-LoadCredential=auth-token:/etc/chibitempo/auth-token
-Environment=CHIBITEMPO_AUTH_TOKEN_FILE=%d/auth-token
+LoadCredential=auth-token:/etc/pulse/auth-token
+Environment=PULSE_AUTH_TOKEN_FILE=%d/auth-token
 
 DynamicUser=yes
-StateDirectory=chibitempo
+StateDirectory=pulse
 StateDirectoryMode=0700
 Restart=on-failure
 RestartSec=2s
@@ -60,10 +60,10 @@ TimeoutStopSec=30s
 # 140 MB. Raise both limits with --max-history-bytes / --max-body-bytes.
 MemoryHigh=128M
 MemoryMax=256M
-# Up to one thread per connection (CHIBITEMPO_MAX_CONNECTIONS, 256).
+# Up to one thread per connection (PULSE_MAX_CONNECTIONS, 256).
 TasksMax=512
 # The server's share when the CPU or the disk is contended: twice an ordinary
-# service's (weight 100), ten times the shell jobs' (chibitempo-shell.service:
+# service's (weight 100), ten times the shell jobs' (pulse-shell.service:
 # 20), so that heartbeats and commits stay fast next to busy jobs. IOWeight
 # needs the BFQ I/O scheduler or io.cost on the device (see
 # docs/operations.md). MemoryLow keeps its working set from being reclaimed

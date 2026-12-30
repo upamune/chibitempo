@@ -15,7 +15,7 @@
 /// The thread that serves the short requests (`src/http/reactor.blood`) does
 /// not wait for each commit: within `Engine.together` its jobs only join the
 /// transaction, which is committed once at the end.
-namespace chibitempo
+namespace pulse
 
 /// The most jobs committed in one transaction.
 const MAX_BATCH: u64 = 256

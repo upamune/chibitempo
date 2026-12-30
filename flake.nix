@@ -1,4 +1,4 @@
-# What developing chibitempo needs, at the versions of
+# What developing Pulse needs, at the versions of
 # flake.lock:
 #
 #   nix develop          a shell with Blood, clang, Node.js, Python and the linters
@@ -9,7 +9,7 @@
 # the checksums of scripts/blood.sha256, as for scripts/install-blood.sh. The
 # SDK's npm packages are those of sdk/typescript/package-lock.json.
 {
-  description = "chibitempo: durable workflows on a single binary";
+  description = "pulse: durable workflows on a single binary";
 
   inputs.nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
 

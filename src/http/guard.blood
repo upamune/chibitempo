@@ -23,7 +23,7 @@
 ///
 /// With a token neither check is needed: browsers never attach the token to
 /// cross-site requests, and a rebinding page does not know it.
-namespace chibitempo
+namespace pulse
 
 /// A host name in lower case without its trailing dots.
 fn plain_host(name: str) -> str {

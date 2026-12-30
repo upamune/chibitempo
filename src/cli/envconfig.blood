@@ -1,13 +1,13 @@
-/// Named environments (`--env <name>`, `chibitempo env ...`): a small JSON
+/// Named environments (`--env <name>`, `pulse env ...`): a small JSON
 /// file with a server URL and a token file (or, only when explicitly set, a
 /// token) per name:
 ///
-///     { "environments": { "prod": { "url": "https://jobs.example.com", "token_file": "/etc/chibitempo/token" } } }
+///     { "environments": { "prod": { "url": "https://jobs.example.com", "token_file": "/etc/pulse/token" } } }
 ///
-/// It is `CHIBITEMPO_CONFIG_FILE`, else `$$XDG_CONFIG_HOME/chibitempo/cli.json`,
-/// else `~/.config/chibitempo/cli.json`; written atomically with mode 0600 in
+/// It is `PULSE_CONFIG_FILE`, else `$$XDG_CONFIG_HOME/pulse/cli.json`,
+/// else `~/.config/pulse/cli.json`; written atomically with mode 0600 in
 /// a directory created with mode 0700.
-namespace chibitempo.cli
+namespace pulse.cli
 
 pub struct Environment {
     pub name: str
@@ -19,7 +19,7 @@ pub struct Environment {
 
 /// For output: never the token itself.
 pub fn Environment.doc(e: Environment) -> Doc {
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     o.text("name", e.name)
     o.opt_text("url", e.url)
     o.opt_text("token_file", e.token_file)
@@ -33,10 +33,10 @@ fn filled(name: str) -> Option<str> needs { std.sys.Env } {
 }
 
 pub fn config_path() -> str needs { std.sys.Env } fails { CliError } {
-    if filled("CHIBITEMPO_CONFIG_FILE") is .Some(p) { return p }
-    if filled("XDG_CONFIG_HOME") is .Some(d) { return "$d/chibitempo/cli.json" }
-    if filled("HOME") is .Some(h) { return "$h/.config/chibitempo/cli.json" }
-    fail CliError.config("cannot locate the CLI config file: set CHIBITEMPO_CONFIG_FILE or HOME")
+    if filled("PULSE_CONFIG_FILE") is .Some(p) { return p }
+    if filled("XDG_CONFIG_HOME") is .Some(d) { return "$d/pulse/cli.json" }
+    if filled("HOME") is .Some(h) { return "$h/.config/pulse/cli.json" }
+    fail CliError.config("cannot locate the CLI config file: set PULSE_CONFIG_FILE or HOME")
 }
 
 /// Checks an environment name (`[A-Za-z0-9._-]{1,64}`).
@@ -77,7 +77,7 @@ pub fn find_environment(all: Vec<Environment>, name: str) -> Option<u64> {
 
 /// Writes the file atomically, readable by its owner only.
 pub fn save_environments(path: str, all: Vec<Environment>) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
-    let o = chibitempo.json.Object.new()
+    let o = pulse.json.Object.new()
     o.open("environments")
     for e in all {
         o.open(e.name)
@@ -123,7 +123,7 @@ pub fn lookup_environment(name: str) -> Environment needs { std.sys.Fs, std.sys.
     let path = config_path()?
     let all = load_environments(path)?
     let .Some(i) = find_environment(all, name) else {
-        fail CliError.config("no environment ${quote(name)} in $path; create it with `chibitempo env set $name --url <url>`")
+        fail CliError.config("no environment ${quote(name)} in $path; create it with `pulse env set $name --url <url>`")
     }
     if all[i].token is .Some {
         let mode: u32 = 0
@@ -145,12 +145,12 @@ pub fn read_token_file(path: str) -> str needs { std.sys.Fs } fails { CliError }
 
 /// Resolves where to connect and with which token:
 /// 1. `--address` / `--token` / `--token-file` given on the command line;
-/// 2. else the environment named by `--env` / `CHIBITEMPO_ENV`, if any;
-/// 3. else `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`, `CHIBITEMPO_AUTH_TOKEN_FILE`;
+/// 2. else the environment named by `--env` / `PULSE_ENV`, if any;
+/// 3. else `PULSE_URL`, `PULSE_AUTH_TOKEN`, `PULSE_AUTH_TOKEN_FILE`;
 /// 4. else the default URL without a token.
 ///
 /// A token that was not given on the command line belongs to a URL: that of
-/// its environment, or `CHIBITEMPO_URL` (the default URL when unset) for the
+/// its environment, or `PULSE_URL` (the default URL when unset) for the
 /// variables. With `--address` pointing at another server it is not sent, and
 /// a 401 says why.
 pub fn connect(p: Parsed) -> Client needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CliError } {
@@ -179,8 +179,8 @@ pub fn connect(p: Parsed) -> Client needs { std.sys.Fs, std.sys.Env, std.sys.Std
         .None => {
             if p.text("token") is .Some(t) { inline = .Some(t.trim().clone()) }
             file = p.text("token_file")
-            source = "the token from ${if inline is .Some { "CHIBITEMPO_AUTH_TOKEN" } else { "CHIBITEMPO_AUTH_TOKEN_FILE" }}"
-            home = std.sys.Env.var("CHIBITEMPO_URL") ?? ""
+            source = "the token from ${if inline is .Some { "PULSE_AUTH_TOKEN" } else { "PULSE_AUTH_TOKEN_FILE" }}"
+            home = std.sys.Env.var("PULSE_URL") ?? ""
             if home.trim().len() == 0 { home = DEFAULT_URL }
         }
     }

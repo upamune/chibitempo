@@ -1,6 +1,6 @@
 /// A serial worker polls for one workflow. The caller owns the outer loop and
 /// can shut down cleanly between ticks, including while a run is sleeping.
-namespace chibitempo
+namespace pulse
 
 pub struct Worker {
     priv client: Client

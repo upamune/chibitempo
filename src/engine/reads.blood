@@ -1,6 +1,6 @@
 /// Queries. They run on the read pool and, where a write job needs them,
 /// inside the write transaction.
-namespace chibitempo
+namespace pulse
 
 fn load_run(mut c: sqlite.Conn, run_id: str) -> Option<Run> needs { Host } fails { Error } {
     let q = sqlite.Stmt.new("SELECT ${RUN_COLS} FROM ${RUN_FROM} WHERE id = ?1")

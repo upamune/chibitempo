@@ -1,7 +1,7 @@
 /// What each client command does and prints. The operations themselves live
 /// in `ops.blood`; these pick them, handle waiting and following, and show
 /// the results in each output format.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// What a command that talks to a server needs.
 pub bundle Talk = { Shell, Caller }
@@ -423,7 +423,7 @@ fn execute(c: Client, out: Out, r: StartRun) needs { Talk } fails { CliError } {
     start_notes(c, out, started, r)
     let (done, _) = follow(c, out, id, .None, run.get("created_at").as_time(), false) catch { e => {
         if e.exit != .Timeout { fail e }
-        fail e.with("run_id", id).with("hint", "the run keeps going; check it with `chibitempo run describe $id`")
+        fail e.with("run_id", id).with("hint", "the run keeps going; check it with `pulse run describe $id`")
     } }
     print_result(out, done)
     if done.word("status") != "completed" { fail run_failure(done) }
@@ -944,7 +944,7 @@ fn token_source(e: Environment) -> str {
 
 fn shown_url(e: Environment) -> str { match e.url { .Some(u) => sanitize(u, false), .None => "-" } }
 
-/// `chibitempo env ...`
+/// `pulse env ...`
 pub fn run_env(p: Parsed, out: Out) needs { Shell } fails { CliError } {
     let file = config_path()?
     let name = p.word("name")

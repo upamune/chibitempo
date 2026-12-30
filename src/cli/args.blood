@@ -1,5 +1,5 @@
 /// Command lines: what a command accepts, reading it, and its `--help`.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// What the text of a value must be.
 @derive(Copy)
@@ -117,7 +117,7 @@ pub struct Place {
 pub fn Place.root() -> Place { Place { path: [], command: program(), inherited: [] } }
 
 pub fn Place.name(p: Place) -> str {
-    if p.path.len() == 0 { "chibitempo" } else { "chibitempo ${std.text.join(p.path, " ")}" }
+    if p.path.len() == 0 { "pulse" } else { "pulse ${std.text.join(p.path, " ")}" }
 }
 
 fn Place.enter(mut p: Place, i: u64) {
@@ -128,7 +128,7 @@ fn Place.enter(mut p: Place, i: u64) {
     p.command = move next
 }
 
-/// `chibitempo run start [OPTIONS] --workflow <NAME>`
+/// `pulse run start [OPTIONS] --workflow <NAME>`
 pub fn Place.usage(p: Place) -> str {
     let out = p.name()
     let args = p.command.accepted(p.inherited)
@@ -320,7 +320,7 @@ pub struct Mistake {
     pub tips: Vec<str>
     /// The usage line.
     pub usage: str
-    /// `chibitempo run start`
+    /// `pulse run start`
     pub name: str
     pub path: Vec<str>
     /// The unknown subcommand, if that is the mistake.
@@ -486,7 +486,7 @@ fn check_value(p: Place, a: Arg, text: str) fails { Stop } {
         .Duration => refusal(try parse_duration(text))
         .LooseDuration => refusal(try parse_loose_duration(text))
         .Timestamp => refusal(try parse_timestamp(text))
-        .Size => match try chibitempo.disk.parse_size(text) {
+        .Size => match try pulse.disk.parse_size(text) {
             .Ok(_) => ""
             .Err(e) => e.message()
         }
@@ -612,7 +612,7 @@ pub fn parse(words: Vec<str>) -> Parsed needs { std.sys.Env } fails { Stop } {
     Parsed { path: p.path.clone(), values }
 }
 
-fn version_line(p: Place) -> str { "${p.name().replace(" ", "-")} ${chibitempo.VERSION}\n" }
+fn version_line(p: Place) -> str { "${p.name().replace(" ", "-")} ${pulse.VERSION}\n" }
 
 /// `--limit=5` as `--limit` and `5`.
 fn split_option(word: str) -> (str, Option<str>) {
@@ -709,7 +709,7 @@ fn Place.follow(mut p: Place, words: Vec<str>, from: u64) -> Option<str> {
 /// Advice for `help` with anything but the names of commands.
 fn help_advice(path: Vec<str>) -> str {
     let target = std.text.join(path, " ")
-    let help = if target.len() > 0 { "`chibitempo help $target` or `chibitempo $target --help`" } else { "`chibitempo help` or `chibitempo --help`" }
+    let help = if target.len() > 0 { "`pulse help $target` or `pulse $target --help`" } else { "`pulse help` or `pulse --help`" }
     "help takes command names only, no options: $help"
 }
 

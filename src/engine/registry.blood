@@ -4,7 +4,7 @@
 /// hold. Workers are identified by ids clients choose and each poll may list
 /// up to 1000 workflow names of up to 256 characters, so an entry count alone
 /// would still let a client pin gigabytes.
-namespace chibitempo
+namespace pulse
 
 /// Workers not seen for this long are forgotten.
 const WORKER_TTL_MS: i64 = 300000

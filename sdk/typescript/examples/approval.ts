@@ -7,7 +7,7 @@
  *   node examples/approval.ts approve <run-id> yes    # or "no"
  */
 
-import { Client, defineWorkflow, SignalTimeoutError, Worker } from 'chibitempo';
+import { Client, defineWorkflow, SignalTimeoutError, Worker } from '@upamune/pulse';
 
 interface Decision {
   approved: boolean;

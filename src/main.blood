@@ -1,4 +1,4 @@
-namespace chibitempo
+namespace pulse
 
 /// Everything a command may need.
 bundle Process = { std.sys.Host, sqlite.Sqlite, disk.Statvfs, Posix, std.os.Libc, std.sys.Threads }

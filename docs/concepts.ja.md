@@ -2,13 +2,13 @@
 
 [English](concepts.md) · **日本語** · [ドキュメント](README.ja.md)
 
-chibitempo の内部の動き、用語と run の状態、保証とセマンティクス、制限事項をまとめます。
+Pulse の内部の動き、用語と run の状態、保証とセマンティクス、制限事項をまとめます。
 実装の規範となる仕様は [DESIGN.md](DESIGN.md)(英語)です。
 
 ## 仕組み
 
 ```
-                    ┌──────────────────────────── chibitempo (Blood, 1 プロセス) ────────────────────────────┐
+                    ┌──────────────────────────── pulse (Blood, 1 プロセス) ────────────────────────────┐
  クライアント ────▶ │  HTTP /v1/*       ──▶  Engine ──▶ 書き込み(接続 1 本、グループコミット)         ──▶ │  SQLite
  ワーカー     ────▶ │  Web UI, /metrics            └──▶ 読み取りプール(read-only 接続 N 本)       ──▶ │  (WAL)
  ブラウザ     ────▶ │           ロングポーリング通知 / タイマーループ / ワーカー登録簿(メモリ)              │
@@ -107,8 +107,8 @@ run ごとの履歴(`run.created`, `run.started`, `step.completed`, `step.retry_
   [`--max-history-bytes`](operations.ja.md#設定)(既定 32 MiB)までです。超えるステップ結果は `413` で拒否され、ステップは失敗します。
   大きなデータはファイルやオブジェクトストレージに置き、パスや URL を渡してください。
 - 1 つの run が無限に長く続くワークフロー(continue-as-new)はサポートしていません。定期的な処理は cron スケジュールで新しい run として起動してください。
-- ワーカーの公式 SDK は TypeScript だけです(プロトコルは HTTP なので、[他の言語](http-api.ja.md#他の言語の-sdk)でも実装できます)。シェルスクリプトは `chibitempo-shell` で動かせます。
-- `chibitempo-shell` のワーカーを `SIGKILL` で止めると(OOM kill も同じ)、実行中のコマンドはプロセスグループ内の見張りが `killGracePeriod` 以内に止めますが、
+- ワーカーの公式 SDK は TypeScript だけです(プロトコルは HTTP なので、[他の言語](http-api.ja.md#他の言語の-sdk)でも実装できます)。シェルスクリプトは `pulse-shell` で動かせます。
+- `pulse-shell` のワーカーを `SIGKILL` で止めると(OOM kill も同じ)、実行中のコマンドはプロセスグループ内の見張りが `killGracePeriod` 以内に止めますが、
   グループの外に出たプロセス(`setsid` で切り離したものなど)は残ります([systemd で動かせば](shell-jobs.ja.md#systemd-で常駐させる)、ワーカーが落ちた時点でそれらも cgroup ごと止まります)。
 
 ## 関連ドキュメント

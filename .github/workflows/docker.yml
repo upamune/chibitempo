@@ -55,7 +55,7 @@ jobs:
       attestations: write # actions/attest-build-provenance
     env:
       PUBLISH: ${{ github.event_name != 'pull_request' }}
-      LOCAL_TAG: chibitempo:ci
+      LOCAL_TAG: pulse:ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,7 +125,7 @@ jobs:
           docker run -d --name smoke \
             --read-only --cap-drop ALL --security-opt no-new-privileges \
             --memory 128m --pids-limit 512 \
-            -e CHIBITEMPO_AUTH_TOKEN=ci -p 127.0.0.1:7777:7777 "$LOCAL_TAG"
+            -e PULSE_AUTH_TOKEN=ci -p 127.0.0.1:7777:7777 "$LOCAL_TAG"
           for _ in $(seq 1 30); do
             curl -fsS http://127.0.0.1:7777/readyz && break
             sleep 1
@@ -135,11 +135,11 @@ jobs:
           curl -fsS -X POST -H 'Authorization: Bearer ci' -H 'Content-Type: application/json' \
             -d '{"workflow":"smoke"}' http://127.0.0.1:7777/v1/runs
           test "$(docker inspect smoke --format '{{.Config.User}}')" = 65532:65532
-          # The licenses: chibitempo's, and the notices of what is compiled in.
-          docker cp smoke:/usr/share/doc/chibitempo - | tar -xvf - -C "$RUNNER_TEMP"
-          doc="$RUNNER_TEMP/chibitempo"
+          # The licenses: Pulse's, and the notices of what is compiled in.
+          docker cp smoke:/usr/share/doc/pulse - | tar -xvf - -C "$RUNNER_TEMP"
+          doc="$RUNNER_TEMP/pulse"
           test "$(head -n 1 "$doc/LICENSE")" = 'MIT License'
-          test "$(head -n 1 "$doc/THIRD_PARTY_LICENSES")" = 'Third-party software in chibitempo'
+          test "$(head -n 1 "$doc/THIRD_PARTY_LICENSES")" = 'Third-party software in Pulse'
           for part in 'Blood [0-9.]+ [(]MIT[)].*packages bsqlite' 'GNU C Library [(]glibc[)] [(]LGPL-2.1-or-later[)]' '  glibc [0-9]+[.][0-9]+ [(]'; do
             grep -Eq "^$part" "$doc/THIRD_PARTY_LICENSES"
           done

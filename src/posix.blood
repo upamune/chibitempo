@@ -1,6 +1,6 @@
 /// The few system calls the server needs that the standard library does not
 /// offer in this form.
-namespace chibitempo
+namespace pulse
 
 pub shareable extern service Posix {
     /// `fds` holds `struct pollfd` values, 8 bytes each.

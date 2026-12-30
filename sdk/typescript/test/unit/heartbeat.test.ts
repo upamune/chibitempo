@@ -332,7 +332,7 @@ describe('HeartbeatThread', () => {
   });
 
   it('reports a thread that fails to start', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'chibitempo-heartbeat-'));
+    const dir = mkdtempSync(join(tmpdir(), 'pulse-heartbeat-'));
     const script = join(dir, 'broken.mjs');
     writeFileSync(script, 'throw new Error("broken heartbeat thread");\n');
     const failures: unknown[] = [];

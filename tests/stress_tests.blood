@@ -1,6 +1,6 @@
 /// Many clients at once: no run is leased twice at the same time, no wake-up
 /// is lost, and every run completes exactly once.
-namespace chibitempo
+namespace pulse
 
 /// What a thread of a test does.
 enum Part { Start { from: u64 }, Work { name: str }, Race { tasks: Vec<cli.Doc> }, Lifecycles { name: str, steps: u64 } }

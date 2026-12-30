@@ -1,11 +1,11 @@
 <h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo/lockup-reverse.svg">
-    <img src="assets/brand/logo/lockup-classic.svg" alt="chibitempo" width="320">
+    <img src="assets/brand/logo/lockup-classic.svg" alt="Pulse" width="240">
   </picture>
 </h1>
 
-[English](README.md) · **日本語** · [再開デモ](https://upamune.github.io/chibitempo/ja/#workflow)
+[English](README.md) · **日本語** · [再開デモ](https://upamune.github.io/pulse/ja/#workflow)
 
 **[Blood](https://github.com/anomalyco/blood) で書かれた、1 台で動くワークフローエンジン。**
 
@@ -19,10 +19,10 @@
 Linux ホストで作業できるエージェントに、このプロンプトを貼り付けてください。
 
 ```text
-下記の手順で chibitempo の公式バイナリを検証し、この Linux ホストで systemd サービスとして起動してください。
+下記の手順で Pulse の公式バイナリを検証し、この Linux ホストで systemd サービスとして起動してください。
 公開先は 127.0.0.1:7777 に限定し、認証を有効にしてください。トークンは表示しないでください。
 /readyz と認証付きの /v1/stats を確認し、両方のステータスコードとダッシュボードの URL を教えてください。
-https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.ja.md
+https://github.com/upamune/pulse/blob/main/docs/agent-setup.ja.md
 ```
 
 [セットアップ手順を確認する](docs/agent-setup.ja.md)
@@ -33,18 +33,18 @@ https://github.com/upamune/chibitempo/blob/main/docs/agent-setup.ja.md
 
 ### 1. サーバーを起動する
 
-[リリース](https://github.com/upamune/chibitempo/releases)のバイナリをダウンロードして起動します。
+[リリース](https://github.com/upamune/pulse/releases)のバイナリをダウンロードして起動します。
 
 ```sh
 VERSION=v0.1.2
-NAME="chibitempo-$VERSION-x86_64-linux-static"
-BASE="https://github.com/upamune/chibitempo/releases/download/$VERSION"
+NAME="pulse-$VERSION-x86_64-linux-static"
+BASE="https://github.com/upamune/pulse/releases/download/$VERSION"
 curl -fsSLO "$BASE/$NAME.tar.gz"
 curl -fsSLO "$BASE/$NAME.tar.gz.sha256"
-sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/chibitempo" serve
+sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/pulse" serve
 ```
 
-データはカレントディレクトリの `chibitempo.db` に保存されます。ダッシュボードは <http://127.0.0.1:7777/> で開けます。
+データはカレントディレクトリの `pulse.db` に保存されます。ダッシュボードは <http://127.0.0.1:7777/> で開けます。
 
 ### 2. SDK をインストールする
 
@@ -54,7 +54,7 @@ sha256sum -c "$NAME.tar.gz.sha256" && tar -xzf "$NAME.tar.gz" && "./$NAME/chibit
 mkdir my-jobs && cd my-jobs
 npm init -y
 npm pkg set type=module
-npm install chibitempo
+npm install @upamune/pulse
 ```
 
 ### 3. ワークフローを書いて実行する
@@ -62,7 +62,7 @@ npm install chibitempo
 `welcome.ts` を作成します。
 
 ```ts
-import { Client, defineWorkflow, Worker } from 'chibitempo';
+import { Client, defineWorkflow, Worker } from '@upamune/pulse';
 
 const welcome = defineWorkflow({
   name: 'welcome',
@@ -107,4 +107,4 @@ node welcome.ts
 ダッシュボードで `create-user` の完了を確認したら、10 秒の待機中にワーカーを Ctrl+C で止め、もう一度 `node welcome.ts` を実行してください。
 保存済みのユーザー ID を再利用し、待機が終わるとメール送信のログが出ます。実際にメールは送信しません。
 
-[ドキュメント](https://upamune.github.io/chibitempo/ja/docs/) · [Markdown](docs/README.ja.md)
+[ドキュメント](https://upamune.github.io/pulse/ja/docs/) · [Markdown](docs/README.ja.md)

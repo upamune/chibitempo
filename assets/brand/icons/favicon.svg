@@ -1,3 +1,3 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" role="img" aria-label="chibitempo">
-<style>:root{--ct-f:#171417}@media(prefers-color-scheme:dark){:root{--ct-f:#F4EDE3}}</style><path fill="var(--ct-f,#171417)" fill-rule="evenodd" d="M4 9L2 5L3.7 4 1.4 2.9C1.5 -.6 5.7 -.6 6.2 2.8L7 7.6H8.5L11 2C12.3 -.3 16.1 1.3 14.5 4.2L11 9C15 13 12.1 15.9 7.3 15.9C2 15.9 .1 12 4 9ZM4.1 10.5H6V13.6H4.1ZM8.9 10.5H10.8V13.6H8.9Z"/><g transform="rotate(26 11.7 4.8)"><rect x="8.4" y="3.4" width="6.7" height="2.8" rx="0.52" fill="#EB3D3F"/></g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" role="img" aria-label="Pulse">
+<style>:root{--pulse-f:#171417}@media(prefers-color-scheme:dark){:root{--pulse-f:#F4EDE3}}</style><path fill="none" stroke="var(--pulse-f,#171417)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M1.2 8.7H4.2L6.3 2.7L9.5 13.5L11 8.7"/><circle fill="#EB3D3F" cx="14" cy="8.7" r="1.6"/>
 </svg>

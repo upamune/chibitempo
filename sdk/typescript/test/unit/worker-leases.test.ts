@@ -17,7 +17,7 @@ describe('leases', () => {
   function lateFirstTasks(ms: number): Client {
     let delayed = false;
     return new Client({
-      baseUrl: 'http://chibitempo.test',
+      baseUrl: 'http://pulse.test',
       fetch: async (input, init) => {
         const request = input instanceof Request ? input : new Request(input, init);
         const response = await h.server.fetch(request);

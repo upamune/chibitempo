@@ -1,6 +1,6 @@
 /// Cron schedules (docs/DESIGN.md §4.5): upserts, pausing and resuming, manual
 /// triggers, and firing from the timer loop.
-namespace chibitempo
+namespace pulse
 
 fn missing_schedule(id: str) -> Error { Error.not_found("schedule", id) }
 

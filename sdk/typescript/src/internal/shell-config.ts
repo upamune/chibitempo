@@ -1,6 +1,6 @@
 /**
  * Validation of shell steps (options of `defineShellWorkflow`, run inputs)
- * and of the job files of `chibitempo-shell`. Every error names the path of
+ * and of the job files of `pulse-shell`. Every error names the path of
  * the offending field, e.g. `jobs[1].steps[0].run`.
  */
 
@@ -28,12 +28,12 @@ export class ShellConfigError extends TypeError {
 
 /** Environment variables the runner sets for every command; they cannot be configured. */
 export const RESERVED_ENV = [
-  'CHIBITEMPO_RUN_ID',
-  'CHIBITEMPO_WORKFLOW',
-  'CHIBITEMPO_STEP_KEY',
-  'CHIBITEMPO_ATTEMPT',
-  'CHIBITEMPO_RUN_ATTEMPT',
-  'CHIBITEMPO_IDEMPOTENCY_KEY',
+  'PULSE_RUN_ID',
+  'PULSE_WORKFLOW',
+  'PULSE_STEP_KEY',
+  'PULSE_ATTEMPT',
+  'PULSE_RUN_ATTEMPT',
+  'PULSE_IDEMPOTENCY_KEY',
 ] as const;
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;

@@ -1,4 +1,4 @@
-/// An HTTP client for the chibitempo API.
+/// An HTTP client for the Pulse API.
 ///
 /// * Connecting may take 5 s and a request 30 s; a long-poll attempt the time
 ///   the server may hold it plus 5 s; `--command-timeout` bounds everything.
@@ -13,7 +13,7 @@
 /// * The bearer token goes only to the configured base URL and never appears
 ///   in output or errors.
 /// * Proxy variables are ignored: the client connects to the server directly.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// Whether the work a client does has been called off.
 pub shareable service Cancel { fn requested() -> bool; }
@@ -50,7 +50,7 @@ fn has_ipv6() -> bool needs { std.sys.Net } {
     }
 }
 
-/// Server URL used when neither `--address` nor `CHIBITEMPO_URL` is set.
+/// Server URL used when neither `--address` nor `PULSE_URL` is set.
 pub const DEFAULT_URL: str = "http://127.0.0.1:7777"
 
 const CONNECT_MS: i64 = 5000
@@ -341,7 +341,7 @@ fn Client.exchange(c: Client, r: Request, timeout: i64) -> Response needs { http
 }
 
 fn Client.with_headers(c: Client, move q: http.ClientRequest) -> http.ClientRequest fails { http.InvalidHeader } {
-    q = q.with_header("accept", "application/json")?.with_header("user-agent", "chibitempo-cli/${chibitempo.VERSION}")?
+    q = q.with_header("accept", "application/json")?.with_header("user-agent", "pulse-cli/${pulse.VERSION}")?
     if c.token is .Some(t) { q = q.with_bearer(t)? }
     q
 }
@@ -379,7 +379,7 @@ fn Client.describe(c: Client, r: Request, f: Failure) -> CliError needs { std.sy
         return CliError.transport("connection_failed", "cannot resolve the host name of ${c.base} (${f.message}); check the name or use an IP address")
     }
     if !f.maybe_sent {
-        return CliError.transport("connection_failed", "cannot connect to ${c.base} (${f.message}); is the server running? Start one with `chibitempo server start-dev` or set --address / CHIBITEMPO_URL")
+        return CliError.transport("connection_failed", "cannot connect to ${c.base} (${f.message}); is the server running? Start one with `pulse server start-dev` or set --address / PULSE_URL")
     }
     CliError.transport("transport_error", "$what: ${f.message}")
 }
@@ -503,7 +503,7 @@ pub fn normalize_url(raw: str) -> str fails { CliError } {
     let authority = rest.split("/")[0].clone()
     if authority.len() == 0 { fail CliError.usage("invalid server URL ${quote(raw)}: no host") }
     if authority.contains("@") {
-        fail CliError.usage("the server URL must not contain credentials; pass the token with --token-file or CHIBITEMPO_AUTH_TOKEN_FILE")
+        fail CliError.usage("the server URL must not contain credentials; pass the token with --token-file or PULSE_AUTH_TOKEN_FILE")
     }
     for b in std.bytes.of_str(rest) {
         if b == '?' || b == '#' || b <= ' ' || b == 0x7F {

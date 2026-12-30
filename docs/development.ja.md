@@ -4,7 +4,7 @@
 
 > Blood 製の SQLite 実装 [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite) を使います。**新規 DB（スキーマ 1002）が必要です。** [旧版からの切り替え](operations.ja.md#データの保持とアップグレード) · [性能測定](bsqlite-performance.ja.md)
 
-chibitempo 自体を開発するためのタスク、リポジトリの構成、CI、フォーマッタとリンタをまとめます。
+Pulse 自体を開発するためのタスク、リポジトリの構成、CI、フォーマッタとリンタをまとめます。
 
 通常の開発に必要なツールは [Nix](https://nixos.org/) の flake(`flake.nix`)で揃います。`nix develop` で、Blood、clang、lld、Node.js、Python 3 と、下記のリンタが
 PATH に入ったシェルが開きます([direnv](https://direnv.net/) を使うなら `.envrc` に `use flake` と書いてください)。バージョンは `flake.lock` で固定していて、`nix flake update` で上がります。
@@ -14,7 +14,7 @@ Nix を使わないときは、`make blood` で Blood を入れ、clang、lld、
 ```sh
 make help           # タスク一覧(それぞれが実行する内容)
 make blood          # package.blood に書いた Blood を ~/.blood に入れる(nix develop の中では不要)
-make build          # build/chibitempo をビルド
+make build          # build/pulse をビルド
 make test           # サーバー、CLI、MCP サーバーのテスト(先に make build の対象をビルドする)
 make verify         # 復旧モデルの証明、エンジンとの照合、SDK のプロパティテスト(Linux、Lean 4 が必要)
 make fmt            # フォーマット: SDK と JSON(Biome)。Blood にはまだフォーマッタがありません
@@ -30,7 +30,7 @@ make check          # Blood、Python 3、npm だけで動く一式: lint、test�
 make check-all      # check に加えて lint-all、static、licenses(nix develop に入っているツールを使う。下記)
 ```
 
-1 つのテストだけを動かすには `CHIBITEMPO_BIN=$PWD/build/chibitempo blood test tests/api_runs_tests.blood -k 名前の一部` を使います。
+1 つのテストだけを動かすには `PULSE_BIN=$PWD/build/pulse blood test tests/api_runs_tests.blood -k 名前の一部` を使います。
 `make test` は、待ち時間の長いテストを同時に多く動かすために、テストを分けて `blood test` を並べて実行します(`scripts/test.sh`)。
 `TEST_SHARD=1/2 make test` は前半だけを実行します。CI はこれで 2 台に分けています。
 CI は、サーバーのソースが変わっていなければ、前回ビルドしたバイナリもそのまま使います(`.github/actions/blood`)。
@@ -54,10 +54,10 @@ E2E テストが失敗すると、そのテストファイルのサーバーの�
 | `src/http/` | HTTP サーバーとハンドラ |
 | `src/model.blood` | API の型 |
 | `src/cli/` | クライアントのコマンド(引数の定義、HTTP クライアント、CLI と MCP で共有する操作、出力と終了コード、エージェント向けガイド `guide.md`) |
-| `src/mcp/` | MCP サーバー(`chibitempo mcp`) |
+| `src/mcp/` | MCP サーバー(`pulse mcp`) |
 | `src/embedded/` | バイナリに埋め込むファイルの写し(`make embed` が生成する。編集しない) |
 | `openapi.json` | API の定義(手で編集し、`make openapi` で埋め込みと SDK に反映する) |
-| `skills/chibitempo/` | Claude Code のスキル(バイナリにも埋め込まれる) |
+| `skills/pulse/` | Claude Code のスキル(バイナリにも埋め込まれる) |
 | `tests/` | HTTP 経由の適合テスト、CLI と MCP の E2E テスト、クラッシュ耐性テスト、ストレステスト、ベンチマーク |
 | `verification/` | リース失効と再開の Lean モデル、Quint 仕様、照合スクリプト |
 | `sdk/typescript/` | TypeScript SDK(生成クライアント + ワーカーランタイム) |
@@ -75,8 +75,8 @@ CI、リリース、Docker イメージの GitHub Actions ワークフローは 
 [Native packages](../.github/workflows/native.yml) は通常 Linux ARM64 でビルドと検証を行います。
 Apple Silicon で検証したいときだけ `gh workflow run native.yml --ref main -f target=macos-arm64` を実行してください。
 成功した実行から対応するファイルをダウンロードできます。手元でビルドする場合は `make blood`、`export PATH="$HOME/.blood/bin:$PATH"`、`make build` を順に実行します。
-Linux と macOS では複数のサーバーが同じ DB を同時に使わないように、データベースと同じ場所に `.chibitempo-lock` ファイルを作ります。このファイルは削除せずに残してください。
-`python3 scripts/test-install.py --binary build/chibitempo` で公開済みの npm SDK と日英の README のサンプルを使って、停止したワーカーが処理を再開できるか確認します。
+Linux と macOS では複数のサーバーが同じ DB を同時に使わないように、データベースと同じ場所に `.pulse-lock` ファイルを作ります。このファイルは削除せずに残してください。
+`python3 scripts/test-install.py --binary build/pulse` で公開済みの npm SDK と日英の README のサンプルを使って、停止したワーカーが処理を再開できるか確認します。
 [毎日のインストールテスト](../.github/workflows/install.yml) では、公開済みの Linux x86_64 版をダウンロードして SHA-256 を照合し、同じテストを実行します。
 
 ドキュメントをプレビューするには `npm ci --prefix website --ignore-scripts` の後に、空の出力先を指定して `python3 scripts/build-site.py build/preview` を実行します。
@@ -87,7 +87,7 @@ Linux と macOS では複数のサーバーが同じ DB を同時に使わない
 `main` への push で [tagpr](../.github/workflows/tagpr.yml) がリリース PR を作成・更新します。
 `package.blood` のバージョンと `CHANGELOG.md` を確認し、merge commit または squash でマージすると、`vX.Y.Z` タグが付きます。
 このタグで [Release](../.github/workflows/release.yml) が Linux x86_64 と ARM64 の静的バイナリをビルドし、各アーカイブの動作と SHA-256 を検証します。
-両方が成功するとビルド証明を作成し、アーカイブとチェックサムを [GitHub Releases](https://github.com/upamune/chibitempo/releases) に公開します。
+両方が成功するとビルド証明を作成し、アーカイブとチェックサムを [GitHub Releases](https://github.com/upamune/pulse/releases) に公開します。
 [Docker image](../.github/workflows/docker.yml) は別途イメージを GHCR に公開します。
 
 未公開のタグを現在のワークフローで再試行するには `gh workflow run release.yml --ref main -f tag=vX.Y.Z` を実行します。
@@ -124,7 +124,7 @@ CI の lint ジョブも同じ flake のツール(`nix develop .#lint`)を使う
 バイナリには Blood のランタイム、標準ライブラリ、パッケージ(`bsqlite`、`http`、`html`、`schedule`、`time`、`tls`)と、IANA のタイムゾーンデータベースが含まれます。
 リリースのバイナリと Docker イメージのバイナリには、GNU C Library(glibc、LGPL-2.1-or-later)も静的リンクされています。それらのライセンス表示は
 `scripts/third-party-licenses.sh` がビルドした環境から集めて(Blood のライセンスファイルはコンパイラの隣、glibc の著作権ファイルと LGPL は Debian / Ubuntu のパッケージ)、
-リリースのアーカイブには `THIRD_PARTY_LICENSES` として、Docker イメージには `/usr/share/doc/chibitempo/THIRD_PARTY_LICENSES` として同梱しています。
+リリースのアーカイブには `THIRD_PARTY_LICENSES` として、Docker イメージには `/usr/share/doc/pulse/THIRD_PARTY_LICENSES` として同梱しています。
 その隣に LGPL-2.1 の全文(`LGPL-2.1`)と glibc の著作権ファイル(`glibc-copyright`)も置きます。glibc の節には、ソースの入手先と、変更した glibc で再リンクする方法もあります。
 どれかが見つからなければ、不完全な表示を作らずに失敗します。手元では `make licenses` で `build/licenses/` に生成できます。
 
@@ -148,5 +148,5 @@ SDK 側の手順とテストは [生成クライアントの再生成](../sdk/ty
 安定版のバージョンが npm の `latest` より新しい場合だけ、その配布物を公開します。サーバーのリリースタグとは独立しています。
 再試行するときは Actions から同じワークフローを `main` で実行します。未公開の新しいバージョンがあれば実際に公開されます。
 
-npm の Trusted Publisher は `upamune/chibitempo` の `npm.yml` と GitHub 環境 `npm` に限定します。
+npm の Trusted Publisher は `upamune/pulse` の `npm.yml` と GitHub 環境 `npm` に限定します。
 公開ジョブだけが OIDC トークンを取得し、来歴証明を付けて公開します。npm トークンを GitHub Secrets に保存する必要はありません。

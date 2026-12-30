@@ -1,6 +1,6 @@
-# chibitempo 側だけで bsqlite 版をどこまで速くできたか
+# Pulse 側だけで bsqlite 版をどこまで速くできたか
 
-[English](bsqlite-performance.md) · **日本語** · [108 回の測定値](../verification/bsqlite-tuning/chibitempo.csv) · [前回のプロファイル](bsqlite-tuning.ja.md) · [初回の移植と機能差](bsqlite.ja.md)
+[English](bsqlite-performance.md) · **日本語** · [108 回の測定値](../verification/bsqlite-tuning/pulse.csv) · [前回のプロファイル](bsqlite-tuning.ja.md) · [初回の移植と機能差](bsqlite.ja.md)
 
 **4 並列の処理件数が毎秒 1,246 件から 1,587 件に増え、p95 は 5.53 ms から 3.20 ms に短縮しました。** 6 回すべてで前回の版を上回りました。現行 SQLite は毎秒 1,537 件で、測定範囲が重なるため、両者の速度はこの条件では同程度です。
 
@@ -46,13 +46,13 @@ work=$(mktemp -d)
 for revision in 9b0e128 35ab968 5a1c133 0f5d4d5; do
   mkdir "$work/$revision"
   git archive "$revision" | tar -x -C "$work/$revision"
-  make -C "$work/$revision" build
+  (cd "$work/$revision" && mkdir -p build && blood build -o build/pulse)
 done
 compare_storage() {
   python3 scripts/bench-storage.py \
-    --sqlite "$work/9b0e128/build/chibitempo" \
-    --previous-bsqlite "$work/35ab968/build/chibitempo" \
-    --bsqlite "$work/5a1c133/build/chibitempo" "$@"
+    --sqlite "$work/9b0e128/build/pulse" \
+    --previous-bsqlite "$work/35ab968/build/pulse" \
+    --bsqlite "$work/5a1c133/build/pulse" "$@"
 }
 compare_storage --runs 4000 --lanes 4 16 --out "$work/parallel.json"
 compare_storage --runs 1000 --lanes 1 --recovery 0 --out "$work/serial.json"
@@ -61,9 +61,9 @@ compare_storage --runs 300 --lanes 4 --recovery 0 --payload-bytes 16384 \
 compare_storage --runs 600 --lanes 4 --recovery 0 --held 256 \
   --out "$work/leases.json"
 python3 scripts/bench-storage.py \
-  --sqlite "$work/9b0e128/build/chibitempo" \
-  --previous-bsqlite "$work/35ab968/build/chibitempo" \
-  --bsqlite "$work/0f5d4d5/build/chibitempo" \
+  --sqlite "$work/9b0e128/build/pulse" \
+  --previous-bsqlite "$work/35ab968/build/pulse" \
+  --bsqlite "$work/0f5d4d5/build/pulse" \
   --lanes 16 --runs 400 --recovery 0 --held 8 --payload-bytes 16384 \
   --out "$work/combined.json"
 ```

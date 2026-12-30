@@ -39,7 +39,7 @@ def fnv1a_128(data: bytes) -> int:
 
 def text_module(name: str, source: str) -> str:
     text = (ROOT / source).read_text(encoding="utf-8")
-    return f"{NOTE.format(source)}namespace chibitempo.embedded.{name}\n\npub const TEXT: str = {raw(text)}\n"
+    return f"{NOTE.format(source)}namespace pulse.embedded.{name}\n\npub const TEXT: str = {raw(text)}\n"
 
 
 def ui_module() -> str:
@@ -55,7 +55,7 @@ def ui_module() -> str:
         packed = base64.b64encode(gzip.compress(html, 9, mtime=0)).decode()
     tag = f"{fnv1a_128(html):032x}"
     return (
-        f"{NOTE.format(source)}namespace chibitempo.embedded.ui\n\n"
+        f"{NOTE.format(source)}namespace pulse.embedded.ui\n\n"
         f"pub const TEXT: str = {raw(html.decode())}\n\n"
         "/// `TEXT` as a gzip member, in base64.\n"
         f'pub const GZIP: str = "{packed}"\n\n'
@@ -83,7 +83,7 @@ def tz_module(wheel: str) -> str:
                 blob += data + b"\0" * (-len(data) % 3)
             index.append(f"{zone} {at[data]} {len(data)}")
     return (
-        f"{NOTE.format(f'the IANA time zone database {iana}')}namespace chibitempo.embedded.tz\n\n"
+        f"{NOTE.format(f'the IANA time zone database {iana}')}namespace pulse.embedded.tz\n\n"
         "/// `name offset length` of each zone within the decoded `DATA`.\n"
         f"pub const INDEX: str = {raw(chr(10).join(index))}\n\n"
         "/// The TZif files, in base64.\n"
@@ -96,7 +96,7 @@ def main() -> int:
         "ui": ui_module(),
         "openapi": text_module("openapi", "openapi.json"),
         "guide": text_module("guide", "src/cli/guide.md"),
-        "skill": text_module("skill", "skills/chibitempo/SKILL.md"),
+        "skill": text_module("skill", "skills/pulse/SKILL.md"),
     }
     if len(sys.argv) == 3 and sys.argv[1] == "--tzdata":
         modules["tz"] = tz_module(sys.argv[2])

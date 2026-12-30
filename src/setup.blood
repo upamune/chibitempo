@@ -1,5 +1,5 @@
 /// The settings of `serve` and `server start-dev` from their arguments.
-namespace chibitempo
+namespace pulse
 
 /// The logger for a filter: a level, or directives of which the most detailed
 /// one counts. `--log` must be valid; an invalid `RUST_LOG` only gets a
@@ -23,7 +23,7 @@ fn make_logger(filter: Option<str>, json: bool) -> log.Logger needs { std.sys.En
 
 fn whole(p: cli.Parsed, id: str) -> u64 { std.num.max(p.whole(id) ?? 0, 0).to_u64() }
 
-/// The configuration of `chibitempo serve`.
+/// The configuration of `pulse serve`.
 pub fn serve_config(p: cli.Parsed) -> ServeConfig needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { Error } {
     let engine = EngineConfig.new(p.word("db"))
     engine.db.full_sync = p.word("synchronous") == "full"
@@ -61,8 +61,8 @@ pub fn serve_config(p: cli.Parsed) -> ServeConfig needs { std.sys.Env, std.sys.S
 
 /// `server start-dev`: a server for development with the dashboard, on a
 /// temporary database (deleted on exit) unless `--db` is given. Every other
-/// setting comes from the defaults of `serve` and the `CHIBITEMPO_*`
-/// variables (so `CHIBITEMPO_AUTH_TOKEN` still enables authentication).
+/// setting comes from the defaults of `serve` and the `PULSE_*`
+/// variables (so `PULSE_AUTH_TOKEN` still enables authentication).
 pub fn start_dev(p: cli.Parsed) needs { Site, std.sys.Env } fails { Error } {
     if p.text("db") is .Some(db) {
         dev_server(p, db, db)?
@@ -72,7 +72,7 @@ pub fn start_dev(p: cli.Parsed) needs { Site, std.sys.Env } fails { Error } {
     let random = std.sys.Random.bytes(16) catch { e => fail Error.internal("reading random bytes: $e") }
     let name: str = ""
     for b in random { name.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
-    let dir = "${if base.len() == 0 { "/tmp" } else { base }}/chibitempo-dev-$name"
+    let dir = "${if base.len() == 0 { "/tmp" } else { base }}/pulse-dev-$name"
     std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail Error.internal("creating $dir: ${cli.io_why(e.kind)}") }
     let db = "$dir/dev.db"
     let served = try dev_server(p, db, "$db (temporary, deleted on exit; keep data with --db)")
@@ -99,17 +99,17 @@ fn dev_server(p: cli.Parsed, db: str, note: str) needs { Site, std.sys.Env } fai
 fn dev_banner(addr: std.sys.SocketAddr, headless: bool, db: str, has_token: bool) -> str {
     let url = "http://${addr.text()}"
     let auth = if has_token {
-        "token required (CHIBITEMPO_AUTH_TOKEN / CHIBITEMPO_AUTH_TOKEN_FILE)"
+        "token required (PULSE_AUTH_TOKEN / PULSE_AUTH_TOKEN_FILE)"
     } else if is_loopback(addr) {
         "none (loopback only)"
     } else {
         "none (NOT loopback: anyone who can reach this port controls the server)"
     }
-    let s = "chibitempo $VERSION development server\n  API        $url\n"
+    let s = "pulse $VERSION development server\n  API        $url\n"
     if !headless { s.push("  Dashboard  $url/\n") }
     s.push("  Database   $db\n  Auth       $auth\n\n")
-    if url != cli.DEFAULT_URL { s.push("  export CHIBITEMPO_URL=$url\n") }
-    s.push("  chibitempo run start -w hello -i '{\"name\":\"world\"}'\n  chibitempo guide\n\nPress Ctrl+C to stop.\n")
+    if url != cli.DEFAULT_URL { s.push("  export PULSE_URL=$url\n") }
+    s.push("  pulse run start -w hello -i '{\"name\":\"world\"}'\n  pulse guide\n\nPress Ctrl+C to stop.\n")
     s
 }
 
@@ -131,9 +131,9 @@ test "the development banner tells who can reach a server without a token" {
     let local = std.sys.SocketAddr.parse("127.0.0.1:7777")?
     let banner = dev_banner(local, false, "x.db", false)
     assert banner.contains("Dashboard  http://127.0.0.1:7777/") && banner.contains("none (loopback only)")
-    assert !banner.contains("export CHIBITEMPO_URL")
+    assert !banner.contains("export PULSE_URL")
     let open = dev_banner(std.sys.SocketAddr.parse("0.0.0.0:7778")?, true, "x.db", false)
-    assert open.contains("NOT loopback") && !open.contains("Dashboard") && open.contains("export CHIBITEMPO_URL=http://0.0.0.0:7778")
+    assert open.contains("NOT loopback") && !open.contains("Dashboard") && open.contains("export PULSE_URL=http://0.0.0.0:7778")
     assert dev_banner(local, false, "x.db", true).contains("token required")
 }
 

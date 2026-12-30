@@ -1,6 +1,6 @@
 /// JSON at the API boundary: a strict scanner for request bodies that keeps
 /// payloads as the text they arrived in, and a writer for responses.
-namespace chibitempo.json
+namespace pulse.json
 
 /// Why a document was refused. `data` tells a well-formed document of the
 /// wrong shape from malformed JSON.

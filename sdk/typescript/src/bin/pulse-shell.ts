@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * `chibitempo-shell`: durable shell jobs from a JSON file.
- * See `chibitempo-shell --help` and the README.
+ * `pulse-shell`: durable shell jobs from a JSON file.
+ * See `pulse-shell --help` and the README.
  */
 import { main } from '../internal/shell-cli.js';
 

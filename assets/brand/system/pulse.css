@@ -1,0 +1,116 @@
+.pulse {
+  position: relative;
+  display: inline-block;
+  vertical-align: middle;
+  flex: none;
+  width: var(--size, 96px);
+  height: var(--size, 96px);
+  color: var(--pulse-mark-ink);
+}
+.pulse > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.pulse .p-line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 6.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.pulse .pulse-trace {
+  transform-origin: 50% 54.3%;
+}
+.pulse .pulse-dot {
+  fill: var(--pulse-mark-dot);
+  transform-origin: 86.7% 54.3%;
+}
+.pulse .pulse-note {
+  fill: none;
+  stroke: var(--pulse-action);
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.pulse :where(.m-worried, .m-sleep, .m-confused, .m-guard),
+.pulse:is([data-mood="worried"], [data-mood="sleep"]) .m-base {
+  display: none;
+}
+.pulse[data-mood="worried"] .m-worried,
+.pulse[data-mood="sleep"] .m-sleep,
+.pulse[data-mood="confused"] .m-confused,
+.pulse[data-mood="guard"] .m-guard {
+  display: inline;
+}
+.pulse[data-mood="worried"] {
+  color: var(--pulse-danger);
+}
+.pulse:is([data-mood="sleep"], [data-mood="confused"]) {
+  color: var(--pulse-muted);
+}
+.pulse:is([data-mood="worried"], [data-mood="sleep"]) .pulse-dot {
+  fill: currentColor;
+}
+.pulse[data-mood="happy"] .pulse-dot {
+  fill: var(--pulse-status-completed-fg);
+}
+.pulse[data-swing]:not([data-mood="sleep"]) .pulse-trace {
+  animation: pulse-beat var(--tempo, 1.15s) ease-in-out infinite alternate;
+}
+.pulse[data-swing]:not([data-mood="sleep"]) .pulse-dot {
+  animation: pulse-dot var(--tempo, 1.15s) ease-in-out infinite alternate;
+}
+.pulse .pulse-fx {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+}
+.pulse .pulse-fx i {
+  position: absolute;
+  opacity: 0;
+  width: 15%;
+  height: 15%;
+  background: var(--pulse-status-completed-fg);
+  clip-path: polygon(50% 0, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0 50%, 38% 38%);
+}
+.pulse .pulse-fx i:nth-child(1) {
+  left: 0;
+  top: 10%;
+}
+.pulse .pulse-fx i:nth-child(2) {
+  left: 79%;
+  top: 2%;
+}
+.pulse .pulse-fx i:nth-child(3) {
+  left: 88%;
+  top: 54%;
+}
+.pulse .pulse-fx i:nth-child(4) {
+  left: -4%;
+  top: 53%;
+}
+@keyframes pulse-beat {
+  from {
+    transform: scaleY(0.66);
+  }
+}
+@keyframes pulse-dot {
+  from {
+    transform: scale(0.8);
+  }
+  to {
+    transform: scale(1.25);
+  }
+}
+.calm .pulse :is(.pulse-trace, .pulse-dot),
+[data-motion="off"] .pulse :is(.pulse-trace, .pulse-dot) {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pulse[data-swing]:not([data-mood="sleep"]) :is(.pulse-trace, .pulse-dot) {
+    animation: none;
+  }
+}

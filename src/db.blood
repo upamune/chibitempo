@@ -1,6 +1,6 @@
 /// Opening the database: the lock file, connections and their pragmas
 /// (docs/DESIGN.md §1).
-namespace chibitempo.db
+namespace pulse.db
 
 /// Checkpoint after roughly 16 MiB of WAL pages at the default page size.
 const SETUP_WRITE: str = "PRAGMA wal_autocheckpoint = 4000; PRAGMA foreign_keys = ON"
@@ -24,17 +24,17 @@ pub fn parent(path: str) -> str {
 
 /// bsqlite takes its own locks on the database. Keep the single-server
 /// lock on a separate file on every platform, including Linux.
-pub fn lock_path(path: str) -> str { "$path.chibitempo-lock" }
+pub fn lock_path(path: str) -> str { "$path.pulse-lock" }
 
 /// Mark this database as in use, creating its parent directory as needed.
-pub fn lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { chibitempo.Error } {
-    std.sys.Fs.make_dir_all(parent(path)) catch { e => fail chibitempo.Error.internal("creating directory ${parent(path)}: $e") }
+pub fn lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { pulse.Error } {
+    std.sys.Fs.make_dir_all(parent(path)) catch { e => fail pulse.Error.internal("creating directory ${parent(path)}: $e") }
     if (try std.sys.Fs.lstat(path)) is .Ok(info) {
-        if info.kind == .Symlink { fail chibitempo.Error.internal("$path is a symbolic link; pass the database path directly") }
+        if info.kind == .Symlink { fail pulse.Error.internal("$path is a symbolic link; pass the database path directly") }
     }
     let name = lock_path(path)
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .ReadWriteCreateNoFollow, 0o600) catch { e => fail chibitempo.Error.internal("opening $name: $e") }
-    let taken: Result<(), chibitempo.Error> = try hold(fd, path)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .ReadWriteCreateNoFollow, 0o600) catch { e => fail pulse.Error.internal("opening $name: $e") }
+    let taken: Result<(), pulse.Error> = try hold(fd, path)
     if taken is .Err(e) {
         std.sys.Fs.close(move fd) ?? ()
         fail e
@@ -43,23 +43,23 @@ pub fn lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { chibitempo.Erro
 }
 
 /// Takes the lock on the sidecar; it lasts until the file is closed.
-pub fn hold(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { chibitempo.Error } {
+pub fn hold(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { pulse.Error } {
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { e =>
-        fail if e.kind == .WouldBlock { chibitempo.Error.InvalidState("database $path is in use by another chibitempo process") } else { chibitempo.Error.internal("locking $path: $e") }
+        fail if e.kind == .WouldBlock { pulse.Error.InvalidState("database $path is in use by another Pulse process") } else { pulse.Error.internal("locking $path: $e") }
     }
 }
 
 /// Opens the read-write connection, creating the file if needed, and
 /// initializes the schema. Check the schema before changing the journal mode.
-pub fn open_writer(o: Options) -> chibitempo.sqlite.Conn needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
-    let c = chibitempo.sqlite.Conn.open(o.path, .ReadWrite)?
+pub fn open_writer(o: Options) -> pulse.sqlite.Conn needs { pulse.sqlite.Sqlite } fails { pulse.Error } {
+    let c = pulse.sqlite.Conn.open(o.path, .ReadWrite)?
     errdefer { c.close() }
     c.busy_timeout(5000)
     c.batch("PRAGMA cache_size = -${o.cache_kib}")?
     let fresh = needs_schema(mut c)?
     let mode = c.scalar_text("PRAGMA journal_mode = WAL")?
     if !std.text.eq_ignore_ascii_case(mode, "wal") {
-        fail chibitempo.Error.internal("could not enable WAL mode (journal_mode is $mode)")
+        fail pulse.Error.internal("could not enable WAL mode (journal_mode is $mode)")
     }
     c.batch("PRAGMA synchronous = ${if o.full_sync { "FULL" } else { "NORMAL" }}; $SETUP_WRITE")?
     if fresh { create_schema(mut c)? }
@@ -67,8 +67,8 @@ pub fn open_writer(o: Options) -> chibitempo.sqlite.Conn needs { chibitempo.sqli
 }
 
 /// Opens a read-only connection to an existing database.
-pub fn open_reader(o: Options) -> chibitempo.sqlite.Conn needs { chibitempo.sqlite.Sqlite } fails { chibitempo.Error } {
-    let c = chibitempo.sqlite.Conn.open(o.path, .ReadOnly)?
+pub fn open_reader(o: Options) -> pulse.sqlite.Conn needs { pulse.sqlite.Sqlite } fails { pulse.Error } {
+    let c = pulse.sqlite.Conn.open(o.path, .ReadOnly)?
     errdefer { c.close() }
     c.busy_timeout(5000)
     c.batch("PRAGMA cache_size = -${o.cache_kib}")?

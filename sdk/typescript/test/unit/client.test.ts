@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ChibitempoApi, createClient, createConfig } from '../../src/api.js';
+import { createClient, createConfig, PulseApi } from '../../src/api.js';
 import {
   ApiError,
   Client,
@@ -438,7 +438,7 @@ describe('runs API', () => {
   it('lists runs in one or several statuses', async () => {
     const urls: string[] = [];
     const client = new Client({
-      baseUrl: 'http://chibitempo.test',
+      baseUrl: 'http://pulse.test',
       fetch: (input, init) => {
         urls.push(input instanceof Request ? input.url : String(input));
         return h.server.fetch(input, init);
@@ -564,10 +564,10 @@ describe('schedules API', () => {
   });
 });
 
-describe('chibitempo/api', () => {
+describe('@upamune/pulse/api', () => {
   it('exports what is needed to use the generated SDK on its own', async () => {
-    const api = new ChibitempoApi({
-      client: createClient(createConfig({ baseUrl: 'http://chibitempo.test', fetch: h.server.fetch })),
+    const api = new PulseApi({
+      client: createClient(createConfig({ baseUrl: 'http://pulse.test', fetch: h.server.fetch })),
     });
     const { data, error } = await api.getStats();
     expect(error).toBeUndefined();
@@ -594,11 +594,11 @@ describe('transport', () => {
     expect(seen[0]?.headers.get('x-trace')).toBe('abc');
   });
 
-  it('reads the token from CHIBITEMPO_AUTH_TOKEN_FILE', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'chibitempo-token-'));
+  it('reads the token from PULSE_AUTH_TOKEN_FILE', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pulse-token-'));
     const saved = {
-      token: process.env['CHIBITEMPO_AUTH_TOKEN'],
-      file: process.env['CHIBITEMPO_AUTH_TOKEN_FILE'],
+      token: process.env['PULSE_AUTH_TOKEN'],
+      file: process.env['PULSE_AUTH_TOKEN_FILE'],
     };
     const restore = (name: string, value: string | undefined): void => {
       if (value === undefined) {
@@ -623,29 +623,29 @@ describe('transport', () => {
     try {
       const file = join(dir, 'token');
       writeFileSync(file, '  file-secret\n');
-      delete process.env['CHIBITEMPO_AUTH_TOKEN'];
-      process.env['CHIBITEMPO_AUTH_TOKEN_FILE'] = file;
+      delete process.env['PULSE_AUTH_TOKEN'];
+      process.env['PULSE_AUTH_TOKEN_FILE'] = file;
       expect(await authorization()).toBe('Bearer file-secret');
-      // CHIBITEMPO_AUTH_TOKEN and the token option take precedence.
-      process.env['CHIBITEMPO_AUTH_TOKEN'] = 'env-secret';
+      // PULSE_AUTH_TOKEN and the token option take precedence.
+      process.env['PULSE_AUTH_TOKEN'] = 'env-secret';
       expect(await authorization()).toBe('Bearer env-secret');
       expect(await authorization({ token: 'explicit' })).toBe('Bearer explicit');
-      delete process.env['CHIBITEMPO_AUTH_TOKEN'];
-      process.env['CHIBITEMPO_AUTH_TOKEN_FILE'] = join(dir, 'missing');
+      delete process.env['PULSE_AUTH_TOKEN'];
+      process.env['PULSE_AUTH_TOKEN_FILE'] = join(dir, 'missing');
       expect(() => new Client({ token: 'explicit' })).not.toThrow();
-      expect(() => new Client()).toThrow(/cannot read the auth token from CHIBITEMPO_AUTH_TOKEN_FILE \(.*missing\)/);
+      expect(() => new Client()).toThrow(/cannot read the auth token from PULSE_AUTH_TOKEN_FILE \(.*missing\)/);
       writeFileSync(file, ' \n');
-      process.env['CHIBITEMPO_AUTH_TOKEN_FILE'] = file;
+      process.env['PULSE_AUTH_TOKEN_FILE'] = file;
       expect(() => new Client()).toThrow(/is empty/);
     } finally {
-      restore('CHIBITEMPO_AUTH_TOKEN', saved.token);
-      restore('CHIBITEMPO_AUTH_TOKEN_FILE', saved.file);
+      restore('PULSE_AUTH_TOKEN', saved.token);
+      restore('PULSE_AUTH_TOKEN_FILE', saved.file);
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it('rejects invalid server URLs up front', () => {
-    expect(() => new Client({ baseUrl: 'localhost:7777' })).toThrow(/invalid chibitempo server URL/);
+    expect(() => new Client({ baseUrl: 'localhost:7777' })).toThrow(/invalid Pulse server URL/);
     expect(() => new Client({ baseUrl: 'not a url' })).toThrow(TypeError);
   });
 
@@ -742,7 +742,7 @@ describe('requests the server did not process (503 / 507)', () => {
 
   it('gives up after retryUnavailableFor', async () => {
     const client = new Client({
-      baseUrl: 'http://chibitempo.test',
+      baseUrl: 'http://pulse.test',
       fetch: h.server.fetch,
       retryUnavailableFor: '300ms',
     });
@@ -750,7 +750,7 @@ describe('requests the server did not process (503 / 507)', () => {
     const started = Date.now();
     await expect(client.stats()).rejects.toMatchObject({ name: 'ApiError', status: 503 });
     expect(Date.now() - started).toBeLessThan(1_000);
-    const impatient = new Client({ baseUrl: 'http://chibitempo.test', fetch: h.server.fetch, retryUnavailableFor: 0 });
+    const impatient = new Client({ baseUrl: 'http://pulse.test', fetch: h.server.fetch, retryUnavailableFor: 0 });
     const calls = h.server.callsOf('getStats').length;
     await expect(impatient.stats()).rejects.toMatchObject({ status: 503 });
     expect(h.server.callsOf('getStats').length).toBe(calls + 1);

@@ -25,7 +25,7 @@
 ///   long-polls holding every slot.
 /// * Shutdown stops accepting, lets requests in flight finish (closing idle
 ///   connections) and gives up after `drain_timeout_ms`.
-namespace chibitempo
+namespace pulse
 
 /// Pause after a failed `accept` (out of file descriptors, say).
 const ACCEPT_BACKOFF_MS: i64 = 100

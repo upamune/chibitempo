@@ -1,10 +1,10 @@
-# chibitempo ドキュメント
+# Pulse ドキュメント
 
 [English](README.md) · **日本語**
 
 > Blood 製の SQLite 実装 [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite) を使います。**新規 DB（スキーマ 1002）が必要です。** [旧版からの切り替え](operations.ja.md#データの保持とアップグレード) · [性能測定](bsqlite-performance.ja.md)
 
-[README](../README.ja.md) · [再開デモ](https://upamune.github.io/chibitempo/ja/#workflow)
+[README](../README.ja.md) · [再開デモ](https://upamune.github.io/pulse/ja/#workflow)
 
 ## 使い始める
 
@@ -25,6 +25,6 @@
 
 - [運用ガイド](operations.ja.md) · [パフォーマンス](performance.ja.md)
 - [開発環境と CI](development.ja.md) · [設計仕様](DESIGN.md)
-- [ロゴとマスコット](../assets/brand/README.ja.md)
+- [ロゴとブランド](../assets/brand/README.ja.md)
 - [MIT ライセンス](../LICENSE) · [サードパーティのライセンス表示](development.ja.md#サードパーティのライセンス表示)
 - [セキュリティポリシー](../SECURITY.ja.md)

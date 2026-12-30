@@ -1,6 +1,6 @@
 import { ApiError, ConnectionError } from '../errors.js';
 import { createClient, createConfig } from '../gen/client/index.js';
-import { ChibitempoApi } from '../gen/sdk.gen.js';
+import { PulseApi } from '../gen/sdk.gen.js';
 import type { Problem } from '../gen/types.gen.js';
 import type { Logger } from '../logger.js';
 import { backoffMs, TRANSIENT_BACKOFF } from '../retry.js';
@@ -56,9 +56,9 @@ export interface CallOptions {
  */
 export class Transport {
   /** The generated SDK for this transport's own calls (only `data`, `error` and part of `response` are there). */
-  readonly api: ChibitempoApi;
+  readonly api: PulseApi;
   /** The generated SDK for users, with everything it documents. */
-  readonly publicApi: ChibitempoApi;
+  readonly publicApi: PulseApi;
   /** The server URL (without trailing slashes). */
   readonly baseUrl: string;
   /**
@@ -92,9 +92,9 @@ export class Transport {
         ...(options.token ? { auth: options.token } : {}),
       }),
     );
-    this.publicApi = new ChibitempoApi({ client });
+    this.publicApi = new PulseApi({ client });
     this.api = connections
-      ? new ChibitempoApi({ client: createNodeClient(client, connections, options.token) })
+      ? new PulseApi({ client: createNodeClient(client, connections, options.token) })
       : this.publicApi;
     this.baseUrl = options.baseUrl;
     this.requestTimeoutMs = options.requestTimeoutMs;

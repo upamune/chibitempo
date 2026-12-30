@@ -1,7 +1,7 @@
 {
-  "name": "chibitempo",
+  "name": "@upamune/pulse",
   "version": "0.1.1",
-  "description": "TypeScript SDK for chibitempo, a tiny single-node durable execution engine: durable workflows, workers and a typed HTTP client",
+  "description": "TypeScript SDK for Pulse, a tiny single-node durable execution engine: durable workflows, workers and a typed HTTP client",
   "keywords": [
     "durable-execution",
     "workflow",
@@ -14,7 +14,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/upamune/chibitempo.git",
+    "url": "git+https://github.com/upamune/pulse.git",
     "directory": "sdk/typescript"
   },
   "type": "module",
@@ -37,7 +37,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "chibitempo-shell": "./dist/bin/chibitempo-shell.js"
+    "pulse-shell": "./dist/bin/pulse-shell.js"
   },
   "files": [
     "dist",
@@ -49,7 +49,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/bin/chibitempo-shell.js",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/bin/pulse-shell.js",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "biome check --error-on-warnings .",
     "format": "biome check --write .",

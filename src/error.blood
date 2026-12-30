@@ -1,4 +1,4 @@
-namespace chibitempo
+namespace pulse
 
 /// The version of the server, the command line and the MCP server.
 pub const VERSION: str = "0.1.2"

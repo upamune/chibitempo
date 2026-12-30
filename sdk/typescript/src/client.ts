@@ -8,7 +8,7 @@ import {
   RunFailedError,
   WaitTimeoutError,
 } from './errors.js';
-import type { ChibitempoApi } from './gen/sdk.gen.js';
+import type { PulseApi } from './gen/sdk.gen.js';
 import type {
   EventList,
   ListRunsData,
@@ -33,17 +33,17 @@ import { toJsonValue } from './json.js';
 import { backoffMs, TRANSIENT_BACKOFF } from './retry.js';
 import { type AnyWorkflow, type InputArgs, validateName, type WorkflowInput, type WorkflowOutput } from './workflow.js';
 
-/** Server address used when neither `baseUrl` nor `CHIBITEMPO_URL` is set. */
+/** Server address used when neither `baseUrl` nor `PULSE_URL` is set. */
 export const DEFAULT_BASE_URL = 'http://127.0.0.1:7777';
 
 /** Options of {@link Client}. */
 export interface ClientOptions {
-  /** Server URL. Defaults to the `CHIBITEMPO_URL` environment variable, then `http://127.0.0.1:7777`. */
+  /** Server URL. Defaults to the `PULSE_URL` environment variable, then `http://127.0.0.1:7777`. */
   baseUrl?: string;
   /**
-   * Bearer token. Defaults to the `CHIBITEMPO_AUTH_TOKEN` environment
+   * Bearer token. Defaults to the `PULSE_AUTH_TOKEN` environment
    * variable, then to the contents of the file named by
-   * `CHIBITEMPO_AUTH_TOKEN_FILE` (surrounding whitespace removed; e.g. a
+   * `PULSE_AUTH_TOKEN_FILE` (surrounding whitespace removed; e.g. a
    * systemd credential).
    */
   token?: string;
@@ -231,7 +231,7 @@ const LONG_POLL_MARGIN_MS = 15_000;
  */
 export class Client {
   /** The generated low-level SDK, configured with this client's URL, token and fetch. */
-  readonly api: ChibitempoApi;
+  readonly api: PulseApi;
   /** Run operations. */
   readonly runs: RunsApi;
   /** Schedule operations. */
@@ -243,15 +243,13 @@ export class Client {
 
   constructor(options: ClientOptions = {}) {
     const env = globalThis.process?.env ?? {};
-    const baseUrl = (options.baseUrl ?? env['CHIBITEMPO_URL'] ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
+    const baseUrl = (options.baseUrl ?? env['PULSE_URL'] ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
     if (!URL.canParse(baseUrl) || !/^https?:$/.test(new URL(baseUrl).protocol)) {
-      throw new TypeError(
-        `invalid chibitempo server URL ${JSON.stringify(baseUrl)}: expected e.g. http://127.0.0.1:7777`,
-      );
+      throw new TypeError(`invalid Pulse server URL ${JSON.stringify(baseUrl)}: expected e.g. http://127.0.0.1:7777`);
     }
     this.transport = new Transport({
       baseUrl,
-      token: options.token ?? env['CHIBITEMPO_AUTH_TOKEN'] ?? readTokenFile(env['CHIBITEMPO_AUTH_TOKEN_FILE']),
+      token: options.token ?? env['PULSE_AUTH_TOKEN'] ?? readTokenFile(env['PULSE_AUTH_TOKEN_FILE']),
       fetch: options.fetch,
       headers: options.headers,
       requestTimeoutMs: toMillis(options.requestTimeout ?? '30s'),
@@ -662,7 +660,7 @@ async function waitForRun(transport: Transport, runId: string, signal: AbortSign
 }
 
 /**
- * Reads the auth token from `CHIBITEMPO_AUTH_TOKEN_FILE`, if set.
+ * Reads the auth token from `PULSE_AUTH_TOKEN_FILE`, if set.
  *
  * @throws {Error} if the file cannot be read or is empty.
  */
@@ -675,12 +673,12 @@ function readTokenFile(path: string | undefined): string | undefined {
     token = readFileSync(path, 'utf8').trim();
   } catch (err) {
     throw new Error(
-      `cannot read the auth token from CHIBITEMPO_AUTH_TOKEN_FILE (${path}): ${err instanceof Error ? err.message : String(err)}`,
+      `cannot read the auth token from PULSE_AUTH_TOKEN_FILE (${path}): ${err instanceof Error ? err.message : String(err)}`,
       { cause: err },
     );
   }
   if (token === '') {
-    throw new Error(`the auth token file CHIBITEMPO_AUTH_TOKEN_FILE (${path}) is empty`);
+    throw new Error(`the auth token file PULSE_AUTH_TOKEN_FILE (${path}) is empty`);
   }
   return token;
 }

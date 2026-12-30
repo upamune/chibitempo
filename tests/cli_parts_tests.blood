@@ -1,5 +1,5 @@
 /// Parts of the command line client that need no server.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// The words of a command line; `~` stands for a space within a word.
 fn argv(line: str) -> Vec<str> {
@@ -96,10 +96,10 @@ test "usage errors are short and become JSON when asked" {
     assert missing.word("message").contains("RUN_ID")
     let text = complaint("run describe -o text")
     assert text.starts_with("error: ")
-    assert text.contains("Usage: chibitempo run describe")
+    assert text.contains("Usage: pulse run describe")
     let unit = complaint_doc("run start -w x --delay 15 -o json")
     assert unit.word("message").contains("has no unit")
-    assert unit.word("hint").contains("usage: chibitempo run start [OPTIONS] --workflow <NAME>")
+    assert unit.word("hint").contains("usage: pulse run start [OPTIONS] --workflow <NAME>")
     let both = complaint_doc("run start -w x --delay 1m --start-at 2030-01-01T00:00:00Z --address http://h:1 -o json")
     assert both.word("message").contains("cannot be used with")
     assert !both.word("hint").contains("--address")
@@ -110,15 +110,15 @@ test "usage errors are short and become JSON when asked" {
 }
 
 test "mistakes at the top level come with advice" {
-    for (line, hint) in [("stats -o json", "chibitempo server status"), ("workflow list -o jsonl", "chibitempo run list"), ("schedule pauze x -o json", "pause"), ("-o json help", "`chibitempo help` or `chibitempo --help`")] {
+    for (line, hint) in [("stats -o json", "pulse server status"), ("workflow list -o jsonl", "pulse run list"), ("schedule pauze x -o json", "pause"), ("-o json help", "`pulse help` or `pulse --help`")] {
         assert complaint_doc(line).word("hint").contains(hint)
     }
     assert complaint_doc("--bogus run list -o json").word("message").contains("--bogus")
     assert complaint_doc("run -o json").word("message").contains("start, execute")
-    assert complaint_doc("api /v1/stats -o json").word("message") == "METHOD missing: did you mean `chibitempo api GET /v1/stats`?"
+    assert complaint_doc("api /v1/stats -o json").word("message") == "METHOD missing: did you mean `pulse api GET /v1/stats`?"
     assert complaint("api /v1/stats -o text").starts_with("error: METHOD missing: did you mean")
     for line in ["-o json help run", "help run -o json"] {
-        assert complaint_doc(line).word("hint") == "help takes command names only, no options: `chibitempo help run` or `chibitempo run --help`"
+        assert complaint_doc(line).word("hint") == "help takes command names only, no options: `pulse help run` or `pulse run --help`"
     }
     let text = complaint("help run -o text")
     assert text.contains("tip: help takes command names only")
@@ -127,7 +127,7 @@ test "mistakes at the top level come with advice" {
 
 test "base URLs" {
     assert normalize_url("http://127.0.0.1:7777/")? == "http://127.0.0.1:7777"
-    assert normalize_url(" http://example.com/chibi// ")? == "http://example.com/chibi"
+    assert normalize_url(" http://example.com/pulse// ")? == "http://example.com/pulse"
     assert normalize_url("https://host")? == "https://host"
     for bad in ["127.0.0.1:7777", "http://", "http://user:pw@host", "http://host/?x=1", "http://host/\x1b[2J"] {
         assert !(try normalize_url(bad)).is_ok()
@@ -298,10 +298,10 @@ test "timestamps and names" {
 
 test "saved environments are private and read back" {
     provide { std.sys.Host } {
-        let dir = chibitempo.temp_dir()?
+        let dir = pulse.temp_dir()?
         let path = "$dir/sub/cli.json"
         assert load_environments(path)?.len() == 0
-        let e = Environment { name: "prod", url: .Some("http://10.0.0.1:7777"), token_file: .Some("/etc/chibitempo/token"), token: .None }
+        let e = Environment { name: "prod", url: .Some("http://10.0.0.1:7777"), token_file: .Some("/etc/pulse/token"), token: .None }
         save_environments(path, [e])?
         assert std.sys.Fs.stat(path)?.mode.to_i64() & 0o777 == 0o600
         assert std.sys.Fs.stat("$dir/sub")?.mode.to_i64() & 0o777 == 0o700
@@ -309,7 +309,7 @@ test "saved environments are private and read back" {
         assert back.len() == 1
         assert back[0].name == "prod"
         assert back[0].url == .Some("http://10.0.0.1:7777")
-        assert back[0].token_file == .Some("/etc/chibitempo/token")
+        assert back[0].token_file == .Some("/etc/pulse/token")
         std.sys.Fs.write(path, std.bytes.of_str("{not json"))?
         assert !(try load_environments(path)).is_ok()
 

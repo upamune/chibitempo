@@ -1,8 +1,8 @@
-# シェルジョブ (chibitempo-shell)
+# シェルジョブ (pulse-shell)
 
 [English](shell-jobs.md) · **日本語** · [ドキュメント](README.ja.md)
 
-TypeScript を書かなくても、SDK に同梱の `chibitempo-shell` コマンドで既存のシェルスクリプトを durable なジョブにできます。
+TypeScript を書かなくても、SDK に同梱の `pulse-shell` コマンドで既存のシェルスクリプトを durable なジョブにできます。
 各コマンドが 1 つのステップになり、完了したコマンドは記録され、失敗したコマンドは指数バックオフでリトライされ、
 ワーカーが落ちても中断したステップから再開します(完了済みのコマンドは再実行しません)。cron スケジュール、キャンセル、
 ダッシュボードでの確認もそのまま使えます。
@@ -12,9 +12,9 @@ SDK の README にあります([リファレンス](#リファレンス))。
 
 ## インストール
 
-`chibitempo-shell` は npm パッケージ `chibitempo`(TypeScript SDK)に含まれるコマンドで、Node.js 22 以上で動きます。
-`npm install chibitempo` を実行したディレクトリで `npx chibitempo-shell` を使えます。
-サーバーの常駐用には `/opt/chibitempo-shell` に入れます([systemd で常駐させる](#systemd-で常駐させる))。
+`pulse-shell` は npm パッケージ `@upamune/pulse`(TypeScript SDK)に含まれるコマンドで、Node.js 22 以上で動きます。
+`npm install @upamune/pulse` を実行したディレクトリで `npx pulse-shell` を使えます。
+サーバーの常駐用には `/opt/pulse-shell` に入れます([systemd で常駐させる](#systemd-で常駐させる))。
 
 ## ジョブを定義する
 
@@ -29,9 +29,9 @@ SDK の README にあります([リファレンス](#リファレンス))。
       "schedules": [{ "cron": "30 3 * * *", "timezone": "Asia/Tokyo" }],
       "steps": [
         { "name": "archive", "timeout": "1h",
-          "run": "tar -czf \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
+          "run": "tar -czf \"$BACKUP_DIR/data-$PULSE_RUN_ID.tar.gz\" -C \"$SOURCE\" ." },
         { "name": "upload", "retry": { "maxAttempts": 8 },
-          "run": "rclone copy \"$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz\" offsite:backups" },
+          "run": "rclone copy \"$BACKUP_DIR/data-$PULSE_RUN_ID.tar.gz\" offsite:backups" },
         { "name": "prune", "continueOnError": true,
           "run": ["find", "/var/backups/app", "-name", "data-*.tar.gz", "-mtime", "+14", "-delete"] }
       ]
@@ -44,12 +44,12 @@ SDK の README にあります([リファレンス](#リファレンス))。
 
 ## 動かす
 
-SDK を入れたディレクトリで `npx chibitempo-shell` として実行します(systemd 用に入れた場合は `/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell`)。
+SDK を入れたディレクトリで `npx pulse-shell` として実行します(systemd 用に入れた場合は `/opt/pulse-shell/node_modules/.bin/pulse-shell`)。
 
 ```sh
-npx chibitempo-shell validate --config jobs.json                      # 定義ファイルを検証するだけ
-npx chibitempo-shell --config jobs.json                               # ワーカーとして常駐(スケジュールも登録される)
-npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の端末で: 今すぐ実行して完了を待つ(終了コードが結果を表す)
+npx pulse-shell validate --config jobs.json                      # 定義ファイルを検証するだけ
+npx pulse-shell --config jobs.json                               # ワーカーとして常駐(スケジュールも登録される)
+npx pulse-shell start nightly-backup --config jobs.json --wait   # 別の端末で: 今すぐ実行して完了を待つ(終了コードが結果を表す)
 ```
 
 ## 動きの要点
@@ -61,7 +61,7 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
   SIGKILL や OOM で落ちて、SIGTERM を無視するコマンドやグループの外に出たプロセスが残ったときで、同じステップが一時的に 2 か所で動くことがあります
   ([並走させたくないステップ](#並走させたくないステップ))。
   ワーカーの停止中は新しいステップを始めず、次のステップの手前で run を返却します。
-- ワーカーが `kill -9` や OOM killer で突然死んだときも、コマンドのプロセスグループにいる小さな見張り(`chibitempo-guard`)が
+- ワーカーが `kill -9` や OOM killer で突然死んだときも、コマンドのプロセスグループにいる小さな見張り(`pulse-guard`)が
   ワーカーとのパイプが閉じたことに気づき、グループに SIGTERM(`killGracePeriod` 後に SIGKILL)を送ります。run はリースが切れてから
   別のワーカーで再実行されるので、SIGTERM で終わるコマンドは再実行と並走しません(SIGTERM を無視するコマンドのために、`killGracePeriod` は
   `--lease` より短くしてください)。コマンドは Linux では `oom_score_adj` 500 で動くので、メモリ不足のときはワーカーより先に止められます。
@@ -73,17 +73,17 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
   ログに流す行はステップごとに毎秒 100 行(一度に 1,000 行まで)、ワーカー全体で毎秒 250 行までで、超えた分は捨てて 5 秒ごとに
   `1234 lines suppressed (stdout)` と数だけを出します(`tar -v` のような大量の出力でワーカーのメモリが溢れないように)。
   ジョブやステップの `"logOutput": "stderr"` で stderr だけ、`false` で出さないようにもできます。記録される末尾はどの設定でも同じです。
-- コマンドには `CHIBITEMPO_RUN_ID`、`CHIBITEMPO_STEP_KEY`、`CHIBITEMPO_ATTEMPT`、`CHIBITEMPO_RUN_ATTEMPT`、`CHIBITEMPO_IDEMPOTENCY_KEY` が渡されるので、
-  2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。`CHIBITEMPO_ATTEMPT` は結果が記録された試行だけを数え、
-  ワーカーのクラッシュで中断した試行は数えません。クラッシュ後の引き継ぎも数えるのは `CHIBITEMPO_RUN_ATTEMPT`(run がワーカーに渡された回数)です。
+- コマンドには `PULSE_RUN_ID`、`PULSE_STEP_KEY`、`PULSE_ATTEMPT`、`PULSE_RUN_ATTEMPT`、`PULSE_IDEMPOTENCY_KEY` が渡されるので、
+  2 回実行されても安全な(冪等な)スクリプトにできます(ステップは at-least-once です)。`PULSE_ATTEMPT` は結果が記録された試行だけを数え、
+  ワーカーのクラッシュで中断した試行は数えません。クラッシュ後の引き継ぎも数えるのは `PULSE_RUN_ATTEMPT`(run がワーカーに渡された回数)です。
 - 同じキューに複数のジョブがあるとき、`concurrency` を指定していないジョブは `--concurrency` − 1(最低 1)までしか同時に動かず、
   1 つのジョブに溜まった run が他のジョブを待たせません。`timeout` がジョブにもステップにも無いジョブは、止まったコマンドが枠を占有し続けるので起動時に警告します。
 - run の入力(`start -e KEY=VALUE` など)で上書きできる環境変数は、ジョブの `inputEnv` に列挙したものだけです
   (`PATH` や `LD_PRELOAD` で固定のコマンドに任意の処理を実行させられないようにするため)。`inputEnv` を `{ "KEEP": "[1-9][0-9]{0,2}" }`
   のようなオブジェクトにすると値も正規表現で制限できます。入力の値はそのままコマンドに渡るので、必ず引用符で囲み、`$((...))` や `eval` には使わないでください。
-- ステップから `chibitempo-shell start other-job` を呼ぶと、ワーカーと同じサーバー・トークンファイルで、同じ定義ファイルのジョブのキューとタイムアウトで
-  run を開始できます(ワーカーが `CHIBITEMPO_URL` / `CHIBITEMPO_AUTH_TOKEN_FILE` / `CHIBITEMPO_SHELL_CONFIG` をコマンドに渡します)。
-- TypeScript からは `import { defineShellWorkflow } from 'chibitempo/shell'` で同じことができます。
+- ステップから `pulse-shell start other-job` を呼ぶと、ワーカーと同じサーバー・トークンファイルで、同じ定義ファイルのジョブのキューとタイムアウトで
+  run を開始できます(ワーカーが `PULSE_URL` / `PULSE_AUTH_TOKEN_FILE` / `PULSE_SHELL_CONFIG` をコマンドに渡します)。
+- TypeScript からは `import { defineShellWorkflow } from '@upamune/pulse/shell'` で同じことができます。
 
 ## 並走させたくないステップ
 
@@ -96,9 +96,9 @@ npx chibitempo-shell start nightly-backup --config jobs.json --wait   # 別の�
 # /usr/local/bin/archive.sh(jobs.json のステップの "run": "/usr/local/bin/archive.sh" から呼ぶ)
 set -eu
 # ステップ(run ID とステップ名)ごとのロック。前の試行のコマンドがまだ動いていれば、終わるまで待つ
-exec 9>"${LOCK_DIR:-/tmp}/chibitempo-$(printf %s "$CHIBITEMPO_IDEMPOTENCY_KEY" | tr / _).lock"
+exec 9>"${LOCK_DIR:-/tmp}/pulse-$(printf %s "$PULSE_IDEMPOTENCY_KEY" | tr / _).lock"
 flock 9
-out="$BACKUP_DIR/data-$CHIBITEMPO_RUN_ID.tar.gz"
+out="$BACKUP_DIR/data-$PULSE_RUN_ID.tar.gz"
 [ -s "$out" ] && exit 0            # 前の試行が完成させていれば何もしない
 tar -czf "$out.tmp" -C "$SOURCE" .
 mv "$out.tmp" "$out"               # 完成したものだけが $out になる
@@ -111,30 +111,30 @@ mv "$out.tmp" "$out"               # 完成したものだけが $out になる
 - ロックファイルは、同じジョブを実行しうるすべてのワーカーから見える場所に置きます。systemd のユニットの `/tmp` はユニット専用
   (`PrivateTmp=yes`)なので、ワーカーが 1 つのユニットの中だけならそのままで構いません。別のユニットや手で起動したワーカーも同じキューを
   処理するなら、共有するディレクトリを `ReadWritePaths=` で許可して `LOCK_DIR` に指定してください。
-- 外部 API には `$CHIBITEMPO_IDEMPOTENCY_KEY` を冪等キーとして渡してください。
+- 外部 API には `$PULSE_IDEMPOTENCY_KEY` を冪等キーとして渡してください。
 
 ## systemd で常駐させる
 
-シェルジョブ(`chibitempo-shell`)用のユニットは [deploy/systemd/chibitempo-shell.service](../deploy/systemd/chibitempo-shell.service) です。
-`/etc/chibitempo/jobs.json` のジョブを実行します。
+シェルジョブ(`pulse-shell`)用のユニットは [deploy/systemd/pulse-shell.service](../deploy/systemd/pulse-shell.service) です。
+`/etc/pulse/jobs.json` のジョブを実行します。
 
 ```sh
-sudo npm install --prefix /opt/chibitempo-shell chibitempo
-sudo install -D -m 0644 jobs.json /etc/chibitempo/jobs.json
-/opt/chibitempo-shell/node_modules/.bin/chibitempo-shell validate --config /etc/chibitempo/jobs.json
-sudo install -m 0644 deploy/systemd/chibitempo-shell.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now chibitempo-shell
+sudo npm install --prefix /opt/pulse-shell @upamune/pulse
+sudo install -D -m 0644 jobs.json /etc/pulse/jobs.json
+/opt/pulse-shell/node_modules/.bin/pulse-shell validate --config /etc/pulse/jobs.json
+sudo install -m 0644 deploy/systemd/pulse-shell.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now pulse-shell
 ```
 
-トークンは `LoadCredential` + `CHIBITEMPO_AUTH_TOKEN_FILE` で渡し、停止時(`KillMode=mixed`)は新しいステップを始めず、実行中のコマンドを猶予付きで止め、
+トークンは `LoadCredential` + `PULSE_AUTH_TOKEN_FILE` で渡し、停止時(`KillMode=mixed`)は新しいステップを始めず、実行中のコマンドを猶予付きで止め、
 終了してから run をサーバーに返却します。コマンドは既定で一時的な UID(`DynamicUser`)で動き、`/tmp` と `/var/tmp` はユニット専用です。
-状態ディレクトリ(`/var/lib/chibitempo-shell`)以外に書き込むジョブは、drop-in で `DynamicUser=no` と `User=backup` のような固定アカウントに切り替えてから、
+状態ディレクトリ(`/var/lib/pulse-shell`)以外に書き込むジョブは、drop-in で `DynamicUser=no` と `User=backup` のような固定アカウントに切り替えてから、
 そのアカウントが書き込めるディレクトリを `ReadWritePaths=` で、ホストの `/var/tmp` 以下は `BindPaths=` で、読むだけのディレクトリは `BindReadOnlyPaths=` で許可してください
 (`ReadWritePaths=` は見え方を変えるだけで、ファイルの権限はそのまま適用されます)。`cp -a` や `rsync -a` によるグループの変更は許可されており、
 サンドボックスで禁止されたシステムコールは SIGSYS で強制終了されず EPERM エラーになります。
 
 ```ini
-# sudo systemctl edit chibitempo-shell
+# sudo systemctl edit pulse-shell
 [Service]
 DynamicUser=no
 User=backup
@@ -143,9 +143,9 @@ BindPaths=/var/tmp/app-scratch
 BindReadOnlyPaths=/srv/app/data
 ```
 
-- ユニットはサーバーと同じトークンファイル `/etc/chibitempo/auth-token` を読み込みます(無いと起動しません)。
+- ユニットはサーバーと同じトークンファイル `/etc/pulse/auth-token` を読み込みます(無いと起動しません)。
   サーバーのユニットとトークンの作り方は [運用ガイドの systemd](operations.ja.md#systemd) を参照してください。
-- `jobs.json` を変更したら `sudo systemctl restart chibitempo-shell` で読み込み直します。実行中のステップはサーバーに返却され、新しいプロセスが続きから再開します。
+- `jobs.json` を変更したら `sudo systemctl restart pulse-shell` で読み込み直します。実行中のステップはサーバーに返却され、新しいプロセスが続きから再開します。
 - ワーカーが `SIGKILL` や OOM で落ちても、実行中のコマンドは見張りによって `killGracePeriod` 以内に止められます。
   ステップから `setsid` で切り離したプロセスのようにグループの外に出たものも含めて止まるのは、systemd で動かしたときです(ワーカーが落ちると、再起動の前に cgroup ごと止まります)。
   systemd の外(tmux、nohup)で動かすときも `kill -9` は使わず、Ctrl-C か `SIGTERM` で止めてください(2 回目で猶予を飛ばし、3 回目でコマンドを強制終了します)。
@@ -155,7 +155,7 @@ BindReadOnlyPaths=/srv/app/data
 
 ## リファレンス
 
-定義ファイルの全フィールド、終了コード、セキュリティについては [sdk/typescript/README.md のシェルジョブの節](../sdk/typescript/README.ja.md#シェルジョブ-chibitempo-shell)、
+定義ファイルの全フィールド、終了コード、セキュリティについては [sdk/typescript/README.md のシェルジョブの節](../sdk/typescript/README.ja.md#シェルジョブ-pulse-shell)、
 実践的な例(バックアップ・一時ファイルの掃除・ヘルスチェック)は [sdk/typescript/examples/jobs.json](../sdk/typescript/examples/jobs.json) を参照してください。
 
 - [ジョブ定義ファイル](../sdk/typescript/README.ja.md#ジョブ定義ファイル) — ジョブとステップの全フィールド

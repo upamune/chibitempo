@@ -230,7 +230,7 @@ describe('replay delivers results in their recorded order', () => {
       }
       return response;
     };
-    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: slowA });
+    const client = new Client({ baseUrl: 'http://pulse.test', fetch: slowA });
     let bSeenAt = 0;
     const wf = defineWorkflow({
       name: 'no-hold-back',
@@ -360,7 +360,7 @@ describe('replay delivers results in their recorded order', () => {
       }
       return h.server.fetch(request);
     };
-    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: ignoring });
+    const client = new Client({ baseUrl: 'http://pulse.test', fetch: ignoring });
     const wf = defineWorkflow({
       name: 'old-server',
       async run(ctx) {
@@ -438,7 +438,7 @@ describe('replay delivers results in their recorded order', () => {
       }
       return response;
     };
-    const client = new Client({ baseUrl: 'http://chibitempo.test', fetch: reordering });
+    const client = new Client({ baseUrl: 'http://pulse.test', fetch: reordering });
     const wf = defineWorkflow({
       name: 'reordered',
       async run(ctx) {

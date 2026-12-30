@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT / "sdk/blood"
 BLOOD = os.environ.get("BLOOD", "blood")
-SOURCE = "https://github.com/upamune/chibitempo"
+SOURCE = "https://github.com/upamune/pulse"
 
 
 def prepare(tmp, published):
@@ -54,8 +54,8 @@ def exercise(app, binary, data):
         addr = f"127.0.0.1:{sock.getsockname()[1]}"
     url = "http://" + addr
     token = secrets.token_hex(32)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CHIBITEMPO_")}
-    env.update(CHIBITEMPO_URL=url, CHIBITEMPO_AUTH_TOKEN=token)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PULSE_")}
+    env.update(PULSE_URL=url, PULSE_AUTH_TOKEN=token)
 
     def get(path):
         req = Request(url + path, headers={"Authorization": "Bearer " + token})
@@ -95,8 +95,8 @@ def exercise(app, binary, data):
 
             with socket.socket() as offline:
                 offline.bind(("127.0.0.1", 0))
-                env.update(CHIBITEMPO_TEST_URL=url, CHIBITEMPO_TEST_TOKEN=token, BLOOD_NO_VERDICT_CACHE="1",
-                           CHIBITEMPO_TEST_OFFLINE=f"http://127.0.0.1:{offline.getsockname()[1]}")
+                env.update(PULSE_TEST_URL=url, PULSE_TEST_TOKEN=token, BLOOD_NO_VERDICT_CACHE="1",
+                           PULSE_TEST_OFFLINE=f"http://127.0.0.1:{offline.getsockname()[1]}")
                 subprocess.run([BLOOD, "test", "--show-output"], cwd=app, env=env, check=True, timeout=150)
         finally:
             if server.poll() is None:
@@ -111,7 +111,7 @@ def exercise(app, binary, data):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=ROOT / "build/chibitempo")
+    parser.add_argument("--binary", type=Path, default=ROOT / "build/pulse")
     parser.add_argument("--published", action="store_true", help="Fetch the published SDK from GitHub")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:

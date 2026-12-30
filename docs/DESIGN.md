@@ -1,8 +1,8 @@
-# chibitempo — design
+# Pulse — design
 
 > This document records the design of the SQLite server in v0.1.1. For the current bsqlite storage engine, see [storage and upgrades](operations.md#retention-and-upgrades) and [implementation and benchmarks](bsqlite-performance.md).
 
-chibitempo is a single-node durable execution engine in the spirit of Temporal,
+Pulse is a single-node durable execution engine in the spirit of Temporal,
 sized for a hobby server: one static-ish binary, one SQLite file, a few MB of
 RAM. Clients start **runs** of named **workflows**; **workers** (usually the
 TypeScript SDK) long-poll for runs, execute the workflow function and
@@ -19,7 +19,7 @@ holds the wire types; this document is normative for behaviour.
 ## 1. Architecture
 
 ```
-               +---------------------------- chibitempo (Blood) --------------------------+
+               +---------------------------- pulse (Blood) --------------------------+
  clients  ---> | HTTP       --->  Engine  ---> writer (1 conn, group commit)         ---> | SQLite
  workers  ---> | (/v1/*)          |   ^   ---> reader pool (N read-only conns)        ---> | (WAL)
  browser  ---> | UI, /metrics     |   |                                                  |
@@ -1070,7 +1070,7 @@ sees the failure and re-invokes); the parent is only *woken* if non-terminal.
   (`CARGO_PKG_VERSION`), uptime.
 * **gauges**: run counts per status, workers, current number of waiting
   long-polls, DB and WAL file sizes, free space on the database's file
-  system (`chibitempo_disk_free_bytes`, from the last sample; left out until
+  system (`pulse_disk_free_bytes`, from the last sample; left out until
   there is one).
 * **ready**: `SELECT 1` on a reader. `/readyz` answers `200 ok`, or `200
   degraded: <reason>` while the free disk space is below the watermark: the
@@ -1105,11 +1105,11 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
 * While an engine is open it holds an advisory `flock` on the database file
   (independent of SQLite's own POSIX locks, released by `shutdown()` or when
   the process dies). A second server on the same file refuses to start.
-* `chibitempo backup --db <db> <dest>` writes a consistent snapshot with
+* `pulse backup --db <db> <dest>` writes a consistent snapshot with
   `VACUUM INTO`; safe while the server runs. The destination is created
   first with mode `0600` and `O_EXCL` (the copy holds every payload; an
   existing file or symbolic link is refused, whatever the umask).
-* `chibitempo restore --db <db> <backup>` (server stopped): checks the backup
+* `pulse restore --db <db> <backup>` (server stopped): checks the backup
   (`integrity_check`, known schema version), refuses a `<db>` that is a
   symbolic link, takes the database lock (refuses while a server holds it).
   If there is a database to replace: refuses when `<db>.pre-restore` (or its
@@ -1149,7 +1149,7 @@ queue, runs `PRAGMA optimize`, and closes connections. Operations after
 | InsufficientStorage (free disk space below `--min-free-disk`) | 507 | `insufficient_storage` |
 
 Bodies are RFC 9457 problems: `{type, title, status, detail, code}`. A 401
-carries `WWW-Authenticate: Bearer realm="chibitempo"` (the `Bearer` scheme is
+carries `WWW-Authenticate: Bearer realm="pulse"` (the `Bearer` scheme is
 matched case-insensitively); a 405 carries `Allow`; a 408 carries
 `Connection: close` (the request was not processed; clients retry it, unlike
 a 400). A 503 from the request body budget carries `Retry-After: 1` and
@@ -1267,16 +1267,16 @@ operations that can answer it.
 
 ---------------------------------------------------------------------------
 
-## 6. TypeScript SDK (package `chibitempo`, directory `sdk/typescript`)
+## 6. TypeScript SDK (package `@upamune/pulse`, directory `sdk/typescript`)
 
 * `src/gen/` — generated with `@hey-api/openapi-ts` (fetch client, zero runtime
   dependencies) from `../../openapi.json`; never edited by hand;
   `npm run generate` regenerates it; CI checks it is up to date. It is also
-  published as the entry point `chibitempo/api` (`ChibitempoApi`,
+  published as the entry point `@upamune/pulse/api` (`PulseApi`,
   `createClient`, `createConfig` and the request / response types, snake_case
   like the server's JSON); its methods resolve to `{ data, error, response }`
   instead of throwing on HTTP errors.
-* Hand-written layer on top (entry point `chibitempo`):
+* Hand-written layer on top (entry point `@upamune/pulse`):
   * Transport: on Node.js, unless a `fetch` is passed, requests go through a
     small `fetch` adapter over `node:http` / `node:https` (keep-alive agents,
     at most 128 connections per client, idle connections closed after 5 s,
@@ -1308,8 +1308,8 @@ operations that can answer it.
     (server `409 idempotency_conflict`, whose problem carries the owner's
     `run_id`) throws `IdempotencyConflictError` (`idempotencyKey`, `workflow`,
     `existingRunId`, `existingWorkflow`, looked up best-effort).
-  * `new Client()` without `token` uses `CHIBITEMPO_AUTH_TOKEN`, then the
-    contents of the file named by `CHIBITEMPO_AUTH_TOKEN_FILE` (trimmed; an
+  * `new Client()` without `token` uses `PULSE_AUTH_TOKEN`, then the
+    contents of the file named by `PULSE_AUTH_TOKEN_FILE` (trimmed; an
     unreadable or empty file is an error), e.g. a systemd credential.
   * `RunHandle<Out>`: `id`, `created`, `result({timeout?, signal?})` (throws
     `RunFailedError` / `RunCancelledError`, `WaitTimeoutError`, the signal's
@@ -1351,7 +1351,7 @@ operations that can answer it.
     Infinity` and an `initialInterval` under 1 s (a step that keeps failing
     then retries several times a second for as long as the run exists,
     loading the server's single writer and the disk for everyone) emits a
-    process warning (`ChibitempoWarning`, code `CHIBITEMPO_RETRY_STORM`); a
+    process warning (`PulseWarning`, code `PULSE_RETRY_STORM`); a
     step's own `retry` option doing so is logged once per workflow and step
     key.
   * Results are typed as their JSON form: `ctx.step` returns
@@ -1497,8 +1497,8 @@ operations that can answer it.
     Duplicate keys within one execution get `#2`, `#3`, … suffixes
     (deterministic, call order based). Results reach workflow code in `seq`
     order (§3 "Result order").
-  * **Shell jobs** (entry point `chibitempo/shell`, command
-    `chibitempo-shell`): workflows whose steps are shell commands, so that
+  * **Shell jobs** (entry point `@upamune/pulse/shell`, command
+    `pulse-shell`): workflows whose steps are shell commands, so that
     scripts get durability, retries, cron, cancellation and the dashboard
     without TypeScript.
     * `defineShellWorkflow({ name, queue?, concurrency?, retry?, timeout?,
@@ -1568,7 +1568,7 @@ operations that can answer it.
       `exit` handler, and its commands, in sessions of their own, would keep
       running next to the new attempt of their step once another worker
       takes the run over. So the command is spawned as `/bin/sh -c GUARD
-      chibitempo-guard <kill grace s> <oom_score_adj> <file> <args...>` with
+      pulse-guard <kill grace s> <oom_score_adj> <file> <args...>` with
       an extra pipe (a socket pair) as fd 3, whose other end only the worker
       holds. The script raises its `oom_score_adj`, forks the guard from a
       subshell that exits at once (so the guard is no child of the command,
@@ -1609,20 +1609,20 @@ operations that can answer it.
       the process groups of commands still running are killed (`SIGKILL`,
       from an `exit` handler; `killShellCommands()` does the same); when it
       dies without running it, the orphan guard stops them.
-    * Environment: the worker's own without `CHIBITEMPO_AUTH_TOKEN`
-      (`CHIBITEMPO_URL` and `CHIBITEMPO_AUTH_TOKEN_FILE` stay, so a step can
-      start other jobs; `chibitempo-shell` sets them from its `--url` /
-      `--token-file` options too, and `CHIBITEMPO_SHELL_CONFIG` to the
+    * Environment: the worker's own without `PULSE_AUTH_TOKEN`
+      (`PULSE_URL` and `PULSE_AUTH_TOKEN_FILE` stay, so a step can
+      start other jobs; `pulse-shell` sets them from its `--url` /
+      `--token-file` options too, and `PULSE_SHELL_CONFIG` to the
       absolute path of its job file), then `env` of the definition, of the step and of
-      the run input (later ones win), then `CHIBITEMPO_RUN_ID`,
-      `CHIBITEMPO_WORKFLOW`, `CHIBITEMPO_STEP_KEY`, `CHIBITEMPO_ATTEMPT`
+      the run input (later ones win), then `PULSE_RUN_ID`,
+      `PULSE_WORKFLOW`, `PULSE_STEP_KEY`, `PULSE_ATTEMPT`
       (the step context's `attempt`: it counts only attempts whose outcome
       was recorded, not one cut short by a crash or a lost lease),
-      `CHIBITEMPO_RUN_ATTEMPT` (`ctx.attempt`, how many times the run has
+      `PULSE_RUN_ATTEMPT` (`ctx.attempt`, how many times the run has
       been leased to a worker: it grows with every take-over) and
-      `CHIBITEMPO_IDEMPOTENCY_KEY` (`<run id>:<step key>`), which cannot be
+      `PULSE_IDEMPOTENCY_KEY` (`<run id>:<step key>`), which cannot be
       configured. Steps are at-least-once: scripts use these to make their
-      effects idempotent, and `CHIBITEMPO_RUN_ATTEMPT` to give up on a
+      effects idempotent, and `PULSE_RUN_ATTEMPT` to give up on a
       command that keeps killing its worker.
     * A step that failed for good ends the run with `StepFailedError`,
       unless it has `continueOnError`, then the next step runs. The run
@@ -1630,8 +1630,8 @@ operations that can answer it.
       `runShellCommand(options)` (the step body) and
       `waitForShellCommands(ms)` are exported for use in own workflows;
       without an explicit `env`, `runShellCommand` also withholds
-      `CHIBITEMPO_AUTH_TOKEN` from the command.
-    * `chibitempo-shell [run] --config <file>` runs a worker for the jobs of
+      `PULSE_AUTH_TOKEN` from the command.
+    * `pulse-shell [run] --config <file>` runs a worker for the jobs of
       a JSON file `{ env?, jobs: [...] }`; a job is `{ name, description?,
       queue?, concurrency?, timeout?, retry?, env?, inputEnv?, cwd?,
       killGracePeriod?, outputTailBytes?, logOutput?, schedules?: [{ id?,
@@ -1657,8 +1657,8 @@ operations that can answer it.
       until the run is cancelled. `--prune-schedules`,
       `--shutdown-grace`, `--lease`, `--worker-id`, `--log-level`,
       `--log-format` map onto the worker options; `--url`, `--token`,
-      `--token-file` default to `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`,
-      `CHIBITEMPO_AUTH_TOKEN_FILE`. SIGINT / SIGTERM / SIGHUP shut down
+      `--token-file` default to `PULSE_URL`, `PULSE_AUTH_TOKEN`,
+      `PULSE_AUTH_TOKEN_FILE`. SIGINT / SIGTERM / SIGHUP shut down
       as in the Worker, which handles them (no new steps; runs are handed
       back once their commands have exited); a third signal, or any signal after the
       workers have stopped, kills the commands still running (`SIGKILL`),
@@ -1667,24 +1667,24 @@ operations that can answer it.
       still running (up to the longest `killGracePeriod` + 1 s). Schedules of jobs removed
       from the file are not pruned (they start runs of a workflow nobody
       polls): delete them with `client.schedules.delete()`.
-    * `chibitempo-shell start <job> [--config file] [--queue q] [--input
+    * `pulse-shell start <job> [--config file] [--queue q] [--input
       json] [-e KEY=VALUE]... [--idempotency-key k] [--wait [--timeout t]]`
       starts a run (queue and timeout from the job file, which also checks
-      the input; the file defaults to `CHIBITEMPO_SHELL_CONFIG`, so a step
+      the input; the file defaults to `PULSE_SHELL_CONFIG`, so a step
       starting another job of its worker's file needs no options, and a job
       missing from that file is started as without one; without a job file
       and `--queue` the run goes to `default`, with a warning on stderr); it prints the run id, or with `--wait` the
       run output as JSON. Exit codes: 0 success, 1 run failed or cancelled
       (or the worker failed), 2 invalid usage or job file, 3 server error
       or unreachable, 124 `--wait` timed out, 130 `--wait` interrupted (the
-      run keeps going in both cases). `chibitempo-shell validate --config
+      run keeps going in both cases). `pulse-shell validate --config
       <file>` only checks the file.
   * Step retry policy: `{ maxAttempts = 3, initialInterval = "1s", backoffCoefficient = 2,
     maxInterval = "5m", nonRetryableErrors?: string[] }`, jittered ±10 %; throwing
     `NonRetryableError` fails immediately. Retries are durable (the step becomes
     `retrying`, the run is suspended and resumed at `wake_at`).
   * Durations accept milliseconds or strings like `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`, `"1h30m"`.
-  * Errors (all extend `ChibitempoError`, `name` = class name): `ApiError`
+  * Errors (all extend `PulseError`, `name` = class name): `ApiError`
     (status, code, problem, `retryAfterMs` from `Retry-After`; error
     statuses only; codes newer than the SDK, e.g. `insufficient_storage`
     for 507, arrive as they are), `ConnectionError` (no
@@ -1726,9 +1726,9 @@ operations that can answer it.
 ## 7. Command line client and MCP server (`src/cli/`, `src/mcp/`)
 
 The server binary is also a client of a running server, so that a person, a
-script or an AI agent on the machine operates chibitempo with one tool. The
+script or an AI agent on the machine operates Pulse with one tool. The
 commands follow the Temporal CLI (`temporal workflow ...` / `temporal
-schedule ...`), adapted to chibitempo's API: there are no namespaces, a
+schedule ...`), adapted to Pulse's API: there are no namespaces, a
 Temporal workflow id becomes a server-assigned run id plus an idempotency
 key, and filter flags replace the query language.
 
@@ -1740,11 +1740,11 @@ key, and filter flags replace the query language.
   list | get | set | delete`; `mcp`; `guide`; `commands`. The nouns also
   answer to their plurals (`runs`, `schedules`, `workers`). Connection and
   output options are global within each noun (`run list -o json` and `run -o
-  json list`); written before a client noun (`chibitempo -o json run list`,
+  json list`); written before a client noun (`pulse -o json run list`,
   also `--output=json`, `-ojson`, `--address URL`), `main` moves them to just
   after it (after `server status`) before the arguments are parsed. They are never
   accepted by `serve`, `server start-dev` or the maintenance commands, and
-  are not moved there, so `chibitempo --token x serve` stays an error and
+  are not moved there, so `pulse --token x serve` stays an error and
   cannot silently start a server without authentication.
 * **Layers.** `cli::ops` has one function per API operation that returns the
   server's JSON,
@@ -1804,20 +1804,20 @@ key, and filter flags replace the query language.
   1.5 s, not five attempts of 30 s each.
 * **Connection.** `--address` (`--url`), `--token`, `--token-file` given on
   the command line win; else the named environment of `--env` /
-  `CHIBITEMPO_ENV`, which replaces the variables as a unit; else
-  `CHIBITEMPO_URL`, `CHIBITEMPO_AUTH_TOKEN`, `CHIBITEMPO_AUTH_TOKEN_FILE`
+  `PULSE_ENV`, which replaces the variables as a unit; else
+  `PULSE_URL`, `PULSE_AUTH_TOKEN`, `PULSE_AUTH_TOKEN_FILE`
   (the SDK's variables); else `http://127.0.0.1:7777` without a token. A
   token not given on the command line belongs to a server: a named
-  environment's to its URL, the variables' to `CHIBITEMPO_URL` (the default
+  environment's to its URL, the variables' to `PULSE_URL` (the default
   URL when that is unset). When `--address` names another server (compared
   after normalization, scheme and host case-insensitively), that token is
   not sent (not even read from its file); a 401 then carries a `hint` that
   says whose token was withheld and to pass `--token-file` / `--token`, or
-  to set `CHIBITEMPO_URL` instead. So a token is never sent to a server it
-  was not configured for, while `CHIBITEMPO_URL=... CHIBITEMPO_AUTH_TOKEN=...
-  chibitempo run list` and explicit flags work as before. Named
-  environments live in `CHIBITEMPO_CONFIG_FILE`, else
-  `$XDG_CONFIG_HOME/chibitempo/cli.json`, else `~/.config/chibitempo/cli.json`
+  to set `PULSE_URL` instead. So a token is never sent to a server it
+  was not configured for, while `PULSE_URL=... PULSE_AUTH_TOKEN=...
+  pulse run list` and explicit flags work as before. Named
+  environments live in `PULSE_CONFIG_FILE`, else
+  `$XDG_CONFIG_HOME/pulse/cli.json`, else `~/.config/pulse/cli.json`
   (`{"environments": {name: {url, token_file, token}}}`), written
   atomically with mode 0600 in a 0700 directory; a token is stored only when
   given explicitly to `env set --token`. The token is sent only to the base
@@ -1872,7 +1872,7 @@ key, and filter flags replace the query language.
   whenever the output would be JSON (`-o json|jsonl`, or `auto` or an
   invalid format with stdout not a terminal), for every command but the
   server ones: the message, and a hint with tips for
-  misspelt names, advice for common slips (`chibitempo stats` → `server
+  misspelt names, advice for common slips (`pulse stats` → `server
   status`, `api /v1/stats` → `api GET /v1/stats`) and the command's own
   usage line. In text mode they are printed as `error:`, tips and that usage
   line. Exit codes:
@@ -1949,17 +1949,17 @@ key, and filter flags replace the query language.
 * **Other details.** `run steps -s/--status` lists only steps in the given
   statuses (the API's filter). Text `run cancel` of a run that was already
   cancelled says so ("nothing changed") instead of "now cancelled".
-  `chibitempo mcp --help` describes `--command-timeout` as the limit of a
-  tool call. A usage error of `help` with options points to `chibitempo help
-  <command>` / `chibitempo <command> --help` instead of the usage line of
+  `pulse mcp --help` describes `--command-timeout` as the limit of a
+  tool call. A usage error of `help` with options points to `pulse help
+  <command>` / `pulse <command> --help` instead of the usage line of
   `help`.
 * **`server start-dev`.** `serve` with a loopback address, the dashboard,
   `--log warn`, and a database in a new 0700 temporary directory that is
   removed on exit (unless `--db`); other settings, e.g. an auth token, come
-  from the `CHIBITEMPO_*` variables. It prints the URLs once it listens
+  from the `PULSE_*` variables. It prints the URLs once it listens
   (`--port 0` picks a free port).
 * **`guide` and `commands`.** `guide` prints `src/cli/guide.md`, written for
-  agents; `guide --skill` prints `skills/chibitempo/SKILL.md` (a Claude Code
+  agents; `guide --skill` prints `skills/pulse/SKILL.md` (a Claude Code
   skill), both embedded at build time. `commands --json` walks the
   command definitions (`src/cli/grammar.blood`): every command with its aliases, arguments and options (type,
   value name, default, environment variable, possible values, help), the
@@ -1970,7 +1970,7 @@ key, and filter flags replace the query language.
 
 ### MCP server
 
-`chibitempo mcp [--read-only]` serves the Model Context Protocol over stdio:
+`pulse mcp [--read-only]` serves the Model Context Protocol over stdio:
 newline-delimited JSON-RPC 2.0, diagnostics on stderr (write errors are
 ignored, so a host that closes stderr does not stop the server). The connection (URL, token, `--env`) is resolved once at start.
 

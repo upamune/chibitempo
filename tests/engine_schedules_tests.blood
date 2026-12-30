@@ -1,5 +1,5 @@
 /// Schedules in the engine, by its own clock.
-namespace chibitempo
+namespace pulse
 
 fn Engine.schedule(e: Engine, id: str) -> cli.Doc needs { Host } fails { Broken } { e.ok("GET /v1/schedules/$id", "")? }
 

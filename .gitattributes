@@ -17,6 +17,3 @@ src/embedded/** linguist-generated
 *.gif binary
 *.ico binary
 *.webp binary
-*.blend binary
-*.glb binary
-*.bin binary

@@ -1,5 +1,5 @@
 /// The tools of the MCP server as `tools/list` sends them.
-namespace chibitempo.cli
+namespace pulse.cli
 
 pub struct Tool {
     pub name: str

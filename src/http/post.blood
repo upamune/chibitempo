@@ -6,7 +6,7 @@
 /// that stay open and have nothing more to read. The connection remains with
 /// the reactor, which waits for the post before it closes it, hands it on or
 /// writes to it itself.
-namespace chibitempo
+namespace pulse
 
 /// Larger responses are sent by the reactor.
 const LETTER_BYTES: u64 = 16384

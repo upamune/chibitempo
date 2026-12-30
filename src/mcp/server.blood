@@ -1,5 +1,5 @@
-/// `chibitempo mcp`: a Model Context Protocol server over stdio, so that AI
-/// agents can operate a chibitempo server through tools.
+/// `pulse mcp`: a Model Context Protocol server over stdio, so that AI
+/// agents can operate a Pulse server through tools.
 ///
 /// * Transport: JSON-RPC 2.0, one message per line on standard input and
 ///   output; diagnostics go to standard error.
@@ -23,7 +23,7 @@
 /// * Failures of tools are results with `isError: true` and the error object of
 ///   the command line; an unknown tool or a malformed `tools/call` is a
 ///   JSON-RPC error.
-namespace chibitempo.cli
+namespace pulse.cli
 
 /// Protocol revisions this server speaks, newest first.
 const PROTOCOLS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -108,7 +108,7 @@ layer CallState(server: std.sync.Shared<Mcp>, serial: u64): Cancel {
     fn requested() -> bool { std.sync.Shared.with(server, { s => s.is_cancelled(serial) }) }
 }
 
-fn mcp_log(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("chibitempo mcp: $message") }
+fn mcp_log(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("pulse mcp: $message") }
 
 fn answer_to(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
 
@@ -291,7 +291,7 @@ fn Mcp.initialize(s: Mcp, id: str, params: Doc) -> str {
     }
     let version = if one_of(requested, PROTOCOLS) { requested.clone() } else { PROTOCOLS[0].clone() }
     std.sync.Mutex.with(s.protocol, { mut p => p = version.clone() })
-    answer_to(id, "{\"protocolVersion\":${quote(version)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"chibitempo\",\"title\":\"chibitempo\",\"version\":${quote(chibitempo.VERSION)}},\"instructions\":${quote(instructions(s.read_only))}}")
+    answer_to(id, "{\"protocolVersion\":${quote(version)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"pulse\",\"title\":\"Pulse\",\"version\":${quote(pulse.VERSION)}},\"instructions\":${quote(instructions(s.read_only))}}")
 }
 
 fn Mcp.in_progress(s: Mcp, id: str) -> bool {
@@ -506,7 +506,7 @@ fn read_messages(server: std.sync.Shared<Mcp>, mut threads: Vec<std.sys.Thread<u
 }
 
 fn handle_input(server: std.sync.Shared<Mcp>, line: [u8], mut threads: Vec<std.sys.Thread<u8>>) needs { CallHost, std.sys.Threads } {
-    chibitempo.reap(mut threads)
+    pulse.reap(mut threads)
     for call in std.sync.Shared.with(server, { s => s.handle_line(line) }) {
         let options = std.sys.Thread.Options { name: .Some("mcp-call"), stack_bytes: .Some(1048576) }
         match move std.sys.Thread.spawn((std.sync.Shared.share(server), call.clone()), options, { move job =>
@@ -533,13 +533,13 @@ fn handle_input(server: std.sync.Shared<Mcp>, line: [u8], mut threads: Vec<std.s
 /// The `instructions` of `initialize`: the concepts in one paragraph,
 /// mentioning only the tools this server offers.
 fn instructions(read_only: bool) -> str {
-    let s = "chibitempo is a durable execution engine: a run is one execution of a named workflow (job type) that workers execute step by step, resuming from the last completed step after crashes. Run statuses: pending, running, suspended (sleeping / waiting for a signal or child run) are unfinished; completed, failed, cancelled are final"
+    let s = "pulse is a durable execution engine: a run is one execution of a named workflow (job type) that workers execute step by step, resuming from the last completed step after crashes. Run statuses: pending, running, suspended (sleeping / waiting for a signal or child run) are unfinished; completed, failed, cancelled are final"
     if read_only {
         s.push(". This server is read-only: its tools list and inspect runs, schedules and workers and wait for runs, but cannot start or change anything. Use wait_runs instead of polling get_run.")
     } else {
         s.push(" (failed and cancelled runs can be resumed with retry_run). Start runs with an idempotency_key whenever a retry must not start a second run. To learn the input a workflow expects, look at the input of a recent run of it (list_runs with workflow, then get_run). Use wait_runs (or start_run with wait=true) instead of polling get_run.")
     }
-    s.push(" A run stays pending until a worker serving its workflow polls its queue (see list_workers); results for pending runs carry a hint when there is none. list_runs takes several statuses (status [\"pending\", \"running\", \"suspended\"]: everything in flight). Durations are strings with the units ms, s, m, h, d, like \"30s\", \"5m\", \"1h30m\" (not bare numbers); timestamps are RFC 3339. Results are the chibitempo HTTP API's JSON; lists and summaries leave out run inputs and the stack traces in errors (get_run has them).")
+    s.push(" A run stays pending until a worker serving its workflow polls its queue (see list_workers); results for pending runs carry a hint when there is none. list_runs takes several statuses (status [\"pending\", \"running\", \"suspended\"]: everything in flight). Durations are strings with the units ms, s, m, h, d, like \"30s\", \"5m\", \"1h30m\" (not bare numbers); timestamps are RFC 3339. Results are the pulse HTTP API's JSON; lists and summaries leave out run inputs and the stack traces in errors (get_run has them).")
     s
 }
 

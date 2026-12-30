@@ -1,7 +1,7 @@
 /// What the tests of the command line client and the MCP server share: a
 /// console that runs the real binary with a clean environment, and a scripted
 /// HTTP server for answers a real one does not give.
-namespace chibitempo
+namespace pulse
 
 fn App.url(a: App) -> str { "http://127.0.0.1:${a.port}" }
 
@@ -10,12 +10,12 @@ fn App.url(a: App) -> str { "http://127.0.0.1:${a.port}" }
 struct Console { env: Vec<str>, config: str }
 
 /// A console with nothing configured.
-fn Console.at(dir: str) -> Console { Console { env: ["CHIBITEMPO_CONFIG_FILE=$dir/cli-config.json"], config: "$dir/cli-config.json" } }
+fn Console.at(dir: str) -> Console { Console { env: ["PULSE_CONFIG_FILE=$dir/cli-config.json"], config: "$dir/cli-config.json" } }
 
 /// A console set up for this server, token included.
 fn App.console(a: App) -> Console {
-    let c = Console.at(a.dir).with(["CHIBITEMPO_URL=${a.url()}"])
-    if a.token.len() > 0 { c.with(["CHIBITEMPO_AUTH_TOKEN=${a.token}"]) } else { c }
+    let c = Console.at(a.dir).with(["PULSE_URL=${a.url()}"])
+    if a.token.len() > 0 { c.with(["PULSE_AUTH_TOKEN=${a.token}"]) } else { c }
 }
 
 /// The console with more variables.
@@ -254,7 +254,7 @@ fn Fake.serve(mut f: Fake, ms: i64, answer: (str) -> Option<str> from { answer }
 
 /// Runs a command line against this server and serves it until it ends.
 fn Fake.during(mut f: Fake, c: Console, line: str, answer: (str) -> Option<str> from { answer }) -> Out needs { Rig, Posix } fails { Broken } {
-    let child = c.with(["CHIBITEMPO_URL=${f.url()}"]).begin(words(line), false)?
+    let child = c.with(["PULSE_URL=${f.url()}"]).begin(words(line), false)?
     let until = cli.mono_ms() + 60000
     while cli.mono_ms() < until && (try child.wait_within(0)).ok() is .Some(.None) { f.serve(20, answer) }
     finish(move child)?

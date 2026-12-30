@@ -1,4 +1,4 @@
-namespace chibitempo
+namespace pulse
 
 test "invalid credentials and URLs stay out of error messages" {
     for url in ["", "file:///tmp/x", "http://", "http://user:secret@example.org", "http://host?token=secret", "http://host#fragment"] {

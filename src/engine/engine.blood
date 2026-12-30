@@ -4,7 +4,7 @@
 /// All state lives in SQLite; the engine keeps only wake-ups and the worker
 /// registry in memory. Every request runs on a thread of its own and calls the
 /// operations in `operations.blood`; the timer loop runs on another.
-namespace chibitempo
+namespace pulse
 
 pub struct EngineConfig {
     /// The SQLite database file, created (with its directories) if missing.

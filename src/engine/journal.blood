@@ -8,7 +8,7 @@
 ///
 /// A sync that fails leaves open whether its commits last: whoever waited for
 /// them reports an error, as for a failed `COMMIT`. They stay visible.
-namespace chibitempo
+namespace pulse
 
 struct Journal {
     /// The log, or none if commits need no sync of ours. Held during a sync.
