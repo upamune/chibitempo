@@ -4,9 +4,11 @@ on:
   schedule:
     - cron: "27 1 * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ["scripts/test-install.py", ".github/workflows/install.yml"]
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -18,10 +20,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.12.22
+          install: false
+          cache: false
       - name: Interrupt and restart both README examples with the released binary and npm package
         run: python3 scripts/test-install.py

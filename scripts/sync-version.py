@@ -29,7 +29,9 @@ if count != 1:
 guides = {}
 for guide in (Path("README.md"), Path("README.ja.md"), Path("docs/quickstart.md"), Path("docs/quickstart.ja.md")):
     text = guide.read_text()
-    new_text, count = re.subn(r"^VERSION=v\S+$", f"VERSION=v{version}", text, flags=re.M)
+    new_text, count = re.subn(
+        r"packslip:github\.com/upamune/pulse@[0-9.]+", f"packslip:github.com/upamune/pulse@{version}", text
+    )
     if count != 1:
         raise SystemExit(f"expected one VERSION in {guide}")
     if text != new_text:

@@ -11,7 +11,7 @@ x86_64 または ARM64 の Linux で、systemd と sudo が使えることを確
 
 ## 配布ファイルの検証
 
-[GitHub Releases の最新安定版](https://github.com/upamune/pulse/releases/latest)を使います。ホストに合ったアーカイブを専用の一時ディレクトリにダウンロードし、チェックサムを検証してから展開します。
+[GitHub Releases の最新安定版](https://github.com/upamune/pulse/releases/latest)を使います。ホストに合ったアーカイブを専用の一時ディレクトリにダウンロードし、[Packslip CLI](https://packslip.dev/) と jq で署名、版、ダイジェストを検証してから展開します。
 
 ```bash
 set -euo pipefail
@@ -29,10 +29,13 @@ case "$(uname -m)" in
   *) exit 1 ;;
 esac
 name="pulse-$version-$arch-linux-static"
-for file in "$name.tar.gz" "$name.tar.gz.sha256"; do
+for file in "$name.tar.gz" packslip.sigstore.json; do
   curl -fsSLO --retry 3 "$repo/releases/download/$version/$file"
 done
-sha256sum -c "$name.tar.gz.sha256"
+packslip verify packslip.sigstore.json --artifact "$name.tar.gz" \
+  --issuer https://token.actions.githubusercontent.com --source-repository "$repo"
+packslip show packslip.sigstore.json | jq -e --arg version "${version#v}" '
+  .predicate.project == "github.com/upamune/pulse" and .predicate.version == $version'
 tar -xzf "$name.tar.gz" "$name/pulse" "$name/deploy/systemd/pulse.service"
 cd "$name"
 ./pulse --version
