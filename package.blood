@@ -1,6 +1,6 @@
 Package {
     name: "pulse"
-    version: "0.1.2"
+    version: "0.1.3"
     entry: "pulse.main"
     // A new release: change this, put its checksums into scripts/blood.sha256
     // and run `blood pkg update` (make lint-versions checks them).
