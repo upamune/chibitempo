@@ -101,9 +101,13 @@ def main():
         if args.binary:
             binary = args.binary.resolve()
         else:
+            subprocess.run(["mise", "use", "--pin", "--path", "mise.toml", tool], cwd=directory, check=True)
             binary = Path(subprocess.check_output(
-                ["mise", "exec", tool, "--", "which", "pulse"], cwd=directory, text=True,
+                ["mise", "which", "pulse"], cwd=directory, text=True,
             ).strip())
+            subprocess.run(["mise", "skills", "sync", "--dir", ".agents/skills"], cwd=directory, check=True)
+            if not (directory / ".agents/skills/pulse/SKILL.md").is_file():
+                raise RuntimeError("Published Pulse skill is missing")
         (directory / "package.json").write_text('{"private":true,"type":"module"}\n')
         subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-online",
                         "--registry=https://registry.npmjs.org", "@upamune/pulse"], cwd=directory, check=True)
