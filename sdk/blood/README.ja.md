@@ -6,7 +6,7 @@ Blood アプリから HTTP 経由で Pulse を利用できます。クライア�
 
 ## サンプルを動かす
 
-Blood 0.0.26 と[起動済みのサーバー](../../README.ja.md#手動で試す)を用意します。[サンプル](example/main.blood)の接続先は既定で `http://127.0.0.1:7777` です。別の開発用サーバーを使う場合は `PULSE_URL` を設定し、認証が必要なら環境変数 `PULSE_AUTH_TOKEN` にトークンを渡してください。
+Blood 0.0.28 と[起動済みのサーバー](../../README.ja.md#手動で試す)を用意します。[サンプル](example/main.blood)の接続先は既定で `http://127.0.0.1:7777` です。別の開発用サーバーを使う場合は `PULSE_URL` を設定し、認証が必要なら環境変数 `PULSE_AUTH_TOKEN` にトークンを渡してください。
 
 空のディレクトリに [package.blood](example/package.blood) と [main.blood](example/main.blood) をコピーし、次のコマンドを実行します。
 
@@ -32,11 +32,11 @@ Package {
     deps: [
         Dep { name: "pulse", source: .Git { url: "https://github.com/upamune/pulse", branch: "main", path: "sdk/blood" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -75,7 +75,7 @@ fn welcome(mut ctx: pulse.Context) -> Greeting needs { http.Client, std.sys.Stdi
 pub fn main() fails { pulse.Error, std.sys.IoError } {
     // Explicitly allow the local development server.
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(config) } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(config) } {
         let url = std.sys.Env.var("PULSE_URL") ?? "http://127.0.0.1:7777"
         let client = pulse.Client.new(url, std.sys.Env.var("PULSE_AUTH_TOKEN"))?
         let options = pulse.Start { idempotency_key: .Some("welcome:ada") }

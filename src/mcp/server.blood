@@ -420,7 +420,7 @@ fn Mcp.finish(s: Mcp, serial: u64) -> Option<ToolCall> {
 fn run_calls(server: std.sync.Shared<Mcp>, first: ToolCall) needs { CallHost } {
     let call = first.clone()
     loop {
-        let result = provide { http.DnsLookup, LoopbackLookup, http.ClientFetch(CLIENT_HTTP), CallState(server, call.serial) } {
+        let result = provide { http.DnsLookup, LoopbackLookup, tls.Unaudited, http.ClientFetch(CLIENT_HTTP), CallState(server, call.serial) } {
             std.sync.Shared.with(server, { s => tool_result(try run_tool(s, call)) })
         }
         let next = std.sync.Shared.with(server, { s =>

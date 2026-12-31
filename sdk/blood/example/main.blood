@@ -19,7 +19,7 @@ fn welcome(mut ctx: pulse.Context) -> Greeting needs { http.Client, std.sys.Stdi
 pub fn main() fails { pulse.Error, std.sys.IoError } {
     // Explicitly allow the local development server.
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(config) } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(config) } {
         let url = std.sys.Env.var("PULSE_URL") ?? "http://127.0.0.1:7777"
         let client = pulse.Client.new(url, std.sys.Env.var("PULSE_AUTH_TOKEN"))?
         let options = pulse.Start { idempotency_key: .Some("welcome:ada") }

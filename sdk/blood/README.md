@@ -6,7 +6,7 @@ Use Pulse from a Blood application over HTTP. A client starts a run and reads it
 
 ## Run the example
 
-Use Blood 0.0.26 and a [running server](../../README.md#manual-quickstart). The [example](example/main.blood) defaults to `http://127.0.0.1:7777`. For a different server, set `PULSE_URL` and supply `PULSE_AUTH_TOKEN` through your environment if required. Use an isolated development server for this example.
+Use Blood 0.0.28 and a [running server](../../README.md#manual-quickstart). The [example](example/main.blood) defaults to `http://127.0.0.1:7777`. For a different server, set `PULSE_URL` and supply `PULSE_AUTH_TOKEN` through your environment if required. Use an isolated development server for this example.
 
 Copy [package.blood](example/package.blood) and [main.blood](example/main.blood) into an empty directory. Run the following commands there.
 
@@ -32,11 +32,11 @@ Package {
     deps: [
         Dep { name: "pulse", source: .Git { url: "https://github.com/upamune/pulse", branch: "main", path: "sdk/blood" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -75,7 +75,7 @@ For an external write, send `info.idempotency_key` to the destination. A worker 
 pub fn main() fails { pulse.Error, std.sys.IoError } {
     // Explicitly allow the local development server.
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(config) } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(config) } {
         let url = std.sys.Env.var("PULSE_URL") ?? "http://127.0.0.1:7777"
         let client = pulse.Client.new(url, std.sys.Env.var("PULSE_AUTH_TOKEN"))?
         let options = pulse.Start { idempotency_key: .Some("welcome:ada") }

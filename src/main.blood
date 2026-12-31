@@ -55,7 +55,7 @@ fn run_words(p: cli.Parsed) -> u8 needs { Process } {
             out.format = .Text
             finished(out, try cli.run_mcp(p))
         }
-        _ => provide { http.DnsLookup, cli.LoopbackLookup, http.ClientFetch(cli.CLIENT_HTTP), cli.Unstoppable } {
+        _ => provide { http.DnsLookup, cli.LoopbackLookup, tls.Unaudited, http.ClientFetch(cli.CLIENT_HTTP), cli.Unstoppable } {
             if p.path[0] == "healthcheck" { return served(try healthcheck(p)) }
             finished(out, try cli.run_client(p, out))
         }

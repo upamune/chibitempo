@@ -4,16 +4,16 @@ Package {
     entry: "pulse.main"
     // A new release: change this, put its checksums into scripts/blood.sha256
     // and run `blood pkg update` (make lint-versions checks them).
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
         symbols: ["statvfs", "poll", "eventfd", "pipe", "read", "close", "write", "send", "shutdown", "getrlimit", "setrlimit", "mallopt"]

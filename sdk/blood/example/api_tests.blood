@@ -9,7 +9,7 @@ fn test_client() -> pulse.Client needs { std.sys.Env } fails { pulse.Error } {
 const LOCAL: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
 
 test "authentication, timeout, idempotency, cancellation and retry" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(LOCAL) } {
         let client = test_client()?
         let options = pulse.Start { idempotency_key: .Some("request-one") }
         let run = client.start("cancel-test", "item", options)?
@@ -32,7 +32,7 @@ fn approve(mut ctx: pulse.Context) -> str needs { http.Client } fails { pulse.Er
 }
 
 test "suspend for a signal, resume on a fresh worker and decode the result" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(LOCAL) } {
         let client = test_client()?
         let run = client.start("approve", true, pulse.Start {})?
         let first = pulse.Worker.new(client, "approve")?
@@ -54,7 +54,7 @@ fn broken(mut ctx: pulse.Context) -> str needs { http.Client } fails { pulse.Err
 }
 
 test "application failures are recorded, transport failures are not" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(LOCAL) } {
         let client = test_client()?
         let run = client.start("error", true, pulse.Start {})?
         let worker = pulse.Worker.new(client, "error")?
@@ -79,7 +79,7 @@ fn cancelled(mut ctx: pulse.Context, client: pulse.Client) -> str needs { http.C
 }
 
 test "a revoked lease cannot start a new external action" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(LOCAL) } {
         let client = test_client()?
         let run = client.start("cancel-in-flight", true, pulse.Start {})?
         let worker = pulse.Worker.new(client, "cancel-in-flight")?
@@ -90,7 +90,7 @@ test "a revoked lease cannot start a new external action" {
 }
 
 test "create, pause, resume, trigger and remove a cron schedule" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(LOCAL) } {
         let client = test_client()?
         let cfg = pulse.Schedule { id: "morning", workflow: "alarm", cron: "0 9 * * *", timezone: "Asia/Tokyo" }
         assert client.put_schedule(cfg, "早起き")?.id == cfg.id
@@ -106,7 +106,7 @@ test "create, pause, resume, trigger and remove a cron schedule" {
 }
 
 test "network errors are distinct from server failures" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(LOCAL) } {
         let client = pulse.Client.new(std.sys.Env.var("PULSE_TEST_OFFLINE") ?? "", .None)?
         assert (try client.get("unreachable")) is .Err(.Transport)
     }
@@ -120,7 +120,7 @@ fn ping(mut ctx: pulse.Context) -> str needs { http.Client } fails { pulse.Error
 }
 
 test "a worker loop uses the requested queue and exits between ticks" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(LOCAL) } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(LOCAL) } {
         let client = test_client()?
         let run = client.start("ping", "hi", pulse.Start { queue: "priority" })?
         let worker = pulse.Worker.new(client, "ping")?
