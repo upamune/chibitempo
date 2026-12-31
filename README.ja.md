@@ -12,7 +12,7 @@
 [Blood SDK](sdk/blood/README.ja.md) や [TypeScript SDK](sdk/typescript/README.ja.md) でワークフローを書いたり、シェルでジョブを実行したりできます。完了したステップの結果をローカルの SQLite ファイルに保存するので、
 ワーカーが落ちても、再起動すると保存済みの結果を使って続きから処理できます。
 
-> Blood 製の SQLite 実装 [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite) を使います。**新規 DB（スキーマ 1002）が必要です。** [旧版からの切り替え](docs/operations.ja.md#データの保持とアップグレード) · [性能測定](docs/bsqlite-performance.ja.md)
+> Blood 製の SQLite 実装 [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/bsqlite) を使います。**新規 DB（スキーマ 1002）が必要です。** [旧版からの切り替え](docs/operations.ja.md#データの保持とアップグレード) · [性能測定](docs/bsqlite-performance.ja.md)
 
 ## AI エージェントで始める
 

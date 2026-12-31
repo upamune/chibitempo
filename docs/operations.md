@@ -2,7 +2,7 @@
 
 **English** · [日本語](operations.ja.md) · [Documentation](README.md)
 
-> Pulse uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
+> Pulse uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
 
 - [Configuration](#configuration) and [security](#security)
 - [systemd](#systemd) and [Docker](#docker)
