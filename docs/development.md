@@ -2,7 +2,7 @@
 
 **English** · [日本語](development.ja.md) · [Documentation](README.md)
 
-> Pulse uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
+> Pulse uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.29/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](operations.md#retention-and-upgrades) · [Benchmarks](bsqlite-performance.md)
 
 Run `nix develop` at the repository root to put Blood, clang, lld, Node.js, Python 3, and the
 linters on your path. For [direnv](https://direnv.net/), put `use flake` in `.envrc`.

@@ -6,7 +6,7 @@ Blood アプリから HTTP 経由で Pulse を利用できます。クライア�
 
 ## サンプルを動かす
 
-Blood 0.0.28 と[起動済みのサーバー](../../README.ja.md#手動で試す)を用意します。[サンプル](example/main.blood)の接続先は既定で `http://127.0.0.1:7777` です。別の開発用サーバーを使う場合は `PULSE_URL` を設定し、認証が必要なら環境変数 `PULSE_AUTH_TOKEN` にトークンを渡してください。
+Blood 0.0.29 と[起動済みのサーバー](../../README.ja.md#手動で試す)を用意します。[サンプル](example/main.blood)の接続先は既定で `http://127.0.0.1:7777` です。別の開発用サーバーを使う場合は `PULSE_URL` を設定し、認証が必要なら環境変数 `PULSE_AUTH_TOKEN` にトークンを渡してください。
 
 空のディレクトリに [package.blood](example/package.blood) と [main.blood](example/main.blood) をコピーし、次のコマンドを実行します。
 

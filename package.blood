@@ -4,7 +4,7 @@ Package {
     entry: "pulse.main"
     // A new release: change this, put its checksums into scripts/blood.sha256
     // and run `blood pkg update` (make lint-versions checks them).
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
