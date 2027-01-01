@@ -62,7 +62,7 @@
     "bench": "npm run build && node bench/throughput.ts"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.11",
+    "@biomejs/biome": "2.6.12",
     "@hey-api/openapi-ts": "0.99.0",
     "@types/node": "22.20.8",
     "fast-check": "5.0.1",
