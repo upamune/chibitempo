@@ -36,7 +36,7 @@ Linux（x86_64 または ARM64）、[mise](https://mise.jdx.dev/) 2026.9.10 以�
 mise が [Packslip](https://packslip.dev/) の署名と CPU に合う配布物のダイジェストを検証してからサーバーを起動します。
 
 ```sh
-mise exec packslip:github.com/upamune/pulse@0.1.3 -- pulse serve
+mise exec packslip:github.com/upamune/pulse@0.1.4 -- pulse serve
 ```
 
 データはカレントディレクトリの `pulse.db` に保存されます。ダッシュボードは <http://127.0.0.1:7777/> で開けます。

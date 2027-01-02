@@ -36,7 +36,7 @@ Use Linux (x86_64 or ARM64), [mise](https://mise.jdx.dev/) 2026.9.10 or newer, N
 mise verifies the [Packslip](https://packslip.dev/) signature and the digest of the archive for your CPU before starting the server.
 
 ```sh
-mise exec packslip:github.com/upamune/pulse@0.1.3 -- pulse serve
+mise exec packslip:github.com/upamune/pulse@0.1.4 -- pulse serve
 ```
 
 The server stores its data in `pulse.db` in the current directory. Open the [dashboard](http://127.0.0.1:7777/) to follow the run.
