@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.1.4](https://github.com/upamune/pulse/compare/v0.1.3...v0.1.4) - 2027-01-02
+
+### Other Changes
+- Upgrade Blood toolchain from 0.0.26 to 0.0.28 by @upamune in https://github.com/upamune/pulse/pull/55
+- Upgrade Blood toolchain from 0.0.28 to 0.0.29 by @upamune in https://github.com/upamune/pulse/pull/57
+- Upgrade Blood toolchain from 0.0.29 to 0.0.30 by @upamune in https://github.com/upamune/pulse/pull/59
+
 ## [v0.1.3](https://github.com/upamune/pulse/compare/v0.1.2...v0.1.3) - 2026-12-30
 
 ### Other Changes
