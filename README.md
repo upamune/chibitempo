@@ -12,7 +12,7 @@
 Write workflows with the [Blood SDK](sdk/blood/README.md) or the [TypeScript SDK](sdk/typescript/README.md), or run shell jobs. Pulse saves each completed step's result in a local SQLite file.
 When a worker restarts, it reuses those results and picks up where it left off.
 
-> Pulse uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.29/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](docs/operations.md#retention-and-upgrades) · [Benchmarks](docs/bsqlite-performance.md)
+> Pulse uses [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/bsqlite), a SQLite implementation written in Blood. **Start with a fresh database (schema 1002).** [Switching from older versions](docs/operations.md#retention-and-upgrades) · [Benchmarks](docs/bsqlite-performance.md)
 
 ## Get started with an AI agent
 
